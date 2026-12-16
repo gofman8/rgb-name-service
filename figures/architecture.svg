@@ -27,7 +27,7 @@
 <text x="220" y="232" fill="#1f1f1f">holds the name token,</text>
 <text x="220" y="248" fill="#1f1f1f">signs the record</text>
 <rect x="392" y="176" width="160" height="84" rx="8" fill="none" stroke="#b9b8ae" stroke-width="1.25"/>
-<text x="404" y="198" fill="#1f1f1f" font-size="13" font-weight="600">Indexer</text>
+<text x="404" y="198" fill="#1f1f1f" font-size="13" font-weight="600">Publisher</text>
 <text x="404" y="216" fill="#5f5f5a">checks the payments</text>
 <text x="404" y="232" fill="#5f5f5a">and the token, then</text>
 <text x="404" y="248" fill="#5f5f5a">publishes the record</text>

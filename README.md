@@ -2,7 +2,7 @@
 
 2026-12-07
 
-RGB Name Service maps a name such as `alice@names.example` to an RGB reusable invoice. The name is an RGB UDA with a paid term. Anyone computes two Bitcoin addresses from the root and the label `alice`: a payment to one registers the name, and payments to the other extend its term. An indexer checks the payments and the UDA and publishes the invoice (BIP 353). Registration and renewal need no permission.
+RGB Name Service maps a name such as `alice@names.example` to an RGB reusable invoice. The name is an RGB UDA with a paid term. Anyone computes two Bitcoin addresses from the root and the label `alice`: a payment to one registers the name, and payments to the other extend its term. A publisher checks the payments and the UDA and publishes the invoice (BIP 353). Registration and renewal need no permission.
 
 ## How it works
 
@@ -13,7 +13,7 @@ RGB Name Service maps a name such as `alice@names.example` to an RGB reusable in
 3. **Registration.** The owner commits to the label first, against front-running. Some blocks later a payment to the claim address takes a free name; the first claim wins.
 4. **Term.** Anyone extends the term with a payment to the renewal address. After the term and a grace period the name is free again, for a premium that falls to zero.
 5. **Name token.** An output of the claim transaction holds the UDA. Its genesis is computed from the root, the label and that output, so one claim has one UDA.
-6. **Publication.** The owner signs a `bitcoin:` URI that holds the invoice. An indexer checks the payments and the UDA, then publishes the URI under its domain (BIP 353).
+6. **Publication.** The owner signs a `bitcoin:` URI that holds the invoice. A publisher checks the payments and the UDA, then publishes the URI under its domain (BIP 353).
 
 ## Technical characteristics
 
@@ -26,7 +26,7 @@ RGB Name Service maps a name such as `alice@names.example` to an RGB reusable in
 Ownership rests on Bitcoin and on the same validation rules in every verifier.
 
 - **Root authority.** It holds the root key and collects the payments. It cannot change a rule or a registered name, but it can take any free name first, for fees only.
-- **DNS.** A wallet that reads only BIP 353 trusts the indexer's DNS zone for the whole answer, and most wallets will. The name changes with the domain.
+- **DNS.** A wallet that reads only BIP 353 trusts the publisher's DNS zone for the whole answer, and most wallets will. The name changes with the domain.
 - **Invoice.** The owner's wallet must come online to rotate it. Anyone can fill its quota with junk transfers, and all payments go to one visible address.
 - **Payments.** A verifying wallet reads them from its own node or a trusted server. A later claim on the same name is not refunded, and a search finds short labels.
 

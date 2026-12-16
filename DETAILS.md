@@ -19,7 +19,7 @@ The genesis of the root fixes every number in this section: the price of one ter
 
 ## Verifier rules
 
-RGB validation alone does not make a name unique: it accepts any number of contracts that carry the same label. Every indexer and verifying wallet therefore checks six things for a name under a root.
+RGB validation alone does not make a name unique: it accepts any number of contracts that carry the same label. Every publisher and verifying wallet therefore checks six things for a name under a root.
 
 1. **Root.** The genesis of the root hashes to the root contract ID. The genesis carries the root key and its script tree, the label rules, the numbers of the section Claims, renewals and expiry, the genesis template of the name token and a hash of this rule set, so every verifier checks the same rules.
 2. **Label.** The label uses the allowed alphabet and length, does not start with `xn--`, and is not on the reserved list of the genesis.
@@ -28,7 +28,7 @@ RGB validation alone does not make a name unique: it accepts any number of contr
 5. **Token.** The verifier computes the genesis of the name token from the template, the root, the label and the owner output that holds the name, and accepts no other contract. RGB validation accepts the consignment of that contract, and every Bitcoin transaction in the consignment is confirmed to the confirmation depth. The consignment reveals the UTXO that holds the token, and that UTXO is unspent.
 6. **Record.** A record is a fixed text: a type tag, the root contract ID, the label, a sequence number, an expiry and the URI. It names the UTXO that holds the token and carries a [BIP 322](https://github.com/bitcoin/bips/blob/master/bip-0322.mediawiki) signature for the script of that UTXO; or it names a delegation and carries the signature of the record key of that delegation. A delegation is a fixed text with its own type tag: the root contract ID, the label, the UTXO that holds the token, the record key, a sequence number and an expiry, with a BIP 322 signature for the script of that UTXO. Of the delegations that verify, only the one with the highest sequence number counts, and only before its expiry. Of the records that the script or the record key of that delegation signed, only the one with the highest sequence number counts, and only before its expiry.
 
-The claim, its renewals, the consignment and the record are the proof of a name. An owner hands the proof to an indexer, and any indexer or mirror hands it to a verifying wallet.
+The claim, its renewals, the consignment and the record are the proof of a name. An owner hands the proof to a publisher, and any publisher or mirror hands it to a verifying wallet.
 
 A claim and its renewals are positive facts, which Merkle proofs show. One fact is negative: no earlier claim still holds the name. A payment keeps a name for at most the maximum term ahead plus the grace period, and the release premium ends one premium window later. So the verifier finds the latest period of that total length before the claim with no payment to either address, and it needs the complete history of the two addresses from the end of that period to the claim. An own node with a block filter index gives that history. So do the block filters of [BIP 157](https://github.com/bitcoin/bips/blob/master/bip-0157.mediawiki) and [BIP 158](https://github.com/bitcoin/bips/blob/master/bip-0158.mediawiki) with one honest peer, at about 2 GB of filters for one year of blocks. An address server, such as an Electrum server, gives it on trust only: an error means unknown, and an empty answer shows a free name only to a wallet that trusts the server.
 
@@ -52,9 +52,9 @@ The values that an implementation needs.
 
 | Item | Value |
 | --- | --- |
-| Name | `label@domain`; the label uses `a-z`, `0-9` and `-`, at most 63 bytes, and cannot start with `xn--`. The label belongs to a root, and the domain belongs to an indexer |
+| Name | `label@domain`; the label uses `a-z`, `0-9` and `-`, at most 63 bytes, and cannot start with `xn--`. The label belongs to a root, and the domain belongs to a publisher |
 | Root | An RGB contract with a genesis, no owned state and no later operation; rgb-consensus 0.11.2-rc.2 accepts such a contract |
-| Indexer | Publishes the names of one root under one DNS domain. Any party can run an indexer for the same root under another domain and build the same directory from the same proofs |
+| Publisher | Publishes the names of one root under one DNS domain. Any party can run a publisher for the same root under another domain and build the same directory from the same proofs |
 | Name addresses | Two Taproot addresses per label, the claim address and the renewal address, computed from the root key, the root contract ID and the label ([BIP 341](https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki)) |
 | Term | Counted in blocks. Examples: a term unit of 52,560 blocks (about one year), a grace period of 4,032 blocks (about 28 days), commit ages of 6 and 144 blocks (about one hour and one day) |
 | DNS record | TXT at `label.user._bitcoin-payment.domain`, DNSSEC-signed, exactly one `bitcoin:` URI, TTL that ends before the invoice expires ([BIP 353](https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki)) |
@@ -64,7 +64,7 @@ The values that an implementation needs.
 | Name token | A standard UDA with a computed genesis; the paragraphs below this table describe the token and the signature of the record |
 | Record signature | A [BIP 322](https://github.com/bitcoin/bips/blob/master/bip-0322.mediawiki) signature of the output that holds the token, or the signature of a delegated record key: an Ed25519 or BIP 340 public key, as in [SSI](https://github.com/LNP-BP/ssi). SSI is a key-pair identity with user IDs, signatures and encryption; it has no single-use seal, so it cannot replace the token |
 | Bitcoin transactions | Two per registration (commit, claim), one output per renewal, one per transfer, none per record rotation or change of the record key |
-| New work | The root schema, the genesis template of the name token, an rgb-lib issue call for a computed genesis, a wallet function that builds the commit and the claim, BIP 322 signatures for records, an export of name proofs for indexers, the replay of the payments, the indexer with a DNSSEC zone, a wallet resolver |
+| New work | The root schema, the genesis template of the name token, an rgb-lib issue call for a computed genesis, a wallet function that builds the commit and the claim, BIP 322 signatures for records, an export of name proofs for publishers, the replay of the payments, the publisher with a DNSSEC zone, a wallet resolver |
 
 **Name token.** The schema is the UDA schema of rgb-schemas 0.11.2-rc.2, which has no metadata and which rgb-lib master sends and validates. The genesis follows a fixed template. The label and the root contract ID sit in the `details` field of the asset specification, and the owner output is the seal. The template fixes every other field: ticker, name, precision, terms, token data with index 0 and no media, timestamp, issuer, chain and seal blinding. Two parties therefore compute the same contract ID, and a verifier accepts no other contract on the owner output. rgb-lib master issues a UDA with the current time and a random seal blinding, so an issue call for a computed genesis is new work.
 
@@ -72,7 +72,7 @@ The values that an implementation needs.
 
 ## Security assumptions
 
-Ownership rests on two assumptions: Bitcoin keeps confirmed transactions in their order, and every indexer and wallet runs the same RGB validation and the same verifier rules. Every other party is trusted for availability or for one bounded task.
+Ownership rests on two assumptions: Bitcoin keeps confirmed transactions in their order, and every publisher and wallet runs the same RGB validation and the same verifier rules. Every other party is trusted for availability or for one bounded task.
 
 | Party | Trusted for | Cannot do |
 | --- | --- | --- |
@@ -80,10 +80,10 @@ Ownership rests on two assumptions: Bitcoin keeps confirmed transactions in thei
 | Name owner | Keeps the key of the token's UTXO and the token's RGB data, signs the record or a delegation, and pays for the next term in time | Recover a moved name from keys alone, or any name after a spend outside RGB |
 | Record key holder | Sets where payments go, if the owner signed a delegation to its key | Transfer the name. Its delegation ends with its expiry or when the token moves, and a later delegation ends it for every verifier that holds the later one |
 | Source of Bitcoin data | An address server is trusted to show every payment to the two addresses of a name, and to tell whether a UTXO is unspent: it can hide a payment or a spend, and so show a wrong holder or a wrong expiry height. An own node or block filters remove that trust | Invent or reorder a confirmed payment, for a verifier that checks block headers and Merkle proofs |
-| Indexer and its DNS zone | A wallet that only reads BIP 353 trusts the zone and the DNSSEC chain from the DNS root for the whole answer, and so trusts a new holder of a lapsed domain. The zone can withhold a record, or serve an older one until that record expires | Forge a proof: a verifying wallet detects a wrong record |
+| Publisher and its DNS zone | A wallet that only reads BIP 353 trusts the zone and the DNSSEC chain from the DNS root for the whole answer, and so trusts a new holder of a lapsed domain. The zone can withhold a record, or serve an older one until that record expires | Forge a proof: a verifying wallet detects a wrong record |
 | RGB proxy in the invoice | Availability and the transfer quota | Read an encrypted consignment or redirect a payment |
 
-A verifying wallet needs the genesis of the root from a source other than DNS, the proof of the name from any indexer or mirror, and a source of Bitcoin data. Most payers will read BIP 353 only, and their security is the DNS zone.
+A verifying wallet needs the genesis of the root from a source other than DNS, the proof of the name from any publisher or mirror, and a source of Bitcoin data. Most payers will read BIP 353 only, and their security is the DNS zone.
 
 ## Wallet rules
 
@@ -94,7 +94,7 @@ A wallet that follows these rules avoids the losses that the protocol does not p
 - **Fast claim.** The claim pays for one term unit and uses a fee for the next block; a renewal adds more units after the claim confirms. The claim is a version 3 transaction ([BIP 431](https://github.com/bitcoin/bips/blob/master/bip-0431.mediawiki)), so no other party can hold it back with a large child transaction.
 - **Cancel.** If another claim confirms first, or the maximum commit age comes near, the wallet spends the output of the commit in another transaction.
 - **Unknown is not free.** A server error tells nothing. The wallet claims a name only when a source that it trusts shows that the name is free.
-- **Own UTXO.** The name token sits on a UTXO that holds nothing else, so a transfer of another asset does not move it; in rgb-lib the setting is `max_allocations_per_utxo` of 1. After each move the wallet signs the record or the delegation again and sends the indexer a new consignment.
+- **Own UTXO.** The name token sits on a UTXO that holds nothing else, so a transfer of another asset does not move it; in rgb-lib the setting is `max_allocations_per_utxo` of 1. After each move the wallet signs the record or the delegation again and sends the publisher a new consignment.
 - **Buyer.** The wallet of a buyer imports the computed genesis of the name token and names its contract ID in its invoice, so the wallet refuses a consignment of any other contract.
 
 ## Limitations
@@ -106,7 +106,7 @@ The limits of the design, grouped by subject.
 - **Prices and steps are fixed.** The genesis of the root fixes the prices as satoshi amounts for ever, so they do not follow the exchange rate. A registration takes two transactions: the commit, and the claim no less than the minimum commit age later.
 - **A verifier needs complete address histories.** An address server gives them on trust only. Anyone can also flood the two addresses of a name with small payments: by default the Electrum interface of the electrs server of Blockstream refuses a history of more than 500 transactions, which costs about 0.002 BTC at low fees, and Fulcrum answers with an empty history above 125,000.
 - **Names are public in practice.** Anyone who holds the genesis of the root and guesses a label finds its payments, its expiry height and its owner output. One processor core computes tens of thousands of name addresses per second, so a search finds every label of up to 6 characters in about a day and of 7 characters in some weeks. When the root authority spends many payments in one transaction, an observer who knows one of them finds the others, without their labels. The names in a DNS zone can be enumerated or guessed, and the proof of a name shows the token's UTXO and transfer history. A root whose genesis stays private hides its names.
-- **The record follows the output.** A record or a delegation names the UTXO that holds the token. After each move of the token the name stops resolving, until the owner signs again and the indexer holds the new consignment. A wallet that keeps another asset on the same UTXO moves the token to its change when a send spends that UTXO. Without a delegation, the key that spends the token signs every record.
+- **The record follows the output.** A record or a delegation names the UTXO that holds the token. After each move of the token the name stops resolving, until the owner signs again and the publisher holds the new consignment. A wallet that keeps another asset on the same UTXO moves the token to its change when a send spends that UTXO. Without a delegation, the key that spends the token signs every record.
 - **The name depends on a DNS domain.** `alice@names.example` becomes `alice@other.example` under another domain, and a third party that registers a lapsed domain answers for every name under it. Resolvers can serve the record of the previous owner until its DNS TTL ends, and a stored DNSSEC proof stays valid until its signature expires. BIP 321 defines `lightning`, `lno`, `pay` and `sp`; a wallet without RGB support ignores an `rgb` parameter.
 - **The invoice needs the owner's wallet.** The wallet must come online to rotate invoices and to accept each transfer; a proxy with default settings caps an invoice at 30 days and 100 transfers. Anyone can post junk transfers that fill the quota until the owner's wallet deletes them; the proxy's proof of work only slows the attack. A witness invoice reuses one address, so anyone who resolves the name can watch its payments until the record rotates; BIP 353 recommends rotation after each confirmed payment.
 - **No upgrade.** The genesis of the root commits to the rule set, so a change of rules is a new root.
@@ -119,15 +119,15 @@ ENS, live since 2017 with [about 905,000 `.eth` names](https://ens.domains/blog/
 | Aspect | ENS | RGB Name Service |
 | --- | --- | --- |
 | State | Contracts on Ethereum Mainnet; every name, owner and record is public | Payments on Bitcoin that show no label; owners hold consignments |
-| Root of trust | The [ENS DAO owns the root](https://docs.ens.domains/faq); in ENSv2 it holds every role over `.eth` until a [follow-up vote](https://discuss.ens.domains/t/executable-activate-ensv2/22483) | For ownership, the genesis of the root contract and Bitcoin; for a wallet that only reads BIP 353, the DNS zone of the indexer |
-| Uniqueness | Ethereum consensus runs the registry | The first claim on a free name, read from Bitcoin by indexers and wallets |
+| Root of trust | The [ENS DAO owns the root](https://docs.ens.domains/faq); in ENSv2 it holds every role over `.eth` until a [follow-up vote](https://discuss.ens.domains/t/executable-activate-ensv2/22483) | For ownership, the genesis of the root contract and Bitcoin; for a wallet that only reads BIP 353, the DNS zone of the publisher |
+| Uniqueness | Ethereum consensus runs the registry | The first claim on a free name, read from Bitcoin by publishers and wallets |
 | Registration | Permissionless: [commit, wait at least 60 seconds, register within about 24 hours](https://docs.ens.domains/ensv2/eth-registrar) | Permissionless: commit, wait the minimum commit age, pay to the claim address |
 | Renewal | Any account renews any name | Anyone renews any name with a payment to the renewal address |
 | Price | [$8 a year for 5 or more characters, $160 for 4, $640 for 3](https://ens.domains/blog/post/ensv2-eth-pricing-grace-period), paid in USDC or DAI, plus gas | A satoshi amount per term unit by label length, fixed in the genesis of the root, plus Bitcoin fees |
 | Expiry | 28 days of grace in which the name stops resolving, then a 21-day premium that falls to $0 | A grace period in which the name stops resolving, then a premium that halves to zero |
 | Records | Addresses for many chains ([Bitcoin is coin type 0](https://docs.ens.domains/ensip/9)), text, content hash, reverse names | One `bitcoin:` URI with an RGB invoice, optionally a BOLT 12 offer or a silent payment address |
 | Resolution | [One call to the Universal Resolver](https://docs.ens.domains/resolution) through an Ethereum Mainnet RPC endpoint; [off-chain names](https://docs.ens.domains/resolvers/ccip-read) add an HTTPS gateway | DNS lookup validated with DNSSEC; optional check of the payments and of the RGB proof |
-| Name form | `alice.eth`, the same everywhere | `alice@domain`; the domain belongs to an indexer |
+| Name form | `alice.eth`, the same everywhere | `alice@domain`; the domain belongs to a publisher |
 | Privacy | Names, owners, records and history are public | Records stay off-chain until published; a search finds the labels of a public root, and the proof of a name shows its UTXO |
 
 ## Comparison with Spaces
@@ -173,7 +173,7 @@ Choices that the design leaves to its owner. Where a choice has a base, the note
 - [ ] **The numbers of a root.** The price table, the term unit, the grace period, the maximum term ahead, the commit ages and the release premium.
 - [ ] **Fixed prices or a price right.** A right of the root authority to change prices inside set bounds follows the exchange rate, and gives the root authority a power over renewals.
 - [ ] **An `rgb` parameter for BIP 321.** It needs agreement among RGB wallets, or a BIP.
-- [ ] **Names without a domain.** Wallets could ship root genesis files and indexer domains, and show `alice` alone.
+- [ ] **Names without a domain.** Wallets could ship root genesis files and publisher domains, and show `alice` alone.
 - [ ] **A Space as the name of the root.** The owner of a Space could sign the root contract ID, so a wallet that reads Spaces finds the root without DNS. The names stay RGB tokens and are not Spaces handles, and such a wallet depends on Spaces.
 
 ## Prior art
