@@ -1,6 +1,6 @@
 # Details
 
-Reference material behind the concept note: the rules for claims and renewals, the checks that make a name valid, the rules for wallets, the full tables and lists, the comparisons with ENS and with Spaces, the registrar alternative, open decisions, prior art and sources.
+Reference material behind the concept note: the rules for claims and renewals, the checks that make a name valid, the rules for wallets, the full tables and lists, the comparisons with ENS, Spaces, BRC-20 and Runes, the registrar alternative, open decisions, prior art and sources.
 
 ## Claims, renewals and expiry
 
@@ -153,6 +153,31 @@ ENS, live since 2017 with [about 905,000 `.eth` names](https://ens.domains/blog/
 
 **What this design adds.** A transfer needs no binding step: it is an RGB transfer. A payment for a name shows no label, while Spaces makes the top-level names, the coins that hold them and each commitment public. Every name expires unless somebody pays for it, so a lost name is free again.
 
+## Comparison with BRC-20, Runes and Spaces
+
+[BRC-20](https://layer1.gitbook.io/layer1-foundation/protocols/brc-20/documentation) and [Runes](https://docs.ordinals.com/runes/specification.html) issue fungible tokens on Bitcoin, and each token has one unique identifier: a ticker in BRC-20, a rune name in Runes. [Spaces](https://spacesprotocol.org/docs/developers/spec/) gives out top-level names by auction, and handles under them. The table compares how the four protocols give out an identifier and how a party checks it. The Spaces column follows the Spaces protocol specification; the section Comparison with Spaces gives the differences of design.
+
+| Aspect | BRC-20 | Runes | Spaces | RGB Name Service |
+| --- | --- | --- | --- | --- |
+| Identifier | A ticker of 4 or 5 letters, not case-sensitive | A rune name of the letters `A` to `Z`, at most 26 for a name that is not reserved; spacers only change the display | A Space such as `@bitcoin`: `a-z`, `0-9` and `-`, at most 62 bytes; handles such as `alice@bitcoin` under it | A label under a root: `a-z`, `0-9` and `-`, at most 63 bytes |
+| Claim | A deploy inscription: a JSON text in a witness | An etching: a runestone in an `OP_RETURN` output | An opening bid starts a pre-auction. Every 144 blocks at most 10 Spaces, the highest bids first, go to an auction of 1,440 blocks, and each bid leaves at least 144 blocks before its end. An operator issues handles off-chain and commits one 32-byte root per batch | A commit, then a payment to the claim address of the label |
+| Winner | The first deploy of a ticker; in one block, the earlier transaction | The first etching of a name: `ord` ignores an etching of a name that already exists | The highest burn, and the winner then spends the UTXO of the Space to register it. A handle: a certificate shows its leaf and its absence from every earlier commitment | The first claim that takes effect on a free name, in the order of block, position in the block and output index |
+| Front-running | No commit: a party that sees a deploy in the mempool can send the same deploy with a higher fee | The etching spends a Taproot output with at least 6 confirmations whose tapscript carries the name; no maximum age | No commit: a party that sees a bid can only bid more, and the highest burn wins | The claim spends a commit of the label of at least the minimum and at most the maximum commit age |
+| Price | Bitcoin fees | Bitcoin fees. Names unlock by length: 13 letters and longer at block 840,000, then the next shorter length during each 17,500 blocks, all lengths by block 1,050,000 | The winning bid, burned, plus Bitcoin fees; a handle at the price of its operator | A satoshi amount per term unit by label length, collected by the root authority, plus Bitcoin fees |
+| Expiry | None | None | A Space expires 52,560 blocks after the last transfer or renewal of its UTXO, and its name can go to auction again. A handle never expires | A paid term, then a grace period, then a release premium |
+| What the holder owns | Nothing after the deploy, which fixes the supply and the mint limit; with `self_mint`, only the holder of the deploy inscription mints | Nothing after the etching, which fixes the supply, the premine and the mint terms | The Space: a UTXO, sold without trust through a signed partial transaction. A handle: a certificate, and a UTXO after an optional binding | The name: a UDA on the owner output, which an RGB transfer moves |
+| State | The sum of every BRC-20 inscription since the start | The replay of every runestone since block 840,000 | The state of the protocol, which every Spaces node computes from every block since block 871,222 | The payments to the two addresses of the label, and the consignment of its token |
+| Check of one identifier | An indexer that reads every block, or trust in its answer | An indexer that reads every block, or trust in its answer | A Spaces node, or a light client with a zero-knowledge proof of the header chain and the rules; a handle adds its certificate | The history of two addresses from a node, block filters or an address server, and RGB validation of one consignment |
+| Invalid operation | No effect: for example, a transfer above the available balance is not valid | A cenotaph: the runes in its inputs are burned | A spend of the UTXO of a Space against the rules revokes the Space; an invalid commitment stops new handles of the Space | A payment without effect is lost |
+| Rule change | The validity of an inscription follows a pinned `ord` version, set by block height | The `ord` implementation is the normative specification | No process in the white paper or the specification | None: a change of rules is a new root |
+| Privacy | All public | All public | Auctions, bids, the coins that hold Spaces and each commitment are public; handles and records stay off-chain | Payments show no label, but a search finds the labels of a public root; a transfer is an RGB transfer |
+
+**One state or a state for each name.** BRC-20, Runes and Spaces keep one state for the whole protocol, and the answer for one identifier depends on every operation since the start height. A party therefore runs an indexer or a Spaces node, or trusts one; Spaces also describes a light client with a zero-knowledge proof. Here the state of a name follows from the payments to its own two addresses, so a claim is a payment to a computed address and not a message that carries the label: a message can sit in any block, and a proof that no earlier claim exists would need every block.
+
+**The commit.** The commitment of Runes and the commit of this design stop the same attack: a party that copies a claim from the mempool has no commitment of the minimum age. Both hide the name until the claim: the commit here carries a tagged hash, and a Taproot output shows its tapscript only when a script path spends it. Runes sets no maximum age, so a party can hold commitments for chosen names, for example to etch a name in the block that unlocks it; the maximum commit age of this design puts a cost on standing commits. In Spaces a copied bid only raises the burn.
+
+**Squatting and payment.** A BRC-20 ticker and a rune name stay taken for ever; Runes delays short names with its unlock schedule, and BRC-20 has no control. A Space costs its burned bid and stays with a holder who spends its UTXO at least once every 52,560 blocks. Here every term costs a price by label length, so a name that nobody pays for is free again; a claim address that nobody can spend would burn the claim payment as Spaces burns a bid, which is an open decision.
+
 ## Alternative: a registrar with terms
 
 A registrar can order the registrations in the place of Bitcoin payments.
@@ -185,7 +210,7 @@ Choices that the design leaves to its owner. Where a choice has a base, the note
 
 ## Sources
 
-Read on 2026-12-07.
+Read on 2026-12-07, except where an item gives another date.
 
 - [rgb-lib](https://github.com/RGB-Tools/rgb-lib) master, commit `cb740f76`: reusable invoices, UDA issuance, expiry limit, wallet scripts.
 - [rgb-proxy-server](https://github.com/RGB-Tools/rgb-proxy-server) 0.4.0: quota, expiry and proof-of-work defaults.
@@ -194,5 +219,7 @@ Read on 2026-12-07.
 - [BIP 353](https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki), [BIP 321](https://github.com/bitcoin/bips/blob/master/bip-0321.mediawiki), [BIP 341](https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki), [BIP 340](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki), [BIP 322](https://github.com/bitcoin/bips/blob/master/bip-0322.mediawiki), [BIP 157](https://github.com/bitcoin/bips/blob/master/bip-0157.mediawiki), [BIP 158](https://github.com/bitcoin/bips/blob/master/bip-0158.mediawiki), [BIP 68](https://github.com/bitcoin/bips/blob/master/bip-0068.mediawiki) and [BIP 431](https://github.com/bitcoin/bips/blob/master/bip-0431.mediawiki).
 - Address servers: the default history limits in [electrs](https://github.com/Blockstream/electrs/blob/new-index/src/config.rs) of Blockstream and in [Fulcrum](https://github.com/cculianu/Fulcrum/blob/master/doc/fulcrum-example-config.conf).
 - ENS: [ENSv2 live on Mainnet](https://ens.domains/blog/post/ensv2-live-on-mainnet), [pricing and grace period](https://ens.domains/blog/post/ensv2-eth-pricing-grace-period), [ETH Registrar](https://docs.ens.domains/ensv2/eth-registrar), [FAQ](https://docs.ens.domains/faq), [activation proposal](https://discuss.ens.domains/t/executable-activate-ensv2/22483), [resolution](https://docs.ens.domains/resolution), [off-chain resolvers](https://docs.ens.domains/resolvers/ccip-read), [ENSIP-9](https://docs.ens.domains/ensip/9).
-- Spaces: [white paper](https://spacesprotocol.org/paper/), updated March 2026, and [handles](https://spacesprotocol.org/docs/learn/subspaces/).
+- Spaces: [white paper](https://spacesprotocol.org/paper/), updated March 2026, and [handles](https://spacesprotocol.org/docs/learn/subspaces/). Read on 2026-12-20: [acquisition](https://spacesprotocol.org/docs/top-level/acquisition/) and the [protocol specification](https://spacesprotocol.org/docs/developers/spec/).
+- BRC-20: the [documentation](https://layer1.gitbook.io/layer1-foundation/protocols/brc-20/documentation) of the Layer 1 Foundation, read on 2026-12-20.
+- Runes: the [specification](https://docs.ordinals.com/runes/specification.html) and the [rune updater](https://github.com/ordinals/ord/blob/54cb52c8dd088f995cc81569c673808d37e58e08/src/index/updater/rune_updater.rs) of `ord` at commit `54cb52c8`, read on 2026-12-20.
 - [RGB-WG/RFC](https://github.com/RGB-WG/RFC), [LNP-BP/LNPBPs](https://github.com/LNP-BP/LNPBPs).
