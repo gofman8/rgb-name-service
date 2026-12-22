@@ -1,6 +1,6 @@
 # Details
 
-Reference material behind the concept note: the rules for claims and renewals, the checks that make a name valid, the rules for wallets, the full tables and lists, the comparisons with ENS, Spaces, BRC-20 and Runes, the registrar alternative, open decisions, prior art and sources.
+Reference material behind the concept note: the rules for claims and renewals, the checks that make a name valid, the rules for wallets, the full tables and lists, the comparisons with ENS, Spaces, BRC-20 and Runes, the registrar alternative, the root for free names, open decisions, prior art and sources.
 
 ## Claims, renewals and expiry
 
@@ -189,6 +189,34 @@ A registrar can order the registrations in the place of Bitcoin payments.
 **What it costs.** The registrar sees every label and can refuse a registration. It can refuse a renewal and give the name to another token after the grace period. If the registrar right is lost, every name lapses within one term.
 
 A middle form is possible: the registrar registers the names, and payments to a renewal address renew them.
+
+## Free names: a separate root
+
+A free name is a public key. A separate root, the free root, defines the free names: an RGB contract with a genesis only and no registrar. The root of the other sections, the paid root, keeps the readable names, the payments and the tokens.
+
+**Alias.** The wallet derives a name key, a [BIP 340](https://github.com/bitcoin/bips/blob/master/bip-0340.mediawiki) key, from the seed of the user. The alias is the Bech32m encoding ([BIP 350](https://github.com/bitcoin/bips/blob/master/bip-0350.mediawiki)) of the 32 bytes of the name key with the prefix `k`. It has 60 characters and starts with `k1`, and its checksum shows a typing error. Two users do not get the same key, so a free name needs no claim and no Bitcoin transaction.
+
+**No expiry.** Nobody else can use the alias, so there is nothing to squat and nothing to give back. A free name has no price, no term and no renewal.
+
+**Records.** The name key signs the records and the delegations of the section Verifier rules with a BIP 340 signature, and they name the name key in the place of the UTXO. The alias carries the key, so a wallet checks that signature with the alias alone.
+
+**From a key to a UDA.** Each name key has a conversion address: a Taproot address whose internal key is the name key, tweaked by a tagged hash of the name key and the contract ID of the free root. The user sends bitcoin to the conversion address and then spends it. The first transaction that spends an output of the conversion address is the conversion, and its first output is the owner output. Only the holder of the name key can make that transaction, and Bitcoin orders the spends, so a name has one UDA. The genesis of the UDA follows the template of the name token, with the alias as the label and the contract ID of the free root. After the conversion the UDA holds the name, an RGB transfer moves it, and a record of the name key does not count.
+
+| Aspect | Name held by the key | Name held by a UDA |
+| --- | --- | --- |
+| Cost to start | None | Two Bitcoin transactions: one to the conversion address and one that spends it |
+| Transfer or sale | Not safe: the earlier holder still knows the key | An RGB transfer |
+| Bitcoin | Not needed | Needed for the conversion and for each transfer |
+| Recovery | From the seed | From the seed until the first transfer, then also from the RGB data |
+| Lost key | The name is lost, and nobody else can take it | The name is lost, and nobody else can take it |
+| Stolen key | The thief can sign records and convert the name, and the holder cannot change the key | The holder can move the UDA to a new key before the thief moves it |
+| Signature of a record | BIP 340, by the name key | BIP 322, by the script of the UTXO |
+
+**What a verifier reads.** The verifier reads the history of the conversion address. Without a confirmed spend, the name key signs the records. After a confirmed spend, the checks Token and Record of the section Verifier rules apply. An address server can hide the spend, and a wallet that does not read the history accepts the records of the name key after a sale.
+
+**One domain for both roots.** The label rules of the paid root exclude every label of 60 characters that starts with `k1`. An alias therefore never equals a readable name, and one domain can serve both roots: `alice@names.example` and `k1…@names.example`.
+
+**Limits.** Nobody can remember an alias, so users share it as a link, a QR code or a contact. Anyone can make any number of keys, so a publisher limits the aliases that it serves. A user whom one publisher refuses can take the same alias and the same records to another publisher.
 
 ## Open decisions
 

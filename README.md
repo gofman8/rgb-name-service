@@ -44,7 +44,7 @@ Open decisions, verifier rules, the full tables and sources: [Details](DETAILS.m
 ## In this repository
 
 - `README.md`: the concept note. It prints on two pages; `pdf/` holds the A4 and Letter prints.
-- [`DETAILS.md`](DETAILS.md): the rules for claims and renewals, the verifier rules, the wallet rules, the full tables, the comparisons with ENS, Spaces, BRC-20 and Runes, the registrar alternative, open decisions and sources.
+- [`DETAILS.md`](DETAILS.md): the rules for claims and renewals, the verifier rules, the wallet rules, the full tables, the comparisons with ENS, Spaces, BRC-20 and Runes, the registrar alternative, the root for free names, open decisions and sources.
 - [`figures/architecture.svg`](figures/architecture.svg): the diagram of the concept note.
 - [`model/name_address_model.py`](model/name_address_model.py): a reference model of the claim and renewal rules for one label, with property checks. Run it with `python3 model/name_address_model.py`.
 - [`model/registrar_term_rule_check.py`](model/registrar_term_rule_check.py): a brute-force check of the term rule of the registrar alternative. Run it with `python3 model/registrar_term_rule_check.py`.
