@@ -198,21 +198,9 @@ A free name is a public key. A separate root, the free root, defines the free na
 
 **No expiry.** Nobody else can use the alias, so there is nothing to squat and nothing to give back. A free name has no price, no term and no renewal.
 
-**Records.** The name key signs the records and the delegations of the section Verifier rules with a BIP 340 signature, and they name the name key in the place of the UTXO. The alias carries the key, so a wallet checks that signature with the alias alone.
+**Records.** The name key signs the records and the delegations of the section Verifier rules with a BIP 340 signature, and they name the name key in the place of the UTXO. The alias carries the key, so a wallet checks a record with the alias alone: it reads no Bitcoin history and no RGB data.
 
-**From a key to a UDA.** Each name key has a conversion address: a Taproot address whose internal key is the name key, tweaked by a tagged hash of the name key and the contract ID of the free root. The user sends bitcoin to the conversion address and then spends it. The first transaction that spends an output of the conversion address is the conversion, and its first output is the owner output. Only the holder of the name key can make that transaction, and Bitcoin orders the spends, so a name has one UDA. The genesis of the UDA follows the template of the name token, with the alias as the label and the contract ID of the free root. After the conversion the UDA holds the name, an RGB transfer moves it, and a record of the name key does not count.
-
-| Aspect | Name held by the key | Name held by a UDA |
-| --- | --- | --- |
-| Cost to start | None | Two Bitcoin transactions: one to the conversion address and one that spends it |
-| Transfer or sale | Not safe: the earlier holder still knows the key | An RGB transfer |
-| Bitcoin | Not needed | Needed for the conversion and for each transfer |
-| Recovery | From the seed | From the seed until the first transfer, then also from the RGB data |
-| Lost key | The name is lost, and nobody else can take it | The name is lost, and nobody else can take it |
-| Stolen key | The thief can sign records and convert the name, and the holder cannot change the key | The holder can move the UDA to a new key before the thief moves it |
-| Signature of a record | BIP 340, by the name key | BIP 322, by the script of the UTXO |
-
-**What a verifier reads.** The verifier reads the history of the conversion address. Without a confirmed spend, the name key signs the records. After a confirmed spend, the checks Token and Record of the section Verifier rules apply. An address server can hide the spend, and a wallet that does not read the history accepts the records of the name key after a sale.
+**One key for ever.** A free name has no token, so it cannot be sold or moved to another key. The seed restores the name. If the key is lost, the name is lost, and nobody else can take it. If the key is stolen, the thief can sign records, and the user needs a new alias. A user can keep the name key offline and sign one delegation to a record key. A user who wants to sell a name or to change its key claims a readable name in the paid root.
 
 **One domain for both roots.** The label rules of the paid root exclude every label of 60 characters that starts with `k1`. An alias therefore never equals a readable name, and one domain can serve both roots: `alice@names.example` and `k1…@names.example`.
 
