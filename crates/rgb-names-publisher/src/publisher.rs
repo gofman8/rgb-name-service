@@ -1,6 +1,7 @@
 //! The publisher: the uploads, the answers and the tasks that run beside them.
 use std::fmt::Display;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -9,9 +10,11 @@ use std::time::{Duration, Instant};
 use bitcoin::{Amount, TxOut};
 use rgb_names::alias;
 use rgb_names::label::has_alias_form;
+use rgb_names::root::PaidRoot;
 use rgb_names::select::Context;
 use rgb_names_chain::Unspent;
 use rgb_names_verify::{Proof, check, check_record, verify_free};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use tokio::sync::Notify;
 
 use crate::chain::{Chain, NotProved, Remote};
@@ -21,9 +24,9 @@ use crate::copy::{self, Other};
 use crate::log::{Log, note};
 use crate::plan::Planned;
 use crate::rate::Rate;
-use crate::store::{ChainState, Entry, NotStored, Rules, Store, StoreError, free_context, hash_of};
+use crate::store::{ChainState, Entry, NotStored, Rules, Store, StoreError, VERSION, free_context, hash_of, number};
 use crate::texts::{Checked, Report};
-use crate::watch::{WatchError, follow};
+use crate::watch::{WatchError, follow, read_names};
 use crate::zone::{self, Server};
 
 const DAY: u64 = 24 * 60 * 60;
@@ -179,7 +182,7 @@ pub struct Published {
 pub struct Progress {
     /// The height of the last block.
     pub block: Option<u64>,
-    /// False before the first complete reading and after a failure of the source.
+    /// False until the publisher has every block, and after a failure of the source.
     pub known: bool,
     /// The names whose state was not read since a block that can change it.
     pub waiting: u64,
@@ -208,6 +211,41 @@ pub(crate) struct Remotes {
 }
 
 impl Publisher {
+    /// Reads every file of the configuration, changes none and asks no server.
+    pub fn check_files(config: &Config) -> Result<(), StartError> {
+        config.check()?;
+        let roots = config.roots()?;
+        config.zone()?;
+        config.login()?;
+        // a new file would belong to the user who asks
+        match config.database.exists() {
+            true => Ok(Self::check_database(&config.database, &roots)?),
+            false => Ok(config.new_database()?),
+        }
+    }
+
+    /// Looks if a start can use the database. A start also notes the roots in it, which nobody can undo.
+    fn check_database(file: &Path, roots: &Roots) -> Result<(), StoreError> {
+        let mut db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        // shows that the file takes a write, which ends with the transaction
+        tx.pragma_update(None, "user_version", version)?;
+        match version {
+            0 => return Ok(()),
+            VERSION => {}
+            other => return Err(StoreError::Version(other)),
+        }
+        for (key, id) in [("paid_root", roots.paid.as_ref().map(PaidRoot::contract_id)), ("free_root", roots.free)] {
+            let mut query = tx.prepare("SELECT value FROM facts WHERE key = ?1")?;
+            let stored: Option<[u8; 32]> = query.query_row([key], |row| row.get(0)).optional()?;
+            if id.is_some() && stored.is_some() && stored != id {
+                return Err(StoreError::OtherRoot);
+            }
+        }
+        Ok(())
+    }
+
     /// Reads the files of the configuration and opens the database. It asks no server yet.
     pub fn open(config: Config, clock: Clock) -> Result<Arc<Self>, StartError> {
         config.check()?;
@@ -383,6 +421,13 @@ impl Publisher {
         self.shared.lock().proof(name)
     }
 
+    /// The size of the consignment of a name. A free name has none.
+    pub(crate) fn consignment_bytes(&self, name: &str) -> Result<u64, StoreError> {
+        let store = self.shared.lock();
+        let mut query = store.db.prepare_cached("SELECT length(file) AS n FROM consignments WHERE name = ?1")?;
+        Ok(query.query_row([name], |row| number(row, "n")).optional()?.unwrap_or(0))
+    }
+
     /// The identity of the feed of changes. The places of another feed mean other changes.
     pub fn feed(&self) -> Result<String, StoreError> {
         self.shared.lock().feed()
@@ -417,7 +462,8 @@ impl Publisher {
         let mut tasks = Tasks { publisher: self.clone(), threads: vec![] };
         let compare = self.server.as_ref().map(|_| ("compare", Publisher::compare as fn(&Publisher)));
         let mirror = self.other.as_ref().map(|_| ("mirror", Publisher::mirror as fn(&Publisher)));
-        let always: [Task; 2] = [("watch", Publisher::watch), ("zone", Publisher::keep_zone)];
+        let always: [Task; 3] =
+            [("watch", Publisher::watch), ("names", Publisher::read_names), ("zone", Publisher::keep_zone)];
         for (name, run) in always.into_iter().chain(compare).chain(mirror) {
             let publisher = self.clone();
             let thread = thread::Builder::new().name(name.into()).spawn(move || {
@@ -449,9 +495,9 @@ impl Publisher {
     fn watch(&self) {
         let mut log = Log::default();
         while !self.shared.stops() {
-            if let (Some(root), Some(chain)) = (&self.roots.paid, &self.chain) {
+            if let (Some(_), Some(chain)) = (&self.roots.paid, &self.chain) {
                 let now = self.clock.now();
-                let state = match follow(chain.as_ref(), root, &self.shared, now) {
+                let state = match follow(chain.as_ref(), &self.shared, now) {
                     Ok(tip) => {
                         log.say(format_args!("the chain is read to the block {}", tip.height));
                         ChainState::Known
@@ -468,6 +514,25 @@ impl Publisher {
                 self.shared.wake();
             }
             self.shared.pause(Duration::from_secs(self.config.poll_seconds));
+        }
+    }
+
+    /// A reading can take minutes, so it has another task than the blocks.
+    fn read_names(&self) {
+        let (mut log, mut seen) = (Log::default(), 0);
+        while !self.shared.stops() {
+            let known = match (&self.roots.paid, &self.chain) {
+                (Some(root), Some(chain)) => read_names(chain.as_ref(), root, &self.shared, || self.clock.now()),
+                _ => Ok(true),
+            };
+            match known {
+                Ok(true) => self.shared.sleep(&mut seen, TICK),
+                Ok(false) => self.shared.pause(Duration::from_secs(self.config.poll_seconds)),
+                Err(e) => {
+                    log.say(e);
+                    self.shared.pause(Duration::from_secs(self.config.poll_seconds));
+                }
+            }
         }
     }
 
@@ -575,5 +640,177 @@ impl Tasks {
 impl Drop for Tasks {
     fn drop(&mut self) {
         self.publisher.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::net::TcpStream;
+
+    use bitcoin::hex::DisplayHex;
+    use rgb_names::numbers::Numbers;
+    use rgb_names::root::Parameters;
+
+    use super::*;
+    use crate::chain::Proved;
+    use crate::config::{MirrorConfig, RootFile, SourceConfig};
+    use crate::test_parts::{FIRST, Holder, NETWORK, NOW, Running, config, pair, roots, rules, uri};
+
+    /// Every later use of this value ends in a panic.
+    fn break_lock<T>(lock: impl FnOnce() -> T + Send) {
+        let broken = || {
+            let _guard = lock();
+            panic!("a test");
+        };
+        thread::scope(|scope| scope.spawn(broken).join().unwrap_err());
+    }
+
+    /// What the program turns into its error.
+    fn ends_with_an_error(running: Running) {
+        running.until("the publisher stops", |running| running.publisher.shared.stops());
+        running.until("the interface ends", |running| TcpStream::connect(running.address).is_err());
+        assert!(!running.end());
+    }
+
+    /// A publisher with one free name in its zone.
+    fn with_name(change: impl FnOnce(&mut Config)) -> (Running, Holder) {
+        let (running, free) = (Running::new(change), Holder::free(7));
+        assert_eq!(running.put(&free, &[&running.record(&free, 1)]).0, 200);
+        running.until("the record is in the zone", |running| running.zone.uri(&free.name).is_some());
+        (running, free)
+    }
+
+    #[test]
+    fn a_panic_of_the_watch_ends_the_publisher() {
+        let running = Running::new(|_| {});
+        break_lock(|| running.chain.made());
+        ends_with_an_error(running);
+        assert!(Running::new(|_| {}).end());
+    }
+
+    #[test]
+    fn a_panic_of_the_readings_ends_the_publisher() {
+        // the watch asks the chain only at the start
+        let running = Running::new(|config| config.poll_seconds = 60 * 60);
+        add_alice(&running);
+        break_lock(|| running.chain.made());
+        thread::sleep(Duration::from_secs(1));
+        assert!(!running.publisher.shared.stops());
+        // the name is due again
+        let last = running.publisher.shared.lock().last().unwrap();
+        running.publisher.shared.lock().rewind(last - 1, running.now).unwrap();
+        ends_with_an_error(running);
+    }
+
+    #[test]
+    fn a_panic_of_the_zone_ends_the_publisher() {
+        let (running, free) = with_name(|_| {});
+        break_lock(|| running.zone.shown());
+        let next = free.record(2, running.now + 10_000, &uri("b", None));
+        running.publisher.add_texts(&free.name, &[next], None).unwrap();
+        ends_with_an_error(running);
+    }
+
+    #[test]
+    fn a_panic_of_the_comparison_ends_the_publisher() {
+        let (running, _) = with_name(|config| config.compare_seconds = 1);
+        break_lock(|| running.zone.shown());
+        ends_with_an_error(running);
+    }
+
+    /// A publisher that takes the names of the other one each second. Its watch asks the chain only at the start.
+    fn mirror_of(source: &Running) -> Running {
+        Running::new(|config| {
+            config.mirror_of = Some(MirrorConfig { url: format!("http://{}", source.address), poll_seconds: 1 });
+            config.poll_seconds = 60 * 60;
+        })
+    }
+
+    /// Gives the publisher the paid name alice.
+    fn add_alice(source: &Running) -> Proved {
+        let alice = Holder::paid("alice", 2);
+        let proved = alice.proved(FIRST + 100, source.chain.last());
+        source.chain.prove("alice", Ok(proved.clone()));
+        assert_eq!(source.post(&alice.proof(&[&source.record(&alice, 1)])).0, 200);
+        proved
+    }
+
+    #[test]
+    fn a_panic_of_the_mirror_ends_the_publisher() {
+        let source = Running::new(|_| {});
+        let mirror = mirror_of(&source);
+        break_lock(|| mirror.chain.made());
+        thread::sleep(Duration::from_secs(2));
+        assert!(!mirror.publisher.shared.stops());
+        add_alice(&source);
+        ends_with_an_error(mirror);
+        assert!(source.end());
+    }
+
+    #[test]
+    fn a_mirror_waits_for_the_first_reading_of_the_chain() {
+        let source = Running::new(|_| {});
+        let mirror = mirror_of(&source);
+        let set = |state| mirror.publisher.shared.lock().set_chain(state, mirror.now).unwrap();
+        let asks = |mirror: &Running| mirror.get("/v1/names/alice/status").0;
+        set(ChainState::NotRead);
+        // a round that has begun ends
+        thread::sleep(TICK);
+        mirror.chain.prove("alice", Ok(add_alice(&source)));
+        thread::sleep(Duration::from_secs(3));
+        assert_eq!(asks(&mirror), 404);
+        set(ChainState::Known);
+        mirror.until("the mirror has the name", |mirror| asks(mirror) == 200);
+    }
+
+    #[test]
+    fn a_check_reads_each_file_and_changes_none() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |file: &str| folder.path().join(file);
+        let key = pair(1).x_only_public_key().0.serialize();
+        let (_, root) =
+            PaidRoot::issue(&Parameters::new(NETWORK, NOW as i64, key, Numbers::regtest()), NETWORK).unwrap();
+        fs::write(path("root.rgb"), root).unwrap();
+        let id = roots().paid.unwrap().contract_id().to_lower_hex_string();
+        let check = |file: &str| {
+            let config = Config {
+                paid_root: Some(RootFile { file: path("root.rgb"), id: id.clone() }),
+                source: Some(SourceConfig::Core { url: "http://127.0.0.1:1".into(), login_file: path("login") }),
+                dns: None,
+                domain: None,
+                database: path(file),
+                ..config()
+            };
+            Publisher::check_files(&config).map_err(|e| e.to_string())
+        };
+        assert!(check("new.sqlite").unwrap_err().contains("login: No such file"));
+        fs::write(path("login"), "user:password").unwrap();
+        assert_eq!(check("new.sqlite"), Ok(()));
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
+        assert!(check("nowhere/new.sqlite").unwrap_err().contains("nowhere: No such file"));
+        assert!(check("").unwrap_err().contains("unable to open database file"));
+        fs::write(path("text"), "no database ".repeat(100)).unwrap();
+        assert!(check("text").unwrap_err().contains("file is not a database"));
+
+        let make = |file: &str, roots| {
+            drop(Store::open(&path(file), Rules { roots, ..rules() }, 0).unwrap());
+            Connection::open(path(file)).unwrap()
+        };
+        make("good.sqlite", roots());
+        assert_eq!(check("good.sqlite"), Ok(()));
+        // a start with this configuration notes its paid root
+        let free = make("free.sqlite", Roots { paid: None, ..roots() });
+        assert_eq!(check("free.sqlite"), Ok(()));
+        let paid = "SELECT count(*) FROM facts WHERE key = 'paid_root'";
+        assert_eq!(free.query_row(paid, [], |row| row.get(0)), Ok(0));
+        make("other.sqlite", Roots { free: Some([7; 32]), ..roots() });
+        assert!(check("other.sqlite").unwrap_err().contains("belongs to another root"));
+        make("later.sqlite", roots()).pragma_update(None, "user_version", VERSION + 1).unwrap();
+        assert!(check("later.sqlite").unwrap_err().contains("which this program does not know"));
+        let mut permissions = path("good.sqlite").metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(path("good.sqlite"), permissions).unwrap();
+        assert!(check("good.sqlite").unwrap_err().contains("readonly database"));
     }
 }

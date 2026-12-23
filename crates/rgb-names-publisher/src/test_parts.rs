@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 
-use crate::chain::{Chain, Fate, Known, NotProved, Proved};
+use crate::chain::{Chain, Fate, Known, NotProved, Proved, Scripts};
 use crate::clock::Clock;
 use crate::config::{Config, DnsConfig, Limits, Roots};
 use crate::copy::Other;
@@ -37,7 +37,7 @@ use crate::http::serve;
 use crate::publisher::{Publisher, Remotes, Shared, Tasks};
 use crate::store::{ChainState, NotStored, Rules, Store, hash_of};
 use crate::texts::{Checked, Report};
-use crate::watch::follow;
+use crate::watch::{follow, read_names};
 use crate::zone::{Server, update};
 
 pub const NETWORK: ChainNet = ChainNet::BitcoinRegtest;
@@ -236,6 +236,14 @@ pub struct Made {
     pub no_blocks: bool,
     /// From this height on the source gives the blocks of another chain, as if the chain changed during a reading.
     pub later: Option<(u64, MadeChain)>,
+    /// The histories of the scripts that no payment shows, as a server without blocks gives them.
+    pub histories: BTreeMap<ScriptBuf, u64>,
+    /// So many more blocks arrive, each while the server gives the histories.
+    pub arrives: usize,
+    /// The server refuses the history of this script.
+    pub refuses: Option<ScriptBuf>,
+    /// Runs during the next reading, after it has read the state.
+    pub during: Option<Box<dyn FnOnce() + Send>>,
     /// The names in the order in which they were read.
     pub reads: Vec<String>,
     /// So many checks wait until the test drops the other ends.
@@ -306,16 +314,17 @@ impl Chain for MadeChain {
         self.made().fault.clone().map_or(Ok(Tip { hash, height, time: NOW }), Err)
     }
 
-    fn block_hash(&self, height: u64) -> Result<Option<BlockHash>, SourceError> {
+    fn block_hash(&self, height: u64) -> Result<BlockHash, SourceError> {
         let made = self.made();
-        if made.no_blocks {
-            return Ok(None);
-        }
         if let Some((_, other)) = made.later.as_ref().filter(|(from, _)| height >= *from) {
             return other.block_hash(height);
         }
         let block = height.checked_sub(FIRST).and_then(|place| made.blocks.get(place as usize));
-        block.map(|block| Some(block.block_hash())).ok_or(SourceError::Cut)
+        block.map(|block| block.block_hash()).ok_or(SourceError::Cut)
+    }
+
+    fn gives_blocks(&self) -> bool {
+        !self.made().no_blocks
     }
 
     fn block(&self, hash: &BlockHash) -> Result<Block, SourceError> {
@@ -324,21 +333,44 @@ impl Chain for MadeChain {
         block.map_or_else(|| made.later.as_ref().ok_or(SourceError::Cut)?.1.block(hash), Ok)
     }
 
-    fn read(&self, _: &PaidRoot, known: &Known, consignment: &dyn Fn() -> Option<Vec<u8>>, _: u64) -> Fate {
+    fn marks(&self, tip: &Tip, names: &[Scripts]) -> Result<Vec<Option<[u8; 32]>>, SourceError> {
+        let arrives = self.made().arrives;
+        if arrives > 0 {
+            self.made().arrives = arrives - 1;
+            self.add(vec![]);
+        }
+        if (tip.height, tip.hash) != self.last() {
+            return Err(SourceError::NewBlocks);
+        }
+        let made = self.made();
+        let mark = |scripts: &Scripts| {
+            let refused = scripts.iter().any(|script| Some(script) == made.refuses.as_ref());
+            let paid = |(place, block): (usize, &Block)| {
+                let mut outputs = block.txdata.iter().flat_map(|tx| &tx.output);
+                outputs.any(|output| scripts.contains(&output.script_pubkey)).then(|| (place, block.block_hash()))
+            };
+            let payments: Vec<_> = made.blocks.iter().enumerate().filter_map(paid).collect();
+            let others: Vec<_> = scripts.iter().map(|script| made.histories.get(script)).collect();
+            (!refused).then(|| hash_of(format!("{payments:?} {others:?}").as_bytes()))
+        };
+        Ok(names.iter().map(mark).collect())
+    }
+
+    fn read(
+        &self,
+        _: &PaidRoot,
+        known: &Known,
+        consignment: &dyn Fn() -> Option<Vec<u8>>,
+        _: u64,
+    ) -> (Fate, Option<BlockHash>) {
         assert!(consignment().is_some());
-        let tip = self.last().0;
-        let mut made = self.made();
-        made.reads.push(known.label.clone());
-        if made.fails {
-            made.fault = Some(SourceError::TimeOut);
-            return Fate::Unknown(SourceError::TimeOut.to_string());
+        let (tip, hash) = self.last();
+        let fate = self.fate(known, tip);
+        let during = self.made().during.take();
+        if let Some(during) = during {
+            during();
         }
-        match made.fates.get(&known.label).cloned().unwrap_or(Fate::Held { expiry: FIRST + 100, tip }) {
-            Fate::Held { expiry, .. } => Fate::Held { expiry, tip },
-            Fate::Gone { why, .. } => Fate::Gone { why, tip },
-            Fate::Waits { why, .. } => Fate::Waits { why, tip },
-            unknown => unknown,
-        }
+        (fate, Some(hash))
     }
 
     fn verify(&self, _: &PaidRoot, proof: &Proof, _: u64) -> Result<Proved, NotProved> {
@@ -355,12 +387,31 @@ impl Chain for MadeChain {
     }
 }
 
+impl MadeChain {
+    fn fate(&self, known: &Known, tip: u64) -> Fate {
+        let mut made = self.made();
+        made.reads.push(known.label.clone());
+        if made.fails {
+            made.fault = Some(SourceError::TimeOut);
+            return Fate::Unknown(SourceError::TimeOut.to_string());
+        }
+        match made.fates.get(&known.label).cloned().unwrap_or(Fate::Held { expiry: FIRST + 100, tip }) {
+            Fate::Held { expiry, .. } => Fate::Held { expiry, tip },
+            Fate::Gone { why, .. } => Fate::Gone { why, tip },
+            Fate::Waits { why, .. } => Fate::Waits { why, tip },
+            unknown => unknown,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Shown {
     pub records: BTreeMap<String, (String, u32)>,
     pub fault: Option<DnsError>,
-    /// The server refuses every message with this name.
+    /// The server refuses every message with a new record of this name.
     pub refuses: Option<String>,
+    /// The server takes the changes, and its answer gets lost.
+    pub loses: bool,
     pub messages: usize,
 }
 
@@ -389,7 +440,9 @@ impl Server for MadeZone {
         let name = |change: &Change| match change {
             Change::Set { name, .. } | Change::Remove { name } => name.to_string(),
         };
-        if changes.iter().any(|change| Some(name(change)) == shown.refuses) {
+        // like a server that takes no new record, but every removal
+        let sets = |change: &&Change| matches!(change, Change::Set { .. });
+        if changes.iter().filter(sets).any(|change| Some(name(change)) == shown.refuses) {
             return Err(DnsError::Refused(crate::dns::Refusal::Failure));
         }
         for change in changes {
@@ -398,7 +451,7 @@ impl Server for MadeZone {
                 Change::Remove { .. } => shown.records.remove(&name(change)),
             };
         }
-        Ok(())
+        if shown.loses { Err(DnsError::TimeLimit) } else { Ok(()) }
     }
 
     fn read(&self) -> Result<Vec<Served>, DnsError> {
@@ -437,12 +490,18 @@ impl Bench {
         entries.into_iter().map(|entry| entry.name).collect()
     }
 
-    /// Reads the chain as the task of the publisher does.
-    pub fn follow(&self, now: u64) -> ChainState {
-        let root = roots().paid.unwrap();
-        let state = follow(&self.chain, &root, &self.shared, now).map_or(ChainState::Unknown, |_| ChainState::Known);
-        self.shared.lock().set_chain(state, now).unwrap();
+    /// Adds the blocks as the task of the publisher does.
+    pub fn blocks(&self, now: u64) -> ChainState {
+        let state = follow(&self.chain, &self.shared, now).map_or(ChainState::Unknown, |_| ChainState::Known);
+        self.shared.lock().set_chain(state, now).ok();
         state
+    }
+
+    /// Adds the blocks and reads the names. The next question for the tip shows a source that failed at a name.
+    pub fn follow(&self, now: u64) -> ChainState {
+        let state = self.blocks(now);
+        let read = read_names(&self.chain, &roots().paid.unwrap(), &self.shared, || now);
+        if read.is_err() { self.blocks(now) } else { state }
     }
 
     /// Brings the plan into the zone.

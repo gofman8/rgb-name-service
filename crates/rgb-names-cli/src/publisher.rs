@@ -1,5 +1,5 @@
 //! `rgb-names publisher`: the program that serves names until it gets a signal.
-use std::io::{Write, stdout};
+use std::io::{Write, stderr, stdout};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,7 +15,10 @@ use crate::Outcome;
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Check the configuration with its files, and ask no server
+    /// Check the configuration with every file that it names, and ask no server
+    ///
+    /// It reads the contract file of the root, the key of the zone and the login file of the node. It opens the database
+    /// without a change, and makes no new one.
     Check(Settings),
     /// Follow the chain, keep the zone and serve the HTTP interface until SIGINT or SIGTERM
     Run(Settings),
@@ -38,10 +41,7 @@ impl Command {
     pub fn run(self) -> Outcome {
         match self {
             Command::Check(settings) => {
-                let config = settings.config()?;
-                config.check()?;
-                config.roots()?;
-                config.zone()?;
+                Publisher::check_files(&settings.config()?)?;
                 writeln!(stdout(), "the configuration is good")?;
                 Ok(())
             }
@@ -62,6 +62,9 @@ impl Settings {
     fn config(&self) -> Result<Config, Box<dyn std::error::Error>> {
         let mut config = Config::read(&self.config)?;
         config.listen = self.listen.unwrap_or(config.listen);
+        if let Some(warning) = config.warning() {
+            writeln!(stderr(), "warning: {warning}")?;
+        }
         Ok(config)
     }
 }

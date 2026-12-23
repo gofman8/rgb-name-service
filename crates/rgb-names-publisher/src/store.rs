@@ -1,5 +1,6 @@
 //! The database of a publisher. The result of a block, of a check or of an upload and everything that follows from it
 //! go into it in one transaction.
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use bitcoin::consensus::{deserialize, serialize};
@@ -10,21 +11,24 @@ use rgb_names::alias;
 use rgb_names::label::has_alias_form;
 use rgb_names::select::Context;
 use rgb_names::text::Signed;
+use rgb_names_chain::Tip;
 use rgb_names_verify::Proof;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use crate::chain::{Fate, Known, Proved};
+use crate::chain::{Fate, Known, Proved, Scripts};
 use crate::config::{Limits, Roots};
 use crate::plan::{self, Planned};
 use crate::texts::{self, Checked, Outcome, Report};
 
-const VERSION: i64 = 1;
+pub(crate) const VERSION: i64 = 1;
 /// So many hashes of blocks stay. After a deeper reorganization every name is read again.
 const BLOCKS: u64 = 1_000;
 const DAY: u64 = 24 * 60 * 60;
 /// The names whose state has to be read at the height `?1`. A spent output needs no reading.
 const DUE: &str = "free = 0 AND spent IS NULL AND (due = 1 OR next <= ?1)";
+/// The state of a name is unknown from the block `?1` on, which came at the time `?2`, until a reading at this block.
+const TOUCH: &str = "due = 1, touched = ?1, unknown_since = coalesce(unknown_since, ?2), plan_at = 0";
 
 const SCHEMA: &str = "
 CREATE TABLE facts (key TEXT PRIMARY KEY, value ANY NOT NULL) STRICT;
@@ -33,7 +37,7 @@ CREATE TABLE names (
     name TEXT PRIMARY KEY,
     free INTEGER NOT NULL,
     holder TEXT NOT NULL,
-    owner BLOB, output BLOB, script BLOB, claim BLOB, renewal BLOB,
+    owner BLOB, output BLOB, script BLOB, claim BLOB, renewal BLOB, mark BLOB,
     expiry INTEGER,
     held INTEGER NOT NULL,
     why TEXT,
@@ -64,7 +68,8 @@ CREATE TABLE texts (
 CREATE TABLE zone (
     name TEXT PRIMARY KEY,
     uri TEXT, ends INTEGER, ttl INTEGER, until INTEGER,
-    shown INTEGER NOT NULL, sent INTEGER NOT NULL, change INTEGER NOT NULL
+    shown INTEGER NOT NULL, sent INTEGER NOT NULL, change INTEGER NOT NULL,
+    served_until INTEGER
 ) STRICT;
 CREATE INDEX zone_sent ON zone (sent);
 CREATE TABLE changes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE) STRICT;
@@ -111,6 +116,12 @@ pub struct Store {
     pub(crate) db: Connection,
     pub(crate) rules: Rules,
     pub(crate) chain: ChainState,
+    /// True while the plans do not follow the last change of `chain`, because the database took no write.
+    replan: bool,
+    /// The names whose removal went to the server while the database took no write. True after its answer.
+    pub(crate) removed: BTreeMap<String, bool>,
+    /// The names whose token moved in a block that the database did not take.
+    pub(crate) spent: BTreeSet<String>,
     /// False after a round of plans that failed as a whole.
     pub(crate) plans: bool,
 }
@@ -144,7 +155,7 @@ pub struct Name {
     pub why: Option<String>,
     /// The height of the tip at the last check.
     checked: u64,
-    pub due: bool,
+    /// The time of the first block or failure since the last complete reading.
     pub unknown_since: Option<u64>,
     pub record: Option<[u8; 32]>,
     pub live_until: u64,
@@ -165,7 +176,6 @@ impl Name {
             held: spent.is_none() && row.get("held")?,
             why: spent.map_or_else(|| row.get("why"), |spent| Ok(Some(spent)))?,
             checked: number(row, "checked")?,
-            due: row.get("due")?,
             unknown_since: optional(row, "unknown_since")?,
             record: row.get("record")?,
             live_until: number(row, "live_until")?,
@@ -283,7 +293,8 @@ impl Store {
         // the texts can have other ends for a new version of the program
         tx.execute("UPDATE names SET plan_at = 0", [])?;
         tx.commit()?;
-        Ok(Store { db, rules, chain: ChainState::NotRead, plans: true })
+        let (chain, removed) = (ChainState::NotRead, BTreeMap::new());
+        Ok(Store { db, rules, chain, replan: false, removed, spent: BTreeSet::new(), plans: true })
     }
 
     pub fn name(&self, name: &str) -> Result<Option<Name>, StoreError> {
@@ -311,22 +322,71 @@ impl Store {
             .collect()
     }
 
-    /// Forgets the blocks above `fork` and what they spent. Every name that was checked above it is due.
-    pub fn rewind(&mut self, fork: u64) -> Result<(), StoreError> {
+    /// The height of the last block.
+    pub fn last(&self) -> Result<u64, StoreError> {
+        let last: Option<i64> = self.db.query_row("SELECT max(height) FROM blocks", [], |row| row.get(0))?;
+        Ok(last.and_then(|last| u64::try_from(last).ok()).unwrap_or(0))
+    }
+
+    /// True if the database misses a state of the chain or a block, so that the plans do not follow them.
+    pub fn is_behind(&self) -> bool {
+        self.replan || !self.spent.is_empty()
+    }
+
+    /// True if this tip is the last block and no name was checked above it.
+    pub fn is_at(&self, tip: &Tip) -> Result<bool, StoreError> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM names WHERE free = 0 AND checked > ?1)";
+        let above: bool = self.db.query_row(sql, [int(tip.height)], |row| row.get(0))?;
+        Ok(!above && self.spent.is_empty() && self.blocks()?.first() == Some(&(tip.height, tip.hash)))
+    }
+
+    /// Forgets the blocks above `fork` and what they spent. Every name that was checked above it is due, also at a block
+    /// that the watch never saw.
+    pub fn rewind(&mut self, fork: u64, now: u64) -> Result<(), StoreError> {
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM blocks WHERE height > ?1", [int(fork)])?;
-        let sql = "UPDATE names SET due = 1, checked = ?1, spent = NULL WHERE free = 0 AND checked > ?1";
-        tx.execute(sql, [int(fork)])?;
-        Ok(tx.commit()?)
+        tx.execute("UPDATE names SET touched = ?1 WHERE free = 0 AND touched > ?1", [int(fork)])?;
+        let sql = "UPDATE names SET due = 1, checked = ?1, spent = NULL, unknown_since = coalesce(unknown_since, ?2),
+                   plan_at = 0 WHERE free = 0 AND checked > ?1";
+        tx.execute(sql, [int(fork), int(now)])?;
+        tx.commit()?;
+        self.spent.clear();
+        Ok(())
     }
 
     /// Starts again at this block. Every paid name is due.
-    pub fn restart(&mut self, height: u64, hash: &BlockHash) -> Result<(), StoreError> {
+    pub fn restart(&mut self, height: u64, hash: &BlockHash, now: u64) -> Result<(), StoreError> {
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM blocks", [])?;
-        tx.execute("INSERT INTO blocks VALUES (?1, ?2)", params![int(height), hash.to_byte_array()])?;
-        let sql = "UPDATE names SET due = 1, checked = 0, touched = ?1, spent = NULL WHERE free = 0";
-        tx.execute(sql, [int(height)])?;
+        add_hash(&tx, height, hash)?;
+        let sql = format!("UPDATE names SET {TOUCH}, checked = 0, spent = NULL WHERE free = 0");
+        tx.execute(&sql, [int(height), int(now)])?;
+        tx.commit()?;
+        self.spent.clear();
+        Ok(())
+    }
+
+    /// The paid names with their scripts.
+    pub fn scripts(&self) -> Result<(Vec<String>, Vec<Scripts>), StoreError> {
+        let mut query = self.db.prepare_cached(
+            "SELECT name, claim, renewal, script FROM names
+             WHERE free = 0 AND claim IS NOT NULL AND renewal IS NOT NULL AND script IS NOT NULL",
+        )?;
+        let script = |row: &Row, column| Ok::<_, rusqlite::Error>(ScriptBuf::from_bytes(row.get(column)?));
+        let rows = query.query_map([], |row| {
+            Ok((row.get("name")?, [script(row, "claim")?, script(row, "renewal")?, script(row, "script")?]))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Stores the hash of the tip of a source without blocks. Every name with another mark than before is due.
+    pub fn add_tip(&mut self, tip: &Tip, marks: &[(String, Option<[u8; 32]>)], now: u64) -> Result<(), StoreError> {
+        let tx = self.db.transaction()?;
+        for (name, mark) in marks {
+            let sql = format!("UPDATE names SET {TOUCH}, mark = ?3 WHERE name = ?4 AND (?3 IS NULL OR mark IS NOT ?3)");
+            tx.prepare_cached(&sql)?.execute(params![int(tip.height), int(now), mark, name])?;
+        }
+        add_hash(&tx, tip.height, &tip.hash)?;
         Ok(tx.commit()?)
     }
 
@@ -336,13 +396,12 @@ impl Store {
         let (chain, rules) = (self.chain, &self.rules);
         let tx = self.db.transaction()?;
         {
-            let sql = "UPDATE names SET due = 1, touched = ?2 WHERE claim = ?1 OR renewal = ?1";
-            let mut paid = tx.prepare_cached(sql)?;
+            let mut paid = tx.prepare_cached(&format!("UPDATE names SET {TOUCH} WHERE claim = ?3 OR renewal = ?3"))?;
             let sql = "UPDATE names SET spent = ?2, checked = ?2 WHERE output = ?1 RETURNING name";
             let mut spent = tx.prepare_cached(sql)?;
             for transaction in &block.txdata {
                 for output in &transaction.output {
-                    paid.execute(params![output.script_pubkey.as_bytes(), int(height)])?;
+                    paid.execute(params![int(height), int(now), output.script_pubkey.as_bytes()])?;
                 }
                 for input in &transaction.input {
                     let names = spent.query_map(params![serialize(&input.previous_output), int(height)], |row| {
@@ -354,14 +413,24 @@ impl Store {
                 }
             }
         }
-        tx.execute("INSERT INTO blocks VALUES (?1, ?2)", params![int(height), hash.to_byte_array()])?;
-        tx.execute("DELETE FROM blocks WHERE height <= ?1", [int(height) - int(BLOCKS)])?;
+        add_hash(&tx, height, hash)?;
         Ok(tx.commit()?)
     }
 
-    /// The names whose state has to be read at the tip with this height.
+    /// Notes in memory the names whose token moves in a block that the database does not take.
+    pub fn note_spent(&mut self, block: &Block) -> Result<(), StoreError> {
+        let mut query = self.db.prepare_cached("SELECT name FROM names WHERE output = ?1")?;
+        for input in block.txdata.iter().flat_map(|transaction| &transaction.input) {
+            for name in query.query_map([serialize(&input.previous_output)], |row| row.get(0))? {
+                self.spent.insert(name?);
+            }
+        }
+        Ok(())
+    }
+
+    /// The names whose state has to be read at the tip with this height. Those whose term can have ended come first.
     pub fn due(&self, tip: u64) -> Result<Vec<Known>, StoreError> {
-        let mut query = self.db.prepare_cached(&format!("SELECT * FROM names WHERE {DUE} ORDER BY name"))?;
+        let mut query = self.db.prepare_cached(&format!("SELECT * FROM names WHERE {DUE} ORDER BY due, name"))?;
         let names = query.query_map([int(tip)], Name::of)?.collect::<Result<Vec<_>, _>>()?;
         // a name with a wrong value has no plan, and it does not stop the others
         Ok(names.iter().filter_map(|name| name.known().ok()).collect())
@@ -369,10 +438,8 @@ impl Store {
 
     /// So many names wait for a reading at the last block.
     pub fn waiting(&self) -> Result<u64, StoreError> {
-        let last = "SELECT max(height) FROM blocks";
-        let last: i64 = self.db.query_row(last, [], |row| row.get::<_, Option<i64>>(0))?.unwrap_or(0);
         let mut query = self.db.prepare_cached(&format!("SELECT count(*) AS n FROM names WHERE {DUE}"))?;
-        Ok(query.query_row([last], |row| number(row, "n"))?)
+        Ok(query.query_row([int(self.last()?)], |row| number(row, "n"))?)
     }
 
     pub fn consignment(&self, name: &str) -> Result<Option<Vec<u8>>, StoreError> {
@@ -380,7 +447,28 @@ impl Store {
         Ok(query.query_row([name], |row| row.get(0)).optional()?)
     }
 
-    /// Stores the state of a name. It does not count if an upload brought another output or a later check meanwhile.
+    /// Stores what a reading gave. False if it does not count, because its tip left the chain. The name stays due.
+    pub fn add_reading(
+        &mut self,
+        known: &Known,
+        (fate, hash): &(Fate, Option<BlockHash>),
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        if let Fate::Held { tip, .. } | Fate::Gone { tip, .. } | Fate::Waits { tip, .. } = fate {
+            let Some(hash) = hash else { return Ok(false) };
+            let mut query = self.db.prepare_cached("SELECT hash FROM blocks WHERE height = ?1")?;
+            let stored: Option<[u8; 32]> = query.query_row([int(*tip)], |row| row.get(0)).optional()?;
+            // the reading can be ahead of the watch
+            if stored.map_or(self.last()? >= *tip, |stored| stored != hash.to_byte_array()) {
+                return Ok(false);
+            }
+        }
+        self.set_fate(known, fate, now)?;
+        Ok(true)
+    }
+
+    /// Stores the state of a name. It does not count if an upload brought another output or a later check meanwhile, or
+    /// if a later block touched the name.
     pub fn set_fate(&mut self, known: &Known, fate: &Fate, now: u64) -> Result<(), StoreError> {
         let (chain, rules) = (self.chain, &self.rules);
         let tx = self.db.transaction()?;
@@ -402,7 +490,7 @@ impl Store {
                     "UPDATE names SET due = 0, unknown_since = NULL, plan_at = 0, held = ?4 IS NOT NULL,
                      expiry = coalesce(?4, expiry), why = ?5, checked = ?3,
                      next = CASE WHEN ?7 OR ?3 < touched + ?6 THEN ?3 + 1 WHEN ?4 IS NOT NULL THEN ?4 + 1 END
-                     WHERE name = ?1 AND output = ?2 AND checked <= ?3",
+                     WHERE name = ?1 AND output = ?2 AND checked <= ?3 AND touched <= ?3",
                     params![known.label, output, int(*tip), expiry, why, int(waiting(rules)), waits],
                 )?
             }
@@ -413,17 +501,20 @@ impl Store {
         Ok(tx.commit()?)
     }
 
-    /// Notes that the chain was read to its tip, or that the source failed.
+    /// Notes that the watch has every block up to the tip, or that the source failed. The state counts also if the
+    /// database takes no write.
     pub fn set_chain(&mut self, state: ChainState, now: u64) -> Result<(), StoreError> {
+        self.replan |= state != self.chain;
+        self.chain = state;
         let tx = self.db.transaction()?;
         if state == ChainState::Known {
             tx.execute("UPDATE facts SET value = ?1 WHERE key = 'read_at'", [int(now)])?;
         }
-        if state != self.chain {
+        if self.replan {
             tx.execute("UPDATE names SET plan_at = 0 WHERE free = 0", [])?;
         }
         tx.commit()?;
-        self.chain = state;
+        self.replan = false;
         Ok(())
     }
 
@@ -626,7 +717,13 @@ fn waiting(rules: &Rules) -> u64 {
     rules.roots.paid.as_ref().map_or(0, |root| root.numbers().confirmations.saturating_sub(1))
 }
 
-/// The time of the last complete reading of the chain.
+fn add_hash(tx: &Tx, height: u64, hash: &BlockHash) -> Result<(), StoreError> {
+    tx.execute("INSERT INTO blocks VALUES (?1, ?2)", params![int(height), hash.to_byte_array()])?;
+    tx.execute("DELETE FROM blocks WHERE height <= ?1", [int(height) - int(BLOCKS)])?;
+    Ok(())
+}
+
+/// The time at which the watch last had every block.
 pub(crate) fn read_at(db: &Connection) -> Result<u64, StoreError> {
     let value: Value = db.query_row("SELECT value FROM facts WHERE key = 'read_at'", [], |row| row.get(0))?;
     match value {

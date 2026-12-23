@@ -1,4 +1,7 @@
 //! Two publishers as programs: one with the node and one with the Electrum server, each with its zone in Knot DNS.
+use std::thread;
+use std::time::{Duration, Instant};
+
 use bitcoin::Transaction;
 use rgb_names::bip322::Bip322Error;
 use rgb_names::label::LabelError;
@@ -16,7 +19,7 @@ use rgb_names_e2e::test_names::{Claimed, FreeName, NETWORK, Name, TestNames, del
 use rgb_names_e2e::test_publisher::{TestPublisher, Text, core_source, distance, electrum_source, hex};
 use rgb_names_e2e::test_rgb::{RgbWallet, mine};
 use rgb_names_e2e::{Coin, DnsProxy, Proxy, Reply, Stack, TestDns};
-use rgb_names_publisher::dns::{MAX_TTL, PAYER_TIME};
+use rgb_names_publisher::dns::{MAX_TTL, PAYER_TIME, REMOVAL_TIME};
 use rgb_names_resolver::{Anchor, ProofError, ResolveError, Resolver};
 use rgb_names_verify::{NoRecord, Proof, Reason, TokenFault, check, verify_paid};
 use serde_json::{Value, json};
@@ -35,12 +38,24 @@ const WHILE_STOPPED: &str = "ends-while-stopped";
 const SPENT: &str = "spent";
 const SPENT_WITHOUT_SCAN: &str = "spent-without-scan";
 const SPENT_WHILE_STOPPED: &str = "spent-while-stopped";
+const SPENT_DURING_SCAN: [&str; 2] = ["spent-during-scan", "spent-later-in-scan"];
 const NOT_RENEWED: &str = "not-renewed";
 const UNDONE: &str = "undone";
 const SOLD: &str = "sold";
 const SOLD_TWICE: &str = "sold-twice";
-const NAMES: [&str; 9] =
-    [ALICE, INVOICE, RECORD, DELEGATION, WHILE_STOPPED, SPENT, SPENT_WITHOUT_SCAN, SPENT_WHILE_STOPPED, NOT_RENEWED];
+const NAMES: [&str; 11] = [
+    ALICE,
+    INVOICE,
+    RECORD,
+    DELEGATION,
+    WHILE_STOPPED,
+    SPENT,
+    SPENT_WITHOUT_SCAN,
+    SPENT_WHILE_STOPPED,
+    SPENT_DURING_SCAN[0],
+    SPENT_DURING_SCAN[1],
+    NOT_RENEWED,
+];
 
 struct Scenario {
     stack: Stack,
@@ -86,7 +101,8 @@ fn main() {
     let free = free_name(&s, &publishers);
     let stays = [(ALICE, alice.as_str()), (free.0.as_str(), free.1.as_str())];
     let uri = lasting_uri(&s);
-    for label in [SPENT, SPENT_WITHOUT_SCAN, SPENT_WHILE_STOPPED, NOT_RENEWED] {
+    let [first, second] = SPENT_DURING_SCAN;
+    for label in [SPENT, SPENT_WITHOUT_SCAN, SPENT_WHILE_STOPPED, first, second, NOT_RENEWED] {
         publish(&publishers, name(label), &[&name(label).record(1, s.start + 30 * DAY, &uri)], &uri);
     }
     ends(&s, &publishers, [INVOICE, RECORD, DELEGATION].map(name));
@@ -94,11 +110,12 @@ fn main() {
     failed_scan(&s, &publishers, name(SPENT_WITHOUT_SCAN));
     while_stopped(&s, &mut publishers, name(WHILE_STOPPED), name(SPENT_WHILE_STOPPED), &stays);
     fewer_roots(&s, &mut publishers, name(ALICE), &stays);
-    s.names.renew(&s.stack, ALICE);
+    slow_scan(&mut s, &mut publishers, SPENT_DURING_SCAN.map(name));
     reorganization(&mut s, &publishers);
     end_of_term(&s, &publishers, name(NOT_RENEWED), &stays);
     let sales = sales(&mut s, &publishers);
     transfers_undone(&s, &mut publishers, &sales);
+    quiet_block(&s, &publishers);
     later_claims(&mut s, &mut publishers, name(NOT_RENEWED));
     publishers.iter_mut().for_each(TestPublisher::stop);
 }
@@ -482,6 +499,46 @@ fn failed_scan(s: &Scenario, publishers: &[TestPublisher; 2], spent: &Name) {
     left("gone-after-spend", publishers, SPENT_WITHOUT_SCAN, before, gone);
 }
 
+/// Somebody renews a name, and the scan of the node for it does not end. The blocks with the spends of two other names
+/// end their records meanwhile.
+fn slow_scan(s: &mut Scenario, publishers: &mut [TestPublisher; 2], spent: [&Name; 2]) {
+    s.sources[0].change(|method, _, answer| match method {
+        "scanblocks" => Reply::Silence,
+        _ => answer.into(),
+    });
+    s.names.renew(&s.stack, ALICE);
+    s.stack.wait_electrs();
+    wait("the node scans for the name", || s.sources[0].calls().iter().any(|(method, _)| method == "scanblocks"));
+    let (scan, mut longest) = (Instant::now(), Duration::ZERO);
+    for name in spent {
+        let before = has(publishers, name.label);
+        let [node, electrs] = &*publishers;
+        // the spend also waits for the Electrum server
+        let (gone, time) = thread::scope(|scope| {
+            let (block, gone) = (Instant::now(), scope.spawn(|| (node.loses(name.label), Instant::now())));
+            s.names.spend(&s.stack, name);
+            let (gone, end) = gone.join().expect("the question for the record");
+            (gone, end - block)
+        });
+        longest = longest.max(time);
+        let gone = [gone, electrs.loses(name.label)];
+        left("gone-after-spend", publishers, name.label, before, gone);
+    }
+    let (state, status) = (publishers[0].state(ALICE).0, publishers[0].get("/v1/status").1);
+    let good = longest < Duration::from_secs(REMOVAL_TIME) && state == "unknown" && status["waiting"] == 1;
+    let fact = format!(
+        "the longest time from a block of the node to the removal is {:.1} s, while its scan for another name runs for {:.1} s",
+        longest.as_secs_f64(),
+        scan.elapsed().as_secs_f64()
+    );
+    holds("REQ-53", "gone-after-spend", good && has(publishers, ALICE) == [true; 2], fact);
+    // a stop does not wait for the scan
+    publishers[0].stop();
+    s.sources[0].honest();
+    publishers[0].start();
+    publishers.iter().for_each(|publisher| publisher.follow(&s.stack));
+}
+
 /// Two tokens go to a buyer, who starts with a lower number than the last one of the seller. The second token goes on
 /// to an older output of another buyer, which the transaction does not show.
 fn sales(s: &mut Scenario, publishers: &[TestPublisher; 2]) -> Sales {
@@ -614,6 +671,21 @@ fn transfers_undone(s: &Scenario, publishers: &mut [TestPublisher; 2], sales: &S
     let listed = labels.iter().filter(|label| paid.contains(&format!("{label} "))).count();
     let fact = format!("equal directories of both publishers: {equal}, {listed} sold names in them");
     holds("REQ-53", case, equal && listed == labels.len(), fact);
+}
+
+/// A block without a transaction of a name makes no publisher read a name.
+fn quiet_block(s: &Scenario, publishers: &[TestPublisher; 2]) {
+    let next = |blocks| {
+        mine(&s.stack, blocks);
+        publishers.iter().for_each(|publisher| publisher.follow(&s.stack));
+    };
+    // the last transactions of the names get their depth
+    next(s.names.test.numbers.confirmations);
+    s.sources.iter().for_each(Proxy::honest);
+    next(1);
+    let reads = |(method, _): &(String, Value)| method == "scanblocks" || method == "blockchain.scripthash.get_history";
+    let reads = s.sources.each_ref().map(|source| source.calls().iter().filter(|call| reads(call)).count());
+    assert_eq!(reads, [0; 2], "the block {}", s.stack.height());
 }
 
 /// The block with the claim leaves the chain. Later the claim gets into another block.

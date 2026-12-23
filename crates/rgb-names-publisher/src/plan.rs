@@ -57,7 +57,7 @@ impl Wanted {
 
 /// A free name needs no chain.
 pub fn is_known(name: &Name, chain: ChainState) -> bool {
-    name.free || (chain == ChainState::Known && !name.due && name.unknown_since.is_none())
+    name.free || (chain == ChainState::Known && name.unknown_since.is_none())
 }
 
 pub fn planned(db: &Connection, name: &str) -> Result<Option<Planned>, StoreError> {
@@ -147,7 +147,7 @@ fn write(tx: &Tx, label: &str, before: Option<&Planned>, next: &Planned) -> Resu
     let same = before.is_some_and(|before| seen(before) == seen(next));
     let (uri, end) = next.wanted.as_ref().map(|wanted| (&wanted.uri, int(wanted.end))).unzip();
     tx.prepare_cached(
-        "INSERT INTO zone VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0) ON CONFLICT (name) DO UPDATE SET
+        "INSERT INTO zone VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, NULL) ON CONFLICT (name) DO UPDATE SET
          uri = ?2, ends = ?3, ttl = ?4, until = ?5, shown = ?6, sent = sent AND ?7, change = change + 1",
     )?
     .execute(params![label, uri, end, next.ttl, int(next.until), next.shown, same])?;
@@ -180,36 +180,86 @@ pub struct Unsent {
     pub name: String,
     /// The URI and the TTL. None removes the record.
     pub record: Option<(String, u32)>,
+    /// The time of the removal of `record`.
+    pub until: u64,
+    /// The server can have an earlier record that has to leave now.
+    pub ended: bool,
     /// The number of the change, which a later change raises.
     pub change: u64,
 }
 
+impl Unsent {
+    pub fn removal(name: String, change: u64) -> Self {
+        Unsent { name, record: None, until: 0, ended: true, change }
+    }
+}
+
 /// The removals come first, because they have a time limit. A record waits while the state of its name is unknown, as
-/// [`is_known`] says it.
-pub fn unsent(db: &Connection, chain: ChainState, count: usize) -> Result<Vec<Unsent>, StoreError> {
+/// [`is_known`] says it, but the end of the record before it does not wait.
+pub fn unsent(db: &Connection, chain: ChainState, now: u64, count: usize) -> Result<Vec<Unsent>, StoreError> {
     let mut query = db.prepare_cached(
-        "SELECT * FROM zone WHERE sent = 0 AND (shown = 0 OR EXISTS (SELECT 1 FROM names
-           WHERE names.name = zone.name AND (free = 1 OR (?1 AND due = 0 AND unknown_since IS NULL))))
-         ORDER BY shown, name LIMIT ?2",
+        "SELECT * FROM (SELECT *, coalesce(served_until <= ?3, 0) AS ended, shown = 1 AND EXISTS (SELECT 1 FROM names
+           WHERE names.name = zone.name AND (free = 1 OR (?1 AND unknown_since IS NULL))) AS goes
+           FROM zone WHERE sent = 0)
+         WHERE goes OR shown = 0 OR ended ORDER BY goes AND NOT ended, name LIMIT ?2",
     )?;
-    let rows = query.query_map(params![chain == ChainState::Known, int(count as u64)], |row| {
-        let record: (Option<String>, u32) = (row.get("uri")?, row.get("ttl")?);
-        let record = record.0.map(|uri| (uri, record.1)).filter(|_| row.get("shown").unwrap_or(false));
-        Ok(Unsent { name: row.get("name")?, record, change: number(row, "change")? })
+    let rows = query.query_map(params![chain == ChainState::Known, int(count as u64), int(now)], |row| {
+        let (name, change) = (row.get("name")?, number(row, "change")?);
+        let record: Option<String> = row.get("uri")?;
+        Ok(match record.filter(|_| row.get("goes").unwrap_or(false)) {
+            Some(uri) => {
+                let (record, until) = (Some((uri, row.get("ttl")?)), number(row, "until")?);
+                Unsent { name, record, until, ended: row.get("ended")?, change }
+            }
+            None => Unsent::removal(name, change),
+        })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// Notes that the server of the zone has these changes, except those that changed again meanwhile.
-pub fn sent(tx: &Tx, changes: &[Unsent]) -> Result<(), StoreError> {
-    let mut query = tx.prepare_cached("UPDATE zone SET sent = 1 WHERE name = ?1 AND change = ?2")?;
-    for Unsent { name, change, .. } in changes {
-        query.execute(params![name, int(*change)])?;
+/// Notes before the message that the server can have the new records or those before them, because an answer can be
+/// lost. The earlier end counts.
+pub fn sending(tx: &Tx, changes: &[Unsent]) -> Result<(), StoreError> {
+    let sql = "UPDATE zone SET served_until = min(coalesce(served_until, ?2), ?2) WHERE name = ?1";
+    let mut query = tx.prepare_cached(sql)?;
+    for Unsent { name, until, .. } in changes.iter().filter(|change| change.record.is_some()) {
+        query.execute(params![name, int(*until)])?;
     }
     Ok(())
 }
 
-/// Marks every name again whose records in the zone differ from the plan. `served` is sorted by name.
+/// Notes that the server of the zone has these changes. A plan that changed meanwhile, or that waits behind a removal,
+/// still has to go there.
+pub fn sent(tx: &Tx, changes: &[Unsent]) -> Result<(), StoreError> {
+    let mut query = tx.prepare_cached(
+        "UPDATE zone SET served_until = ?3, sent = sent OR (change = ?2 AND shown = (?3 IS NOT NULL)) WHERE name = ?1",
+    )?;
+    for Unsent { name, record, until, change, .. } in changes {
+        query.execute(params![name, int(*change), record.as_ref().map(|_| int(*until))])?;
+    }
+    Ok(())
+}
+
+/// The names whose record has to leave the server now, without a write to the database.
+pub fn ended(db: &Connection, rules: &Rules, chain: ChainState, now: u64) -> Result<Vec<String>, StoreError> {
+    // the same rule as in [`deadline`]
+    let since = match chain {
+        ChainState::NotRead => None,
+        ChainState::Known => Some(u64::MAX),
+        ChainState::Unknown => Some(read_at(db)?),
+    };
+    let mut query = db.prepare_cached(
+        "SELECT zone.name FROM zone LEFT JOIN names ON names.name = zone.name WHERE served_until IS NOT NULL AND
+         (served_until <= ?1 OR shown = 0 OR (free = 0 AND min(coalesce(unknown_since, ?2), ?2) <= ?3))
+         ORDER BY zone.name",
+    )?;
+    let left = now.checked_sub(rules.unknown_seconds).map(int);
+    let rows = query.query_map(params![int(now), since.map(int), left], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Marks every name again whose records in the zone differ from the plan. The end of a record that nobody planned is not
+/// known, so it has to leave now. `served` is sorted by name.
 pub fn compare(tx: &Tx, served: &[dns::Served]) -> Result<usize, StoreError> {
     tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS served (name TEXT, uri TEXT, ttl INTEGER); DELETE FROM served")?;
     {
@@ -220,15 +270,17 @@ pub fn compare(tx: &Tx, served: &[dns::Served]) -> Result<usize, StoreError> {
     }
     tx.execute_batch("CREATE INDEX IF NOT EXISTS temp.served_name ON served (name)")?;
     let missing = tx.execute(
-        "UPDATE zone SET sent = 0, change = change + 1 WHERE sent = 1 AND shown = 1 AND (
+        "UPDATE zone SET sent = 0, change = change + 1,
+         served_until = CASE WHEN EXISTS (SELECT 1 FROM served WHERE served.name = zone.name) THEN 0 END
+         WHERE sent = 1 AND shown = 1 AND (
            (SELECT count(*) FROM served WHERE served.name = zone.name) != 1 OR NOT EXISTS
            (SELECT 1 FROM served WHERE served.name = zone.name AND served.uri = zone.uri AND served.ttl = zone.ttl))",
         [],
     )?;
     let foreign = tx.execute(
-        "INSERT INTO zone SELECT DISTINCT name, NULL, NULL, 0, 0, 0, 0, 0 FROM served
+        "INSERT INTO zone SELECT DISTINCT name, NULL, NULL, 0, 0, 0, 0, 0, 0 FROM served
          WHERE name NOT IN (SELECT name FROM zone WHERE shown = 1)
-         ON CONFLICT (name) DO UPDATE SET sent = 0, change = change + 1",
+         ON CONFLICT (name) DO UPDATE SET sent = 0, change = change + 1, served_until = 0",
         [],
     )?;
     Ok(missing + foreign)

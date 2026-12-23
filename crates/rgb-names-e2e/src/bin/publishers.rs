@@ -1,5 +1,8 @@
 //! Two publishers with two domains and two zones for one root, and a mirror without a zone.
-use std::net::{Ipv4Addr, TcpListener};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -9,7 +12,7 @@ use rgb_names::numbers::Numbers;
 use rgb_names::spec;
 use rgb_names::text::Signed;
 use rgb_names_check::equal;
-use rgb_names_e2e::program::field;
+use rgb_names_e2e::program::{self, field};
 use rgb_names_e2e::stack::{now, reaches, wait};
 use rgb_names_e2e::test_dns::invoice_uri;
 use rgb_names_e2e::test_names::{NETWORK, Name, delegation_to, encoded, key_pair, record_by};
@@ -18,6 +21,7 @@ use rgb_names_e2e::test_user::electrum;
 use rgb_names_e2e::{DnsProxy, FreeName, Stack, TestDns, TestNames, TestPublisher, TestUser};
 use rgb_names_verify::Proof;
 use serde_json::{Value, json};
+use tempfile::TempDir;
 
 const DAY: u64 = 24 * 3_600;
 const ALICE: &str = "alice";
@@ -27,6 +31,8 @@ const BOB: &str = "bob";
 const CAROL: &str = "carol";
 /// The longest time for the end of a program whose node does not answer.
 const STOP: Duration = Duration::from_secs(15);
+/// More uploads at one time than a publisher checks and lets wait.
+const SILENT: usize = 104;
 
 struct Scenario {
     stack: Stack,
@@ -64,6 +70,7 @@ fn main() {
     served_by_mirror(&mut s, &mirror, &paid);
     mirror.stop();
     stop_without_answers(&s, &mut mirror, &proofs[0]);
+    behind_a_proxy(&s, &proofs[3]);
     s.publishers[1].stop();
 }
 
@@ -253,4 +260,110 @@ fn stop_without_answers(s: &Scenario, mirror: &mut TestPublisher, proof: &Proof)
     mirror.stop();
     assert!(start.elapsed() < STOP, "the stop takes {:?}", start.elapsed());
     assert!(!upload.join().expect("the thread of the upload"));
+}
+
+/// A running program that ends with this value.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.kill().and_then(|()| self.0.wait()).ok();
+    }
+}
+
+/// The operator learns what is wrong when the publisher does not see the addresses of its clients, and many silent
+/// clients stop nobody else.
+fn behind_a_proxy(s: &Scenario, proof: &Proof) {
+    let folder = TempDir::new().expect("a folder");
+    let file = |name: &str| folder.path().join(name);
+    let address = format!("127.0.0.1:{}", s.stack.port());
+    let configure = |more: Value| {
+        let mut config = json!({
+            "network": "regtest", "url": "https://publisher.example", "listen": address, "database": "names.sqlite",
+            "clientHeader": "X-Client", "limits": { "checkSeconds": 5, "writesPerMinute": 1_000 },
+        });
+        config.as_object_mut().expect("an object").extend(more.as_object().expect("an object").clone());
+        fs::write(file("publisher.json"), config.to_string()).expect("the configuration");
+    };
+    let command = |word: &str| {
+        let mut command = Command::new(program::path());
+        command.args(["publisher", word, "--config", "publisher.json"]).current_dir(folder.path());
+        command
+    };
+    let check = |more: Value| {
+        configure(more);
+        let output = command("check").output().expect("the program: use scripts/e2e.sh");
+        [output.stdout, output.stderr].map(|text| String::from_utf8(text).expect("text").trim_end().to_owned())
+    };
+    let good = || "the configuration is good".to_owned();
+    assert_eq!(check(json!({})), [good(), String::new()]);
+    let [found, warning] = check(json!({ "clientHeader": null }));
+    assert!(found == good() && warning.contains("the field clientHeader is missing"), "{found} {warning}");
+    let paid = json!({
+        "paidRoot": { "file": "root.rgb", "id": hex(&s.names.root.contract_id()) }, "source": core_source("127.0.0.1:1"),
+    });
+    fs::write(file("root.rgb"), &s.names.file).expect("the root");
+    for (more, why) in [
+        (json!({ "clientHeader": "X-Client:" }), "clientHeader is not the name of a header"),
+        (json!({ "database": "." }), "unable to open database file"),
+        (paid.clone(), "login: No such file"),
+    ] {
+        let [found, error] = check(more);
+        assert!(found.is_empty() && error.contains(why), "{found} {error}");
+    }
+    fs::write(file("login"), "user:password").expect("the login file");
+    assert_eq!(check(paid), [good(), String::new()]);
+    assert!(!file("names.sqlite").exists());
+
+    // the messages of a run while `work` runs
+    let messages = |more: Value, work: &dyn Fn()| {
+        configure(more);
+        let errors = File::create(file("messages")).expect("a file");
+        let program = command("run").stdout(Stdio::null()).stderr(errors).spawn();
+        let program = Running(program.expect("the program: use scripts/e2e.sh"));
+        wait("the program listens", || TcpStream::connect(&address).is_ok());
+        work();
+        drop(program);
+        fs::read_to_string(file("messages")).expect("text")
+    };
+    assert!(messages(json!({ "clientHeader": null }), &|| {}).starts_with(&warning));
+    let messages = messages(json!({}), &|| {
+        silent_uploads(&address, proof);
+        for _ in 0..3 {
+            ureq::get(&format!("http://{address}/v1/status")).call().expect("an answer");
+        }
+    });
+    assert_eq!(messages.matches("the header X-Client of a request gives no address").count(), 1, "{messages}");
+}
+
+/// Uploads that never end come from other clients, and until the publisher ends them it takes the proof each time.
+fn silent_uploads(address: &str, proof: &Proof) {
+    let start = Instant::now();
+    let mut silent: Vec<_> = (0..SILENT)
+        .map(|number| {
+            let mut stream = TcpStream::connect(address).expect("a connection");
+            let client = number / 2;
+            let head = format!("POST /v1/proofs HTTP/1.1\r\nHost: a\r\nX-Client: 192.0.2.{client}\r\n");
+            write!(stream, "{head}Content-Length: 1000000\r\n\r\n{{").expect("the start of an upload");
+            stream
+        })
+        .collect();
+    let json = proof.to_json().expect("the JSON form");
+    let mut longest = vec![];
+    let last = silent.last_mut().expect("a connection");
+    last.set_read_timeout(Some(Duration::from_millis(200))).expect("a time limit");
+    let mut answer = [0; 12];
+    while last.read_exact(&mut answer).is_err_and(|e| e.kind() == ErrorKind::WouldBlock) {
+        let start = Instant::now();
+        let upload = ureq::post(&format!("http://{address}/v1/proofs")).set("X-Client", "198.51.100.1");
+        assert_eq!(upload.send_string(&json).map(|answer| answer.status()).map_err(|e| e.to_string()), Ok(200));
+        longest.push(start.elapsed());
+    }
+    let (count, longest) = (longest.len(), longest.into_iter().max().expect("an upload"));
+    assert_eq!(&answer, b"HTTP/1.1 408");
+    println!(
+        "{SILENT} silent uploads end after {:?}, {count} others pass, each in {longest:?} at most",
+        start.elapsed()
+    );
+    assert!(start.elapsed() < Duration::from_secs(20) && longest < Duration::from_secs(5));
 }

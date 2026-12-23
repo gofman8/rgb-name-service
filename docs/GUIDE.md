@@ -272,6 +272,8 @@ rgb-names publisher check --config publisher.json
 rgb-names publisher run --config publisher.json
 ```
 
+`check` also reads the files that the configuration names and changes none. So run it as the same user as the publisher, and with a running node if `loginFile` is the cookie file of the node.
+
 This is the configuration of a publisher with a zone:
 
 ```json
@@ -308,7 +310,7 @@ Every key, with its default if it has one. A path counts from the folder of the 
 | `clientHeader` | The header in which the proxy in front names the client |
 | `limits` | What strangers can use up. Each key below has a default |
 
-The keys of `limits`. "Address" means one IPv4 address or one IPv6 network of 64 bits.
+The keys of `limits`. "Address" means one IPv4 address or one IPv6 network: 64 bits for the counts of a minute or a day, and 56 bits for everything that runs at one time.
 
 | Key | Meaning | Default |
 | --- | --- | --- |
@@ -316,14 +318,15 @@ The keys of `limits`. "Address" means one IPv4 address or one IPv6 network of 64
 | `texts` | Signed texts of one name in one upload | 8 |
 | `textBytes` | Bytes of these texts | 8192 |
 | `consignmentBytes` | Bytes of the RGB data of the token in a proof | 5242880 |
+| `receivingBytes` | Bytes of all uploads that arrive at one time. They can need four times this memory. At least the size of the largest proof | 134217728 |
 | `writesPerMinute` | Uploads of one address | 30 |
 | `readsPerMinute` | Questions of one address | 300 |
 | `textSeconds` | Seconds between two texts of one kind for a name | 10 |
 | `textsPerDay` | Texts for a name in a day | 200 |
 | `parallelChecks` | Proofs that are checked at one time | 4 |
-| `queue` | Uploads that wait for a check | 100 |
+| `queue` | Complete uploads that wait for a check | 100 |
 | `parallelUploads` | Uploads of one address at one time, fewer than `parallelChecks` | 2 |
-| `checkSeconds` | Seconds for one check | 60 |
+| `checkSeconds` | Seconds for one check, for the wait before it and for a silent client, 1 to 3600 | 60 |
 | `newAliasesPerDay` | New free names of one address in a day | 20 |
 | `aliases` | Free names that the publisher keeps | 100000 |
 | `aliasDays` | Days until a free name without a valid record does not count any more | 30 |

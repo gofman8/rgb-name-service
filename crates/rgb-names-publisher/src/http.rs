@@ -4,11 +4,11 @@ use std::future::poll_fn;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::{Body, Bytes, HttpBody, to_bytes};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -24,10 +24,10 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::spawn_blocking;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 
 use crate::log::note;
-use crate::net::{Gate, Times};
+use crate::net::{Gate, Pace, Times, site};
 use crate::publisher::{Accepted, Progress, Published, Publisher, Refused};
 use crate::rate::{Place, Places, Rate, client};
 use crate::store::{Entry, StoreError};
@@ -41,6 +41,8 @@ const NAMES: u64 = 1_000;
 const LAST_REQUESTS: Duration = Duration::from_secs(5);
 /// The most bytes of a refused upload that the publisher still reads.
 const THROWN_AWAY: usize = 1 << 20;
+/// A proof with a larger consignment takes one of the places for large proofs.
+const SMALL: u64 = 64 << 10;
 /// The most characters of a reason.
 const MAX_REASON: usize = 1_000;
 const QUEUE: &str = "too many proofs wait for their check";
@@ -50,13 +52,18 @@ struct Interface {
     publisher: Arc<Publisher>,
     reads: Rate,
     writes: Rate,
-    /// The uploads of each client.
+    /// The uploads of each client, and its refused uploads that still arrive.
     uploads: Places,
+    refused: Places,
+    /// The bytes of the uploads that arrive.
+    receiving: Arc<Semaphore>,
     queue: Arc<Semaphore>,
     checks: Arc<Semaphore>,
-    /// The proofs that the clients still read, of each client and together.
+    /// The proofs that the clients still read: of each client, and the large ones together.
     reading: Places,
     proofs: Arc<Semaphore>,
+    /// The message about a request without the header that names its client.
+    unnamed: Once,
 }
 
 type App = State<Arc<Interface>>;
@@ -71,15 +78,18 @@ pub async fn serve(publisher: Arc<Publisher>, listener: TcpListener) -> io::Resu
     };
     // a connection is silent while its upload waits and while the check runs
     let idle = limits.check_time().saturating_mul(4);
-    let gate = Gate::new(listener, limits.connections, for_each, Times::new(idle));
+    let gate = Gate::new(listener, limits.connections, for_each, Times::new(idle, limits.patience()));
     let interface = Interface {
         reads: Rate::new(MINUTE, limits.reads_per_minute),
         writes: Rate::new(MINUTE, limits.writes_per_minute),
         uploads: Places::default(),
+        refused: Places::default(),
+        receiving: Arc::new(Semaphore::new(limits.receiving_bytes)),
         queue: Arc::new(Semaphore::new(limits.queue.saturating_add(limits.parallel_checks))),
         checks: Arc::new(Semaphore::new(limits.parallel_checks)),
         reading: Places::default(),
         proofs: Arc::new(Semaphore::new(limits.proofs)),
+        unnamed: Once::new(),
         publisher: publisher.clone(),
     };
     let service = router(interface).into_make_service_with_connect_info::<Peer>();
@@ -191,24 +201,60 @@ impl From<Refused> for Problem {
     }
 }
 
+/// The parts of an upload while its client keeps the pace.
+struct Parts {
+    body: Body,
+    pace: Pace,
+}
+
+impl Parts {
+    /// The next part, or None at the end.
+    async fn next(&mut self) -> Result<Option<Bytes>, Problem> {
+        let frame = poll_fn(|context| Pin::new(&mut self.body).poll_frame(context));
+        let frame = timeout_at(self.pace.end, frame).await.map_err(|_| too_slow())?;
+        let frame = frame.transpose().map_err(|_| bad_request("the body ends too early"))?;
+        let part = frame.map(|frame| frame.into_data().unwrap_or_default());
+        self.pace.count(part.as_ref().map_or(0, Bytes::len));
+        Ok(part)
+    }
+}
+
+/// Bytes that keep their places while they are in memory.
+struct Kept<T> {
+    bytes: Vec<u8>,
+    places: T,
+}
+
+impl<T> AsRef<[u8]> for Kept<T> {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 impl Interface {
     /// The client of a request, for the limits.
     fn client(&self, peer: Peer, headers: &HeaderMap) -> IpAddr {
-        let named =
-            self.publisher.config.client_header.as_ref().and_then(|name| headers.get_all(name).iter().next_back());
-        // the proxy adds its address behind those that the client sends
-        let named = named.and_then(|value| value.to_str().ok()?.rsplit(',').next()?.trim().parse().ok());
-        client(named.unwrap_or(peer.0))
+        let Some(name) = &self.publisher.config.client_header else { return client(peer.0) };
+        // the proxy adds its line or its address behind those that the client sends
+        let last = headers.get_all(name).iter().next_back();
+        let named = last.and_then(|value| value.to_str().ok()?.rsplit(',').next()?.trim().parse().ok());
+        client(named.unwrap_or_else(|| {
+            let why = "gives no address, so the request counts for the address of its connection";
+            self.unnamed
+                .call_once(|| note(format_args!("the header {name} of a request {why}; this message comes once")));
+            peer.0
+        }))
     }
 
-    fn count(&self, rate: &Rate, peer: Peer, headers: &HeaderMap) -> Result<IpAddr, Problem> {
-        let client = self.client(peer, headers);
+    fn count(&self, rate: &Rate, client: IpAddr) -> Result<(), Problem> {
         let many = |wait| Problem::later(StatusCode::TOO_MANY_REQUESTS, "too-many-requests", "too many requests", wait);
-        rate.count(client).map(|()| client).map_err(many)
+        rate.count(client).map_err(many)
     }
 
+    /// The client of a request that changes nothing.
     fn read(&self, peer: Peer, headers: &HeaderMap) -> Result<IpAddr, Problem> {
-        self.count(&self.reads, peer, headers)
+        let client = self.client(peer, headers);
+        self.count(&self.reads, client).map(|()| client)
     }
 
     /// Runs work on the database outside of the tasks of the connections.
@@ -220,33 +266,45 @@ impl Interface {
         Ok(spawn_blocking(move || work(&publisher)).await.map_err(|_| Problem::internal())??)
     }
 
-    /// The client of an upload with its places, which are free again when the values are dropped.
-    fn admit(&self, peer: Peer, headers: &HeaderMap) -> Result<(IpAddr, Place, OwnedSemaphorePermit), Problem> {
-        let client = self.count(&self.writes, peer, headers)?;
-        let many = "too many uploads at one time";
-        let many = || Problem::later(StatusCode::TOO_MANY_REQUESTS, "too-many-uploads", many, 1);
-        let place = self.uploads.take(client, self.publisher.config.limits.parallel_uploads).ok_or_else(many)?;
-        Ok((client, place, self.queue.clone().try_acquire_owned().map_err(|_| busy(QUEUE))?))
+    fn parts(&self, body: Body) -> Parts {
+        Parts { body, pace: Pace::new(self.publisher.config.limits.patience()) }
     }
 
-    /// Throws the body of a refused upload away. The connection closes at the answer if a part of the body is left, and
+    /// Counts the upload of a proof and gives its place, which is free again when the value is dropped.
+    fn admit(&self, client: IpAddr) -> Result<Place, Problem> {
+        self.count(&self.writes, client)?;
+        let many = "too many uploads at one time";
+        let many = || Problem::later(StatusCode::TOO_MANY_REQUESTS, "too-many-uploads", many, 1);
+        self.uploads.take(site(client), self.publisher.config.limits.parallel_uploads).ok_or_else(many)
+    }
+
+    /// Throws the rest of a refused upload away. The connection closes at the answer if a part of the body is left, and
     /// a client that still sends would lose the answer.
-    async fn refuse(&self, mut body: Body, refused: Problem) -> Problem {
+    async fn refuse(&self, client: IpAddr, mut parts: Parts, refused: Problem) -> Problem {
+        let limits = &self.publisher.config.limits;
+        // else one client could keep every connection of a proxy with uploads that do not count
+        let Some(_place) = self.refused.take(site(client), limits.parallel_uploads) else { return refused };
         let mut left = THROWN_AWAY;
         let rest = async {
-            while let Some(Ok(frame)) = poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await {
-                left = match left.checked_sub(frame.data_ref().map_or(0, Bytes::len)) {
+            while let Ok(Some(part)) = parts.next().await {
+                left = match left.checked_sub(part.len()) {
                     Some(left) => left,
                     None => return,
                 };
             }
         };
-        timeout(self.publisher.config.limits.check_time(), rest).await.ok();
+        timeout(limits.check_time(), rest).await.ok();
         refused
     }
 
-    /// Reads a body within the limits of time and size.
-    async fn body(&self, headers: &HeaderMap, body: Body, limit: usize) -> Result<Bytes, Problem> {
+    /// Receives an upload within the limits of time and size. Only the bytes that have come take memory and places.
+    async fn body(
+        &self,
+        client: IpAddr,
+        headers: &HeaderMap,
+        mut parts: Parts,
+        limit: usize,
+    ) -> Result<Kept<OwnedSemaphorePermit>, Problem> {
         let long = || {
             Problem::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -255,23 +313,40 @@ impl Interface {
             )
         };
         let length = headers.get(header::CONTENT_LENGTH).and_then(|value| value.to_str().ok()?.parse::<usize>().ok());
-        if length.is_some_and(|length| length > limit) {
-            return Err(self.refuse(body, long()).await);
-        }
-        let time = self.publisher.config.limits.check_time().saturating_add(more_time(limit as u64));
-        match timeout(time, to_bytes(body, limit)).await {
-            Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(_)) if length.is_some() => {
-                Err(Problem::new(StatusCode::BAD_REQUEST, "bad-request", "the body ends too early"))
+        let receive = async {
+            if length.is_some_and(|length| length > limit) {
+                return Err(long());
             }
-            Ok(Err(_)) => Err(long()),
-            Err(_) => Err(Problem::new(StatusCode::REQUEST_TIMEOUT, "too-slow", "the body did not arrive in time")),
+            let place = |count| {
+                let count = u32::try_from(count).unwrap_or(u32::MAX);
+                self.receiving.clone().try_acquire_many_owned(count).map_err(|_| busy("too many uploads arrive"))
+            };
+            let mut kept = Kept { bytes: vec![], places: place(0)? };
+            while let Some(part) = parts.next().await? {
+                if part.len() > limit.saturating_sub(kept.bytes.len()) {
+                    return Err(long());
+                }
+                kept.places.merge(place(part.len())?);
+                kept.bytes.extend_from_slice(&part);
+            }
+            Ok(kept)
+        };
+        let time = self.publisher.config.limits.check_time().saturating_add(more_time(limit as u64));
+        let received = timeout(time, receive).await;
+        match received {
+            Ok(Ok(kept)) => Ok(kept),
+            Ok(Err(refused)) => Err(self.refuse(client, parts, refused).await),
+            Err(_) => Err(too_slow()),
         }
     }
 }
 
 fn busy(reason: &str) -> Problem {
     Problem::later(StatusCode::SERVICE_UNAVAILABLE, "busy", reason, MINUTE)
+}
+
+fn too_slow() -> Problem {
+    Problem::new(StatusCode::REQUEST_TIMEOUT, "too-slow", "the body did not arrive in time")
 }
 
 fn bad_request(reason: impl Display) -> Problem {
@@ -323,12 +398,15 @@ async fn add_proof(
     body: Body,
 ) -> Result<Response, Problem> {
     let limits = &app.publisher.config.limits;
-    let (client, place, queued) = match app.admit(peer, &headers) {
-        Ok(places) => places,
-        Err(refused) => return Err(app.refuse(body, refused).await),
+    let (client, parts) = (app.client(peer, &headers), app.parts(body));
+    let place = match app.admit(client) {
+        Ok(place) => place,
+        Err(refused) => return Err(app.refuse(client, parts, refused).await),
     };
-    let body = app.body(&headers, body, limits.proof_bytes(false)).await?;
-    let proof = spawn_blocking(move || Proof::from_json(&body)).await.map_err(|_| Problem::internal())?;
+    let body = app.body(client, &headers, parts, limits.proof_bytes(false)).await?;
+    // only a complete upload takes a place that all clients share
+    let queued = app.queue.clone().try_acquire_owned().map_err(|_| busy(QUEUE))?;
+    let proof = spawn_blocking(move || Proof::from_json(body.as_ref())).await.map_err(|_| Problem::internal())?;
     let proof = proof.map_err(bad_request)?;
     // a free name needs no reading of the chain, so it does not wait behind those that do
     let permit: Option<OwnedSemaphorePermit> = match app.publisher.roots.free == Some(proof.root) {
@@ -366,12 +444,13 @@ async fn add_texts(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
-    let client = match app.count(&app.writes, peer, &headers) {
-        Ok(client) => client,
-        Err(refused) => return Err(app.refuse(body, refused).await),
-    };
-    let body = app.body(&headers, body, app.publisher.config.limits.text_bytes).await?;
-    let Texts { texts } = serde_json::from_slice(&body).map_err(bad_request)?;
+    let (client, parts) = (app.client(peer, &headers), app.parts(body));
+    if let Err(refused) = app.count(&app.writes, client) {
+        return Err(app.refuse(client, parts, refused).await);
+    }
+    let body = app.body(client, &headers, parts, app.publisher.config.limits.text_bytes).await?;
+    let Texts { texts } = serde_json::from_slice(body.as_ref()).map_err(bad_request)?;
+    drop(body);
     if texts.is_empty() {
         return Err(bad_request("the upload has no text"));
     }
@@ -445,18 +524,6 @@ async fn name_status(
     Ok(axum::Json(name_json(&name)).into_response())
 }
 
-/// An answer that keeps its places until the client has read it.
-struct Kept {
-    json: String,
-    _places: (Place, OwnedSemaphorePermit),
-}
-
-impl AsRef<[u8]> for Kept {
-    fn as_ref(&self) -> &[u8] {
-        self.json.as_bytes()
-    }
-}
-
 /// The complete proof of a name, which a wallet and a mirror check themselves.
 async fn proof(
     State(app): App,
@@ -466,8 +533,21 @@ async fn proof(
 ) -> Result<Response, Problem> {
     let client = app.read(peer, &headers)?;
     let many = || Problem::later(StatusCode::TOO_MANY_REQUESTS, "too-many-proofs", "too many proofs at one time", 1);
-    let place = app.reading.take(client, app.publisher.config.limits.proofs_per_address).ok_or_else(many)?;
-    let places = (place, app.proofs.clone().try_acquire_owned().map_err(|_| busy("too many clients read a proof"))?);
+    let limits = &app.publisher.config.limits;
+    let place = app.reading.take(site(client), limits.proofs_per_address).ok_or_else(many)?;
+    let size = app.run({
+        let name = name.clone();
+        move |publisher| publisher.consignment_bytes(&name)
+    });
+    // a small proof waits for nobody, and a large one waits until clients that are too slow have lost their places
+    let large = match size.await? > SMALL {
+        false => None,
+        true => {
+            let wait = timeout(limits.patience().saturating_mul(3), app.proofs.clone().acquire_owned()).await;
+            let busy = || busy("too many clients read a large proof");
+            Some(wait.map_err(|_| busy())?.map_err(|_| busy())?)
+        }
+    };
     let known: Vec<String> = headers.get_all(header::IF_NONE_MATCH).iter().filter_map(tags).flatten().collect();
     let found = app.run(move |publisher| {
         let Some(tag) = publisher.proof_tag(&name)? else { return Ok(None) };
@@ -482,7 +562,7 @@ async fn proof(
     match json {
         None => Ok((StatusCode::NOT_MODIFIED, tag).into_response()),
         Some(json) => {
-            let json = Kept { json: json.map_err(|_| Problem::internal())?, _places: places };
+            let json = Kept { bytes: json.map_err(|_| Problem::internal())?.into_bytes(), places: (place, large) };
             Ok((tag, [(header::CONTENT_TYPE, "application/json")], Bytes::from_owner(json)).into_response())
         }
     }
@@ -753,6 +833,33 @@ mod tests {
         // the client can send any address in front of the one that the proxy adds
         assert_eq!(put(8, "198.51.100.1, 192.0.2.1"), (429, "too-many-requests".into()));
         assert_eq!(put(8, "192.0.2.1, 198.51.100.1"), good);
+
+        // the same with a line of its own, which the proxy adds behind the line of the client
+        let lines = |addresses: [&str; 2]| {
+            let [first, second] = addresses;
+            let head = format!("GET /v1/status HTTP/1.1\r\nhost: a\r\nX-Forwarded-For: {first}\r\n");
+            let mut stream = connect(&running);
+            write!(stream, "{head}X-Forwarded-For: {second}\r\nconnection: close\r\n\r\n").unwrap();
+            status_of(&mut stream)
+        };
+        for _ in 0..running.publisher.config.limits.reads_per_minute {
+            assert_eq!(lines(["198.51.100.2", "192.0.2.3"]), 200);
+        }
+        let last = ["192.0.2.3", "192.0.2.4"].map(|last| lines(["198.51.100.2", last]));
+        assert_eq!(last, [429, 200]);
+    }
+
+    fn connect(running: &Running) -> TcpStream {
+        let stream = TcpStream::connect(running.address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        stream
+    }
+
+    /// The status of the next answer.
+    fn status_of(stream: &mut TcpStream) -> u16 {
+        let mut start = [0; 12];
+        stream.read_exact(&mut start).unwrap();
+        std::str::from_utf8(&start).unwrap().strip_prefix("HTTP/1.1 ").unwrap().parse().unwrap()
     }
 
     #[test]
@@ -822,6 +929,108 @@ mod tests {
         running.until("a place is free", |running| post_as(running, "192.0.2.3", &free).0 == 200);
     }
 
+    /// Starts the upload of a proof with so many bytes, of which the first part comes.
+    fn upload(running: &Running, client: &str, length: usize, part: &str) -> TcpStream {
+        let mut stream = connect(running);
+        let head = format!("POST /v1/proofs HTTP/1.1\r\nhost: a\r\nx-client: {client}\r\ncontent-length: {length}");
+        write!(stream, "{head}\r\n\r\n{part}").unwrap();
+        stream
+    }
+
+    /// The proof of a free name.
+    fn free_proof(running: &Running, byte: u8) -> String {
+        let holder = Holder::free(byte);
+        holder.proof(&[&running.record(&holder, 1)]).to_json().unwrap()
+    }
+
+    #[test]
+    fn silent_uploads_stop_nobody_else() {
+        let running = clients(|config| config.limits.check_seconds = 5);
+        let limits = running.publisher.config.limits.clone();
+        let (proof, count) = (free_proof(&running, 7), limits.queue + limits.parallel_checks);
+        let start = Instant::now();
+        let mut silent: Vec<_> = (0..count)
+            .map(|number| upload(&running, &format!("192.0.2.{}", number / 2), limits.proof_bytes(false), "{"))
+            .collect();
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(post_as(&running, "198.51.100.1", &proof).0, 200);
+        assert!(silent.iter_mut().all(|stream| {
+            stream.set_nonblocking(true).unwrap();
+            let waits = stream.peek(&mut [0; 1]).is_err();
+            stream.set_nonblocking(false).unwrap();
+            waits
+        }));
+        // they end long before the largest proof would
+        assert!(silent.iter_mut().all(|stream| status_of(stream) == 408));
+        assert!(start.elapsed() < limits.check_time() + more_time(limits.proof_bytes(false) as u64) / 2);
+    }
+
+    #[test]
+    fn the_uploads_of_a_network_of_56_bits_count_together() {
+        let running = clients(|config| config.limits.writes_per_minute = 10_000);
+        let proof = free_proof(&running, 7);
+        running.until("the uploads arrive before the next one", |running| {
+            let post = |client: &str| post_as(running, client, &proof).1["error"].clone();
+            let _silent = [1, 2].map(|part| upload(running, &format!("2001:db8:0:1{part:02x}::1"), 100, "{"));
+            (post("2001:db8:0:1ff::1"), post("2001:db8:0:200::1")) == ("too-many-uploads".into(), Value::Null)
+        });
+    }
+
+    #[test]
+    fn the_uploads_that_arrive_have_a_limit_for_their_bytes() {
+        let running = clients(|config| {
+            let limits = &mut config.limits;
+            (limits.writes_per_minute, limits.consignment_bytes) = (10_000, 30_000);
+            limits.receiving_bytes = limits.proof_bytes(false);
+        });
+        let most = running.publisher.config.limits.receiving_bytes;
+        let post = |body: &str| post_as(&running, "192.0.2.9", body).1["error"].clone();
+        let large = " ".repeat(most / 2);
+        running.until("the bytes arrive before the next upload", |running| {
+            // so many bytes that only the small proof has a place beside them
+            let _first = upload(running, "192.0.2.1", most, &" ".repeat(most * 3 / 4));
+            (post(&large), post(&free_proof(running, 7))) == ("busy".into(), Value::Null)
+        });
+        running.until("the bytes are free", |_| post(&large) == "bad-request");
+    }
+
+    #[test]
+    fn a_slow_line_brings_a_proof_through() {
+        let running = clients(|config| config.limits.check_seconds = 1);
+        let holder = Holder::paid("alice", 2);
+        let proof = Proof { consignment: Some(vec![7; 45_000]), ..holder.proof(&[&running.record(&holder, 1)]) };
+        running.chain.prove("alice", Ok(holder.proved(FIRST + 100, running.chain.last())));
+        let json = proof.to_json().unwrap();
+        let start = Instant::now();
+        let mut stream = upload(&running, "192.0.2.1", json.len(), "");
+        for part in json.as_bytes().chunks(2_000) {
+            thread::sleep(Duration::from_millis(100));
+            stream.write_all(part).unwrap();
+        }
+        assert_eq!(status_of(&mut stream), 200);
+        assert!(start.elapsed() > running.publisher.config.limits.patience() * 2);
+    }
+
+    #[test]
+    fn refused_uploads_keep_few_connections() {
+        let running = clients(|config| (config.limits.writes_per_minute, config.limits.check_seconds) = (0, 3_600));
+        let mut uploads: Vec<_> = (0..=running.publisher.config.limits.parallel_uploads)
+            .map(|number| {
+                // one network of 56 bits
+                let stream = upload(&running, &format!("2001:db8:0:10{number}::1"), 100, "{");
+                stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                let answered = stream.peek(&mut [0; 1]).is_ok();
+                (answered, stream)
+            })
+            .collect();
+        // the first ones wait for the rest of the body, so that a client that sends it gets the answer
+        let answered: Vec<_> = uploads.iter().map(|(answered, _)| *answered).collect();
+        assert_eq!(answered, [false, false, true]);
+        let (_, first) = &mut uploads[0];
+        first.write_all(&[b' '; 99]).unwrap();
+        assert_eq!(status_of(first), 429);
+    }
+
     #[test]
     fn each_client_has_its_reads() {
         let running = clients(|_| {});
@@ -834,32 +1043,98 @@ mod tests {
         assert_eq!(get("192.0.2.2").0, 200);
     }
 
-    #[test]
-    fn a_proof_keeps_its_place_until_the_client_has_read_it() {
-        let running = clients(|config| (config.limits.proofs, config.limits.proofs_per_address) = (2, 1));
+    /// A publisher with one name whose proof is larger than the buffers between the two ends take.
+    fn with_large_proof(change: impl FnOnce(&mut Config)) -> (Running, Proof) {
+        let running = clients(change);
         let holder = Holder::paid("alice", 2);
-        // more than the buffers between the two ends take
         let consignment = Some(vec![7; running.publisher.config.limits.consignment_bytes]);
         let proof = Proof { consignment, ..holder.proof(&[&running.record(&holder, 1)]) };
         running.chain.prove("alice", Ok(holder.proved(FIRST + 100, running.chain.last())));
         assert_eq!(running.post(&proof).0, 200);
-        let get = |client: &str| {
-            let request = running.ask("GET", "/v1/names/alice").set("x-client", client);
-            answered(request.call())
-        };
-        let error = |client: &str| read(Ok(get(client))).1["error"].as_str().unwrap_or_default().to_owned();
-        let first = get("192.0.2.1");
-        assert_eq!((first.status(), error("192.0.2.1")), (200, "too-many-proofs".into()));
-        let second = get("192.0.2.2");
-        assert_eq!((second.status(), error("192.0.2.3")), (200, "busy".into()));
-        // a client that goes away gives its place back, as one that reads to the end
-        drop(second);
+        (running, proof)
+    }
+
+    /// The answer to a client that asks for the large proof and has read nothing of it.
+    fn large(running: &Running, client: &str) -> ureq::Response {
+        answered(running.ask("GET", "/v1/names/alice").set("x-client", client).call())
+    }
+
+    #[test]
+    fn a_proof_keeps_its_place_until_the_client_has_read_it() {
+        let (running, proof) =
+            with_large_proof(|config| (config.limits.proofs, config.limits.proofs_per_address) = (2, 1));
+        let first = large(&running, "2001:db8:0:100::1");
+        // the same network of 56 bits
+        let (status, answer) = read(Ok(large(&running, "2001:db8:0:1ff::1")));
+        assert_eq!((first.status(), status, &answer["error"]), (200, 429, &json!("too-many-proofs")));
+        let second = large(&running, "192.0.2.2");
+        let third = thread::scope(|scope| {
+            let third = scope.spawn(|| large(&running, "192.0.2.3").status());
+            // a client that goes away gives its place to the one that waits, as one that reads to the end
+            thread::sleep(Duration::from_millis(500));
+            assert!(second.status() == 200 && !third.is_finished());
+            drop(second);
+            third.join().unwrap()
+        });
+        assert_eq!(third, 200);
         let mut json = String::new();
         first.into_reader().read_to_string(&mut json).unwrap();
         assert_eq!(Proof::from_json(json.as_bytes()).unwrap(), proof);
-        running.until("the places are free", |_| {
-            ["192.0.2.1", "192.0.2.3"].map(|client| get(client).status()) == [200; 2]
+        running.until("the places are free", |running| {
+            ["2001:db8:0:1ff::1", "192.0.2.4"].map(|client| large(running, client).status()) == [200; 2]
         });
+    }
+
+    #[test]
+    fn slow_readers_stop_nobody_else() {
+        let (running, proof) = with_large_proof(|config| {
+            (config.limits.check_seconds, config.limits.reads_per_minute) = (3, 100_000);
+            (config.limits.proofs, config.limits.proofs_per_address) = (20, 2);
+        });
+        let limits = running.publisher.config.limits.clone();
+        let free = Holder::free(7);
+        assert_eq!(running.put(&free, &[&running.record(&free, 1)]).0, 200);
+        let ends = AtomicBool::new(false);
+        thread::scope(|scope| {
+            for number in 0..limits.proofs {
+                let (running, ends) = (&running, &ends);
+                let client = format!("192.0.2.{}", number / limits.proofs_per_address as usize);
+                scope.spawn(move || {
+                    // each comes back as soon as it has lost its place
+                    while !ends.load(Ordering::Relaxed) {
+                        let mut reader = large(running, &client).into_reader();
+                        while !ends.load(Ordering::Relaxed) && reader.read(&mut [0; 100]).is_ok_and(|count| count > 0) {
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                });
+            }
+            running.until("the readers have every place", |running| {
+                let clients = limits.proofs / limits.proofs_per_address as usize;
+                (0..clients).all(|client| large(running, &format!("192.0.2.{client}")).status() == 429)
+            });
+            let start = Instant::now();
+            let small = running.ask("GET", &format!("/v1/names/{}", free.name)).call().map(|answer| answer.status());
+            let first = start.elapsed();
+            let mut json = String::new();
+            let answer = large(&running, "198.51.100.1");
+            let status = answer.status();
+            answer.into_reader().read_to_string(&mut json).ok();
+            let second = start.elapsed();
+            ends.store(true, Ordering::Relaxed);
+            assert!(small.is_ok_and(|status| status == 200) && first < Duration::from_secs(1), "{first:?}");
+            assert!(status == 200 && Proof::from_json(json.as_bytes()).unwrap() == proof, "{status} {second:?}");
+        });
+    }
+
+    #[test]
+    fn many_answers_on_one_connection_are_refused() {
+        let running = clients(|_| {});
+        let mut stream = connect(&running);
+        // the start of HTTP/2 with its settings, which the server would answer
+        stream.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0").unwrap();
+        assert_eq!(stream.read(&mut [0; 100]).unwrap_or(0), 0);
+        assert_eq!(running.get("/v1/status").0, 200);
     }
 
     #[test]
@@ -984,19 +1259,35 @@ mod tests {
 
     #[test]
     fn an_upload_has_a_time_limit() {
-        let running = Running::new(|config| config.limits.check_seconds = 1);
+        let length = 30_000;
+        let running = Running::new(|config| (config.limits.text_bytes, config.limits.check_seconds) = (length, 2));
         // the largest proof needs more time than the texts of a name
         for (method, path, status) in [("PUT", "/v1/names/alice/record", 408), ("POST", "/v1/proofs", 400)] {
-            let mut stream = TcpStream::connect(running.address).unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-            let start = format!("{method} {path} HTTP/1.1\r\nhost: a\r\ncontent-length: 2\r\n\r\n{{");
-            stream.write_all(start.as_bytes()).unwrap();
-            thread::sleep(Duration::from_secs(2));
-            stream.write_all(b"}").ok();
-            let mut answer = [0; 12];
-            stream.read_exact(&mut answer).unwrap();
-            assert_eq!(answer, format!("HTTP/1.1 {status}").as_bytes()[..], "{method} {path}");
+            let mut stream = connect(&running);
+            write!(stream, "{method} {path} HTTP/1.1\r\nhost: a\r\ncontent-length: {length}\r\n\r\n").unwrap();
+            // the client keeps the pace
+            for _ in 0..9 {
+                stream.write_all(&vec![b' '; length / 10]).unwrap();
+                thread::sleep(Duration::from_millis(200));
+            }
+            if status == 400 {
+                thread::sleep(Duration::from_millis(700));
+                stream.write_all(&vec![b' '; length / 10]).unwrap();
+            }
+            assert_eq!(status_of(&mut stream), status, "{method} {path}");
         }
+    }
+
+    #[test]
+    fn an_upload_that_drips_ends() {
+        let running = Running::new(|config| config.limits.check_seconds = 2);
+        let (mut stream, start) = (upload(&running, "192.0.2.1", 30_000, "{"), Instant::now());
+        stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        while stream.peek(&mut [0; 1]).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            stream.write_all(b" ").unwrap();
+        }
+        assert_eq!(status_of(&mut stream), 408);
     }
 
     #[test]

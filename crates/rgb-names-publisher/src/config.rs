@@ -5,6 +5,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use axum::http::HeaderName;
 use bitcoin::hex::FromHex;
 use rgb_names::root::{ChainNet, MAX_FILE, PaidRoot, RootError, network};
 use rgb_names::spec::free_root_id;
@@ -21,6 +22,10 @@ const MAX_TEXT: u64 = 1 << 20;
 const PORT: u16 = 8353;
 /// More bytes than a proof has beside its consignment and its texts.
 const FRAME: usize = 256;
+/// The highest value of `check_seconds`.
+const MAX_CHECK: u64 = 60 * 60;
+/// The longest time that a client can stop in a transfer.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The configuration file. A relative path counts from the folder of this file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -33,6 +38,7 @@ pub struct Config {
     pub domain: Option<String>,
     /// The address of the HTTP interface for the clients, without a slash at the end.
     pub url: String,
+    /// The interface speaks HTTP/1.1 without TLS here.
     #[serde(default = "Config::local")]
     pub listen: SocketAddr,
     /// The database file. The program makes a new one.
@@ -63,7 +69,8 @@ pub struct Config {
     /// Lists all names for everyone: the feed of changes and the directory.
     #[serde(default)]
     pub lists: bool,
-    /// The header in which the proxy in front names the client. Its last address counts.
+    /// The header in which the proxy in front names the client. Its last address counts. Only the proxy may reach the
+    /// interface then, because a client can send any header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_header: Option<String>,
     #[serde(default)]
@@ -114,7 +121,8 @@ impl MirrorConfig {
     }
 }
 
-/// What strangers can use up. An address is one IPv4 address or one IPv6 network of 64 bits.
+/// What strangers can use up. An address is one IPv4 address or one IPv6 network: of 64 bits for what counts by the
+/// minute or the day, and of 56 bits for what runs at one time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Limits {
@@ -123,16 +131,18 @@ pub struct Limits {
     pub texts: usize,
     /// Their bytes, and the bytes of an upload without a consignment.
     pub text_bytes: usize,
-    /// An upload needs up to four times these bytes of memory while it is read and once while it waits, which is 256 MiB
-    /// and 64 MiB at [`MAX_CONSIGNMENT`], and `queue` and `parallel_checks` together bound the uploads at one time.
+    /// An upload needs these bytes of memory while it waits for its check, and `queue` and `parallel_checks` together
+    /// bound the uploads that wait or run at one time.
     pub consignment_bytes: usize,
+    /// The bytes of all uploads that arrive at one time. They need up to four times this memory until they are read.
+    pub receiving_bytes: usize,
     pub writes_per_minute: u32,
     pub reads_per_minute: u32,
     /// Seconds between two texts of one kind, holder and signer.
     pub text_seconds: u64,
     pub texts_per_day: u32,
     pub parallel_checks: usize,
-    /// Uploads that wait for a check.
+    /// Complete uploads that wait for a check.
     pub queue: usize,
     /// Uploads of one address at one time, also after an answer without a result while the check still runs. It is lower
     /// than `parallel_checks`, so that one address never holds every check.
@@ -146,8 +156,9 @@ pub struct Limits {
     pub alias_days: u64,
     pub connections: usize,
     pub connections_per_address: u32,
-    /// Proofs that clients read at one time. Each stays in memory until its client has read it.
+    /// Large proofs that clients read at one time. Each stays in memory until its client has read it.
     pub proofs: usize,
+    /// Proofs of any size.
     pub proofs_per_address: u32,
 }
 
@@ -158,6 +169,7 @@ impl Default for Limits {
             texts: 8,
             text_bytes: 8 << 10,
             consignment_bytes: 5 << 20,
+            receiving_bytes: 128 << 20,
             writes_per_minute: 30,
             reads_per_minute: 300,
             text_seconds: 10,
@@ -187,6 +199,11 @@ impl Limits {
 
     pub fn check_time(&self) -> Duration {
         Duration::from_secs(self.check_seconds)
+    }
+
+    /// The time that a client can stop in a transfer before it ends.
+    pub fn patience(&self) -> Duration {
+        self.check_time().min(PATIENCE)
     }
 }
 
@@ -238,6 +255,10 @@ pub enum ConfigError {
     HalfZone,
     #[error("the publisher that this one copies: {0}")]
     Mirror(#[from] HttpError),
+    #[error("the field clientHeader is not the name of a header: {0:?}")]
+    Header(String),
+    #[error("{0}: the login file does not have the form user:password")]
+    Login(PathBuf),
     #[error("the limit {0} is too low or too high")]
     Limit(&'static str),
     #[error("the TSIG key: {0}")]
@@ -304,6 +325,9 @@ impl Config {
         if self.paid_root.is_none() && !self.free_root {
             return Err(ConfigError::NoRoot);
         }
+        if let Some(name) = self.client_header.as_ref().filter(|name| HeaderName::try_from(*name).is_err()) {
+            return Err(ConfigError::Header(name.clone()));
+        }
         let limits = &self.limits;
         // a semaphore of the runtime takes no larger count
         let most = usize::MAX >> 4;
@@ -312,10 +336,11 @@ impl Config {
             ("texts", (KEPT_TEXTS..=MAX_TEXTS).contains(&limits.texts)),
             ("textBytes", (1..=MAX_PROOF).contains(&limits.text_bytes)),
             ("consignmentBytes", (1..=MAX_CONSIGNMENT).contains(&limits.consignment_bytes)),
+            ("receivingBytes", (limits.proof_bytes(false)..=most).contains(&limits.receiving_bytes)),
             ("parallelChecks", (1..=most).contains(&limits.parallel_checks)),
             ("queue", limits.queue <= most),
             ("parallelUploads", (1..limits.parallel_checks).contains(&(limits.parallel_uploads as usize))),
-            ("checkSeconds", limits.check_seconds > 0),
+            ("checkSeconds", (1..=MAX_CHECK).contains(&limits.check_seconds)),
             ("connections", (1..=most).contains(&limits.connections)),
             ("connectionsPerAddress", limits.connections_per_address > 0),
             ("proofs", (1..=most).contains(&limits.proofs)),
@@ -329,6 +354,15 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// What can be wrong in a good configuration.
+    pub fn warning(&self) -> Option<&'static str> {
+        (self.url.starts_with("https://") && self.client_header.is_none()).then_some(
+            "the address of the interface starts with https://, so a proxy stands in front of the publisher, and the \
+             field clientHeader is missing: unless the proxy keeps the addresses of the clients, all of them count as \
+             one and share its limits",
+        )
     }
 
     pub fn roots(&self) -> Result<Roots, ConfigError> {
@@ -346,6 +380,23 @@ impl Config {
         let (Some(domain), Some(dns)) = (&self.domain, &self.dns) else { return Ok(None) };
         let key: Key = read_text(&dns.key_file)?.parse()?;
         Ok(Some(Zone::new(dns.server, domain, &key)?))
+    }
+
+    /// Reads the login file of the node, which a start does not need.
+    pub fn login(&self) -> Result<(), ConfigError> {
+        let (Some(_), Some(SourceConfig::Core { login_file, .. })) = (&self.paid_root, &self.source) else {
+            return Ok(());
+        };
+        let good = read_text(login_file)?.contains(':');
+        good.then_some(()).ok_or_else(|| ConfigError::Login(login_file.clone()))
+    }
+
+    /// Looks for the folder of a new database.
+    pub fn new_database(&self) -> Result<(), ConfigError> {
+        let folder = self.database.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let error = |why| ConfigError::File { file: folder.into(), why };
+        let found = folder.metadata().map_err(error)?;
+        if found.is_dir() { Ok(()) } else { Err(error(io::ErrorKind::NotADirectory.into())) }
     }
 
     /// The address of the publisher whose proofs this one copies.
@@ -452,6 +503,22 @@ mod tests {
             (|json| json["limits"] = json!({ "proofs": 0 }), "the limit proofs is too low"),
             (|json| json["limits"] = json!({ "proofsPerAddress": 0 }), "the limit proofsPerAddress is too low"),
             (|json| json["pollSeconds"] = 0.into(), "the limit pollSeconds is too low"),
+            (|json| json["limits"] = json!({ "checkSeconds": 0 }), "the limit checkSeconds is too low"),
+            (
+                |json| json["limits"] = json!({ "checkSeconds": MAX_CHECK + 1 }),
+                "the limit checkSeconds is too low or too high",
+            ),
+            // the largest proof has to fit
+            (|json| json["limits"] = json!({ "receivingBytes": 6 << 20 }), "the limit receivingBytes is too low"),
+            (|json| json["clientHeader"] = "".into(), "clientHeader is not the name of a header: \"\""),
+            (
+                |json| json["clientHeader"] = "X-Client:".into(),
+                "clientHeader is not the name of a header: \"X-Client:\"",
+            ),
+            (
+                |json| json["clientHeader"] = "X-Client ".into(),
+                "clientHeader is not the name of a header: \"X-Client \"",
+            ),
             (
                 |json| (json["paidRoot"], json["freeRoot"]) = (Value::Null, false.into()),
                 "neither a paid root nor the free root",
@@ -463,6 +530,35 @@ mod tests {
         let missing = Config::read(Path::new("/nowhere/publisher.json"));
         assert!(matches!(missing, Err(ConfigError::File { .. })));
         assert!(matches!(super::read(Path::new("/dev/zero"), 1_000), Err(ConfigError::TooLong(_))));
+    }
+
+    #[test]
+    fn an_interface_behind_a_proxy_without_the_address_of_the_client() {
+        let warns = |url: &str, header: Value| {
+            let config = read(|json| (json["url"], json["clientHeader"]) = (url.into(), header));
+            config.unwrap().warning().is_some()
+        };
+        assert!(warns("https://publisher.example", Value::Null));
+        assert!(!warns("https://publisher.example", "X-Forwarded-For".into()));
+        assert!(!warns("http://127.0.0.1:8353", Value::Null));
+    }
+
+    #[test]
+    fn the_login_file_of_the_node() {
+        let folder = tempfile::tempdir().unwrap();
+        let login_file = folder.path().join("login");
+        let core = SourceConfig::Core { url: "http://127.0.0.1:1".into(), login_file: login_file.clone() };
+        let config = Config { source: Some(core), ..read(|_| {}).unwrap() };
+        let error = |config: &Config| config.login().map_err(|e| e.to_string());
+        assert!(error(&config).unwrap_err().contains("login: No such file"));
+        fs::write(&login_file, "secret\n").unwrap();
+        let wrong = error(&config).unwrap_err();
+        assert!(wrong.ends_with("the login file does not have the form user:password") && !wrong.contains("secret"));
+        fs::write(&login_file, "user:secret\n").unwrap();
+        assert_eq!(error(&config), Ok(()));
+        fs::remove_file(&login_file).unwrap();
+        // nobody reads it without a paid root
+        assert_eq!(error(&Config { paid_root: None, ..config }), Ok(()));
     }
 
     #[test]
