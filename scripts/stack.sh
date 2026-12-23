@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Regtest services of the scenarios. up: start fresh, down: remove, env: print the variables, check: is Docker there.
+# up starts the Bitcoin services, up dns also Knot DNS with the signed zones of tests/knot, up only-dns Knot DNS alone.
 # RNS_RUN (accept, here, faults) and RNS_SLOT (0 to 9) choose the project name and the ports.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -14,11 +15,13 @@ case "$slot" in [0-9]) ;; *) echo "RNS_SLOT must be 0 to 9" >&2; exit 2 ;; esac
 base=$((base + 100 * slot))
 export RNS_PROJECT="rns-$run-$slot"
 export RNS_BITCOIND_PORT="$base" RNS_ELECTRS_PORT="$((base + 1))" RNS_PROXY_PORT="$((base + 2))"
+export RNS_KNOT_PORT="$((base + 3))"
 command -v docker >/dev/null || export PATH="$HOME/bin:$HOME/.local/bin:$PATH"
 if [ -z "${DOCKER_HOST:-}" ] && [ -S "$HOME/.colima/default/docker.sock" ]; then
   export DOCKER_HOST="unix://$HOME/.colima/default/docker.sock"
 fi
 dc() { docker compose -p "$RNS_PROJECT" -f tests/compose.yaml "$@"; }
+remove() { dc --profile dns down -v --remove-orphans; }
 check() { docker version --format 'docker {{.Server.Version}}'; }
 # A second live process with the same RNS_RUN and RNS_SLOT is refused: "up" and "down" would remove the stack of the first one.
 owner="${TMPDIR:-/tmp}/$RNS_PROJECT.owner"
@@ -29,7 +32,7 @@ claim() {
   fi
 }
 cli() { dc exec -T -u blits bitcoind bitcoin-cli -regtest "$@"; }
-retry() { for _ in $(seq 60); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; echo "timeout: $*" >&2; dc logs --tail 40 >&2; return 1; }
+retry() { for _ in $(seq 60); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; echo "timeout: $*" >&2; dc --profile dns logs --tail 40 >&2; return 1; }
 electrs_ready() { python3 - "$RNS_ELECTRS_PORT" <<'P'
 import json, socket, sys
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 3); s.settimeout(3)
@@ -38,21 +41,51 @@ sys.exit(0 if json.loads(s.makefile().readline())["result"]["height"] >= 111 els
 P
 }
 proxy_ready() { curl -fsS -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"server.info"}' "http://127.0.0.1:$RNS_PROXY_PORT/json-rpc" | grep -q '"version":"0.4.0"'; }
-case "${1:-}" in
-  up)
+bitcoin_up() {
+  dc up -d --quiet-pull --wait bitcoind
+  cli createwallet miner >/dev/null
+  cli -rpcwallet=miner -generate 111 >/dev/null
+  dc up -d --quiet-pull
+  retry electrs_ready; retry proxy_ready
+  echo "height $(cli getblockcount)"
+}
+knot() { dc exec -T knot "$1" -c /config/knot.conf "${@:2}"; }
+# The DS record of a signed zone: key tag, algorithm, type and digest. Type 2 is SHA-256.
+ds() { knot keymgr "$1" ds | awk '$(NF-1) == 2 {print $(NF-3), $(NF-2), $(NF-1), $NF}'; }
+has_ds() { [ -n "$(ds "$1")" ]; }
+knot_up() {
+  local mac=() id child parent
+  # the archive of macOS otherwise holds attributes that the container refuses
+  if tar --version | grep bsdtar >/dev/null; then mac=(--no-xattrs --no-mac-metadata); fi
+  dc --profile dns up --no-start --quiet-pull knot
+  id="$(dc --profile dns ps -aq knot)"
+  COPYFILE_DISABLE=1 tar ${mac[@]+"${mac[@]}"} -C tests/knot -cf - knot.conf test-keys.conf | docker cp -q - "$id:/config"
+  (cd tests/knot && COPYFILE_DISABLE=1 tar ${mac[@]+"${mac[@]}"} -cf - ./*.zone) | docker cp -q - "$id:/storage"
+  dc --profile dns start knot
+  retry has_ds .
+  # the parent signs the key of each child
+  for child in names.example. other.example. cases.example. example.; do
+    retry has_ds "$child"
+    parent="${child#*.}"; parent="${parent:-.}"
+    knot knotc zone-begin "$parent"
+    knot knotc zone-set "$parent" "$child" 60 DS "$(ds "$child")"
+    knot knotc zone-commit "$parent"
+  done >/dev/null
+}
+case "${1:-} ${2:-}" in
+  'up ' | 'up dns' | 'up only-dns')
     check; claim; echo "$PPID" >"$owner"
-    dc down -v --remove-orphans >/dev/null 2>&1
-    dc up -d --quiet-pull --wait bitcoind
-    cli createwallet miner >/dev/null
-    cli -rpcwallet=miner -generate 111 >/dev/null
-    dc up -d --quiet-pull
-    retry electrs_ready; retry proxy_ready
-    echo "stack ready: $RNS_PROJECT, ports from $base, height $(cli getblockcount)" ;;
-  down) claim; dc down -v --remove-orphans; rm -f "$owner" ;;
-  env)
-    for v in RNS_PROJECT RNS_BITCOIND_PORT RNS_ELECTRS_PORT RNS_PROXY_PORT DOCKER_HOST PATH; do
+    remove >/dev/null 2>&1
+    [ "${2:-}" = only-dns ] || bitcoin_up
+    [ -z "${2:-}" ] || knot_up
+    echo "stack ready: $RNS_PROJECT, ports from $base${2:+, $2}" ;;
+  'down ') claim; remove; rm -f "$owner" ;;
+  'env ')
+    # the root key of the test zones, if Knot runs
+    RNS_DNS_ANCHOR="$(ds . 2>/dev/null || true)"
+    for v in RNS_PROJECT RNS_BITCOIND_PORT RNS_ELECTRS_PORT RNS_PROXY_PORT RNS_KNOT_PORT RNS_DNS_ANCHOR DOCKER_HOST PATH; do
       [ -z "${!v:-}" ] || printf 'export %s=%q\n' "$v" "${!v}"
     done ;;
-  check) check ;;
-  *) echo "usage: $0 up|down|env|check" >&2; exit 2 ;;
+  'check ') check ;;
+  *) echo "usage: $0 up [dns|only-dns] | down | env | check" >&2; exit 2 ;;
 esac

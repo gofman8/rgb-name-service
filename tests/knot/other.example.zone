@@ -1,0 +1,4 @@
+$ORIGIN other.example.
+$TTL 60
+@ SOA ns.example. hostmaster.example. 1 60 60 3600 60
+@ NS ns.example.

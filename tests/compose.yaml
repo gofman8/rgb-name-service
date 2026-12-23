@@ -23,3 +23,9 @@ services:
     image: ghcr.io/rgb-tools/rgb-proxy-server:0.4.0@sha256:9c0740f1421078a5c4bf243140a4c551a8e4818cb4f2c727d4e429427b8c47ce
     platform: linux/amd64
     ports: ["127.0.0.1:${RNS_PROXY_PORT:?call scripts/stack.sh}:3000"]
+  # scripts/stack.sh copies tests/knot into the container before it starts
+  knot:
+    image: cznic/knot:v3.6.3@sha256:6cba878086fbf555ab19cfd3eed4991caf2521373c23fee495e33550e7ffb775
+    profiles: [dns]
+    command: knotd -c /config/knot.conf
+    ports: ["127.0.0.1:${RNS_KNOT_PORT:?call scripts/stack.sh}:53/tcp"]

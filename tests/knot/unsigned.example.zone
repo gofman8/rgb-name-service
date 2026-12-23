@@ -1,0 +1,6 @@
+; The parent zone has no key of this zone.
+$ORIGIN unsigned.example.
+$TTL 60
+@ SOA ns.example. hostmaster.example. 1 60 60 3600 60
+@ NS ns.example.
+mixed.user._bitcoin-payment 300 TXT "bitcoin:?lno=mixed&rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D4102444800"

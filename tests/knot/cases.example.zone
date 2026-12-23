@@ -1,0 +1,23 @@
+; Records that a publisher never writes. The invoice expires in the year 2100.
+$ORIGIN cases.example.
+$TTL 60
+@ SOA ns.example. hostmaster.example. 1 60 60 3600 60
+@ NS ns.example.
+; two records for one name, also with the scheme in upper case
+two.user._bitcoin-payment 300 TXT "bitcoin:?rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D4102444800"
+two.user._bitcoin-payment 300 TXT "bitcoin:?lno=second&rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D4102444800"
+two-cases.user._bitcoin-payment 300 TXT "bitcoin:?rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D4102444800"
+two-cases.user._bitcoin-payment 300 TXT "BITCOIN:?lno=second"
+; one record beside a text for another program
+mixed.user._bitcoin-payment 300 TXT "bitcoin:?lno=mixed&rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D4102444800"
+mixed.user._bitcoin-payment 300 TXT "v=other"
+text-only.user._bitcoin-payment 300 TXT "v=other"
+address.user._bitcoin-payment 300 TXT "bitcoin:bcrt1qexample?rgb=x"
+; another name of a record: in this zone, in the zone of a publisher, and of a whole domain
+near.user._bitcoin-payment 300 CNAME mixed.user._bitcoin-payment
+far.user._bitcoin-payment 300 CNAME alice.user._bitcoin-payment.names.example.
+loop.user._bitcoin-payment 300 CNAME loop.user._bitcoin-payment
+user._bitcoin-payment.moved 300 DNAME user._bitcoin-payment
+; one record for every name that has no own record
+*.user._bitcoin-payment.wild 300 TXT "bitcoin:?lno=wildcard&rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D4102444800"
+own.user._bitcoin-payment.wild 300 TXT "bitcoin:?lno=own&rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D4102444800"

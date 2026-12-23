@@ -1,0 +1,9 @@
+$ORIGIN example.
+$TTL 60
+@ SOA ns hostmaster 1 60 60 3600 60
+@ NS ns
+ns A 127.0.0.1
+names NS ns
+other NS ns
+cases NS ns
+unsigned NS ns

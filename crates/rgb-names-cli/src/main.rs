@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod resolve;
 mod root;
 mod token;
 
@@ -25,12 +26,15 @@ enum Group {
     /// The token of a readable name
     #[command(subcommand)]
     Token(token::Command),
+    /// Find the payment instruction of a name in the DNS and check its DNSSEC proof
+    Resolve(resolve::Resolve),
 }
 
 fn main() -> ExitCode {
     let outcome = match Program::parse().group {
         Group::Root(command) => command.run(),
         Group::Token(command) => command.run(),
+        Group::Resolve(command) => command.run(),
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,

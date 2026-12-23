@@ -8,8 +8,16 @@ publish.workspace = true
 
 [dependencies]
 bitcoin.workspace = true
+hickory-proto.workspace = true
 rand.workspace = true
+rgb-lib.workspace = true
 rgb-names.workspace = true
 rgb-names-chain.workspace = true
 rgb-names-check.workspace = true
+rgb-names-publisher.workspace = true
+rgb-names-resolver.workspace = true
+rgb-names-verify.workspace = true
+rgb-ops.workspace = true
+rgb-schemas.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
