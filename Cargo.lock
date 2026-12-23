@@ -3524,6 +3524,7 @@ dependencies = [
  "rgb-lib",
  "rgb-names",
  "rgb-names-chain",
+ "rgb-names-resolver",
  "rgb-names-verify",
  "serde",
  "serde_json",

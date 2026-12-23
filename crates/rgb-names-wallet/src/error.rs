@@ -13,6 +13,7 @@ use rgb_names::token::TokenError;
 use rgb_names::uri::{MAX_PUBLISHED_URI, UriError};
 use rgb_names_chain::{SourceError, Unknown};
 
+use crate::publisher::PublisherError;
 use crate::report::Wait;
 use crate::rules::RenewalRefusal;
 use crate::transactions::BuildError;
@@ -129,6 +130,16 @@ pub enum WalletError {
     AliasIndex(u32),
     #[error("the settings of the wallet have no publisher")]
     NoPublisher,
+    #[error("{address} is no publisher: {why}")]
+    PublisherAddress { address: String, why: String },
+    #[error("the publisher {address}: {why}")]
+    Publisher { address: String, why: PublisherError },
+    #[error("the publisher {0} serves another root, so it never keeps a record of this wallet")]
+    PublisherRoot(String),
+    #[error("the settings of the wallet have the publisher {0} already")]
+    KnownPublisher(String),
+    #[error("the settings of the wallet do not have the publisher {0}")]
+    NotPublisher(String),
     #[error("a published invoice is valid for {least} to {most} seconds")]
     InvoiceLife { least: u64, most: u64 },
     #[error("the URI with the invoice has more than the {MAX_PUBLISHED_URI} bytes that a publisher takes")]

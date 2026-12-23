@@ -14,8 +14,8 @@ use rgb_names::spec::free_root_id;
 use rgb_names::text::{Body, MAX_NUMBER, RecordKey, Signed, Signer, Statement};
 use rgb_names::{alias, uri};
 use rgb_names_e2e::stack::now;
+use rgb_names_e2e::trade::{last_uri, record};
 use rgb_names_e2e::{AssetWallet, Home, IssuedRoot, Servers, Stack, WriteStop};
-use rgb_names_wallet::store::Record;
 use rgb_names_wallet::{
     Deed, End, News, Proof, PublishRequest, Publisher, PublisherError, Report, Wait, Wallet, WalletError,
 };
@@ -74,10 +74,7 @@ impl Scenario {
     }
 
     fn register(&self, home: &Home, label: &str) {
-        home.commit(&self.stack, label);
-        self.stack.mine(1);
-        home.claim(&self.stack);
-        home.import(&self.stack);
+        home.register(&self.stack, label);
     }
 
     /// The one proof that all publishers of the wallet have, and the holder that it shows.
@@ -112,14 +109,6 @@ fn add(publisher: &Path, name: &str, text: &Signed) -> Vec<String> {
     proof.texts.push(text.encode());
     fs::write(file(publisher, name), proof.to_json().expect("a proof")).expect("a file");
     proof.texts
-}
-
-fn record(home: &Home, name: &str) -> Record {
-    home.open().state().records[name].clone()
-}
-
-fn last_uri(record: &Record) -> String {
-    uri::from_invoice(&record.invoices.last().expect("an invoice").text).expect("a URI")
 }
 
 /// The keys of a wallet, from its folder.

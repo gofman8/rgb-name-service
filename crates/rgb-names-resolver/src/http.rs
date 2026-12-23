@@ -1,4 +1,5 @@
-//! Reads the interface of a publisher or a mirror. Its answers come from a stranger, so their size and time have limits.
+//! Reads the interface of a publisher or a mirror, and sends proofs and texts to a publisher. The answers come from a
+//! stranger, so their size and time have limits.
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Read};
@@ -13,12 +14,16 @@ use ureq::{Agent, AgentBuilder, Response, Transport};
 pub const TIME_LIMIT: Duration = Duration::from_secs(60);
 /// The slowest transfer of a large proof that a time limit allows.
 const BYTES_IN_SECOND: u64 = 256 * 1024;
+/// The status for an upload that fails a check.
+const REFUSED: u16 = 422;
 /// The document that leads from a domain to its interface and its roots.
 pub const DOCUMENT: &str = "/.well-known/rgb-names.json";
 /// The most bytes of this document and of an answer with an error.
 const MAX_DOCUMENT: u64 = 64 * 1024;
 /// The most characters of the word that names an error.
 const MAX_WORD: usize = 40;
+/// The most characters of the reason of a refusal.
+const MAX_REASON: usize = 300;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HttpError {
@@ -36,6 +41,9 @@ pub enum HttpError {
     /// `word` is the name of the error in the interface. `wait` is the number of seconds until a new try has a sense.
     #[error("the publisher answers with the status {status}{}", word.as_ref().map(|w| format!(" ({w})")).unwrap_or_default())]
     Status { status: u16, word: Option<String>, wait: Option<u64> },
+    /// The publisher has checked an upload and refuses it. `check` is the number of the failed check.
+    #[error("{}{reason}", check.map(|check| format!("check {check}: ")).unwrap_or_default())]
+    Refused { check: Option<u8>, reason: String },
     #[error("the publisher gives no readable document about its roots")]
     Document,
 }
@@ -180,6 +188,27 @@ impl Client {
         serde_json::from_slice(&json).map_err(|_| HttpError::Document)
     }
 
+    /// Sends the JSON form of a proof. Ok means that the publisher keeps every text of it.
+    pub fn add_proof(&self, address: &Address, proof: &str) -> Result<(), HttpError> {
+        self.send("POST", &format!("{address}/v1/proofs"), proof)
+    }
+
+    /// Sends texts for a name whose token the publisher has, or for an alias. Ok means that it keeps every text.
+    pub fn add_texts(&self, address: &Address, name: &str, texts: &[String]) -> Result<(), HttpError> {
+        let texts = serde_json::json!({ "texts": texts }).to_string();
+        self.send("PUT", &format!("{address}/v1/names/{name}/record"), &texts)
+    }
+
+    fn send(&self, method: &str, url: &str, json: &str) -> Result<(), HttpError> {
+        let time = self.limit.saturating_add(more_time(json.len() as u64));
+        let request = self.agent.request(method, url).timeout(time).set("Content-Type", "application/json");
+        let response = answered(request.send_string(json))?;
+        match response.status() {
+            200 => body(response, MAX_DOCUMENT).map(|_| ()),
+            _ => Err(problem(response)),
+        }
+    }
+
     fn ask(&self, address: &Address, path: &str, tag: Option<&[u8; 32]>, limit: u64) -> Result<Found, HttpError> {
         use bitcoin::hex::DisplayHex;
         let time = self.limit.saturating_add(more_time(limit));
@@ -187,18 +216,20 @@ impl Client {
         if let Some(tag) = tag {
             request = request.set("If-None-Match", &format!("\"{}\"", tag.as_hex()));
         }
-        let response = match request.call() {
-            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
-            Err(ureq::Error::Transport(e)) => return Err(e.into()),
-        };
+        let response = answered(request.call())?;
         match response.status() {
             200 => body(response, limit).map(Found::New),
             304 if tag.is_some() => Ok(Found::Same),
-            status => {
-                let wait = response.header("Retry-After").and_then(|value| value.trim().parse().ok());
-                Err(HttpError::Status { status, word: word(response), wait })
-            }
+            _ => Err(problem(response)),
         }
+    }
+}
+
+/// The answer with any status.
+fn answered(result: Result<Response, ureq::Error>) -> Result<Response, HttpError> {
+    match result {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => Ok(response),
+        Err(ureq::Error::Transport(e)) => Err(e.into()),
     }
 }
 
@@ -209,15 +240,41 @@ fn body(response: Response, limit: u64) -> Result<Vec<u8>, HttpError> {
     if count as u64 > limit { Err(HttpError::TooLong(limit)) } else { Ok(body) }
 }
 
-/// The word that names the error in the interface of a publisher. The user sees no other text of a stranger.
-fn word(response: Response) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Problem {
-        error: String,
+/// What the interface of a publisher says about an error.
+#[derive(Default, Deserialize)]
+struct Problem {
+    error: String,
+    reason: Option<String>,
+    check: Option<u8>,
+    #[serde(default)]
+    texts: Vec<TextProblem>,
+}
+
+#[derive(Deserialize)]
+struct TextProblem {
+    reason: Option<String>,
+}
+
+fn problem(response: Response) -> HttpError {
+    let status = response.status();
+    let wait = response.header("Retry-After").and_then(|value| value.trim().parse().ok());
+    let json = body(response, MAX_DOCUMENT).unwrap_or_default();
+    let Problem { error, reason, check, texts } = serde_json::from_slice(&json).unwrap_or_default();
+    // the reason of a text says more than the one of the whole upload
+    let reason = texts.into_iter().find_map(|text| text.reason).or(reason);
+    match reason.filter(|_| status == REFUSED) {
+        Some(reason) => HttpError::Refused { check, reason: plain(&reason) },
+        None => HttpError::Status { status, word: Some(error).filter(|error| is_word(error)), wait },
     }
-    let Problem { error } = serde_json::from_slice(&body(response, MAX_DOCUMENT).ok()?).ok()?;
-    let is_word = error.len() <= MAX_WORD && error.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
-    is_word.then_some(error)
+}
+
+fn is_word(error: &str) -> bool {
+    (1..=MAX_WORD).contains(&error.len()) && error.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+}
+
+/// The text of a stranger with the characters that every terminal shows as they are.
+fn plain(reason: &str) -> String {
+    reason.chars().filter(|c| *c == ' ' || c.is_ascii_graphic()).take(MAX_REASON).collect()
 }
 
 #[cfg(test)]
@@ -300,6 +357,45 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let closed = format!("http://{closed}").parse().unwrap();
         assert!(matches!(client.get(&closed, "/a", 100), Err(HttpError::Connection(_))));
+    }
+
+    #[test]
+    fn an_upload_has_an_answer() {
+        let client = Client::new(Duration::from_millis(500));
+        let answers = |status: u16, headers: &str, body: &str| {
+            let bytes = answer(status, headers, body.as_bytes());
+            let server = TestServer::new(move |_| bytes.clone());
+            let found = client.add_proof(&server.address(), r#"{"root":"ab"}"#);
+            assert_eq!(client.add_texts(&server.address(), "alice", &["a\nb".into()]), found);
+            let [proof, texts] = &server.requests()[..] else { panic!("two requests") };
+            assert!(proof.starts_with("POST /v1/proofs HTTP/1.1\r\n") && proof.ends_with("\r\n\r\n{\"root\":\"ab\"}"));
+            assert!(texts.starts_with("PUT /v1/names/alice/record HTTP/1.1\r\n"), "{texts}");
+            assert!(texts.ends_with("\r\n\r\n{\"texts\":[\"a\\nb\"]}"), "{texts}");
+            found
+        };
+        let refused = |check, reason: &str| Err(HttpError::Refused { check, reason: reason.into() });
+        let status =
+            |status, word: Option<&str>| Err(HttpError::Status { status, word: word.map(Into::into), wait: None });
+        assert_eq!(answers(200, "", r#"{"texts":[]}"#), Ok(()));
+        // only the whole answer counts
+        assert_eq!(answers(200, "", &"a".repeat(MAX_DOCUMENT as usize + 1)), Err(HttpError::TooLong(MAX_DOCUMENT)));
+        let of_text = r#"{"error":"refused","check":6,"reason":"a","texts":[{"reason":null},{"reason":"b"}]}"#;
+        assert_eq!(answers(422, "", of_text), refused(Some(6), "b"));
+        assert_eq!(answers(422, "", r#"{"error":"refused","check":1,"reason":"a"}"#), refused(Some(1), "a"));
+        assert_eq!(answers(422, "", r#"{"error":"refused","reason":"a"}"#).unwrap_err().to_string(), "a");
+        let unclean =
+            format!(r#"{{"error":"refused","check":4,"reason":"\u001b[2J\u202e{}"}}"#, "é1".repeat(MAX_REASON));
+        let clean = format!("[2J{}", "1".repeat(MAX_REASON - 3));
+        assert_eq!(answers(422, "", &unclean).unwrap_err().to_string(), format!("check 4: {clean}"));
+        assert_eq!(answers(422, "", "a"), status(422, None));
+        // another status with a reason is no result of a check
+        assert_eq!(
+            answers(409, "", r#"{"error":"not-kept","reason":"a","texts":[{"reason":"b"}]}"#),
+            status(409, Some("not-kept"))
+        );
+        assert_eq!(answers(503, "", r#"{"error":"unknown","check":3,"reason":"a"}"#), status(503, Some("unknown")));
+        // a proof goes to no other server
+        assert_eq!(answers(307, "location: http://127.0.0.1:9/a\r\n", ""), status(307, None));
     }
 
     #[test]

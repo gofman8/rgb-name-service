@@ -57,6 +57,13 @@ impl Proxy {
         Self::start(port, move |stream, shared| serve_core(stream, &server, shared))
     }
 
+    /// A proxy in front of an HTTP server at `host:port`. The method of a call is `GET /path`, its parameters are the
+    /// JSON value of the body, and the true answer is the text of the whole message, or an error if there is none.
+    pub fn web(port: u16, server: &str) -> Self {
+        let server = server.to_owned();
+        Self::start(port, move |stream, shared| serve_web(stream, &server, shared))
+    }
+
     fn start(port: u16, serve: impl Fn(TcpStream, &Mutex<Shared>) -> io::Result<()> + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| panic!("port {port}: {e}"));
         let shared = Arc::new(Mutex::new(Shared { change: Box::new(|_, _, answer| answer.into()), calls: vec![] }));
@@ -183,6 +190,29 @@ fn serve_core(client: TcpStream, server: &str, shared: &Mutex<Shared>) -> io::Re
         let part = part.to_string();
         format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{part}", part.len()).into_bytes()
     })
+}
+
+/// A client can send several requests on one connection.
+fn serve_web(client: TcpStream, server: &str, shared: &Mutex<Shared>) -> io::Result<()> {
+    let mut client = BufReader::new(client);
+    loop {
+        let (head, body) = read_http(&mut client)?;
+        let params = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let request = json!({ "method": head.split(" HTTP/").next(), "params": params });
+        let ask = || {
+            let mut upstream = TcpStream::connect(server)?;
+            upstream.write_all(&[head.as_bytes(), &body].concat())?;
+            let (head, body) = read_http(&mut BufReader::new(upstream))?;
+            Ok::<_, io::Error>(head + &String::from_utf8(body).map_err(io::Error::other)?)
+        };
+        let answer = ask().map(Value::String).map_err(|e| json!({ "code": 0, "message": e.to_string() }));
+        let reply = match changed(shared, &request, answer) {
+            // without an answer of the server the client has none
+            Reply::Error(..) => Reply::Raw(vec![]),
+            reply => reply,
+        };
+        send(client.get_mut(), reply, |part| part["result"].as_str().expect("a message").into())?;
+    }
 }
 
 /// The head and the body of a message with a known length.

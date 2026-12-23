@@ -13,6 +13,7 @@ use rgb_names_verify::read_name;
 
 use crate::backup;
 use crate::error::WalletError;
+use crate::publisher;
 use crate::report::{Deed, End, News, Report, Wait};
 use crate::rgb::Rgb;
 use crate::store::{self, Record, Restore, Sent, Settings, State};
@@ -128,6 +129,7 @@ impl Wallet {
         now: u64,
     ) -> Result<(), WalletError> {
         let (paid, network) = read_root(root, settings)?;
+        publisher::open_all(&settings.publishers)?;
         order.labels.iter().try_for_each(|label| paid.check_label(label))?;
         Self::check_fee_rate(order.fee_rate)?;
         let mnemonic = store::read_seed(order.seed)?;

@@ -1,9 +1,15 @@
-//! A reorganization removes a claim after the import of its token.
+//! A reorganization removes a claim after the import of its token and the publication of its record.
 use bitcoin::OutPoint;
 use rgb_names::numbers::Numbers;
 use rgb_names::replay::NameState;
 use rgb_names_check::{equal, holds};
-use rgb_names_e2e::{Home, IssuedRoot, Servers, Stack, TestWallet};
+use rgb_names_e2e::program::field;
+use rgb_names_e2e::test_dns::DOMAINS;
+use rgb_names_e2e::test_publisher::core_source;
+use rgb_names_e2e::trade::{last_uri, record};
+use rgb_names_e2e::{DnsProxy, Home, IssuedRoot, Servers, Stack, TestDns, TestPublisher, TestUser, TestWallet};
+use rgb_names_resolver::ResolveError;
+use serde_json::json;
 
 const LABEL: &str = "alice";
 /// One term unit of the label.
@@ -13,6 +19,8 @@ struct Scenario {
     stack: Stack,
     root: IssuedRoot,
     home: Home,
+    publisher: TestPublisher,
+    user: TestUser,
 }
 
 impl Scenario {
@@ -29,6 +37,12 @@ impl Scenario {
         self.home.call("names", &[]).expect("the names")
     }
 
+    /// The URI that everybody finds under the name, or the error of the resolver.
+    fn resolved(&self) -> Result<String, String> {
+        let printed = self.user.light(&format!("{LABEL}@{}", self.publisher.domain))?;
+        Ok(field(&printed, "URI").expect("a URI").to_owned())
+    }
+
     /// Replaces the last blocks with one that has only these transactions, and mines two empty ones.
     fn reorganize(&self, height: u64, transactions: &[&bitcoin::Transaction]) {
         self.stack.remove_blocks(height);
@@ -39,17 +53,24 @@ impl Scenario {
 }
 
 fn main() {
-    let stack = Stack::from_env();
+    let (stack, dns) = (Stack::from_env(), TestDns::from_env());
     let root = IssuedRoot::new(Numbers { start_height: 100, ..Numbers::regtest() });
-    let home = Home::new(&root, &Servers::of(&stack));
-    let s = Scenario { stack, root, home };
+    let servers = Servers::of(&stack);
+    let [(domain, _), _] = DOMAINS;
+    let source = core_source(servers.core.as_ref().expect("a node"));
+    let mut publisher = TestPublisher::new((&stack, &dns), domain, &root.test, &root.contract, source, json!({}));
+    publisher.start();
+    let home = Home::publishing(&root, &servers, &[publisher.url("")]);
+    let recursive = DnsProxy::recursive(stack.port(), dns.server);
+    let user = TestUser::new(recursive.address(), &dns.anchor);
+    let mut s = Scenario { stack, root, home, publisher, user };
     s.home.fund(&s.stack, 2, 40_000);
     let rival = TestWallet::new(0x61);
     let coin = rival.fund(&s.stack, 1, 20_000).remove(0);
     let (commit, coin) = rival.commit(&coin, &s.root.test.commit_value(LABEL, &rival.script()));
     s.stack.mine_until(116);
     s.home.commit(&s.stack, LABEL);
-    s.stack.rpc("sendrawtransaction", serde_json::json!([bitcoin::consensus::encode::serialize_hex(&commit)]));
+    s.stack.rpc("sendrawtransaction", json!([bitcoin::consensus::encode::serialize_hex(&commit)]));
     s.stack.mine(3);
     s.home.claim(&s.stack);
     let claimed = s.stack.height() + 1;
@@ -57,14 +78,22 @@ fn main() {
     let first = s.read();
     let line = format!("token {asset_id}");
     assert!(first.0 == NameState::Held && s.shown().contains(&line));
+    s.publisher.follow(&s.stack);
+    s.home.call("record publish", &[LABEL]).expect("a record");
+    let uri = last_uri(&record(&s.home, LABEL));
+    s.publisher.wait_uri(LABEL, &uri);
 
     println!("the claim leaves the chain and comes back later");
     s.reorganize(claimed, &[]);
     assert_eq!((s.read().0, s.shown().as_str()), (NameState::Free, ""));
+    assert!(s.publisher.loses(LABEL));
     s.stack.mine(1);
     s.stack.block(&[]);
     assert_eq!(s.read(), first);
     assert!(s.shown().contains(&line));
+
+    s.publisher.wait_uri(LABEL, &uri);
+    let served = s.resolved();
 
     println!("the claim of a rival takes its place");
     let claim = rival.claim(&coin, &s.root.test.addresses(LABEL), PRICE, &rival.script());
@@ -84,7 +113,18 @@ fn main() {
     let status = s.home.call("status", &[]).expect("a status");
     assert!(status.contains(&format!("held by {holder}")) && !status.contains("this wallet holds"), "{status}");
 
+    let gone = (s.publisher.loses(LABEL), s.resolved());
+    let (state, reason) = s.publisher.state(LABEL);
+    let why = gone.1.as_ref().err().map_or("a record", String::as_str);
+    let fact =
+        format!("{LABEL}@{domain} had the record of {before}, now the DNS says: {why}; the name is {state}: {reason}");
+    let expected = (Ok(uri), (true, Err(ResolveError::NoRecord.to_string())), "not-good");
+    equal("RUN-07", "dns-record-gone", (served, gone, state.as_str()), expected, fact);
+
     println!("the first claim confirms again without an effect");
     s.stack.mine(2);
     assert_eq!((s.stack.mempool(), s.read().1, s.shown().as_str()), (vec![], Some(holder), ""));
+    s.publisher.follow(&s.stack);
+    assert_eq!(s.publisher.uri(LABEL), None);
+    s.publisher.stop();
 }

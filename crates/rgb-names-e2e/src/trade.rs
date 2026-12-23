@@ -6,8 +6,10 @@ use rgb_lib::{ConsignmentExt, FileContent};
 use rgb_names::replay::NameState;
 use rgb_names::select::Context;
 use rgb_names::token::name_token;
+use rgb_names::uri;
 use rgb_names_verify::held_token;
 use rgb_names_wallet::Proof;
+use rgb_names_wallet::store::Record;
 
 use crate::home::{Home, IssuedRoot};
 use crate::stack::{Stack, now};
@@ -42,6 +44,16 @@ impl IssuedRoot {
         let context = Context::paid(proof.root, self.root.network(), &proof.name, holding.outpoint, script);
         Checked { proof, output: holding.outpoint, context }
     }
+}
+
+/// The published record of a name in the state of the wallet.
+pub fn record(home: &Home, name: &str) -> Record {
+    home.open().state().records[name].clone()
+}
+
+/// The URI with the last invoice of a record.
+pub fn last_uri(record: &Record) -> String {
+    uri::from_invoice(&record.invoices.last().expect("an invoice").text).expect("a URI")
 }
 
 impl Home {

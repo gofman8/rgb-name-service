@@ -23,7 +23,7 @@ pub mod wallet;
 
 pub use assets::{Asset, ReceiveRequest, SendRequest};
 pub use error::WalletError;
-pub use publisher::{FolderPublisher, Publisher, PublisherError};
+pub use publisher::{FolderPublisher, HttpPublisher, Publisher, PublisherError, PublisherStatus, Roots};
 pub use purchase::PurchaseRequest;
 pub use record::{MAX_INVOICE_LIFE, MIN_INVOICE_LIFE, PublishRequest, RecordStatus};
 pub use renewal::RenewalRequest;

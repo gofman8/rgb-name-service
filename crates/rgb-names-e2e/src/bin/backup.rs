@@ -60,10 +60,7 @@ impl Scenario {
 
     /// Registers a name until its token is in the wallet.
     fn register(&self, home: &Home, label: &str) -> String {
-        home.commit(&self.stack, label);
-        self.stack.mine(1);
-        home.claim(&self.stack);
-        home.import(&self.stack).0
+        home.register(&self.stack, label).0
     }
 }
 

@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod pay;
 mod publisher;
 mod resolve;
 mod root;
@@ -36,6 +37,8 @@ enum Group {
     Publisher(publisher::Command),
     /// Find the payment instruction of a name in the DNS and check its DNSSEC proof
     Resolve(resolve::Resolve),
+    /// Find the payment instruction of a name, check it as `resolve` does, and pay it from a wallet
+    Pay(pay::Pay),
 }
 
 fn main() -> ExitCode {
@@ -45,6 +48,7 @@ fn main() -> ExitCode {
         Group::Wallet(command) => command.run(),
         Group::Publisher(command) => command.run(),
         Group::Resolve(command) => command.run(),
+        Group::Pay(command) => command.run(),
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,

@@ -163,6 +163,9 @@ impl Wallet {
         if record.order.is_none() && !record.live && record.texts.is_empty() {
             return Ok(vec![]);
         }
+        if self.publishers.is_empty() && (record.live || record.order.is_some()) {
+            return Err(WalletError::NoPublisher);
+        }
         let complete = self.addresses().is_subset(&record.kept_by);
         let worn = record.live && self.is_worn(&record, now)?;
         let due = record.order.is_some() || worn;

@@ -1,4 +1,5 @@
 //! `rgb-names resolve`: the payment instruction of a name, checked in light or in full mode.
+use std::error::Error;
 use std::io::{StdoutLock, Write, stdout};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -16,6 +17,16 @@ use crate::root::network;
 
 #[derive(Args)]
 pub struct Resolve {
+    #[command(flatten)]
+    query: Query,
+    /// Network that the invoice must belong to
+    #[arg(long, value_name = "NAME", value_parser = network, default_value = "mainnet")]
+    network: ChainNet,
+}
+
+/// A name, and how its payment instruction is found and checked.
+#[derive(Args)]
+pub struct Query {
     /// The readable name or the alias with its domain
     #[arg(value_name = "NAME@DOMAIN")]
     name: String,
@@ -25,9 +36,6 @@ pub struct Resolve {
     /// Key of the DNS root as key tag, algorithm, digest type and digest; without it the keys of the public root count
     #[arg(long = "anchor", value_name = "DS")]
     anchors: Vec<Anchor>,
-    /// Network that the invoice must belong to
-    #[arg(long, value_name = "NAME", value_parser = network, default_value = "mainnet")]
-    network: ChainNet,
     /// The user has compared a name that is nearly an alias
     #[arg(long)]
     confirmed: bool,
@@ -70,7 +78,14 @@ fn now() -> u64 {
 
 impl Resolve {
     pub fn run(self) -> Outcome {
-        let (name, confirmed, network) = (&self.name, self.confirmed, self.network);
+        self.query.answer(self.network).map(|_| ())
+    }
+}
+
+impl Query {
+    /// Finds the payment instruction for this network, and prints it with what was checked.
+    pub fn answer(self, network: ChainNet) -> Result<Answer, Box<dyn Error>> {
+        let (name, confirmed) = (&self.name, self.confirmed);
         let mut resolver = Resolver::new(self.server);
         if !self.anchors.is_empty() {
             resolver = resolver.with_anchors(self.anchors);
@@ -80,13 +95,15 @@ impl Resolve {
             let mut out = stdout().lock();
             print(&mut out, &answer)?;
             writeln!(out, "checked: only the DNS, not the root and the holder of the name")?;
-            return Ok(());
+            return Ok(answer);
         };
         let full = Full::new(resolver, Domains::read(&file)?);
         let config = self.source.config();
         let open = config.as_ref().map(|config| || open_source(config, network));
         let source = open.as_ref().map(|open| open as rgb_names_resolver::full::Open);
-        print_full(&full.resolve(name, confirmed, network, source, now)?)
+        let found = full.resolve(name, confirmed, network, source, now)?;
+        print_full(&found)?;
+        Ok(found.answer)
     }
 }
 

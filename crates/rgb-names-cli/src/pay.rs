@@ -1,0 +1,62 @@
+//! `rgb-names pay`: pays a name. The payer knows the name, the asset and the amount, and everything else is checked.
+use clap::Args;
+use rgb_names::uri::InvoiceState;
+use rgb_names_wallet::{News, SendRequest, Wait, WalletError};
+
+use crate::Outcome;
+use crate::resolve::Query;
+use crate::wallet::{Fee, Folder, ask_for_backup, line, now, work};
+
+#[derive(Args)]
+pub struct Pay {
+    #[command(flatten)]
+    query: Query,
+    #[command(flatten)]
+    folder: Folder,
+    /// The asset to pay
+    #[arg(long, value_name = "ID")]
+    asset: String,
+    /// Amount in the smallest unit of the asset
+    #[arg(long, value_name = "NUMBER")]
+    amount: u64,
+    #[command(flatten)]
+    fee: Fee,
+}
+
+impl Pay {
+    pub fn run(self) -> Outcome {
+        let Pay { query, folder, asset, amount, fee } = self;
+        // the wallet is free for its other work while the servers answer
+        let network = folder.open()?.root().network();
+        let invoice = query.answer(network)?.invoice;
+        if matches!(invoice.amount, Some(InvoiceState::Data(_))) {
+            return Err("the invoice is for an asset that exists once and not for an amount".into());
+        }
+        let mut wallet = folder.open()?;
+        // it refuses an invoice for another asset or for another amount
+        let request = SendRequest {
+            invoice: &invoice.text,
+            asset_id: Some(&asset),
+            amount: Some(amount),
+            fee_rate: fee.fee_rate,
+        };
+        let txid = match wallet.send_asset(&request, now()?) {
+            Err(error @ WalletError::NoFreeOutput) => {
+                // the work that creates the output says which bitcoin is missing
+                let (_, reports) = work(&folder, wallet)?;
+                let money = reports.iter().find(|report| matches!(report.news, News::Waits(Wait::Money { .. })));
+                return Err(money.map_or(error.to_string(), |report| format!("{error}: {}", report.news)).into());
+            }
+            result => result?,
+        };
+        line(format_args!("amount: {amount}"))?;
+        line(format_args!("asset: {asset}"))?;
+        line(format_args!("transaction: {txid}"))?;
+        line(
+            "the payment is on its way: when the wallet of the receiver has accepted it, `rgb-names wallet advance` or \
+             `rgb-names wallet run` sends the transaction",
+        )?;
+        line("do not start this command again for the same payment: each start pays once more")?;
+        ask_for_backup(&wallet)
+    }
+}

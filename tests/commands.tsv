@@ -22,8 +22,10 @@ steps	15	scripts/e2e.sh steps
 stops	15	scripts/e2e.sh stops
 restore	15	scripts/e2e.sh restore
 backup	15	scripts/e2e.sh backup
-reorg	15	scripts/e2e.sh reorg
+reorg	15	scripts/e2e.sh reorg dns
 lifecycle	15	scripts/e2e.sh lifecycle
 sale	15	scripts/e2e.sh sale
 texts	15	scripts/e2e.sh texts
+uploads	15	scripts/e2e.sh uploads dns
+pay	15	scripts/e2e.sh pay dns
 ci	60	python3 -I scripts/check_ci.py

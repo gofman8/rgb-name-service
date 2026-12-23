@@ -25,6 +25,14 @@ pub fn answer(status: u16, headers: &str, body: &[u8]) -> Vec<u8> {
     [head.as_bytes(), body].concat()
 }
 
+/// True if the request has its body.
+fn is_whole(request: &str) -> bool {
+    let Some((head, body)) = request.split_once("\r\n\r\n") else { return false };
+    let head = head.to_ascii_lowercase();
+    let length = head.lines().find_map(|line| line.strip_prefix("content-length: "));
+    body.len() >= length.map_or(0, |length| length.parse().unwrap())
+}
+
 impl TestServer {
     /// Answers each request, which it gets as text, and closes the connection.
     pub fn new(answer: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> Self {
@@ -45,14 +53,13 @@ impl TestServer {
             for mut stream in listener.incoming().flatten() {
                 let (answer, seen) = (answer.clone(), seen.clone());
                 thread::spawn(move || {
-                    let (mut request, mut part) = (vec![], [0; 1024]);
-                    while !request.ends_with(b"\r\n\r\n") {
+                    let (mut request, mut part) = (String::new(), [0; 1024]);
+                    while !is_whole(&request) {
                         match stream.read(&mut part) {
-                            Ok(count @ 1..) => request.extend_from_slice(&part[..count]),
+                            Ok(count @ 1..) => request += std::str::from_utf8(&part[..count]).unwrap(),
                             _ => return,
                         }
                     }
-                    let request = String::from_utf8(request).unwrap();
                     seen.lock().unwrap().push(request.clone());
                     stream.write_all(&answer(&request)).ok();
                     while stays && matches!(stream.read(&mut part), Ok(1..)) {}

@@ -7,6 +7,7 @@ use rgb_names_resolver::Anchor;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use crate::Home;
 use crate::program;
 use crate::stack::{PASSWORD, USER};
 use crate::test_publisher::hex;
@@ -53,20 +54,38 @@ impl TestUser {
 
     /// What the program prints in the light mode, or its error.
     pub fn light(&self, name: &str) -> Result<String, String> {
-        self.run(name, &[])
+        self.resolve(name, &[])
     }
 
     /// What the program prints in the full mode with these options of the source, or its error.
     pub fn full(&self, name: &str, source: &[String]) -> Result<String, String> {
-        let mut more = vec!["--full".to_owned(), self.path("domains.json")];
-        more.extend_from_slice(source);
-        self.run(name, &more)
+        self.resolve(name, &self.full_mode(source))
     }
 
-    fn run(&self, name: &str, more: &[String]) -> Result<String, String> {
+    /// The options of the full mode with these options of the source.
+    pub fn full_mode(&self, source: &[String]) -> Vec<String> {
+        [&["--full".to_owned(), self.path("domains.json")], source].concat()
+    }
+
+    /// What the program prints when it pays units of an asset to the name from the wallet, or its error.
+    pub fn pay(&self, name: &str, from: &Home, (asset, units): (&str, u64), more: &[String]) -> Result<String, String> {
+        let (folder, units) = (from.folder(), units.to_string());
+        let folder = folder.to_str().expect("a path in UTF-8");
+        let payment = ["--wallet", folder, "--asset", asset, "--amount", &units, "--fee-rate", "2"];
+        let result = self.run(&["pay", name], &[&payment.map(str::to_owned), more].concat());
+        let (Ok(printed) | Err(printed)) = &result;
+        println!("  pay {name} printed: {}", printed.replace('\n', "\n    "));
+        result
+    }
+
+    fn resolve(&self, name: &str, more: &[String]) -> Result<String, String> {
+        self.run(&["resolve", name, "--network", "regtest"], more)
+    }
+
+    fn run(&self, command: &[&str], more: &[String]) -> Result<String, String> {
         let (server, anchor) = (self.server.to_string(), self.anchor.to_string());
-        let mut arguments = vec!["resolve", name, "--server", &server, "--network", "regtest", "--anchor", &anchor];
-        arguments.extend(more.iter().map(String::as_str));
+        let more: Vec<&str> = more.iter().map(String::as_str).collect();
+        let arguments = [command, &["--server", &server, "--anchor", &anchor], &more].concat();
         program::run(&arguments).map_err(|e| e.trim_start_matches("error: ").to_owned())
     }
 }

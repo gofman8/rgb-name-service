@@ -121,7 +121,7 @@ pub struct Settings {
     pub core: Option<CoreLogin>,
     /// `rpc://host:port/json-rpc` of the proxy that passes transfers on.
     pub rgb_proxy: Option<String>,
-    /// The publishers of the records of this wallet, each a folder as [`crate::FolderPublisher`] reads it.
+    /// The publishers of the records of this wallet, as [`crate::publisher::open`] takes them.
     pub publishers: Vec<String>,
 }
 

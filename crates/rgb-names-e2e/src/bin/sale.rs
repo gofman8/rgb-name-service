@@ -55,10 +55,7 @@ impl Scenario {
 
     /// Registers a name until its token is in the wallet, and one block more. Gives the ID of the token.
     fn register(&self, home: &Home, label: &str) -> String {
-        home.commit(&self.stack, label);
-        self.stack.mine(1);
-        home.claim(&self.stack);
-        let (token, _) = home.import(&self.stack);
+        let (token, _) = home.register(&self.stack, label);
         self.stack.mine(1);
         self.stack.wait_electrs();
         token

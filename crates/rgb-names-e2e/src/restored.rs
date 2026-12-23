@@ -1,4 +1,4 @@
-//! Backup files and restored wallets, made by the real program.
+//! New wallets, backup files and restored wallets, made by the real program.
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -33,6 +33,43 @@ impl Home {
     /// start of the program.
     pub fn call(&self, command: &str, arguments: &[&str]) -> Result<String, String> {
         run(command, &[&["--wallet", &text(&self.folder())], arguments].concat())
+    }
+
+    /// A new wallet that the program creates.
+    pub fn created<P: AsRef<Path>>(root: &IssuedRoot, servers: &Servers, publishers: &[P]) -> Home {
+        let (home, _) = Home::prepare(root, servers, publishers);
+        let options = home.options(root, servers);
+        run("create", &options.iter().map(String::as_str).collect::<Vec<_>>()).expect("a wallet");
+        home
+    }
+
+    /// The options that `create` and `restore` share.
+    fn options(&self, root: &IssuedRoot, servers: &Servers) -> Vec<String> {
+        let [folder, contract, login] = [self.folder(), self.files().join("root.rgb"), self.files().join("login")];
+        let id = root.root.contract_id().to_lower_hex_string();
+        let proxy = format!("rpc://{}/json-rpc", servers.rgb_proxy);
+        let mut options =
+            vec!["--wallet", &text(&folder), "--root", &text(&contract), "--root-id", &id, "--network", "regtest"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+        options.extend(["--electrum", &servers.electrum, "--rgb-proxy", &proxy].map(str::to_owned));
+        match &servers.core {
+            Some(core) => {
+                options.extend(["--core", &format!("http://{core}"), "--core-login", &text(&login)].map(str::to_owned))
+            }
+            None => options.push("--trust-electrum".into()),
+        }
+        self.publishers().iter().for_each(|publisher| options.extend(["--publisher".into(), publisher.clone()]));
+        options
+    }
+
+    /// Registers a name until its token is in the wallet. Gives the asset ID and the expiry height.
+    pub fn register(&self, stack: &Stack, label: &str) -> (String, u64) {
+        self.commit(stack, label);
+        stack.mine(1);
+        self.claim(stack);
+        self.import(stack)
     }
 
     /// Orders a name and sends its commit, which the next block confirms.
@@ -81,23 +118,11 @@ impl Home {
         labels: &[&str],
         backup: Option<&Path>,
     ) -> (Home, Result<String, String>) {
-        let publishers: Vec<PathBuf> = self.publishers().iter().map(PathBuf::from).collect();
-        let (new, _) = Home::prepare(root, servers, &publishers);
-        let [folder, contract, login, seed] =
-            [new.folder(), new.files().join("root.rgb"), new.files().join("login"), self.folder().join("seed")]
-                .map(|path| text(&path));
-        let (id, rate) = (root.root.contract_id().to_lower_hex_string(), RATE.to_string());
-        let proxy = format!("rpc://{}/json-rpc", servers.rgb_proxy);
-        let core = servers.core.as_ref().map(|core| format!("http://{core}"));
-        let mut arguments = vec!["--wallet", &folder, "--root", &contract, "--root-id", &id, "--network", "regtest"];
-        arguments.extend(["--electrum", &servers.electrum, "--rgb-proxy", &proxy, "--seed", &seed]);
-        arguments.extend(["--fee-rate", &rate]);
-        match &core {
-            Some(core) => arguments.extend(["--core", core, "--core-login", &login]),
-            None => arguments.push("--trust-electrum"),
-        }
+        let (new, _) = Home::prepare(root, servers, self.publishers());
+        let (options, seed, rate) = (new.options(root, servers), text(&self.folder().join("seed")), RATE.to_string());
+        let mut arguments: Vec<&str> = options.iter().map(String::as_str).collect();
+        arguments.extend(["--seed", &seed, "--fee-rate", &rate]);
         labels.iter().for_each(|label| arguments.extend(["--name", label]));
-        self.publishers().iter().for_each(|folder| arguments.extend(["--publisher", folder]));
         let file = backup.map(|file| (text(file), text(&self.password_file())));
         if let Some((file, password)) = &file {
             arguments.extend(["--backup", file, "--password-file", password]);

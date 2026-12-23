@@ -18,6 +18,7 @@ use crate::Outcome;
 use crate::root::RootFile;
 
 mod name;
+mod publishers;
 mod record;
 
 /// How long a command waits for another program that has the wallet open.
@@ -55,6 +56,9 @@ pub enum Command {
     /// The published record of a name
     #[command(subcommand)]
     Record(record::Command),
+    /// The publishers that keep the records of the wallet
+    #[command(subcommand)]
+    Publishers(publishers::Command),
     /// Print the names that this wallet holds, with the height until which each one resolves
     Names(Folder),
     /// Print the state of each name and record of the wallet and its open work
@@ -87,6 +91,7 @@ impl Command {
             Command::Name(command) => command.run(),
             Command::Alias(alias) => line(alias.folder.open()?.alias(alias.index)?),
             Command::Record(command) => command.run(),
+            Command::Publishers(command) => command.run(),
             Command::Names(folder) => names(&folder),
             Command::Status(folder) => status(&mut folder.open()?),
             Command::Assets(folder) => assets(&folder),
@@ -107,7 +112,7 @@ pub struct Folder {
 
 impl Folder {
     /// Waits for a short time while another program, such as `run`, has the wallet open.
-    fn open(&self) -> Result<Wallet, WalletError> {
+    pub fn open(&self) -> Result<Wallet, WalletError> {
         let end = Instant::now() + IN_USE;
         loop {
             match Wallet::open(&self.path, Limits::default()) {
@@ -119,7 +124,7 @@ impl Folder {
 }
 
 /// The clock in Unix seconds.
-fn now() -> Result<u64, Box<dyn std::error::Error>> {
+pub fn now() -> Result<u64, Box<dyn std::error::Error>> {
     Ok(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?.as_secs())
 }
 
@@ -127,12 +132,17 @@ fn seconds(hours: u64) -> Result<u64, Box<dyn std::error::Error>> {
     Ok(hours.checked_mul(60 * 60).ok_or("too many hours")?)
 }
 
-fn line(text: impl std::fmt::Display) -> Outcome {
+pub fn line(text: impl std::fmt::Display) -> Outcome {
     Ok(writeln!(stdout(), "{text}")?)
 }
 
 /// Advances all open work and prints what the wallet did and what it waits for. Gives the wallet for more calls.
-fn advance(folder: &Folder, mut wallet: Wallet) -> Result<Wallet, Box<dyn std::error::Error>> {
+fn advance(folder: &Folder, wallet: Wallet) -> Result<Wallet, Box<dyn std::error::Error>> {
+    work(folder, wallet).map(|(wallet, _)| wallet)
+}
+
+/// Advances as `advance` does, and gives the printed reports too.
+pub fn work(folder: &Folder, mut wallet: Wallet) -> Result<(Wallet, Vec<Report>), Box<dyn std::error::Error>> {
     let mut reports = wallet.advance(now()?)?;
     if reports.iter().any(|report| report.news == News::Waits(Wait::Start)) {
         // the lock of the folder ends before the second start
@@ -142,7 +152,7 @@ fn advance(folder: &Folder, mut wallet: Wallet) -> Result<Wallet, Box<dyn std::e
     }
     reports.iter().try_for_each(line)?;
     remind(&wallet, &reports)?;
-    Ok(wallet)
+    Ok((wallet, reports))
 }
 
 /// Asks for a new backup after a step that moved an asset.
@@ -150,7 +160,7 @@ fn remind(wallet: &Wallet, reports: &[Report]) -> Outcome {
     if reports.iter().any(|report| report.news.moves_asset()) { ask_for_backup(wallet) } else { Ok(()) }
 }
 
-fn ask_for_backup(wallet: &Wallet) -> Outcome {
+pub fn ask_for_backup(wallet: &Wallet) -> Outcome {
     if wallet.needs_backup()? { line("wallet: an asset moved, so make a new backup file") } else { Ok(()) }
 }
 
@@ -176,9 +186,9 @@ struct NewWallet {
     /// RGB proxy that passes transfers on
     #[arg(long, value_name = "URL")]
     rgb_proxy: Option<String>,
-    /// Folder of a publisher for the records of the wallet; repeat it for each publisher
-    #[arg(long = "publisher", value_name = "FOLDER")]
-    publishers: Vec<PathBuf>,
+    /// Publisher for the records of the wallet: the address of its interface, or a folder; repeat it for each publisher
+    #[arg(long = "publisher", value_name = "URL|FOLDER")]
+    publishers: Vec<String>,
 }
 
 impl NewWallet {
@@ -193,15 +203,10 @@ impl NewWallet {
             trust_electrum: self.trust_electrum,
             core: core.transpose()?,
             rgb_proxy: self.rgb_proxy,
-            publishers: self.publishers.iter().map(|folder| publisher(folder)).collect::<Result<_, _>>()?,
+            publishers: self.publishers.iter().map(|text| publishers::address(text)).collect::<Result<_, _>>()?,
         };
         Ok((self.folder, contract, settings))
     }
-}
-
-fn publisher(folder: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    let folder = fs::canonicalize(folder)?;
-    Ok(folder.to_str().ok_or("the path of a publisher is no UTF-8")?.to_owned())
 }
 
 #[derive(Args)]
@@ -331,10 +336,10 @@ impl Send {
 }
 
 #[derive(Args)]
-struct Fee {
+pub struct Fee {
     /// Fee rate in satoshis for a virtual byte; without it the estimate for the next block counts
     #[arg(long, value_name = "SAT")]
-    fee_rate: Option<u64>,
+    pub fee_rate: Option<u64>,
 }
 
 #[derive(Args)]

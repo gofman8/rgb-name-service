@@ -70,20 +70,20 @@ pub fn rgb_proxy() -> String {
 
 impl Home {
     pub fn new(root: &IssuedRoot, servers: &Servers) -> Self {
-        Self::publishing(root, servers, &[])
+        Self::publishing::<&str>(root, servers, &[])
     }
 
-    /// A new wallet that sends its records to publishers, each of which is a folder.
-    pub fn publishing(root: &IssuedRoot, servers: &Servers, publishers: &[PathBuf]) -> Self {
+    /// A new wallet that sends its records to publishers, each of which is a folder or an address.
+    pub fn publishing<P: AsRef<Path>>(root: &IssuedRoot, servers: &Servers, publishers: &[P]) -> Self {
         let (home, settings) = Self::prepare(root, servers, publishers);
         Wallet::create(&home.folder(), &root.contract, &settings, None).expect("a wallet");
         home
     }
 
     /// The files for a new wallet, which is not created yet, and its settings.
-    pub(crate) fn prepare(root: &IssuedRoot, servers: &Servers, publishers: &[PathBuf]) -> (Self, Settings) {
-        let publishers: Vec<String> =
-            publishers.iter().map(|folder| folder.to_str().expect("a path in UTF-8").to_owned()).collect();
+    pub(crate) fn prepare<P: AsRef<Path>>(root: &IssuedRoot, servers: &Servers, publishers: &[P]) -> (Self, Settings) {
+        let text = |publisher: &P| publisher.as_ref().to_str().expect("a path in UTF-8").to_owned();
+        let publishers: Vec<String> = publishers.iter().map(text).collect();
         let files = tempfile::tempdir().expect("a folder");
         let login = files.path().join("login");
         let options = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&login);
@@ -105,7 +105,7 @@ impl Home {
         self.files.path().join("wallet")
     }
 
-    /// The folders of the publishers of the wallet.
+    /// The publishers of the wallet at its creation.
     pub fn publishers(&self) -> &[String] {
         &self.publishers
     }

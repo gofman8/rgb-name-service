@@ -15,7 +15,7 @@ use rgb_names_chain::{Core, Electrum, Limits, Source, SourceError, Tip};
 use rgb_names_verify::read_name;
 
 use crate::error::WalletError;
-use crate::publisher::{FolderPublisher, Publisher};
+use crate::publisher::{self, Publisher};
 use crate::report::{Deed, News, Report, Wait};
 use crate::rgb::{self, Rgb};
 use crate::store::{self, Name, Settings, State, StateFile, Store};
@@ -79,6 +79,7 @@ impl Wallet {
     /// it makes a new seed.
     pub fn create(folder: &Path, root: &[u8], settings: &Settings, seed: Option<&Path>) -> Result<(), WalletError> {
         let (_, network) = read_root(root, settings)?;
+        publisher::open_all(&settings.publishers)?;
         let mnemonic = match seed {
             Some(seed) => store::read_seed(seed)?,
             None => rgb::new_mnemonic(network),
@@ -101,8 +102,7 @@ impl Wallet {
         let state: State = store::read_json(&path)?;
         let folder = folder.to_owned();
         let store = Box::new(StateFile(path));
-        let folders = settings.publishers.iter();
-        let publishers = folders.map(|folder| Box::new(FolderPublisher::new(folder)) as Box<dyn Publisher>).collect();
+        let publishers = publisher::open_all(&settings.publishers)?;
         let wallet =
             Wallet { folder, settings, limits, network, root, keys, rgb, source: None, store, publishers, state };
         // a stop before the write of a signed payment leaves its inputs reserved
