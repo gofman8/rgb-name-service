@@ -1,15 +1,16 @@
 //! Renewals: one payment to the renewal address of a name, which any wallet can make.
-use bitcoin::{OutPoint, Txid};
+use bitcoin::{Amount, OutPoint, TxOut, Txid};
 use rgb_names::address::NameAddresses;
 use rgb_names_chain::{Reading, SourceError, Unknown, at_one_tip};
 use rgb_names_verify::read_name;
 
 use crate::error::WalletError;
+use crate::payments::confirmed;
 use crate::report::{Deed, End, News, Wait};
-use crate::rgb::{self, signed};
 use crate::rules::{RenewalOrder, RenewalQuote, RenewalRefusal, quote_renewal};
-use crate::store::{Payment, Renewal};
-use crate::wallet::{Wallet, is_waiting, whole};
+use crate::store::{Payment, Renewal, Sent};
+use crate::transactions::BuildError;
+use crate::wallet::{Wallet, is_waiting};
 
 /// What the user wants to pay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,15 +30,20 @@ impl Renewal {
     }
 }
 
+impl Payment {
+    fn deed(&self) -> Deed {
+        Deed::Renewal { txid: self.tx.txid(), units: self.units, value: self.value, fee: self.tx.fee }
+    }
+}
+
 impl Wallet {
-    /// Orders a renewal that the present state allows, and gives its amount. [`Wallet::advance`] pays it.
+    /// Orders a renewal that the present state allows, and gives its amount. [`Wallet::advance`] pays it. The same
+    /// order with a fee rate raises the fee of a payment that has no confirmation.
     pub fn renew(&mut self, label: &str, request: &RenewalRequest, now: u64) -> Result<RenewalQuote, WalletError> {
         self.root.check_label(label)?;
         Self::check_fee_rate(request.fee_rate)?;
         let name = self.state.names.get(label).cloned().unwrap_or_default();
-        if name.renewal.is_some_and(|renewal| renewal.payment.is_some()) {
-            return Err(WalletError::RenewalRuns);
-        }
+        let open = name.renewal.filter(|renewal| renewal.payment.is_some());
         let source = self.source()?;
         let standing = read_name(&*source, &self.root, label, now)?.standing;
         let state = &standing.confirmed.state;
@@ -47,7 +53,11 @@ impl Wallet {
             (None, None) => return Err(RenewalRefusal::NoHolder.into()),
         };
         let RenewalRequest { units, accept_late, fee_rate, .. } = *request;
-        let renewal = Renewal { units, holder, accept_late, fee_rate, payment: None };
+        if open.as_ref().is_some_and(|open| fee_rate.is_none() || (open.units, open.holder) != (units, holder)) {
+            return Err(WalletError::RenewalRuns);
+        }
+        let payment = open.and_then(|open| open.payment);
+        let renewal = Renewal { units, holder, accept_late, fee_rate, payment };
         let quote = quote_renewal(self.root.numbers(), label, state, standing.tip, &renewal.order(units))?;
         self.change_name(label, |name| (name.renewal, name.end) = (Some(renewal), None))?;
         Ok(quote)
@@ -58,10 +68,10 @@ impl Wallet {
             return Ok(vec![]);
         };
         let source = self.source()?;
-        let paid = renewal.payment.as_ref().map(|payment| payment.txid);
-        let (tip, (reading, height)) = at_one_tip(&*source, now, |tip| {
-            let place = paid.map(|txid| source.place(&txid, tip)).transpose()?.flatten();
-            Ok::<_, SourceError>((read_name(&*source, &self.root, label, now), place.map(|place| place.height)))
+        let paid = renewal.payment.as_ref().map(|payment| &payment.tx);
+        let (tip, (reading, place)) = at_one_tip(&*source, now, |tip| {
+            let place = paid.map(|paid| confirmed(&*source, paid, tip)).transpose()?.flatten();
+            Ok::<_, SourceError>((read_name(&*source, &self.root, label, now), place))
         })?;
         let reading = match reading {
             Ok(reading) => reading,
@@ -73,79 +83,93 @@ impl Wallet {
             quote_renewal(&numbers, label, state, tip.height, &renewal.order(units))
         };
         let Some(payment) = &renewal.payment else {
-            return match quote(renewal.units) {
-                Ok(quote) => self.pay(label, &renewal, &quote),
-                Err(refusal) => self.refuse(label, refusal),
-            };
+            return self.pay_quoted(label, &renewal, quote(renewal.units), tip.height);
         };
-        let quoted = quote(payment.units);
-        if let Some(height) = height {
-            let at = height.saturating_add(numbers.confirmations.saturating_sub(1));
-            if !payment.sent {
-                self.finish_payment(label, payment)?;
-            }
+        if let Some((txid, height)) = place {
+            let at = self.depth(height);
             return if tip.height < at {
                 Ok(vec![News::Waits(Wait::Depth { at })])
             } else {
-                self.settle(label, payment.txid, &reading)
+                self.settle(label, txid, &reading)
             };
         }
-        let known = payment.sent || is_waiting(&*source, &signed(&payment.psbt)?)?;
+        let known = payment.sent || is_waiting(&*source, &payment.tx.tx)?;
+        let quoted = quote(payment.units);
         match quoted {
             // the same transaction again never pays twice
-            Ok(quote) if known || quote.units == payment.units => {
-                if payment.sent {
-                    self.broadcast(&signed(&payment.psbt)?)?;
-                    return Ok(vec![News::Waits(Wait::Renewal(payment.txid))]);
-                }
-                self.finish_payment(label, payment)?;
-                let Payment { txid, units, value, .. } = *payment;
-                Ok(vec![News::Did(Deed::Renewal { txid, units, value })])
-            }
-            // nobody can take a sent payment back
-            _ if known => Ok(vec![News::Waits(Wait::Renewal(payment.txid))]),
+            Ok(quote) if known || quote.units == payment.units => (),
+            Err(RenewalRefusal::NeedsConfirmation { .. }) if known => (),
             quoted => {
-                self.drop_payment(label)?;
-                match quoted.and_then(|_| quote(renewal.units)) {
-                    Ok(quote) => self.pay(label, &renewal, &quote),
-                    Err(refusal) => self.refuse(label, refusal),
+                let back = if known { Some(self.back(&renewal, &payment.tx, tip.height)?) } else { None };
+                self.change(|state| {
+                    state.sends.extend(back.clone());
+                    if let Some(renewal) = state.names.get_mut(label).and_then(|name| name.renewal.as_mut()) {
+                        renewal.payment = None;
+                    }
+                })?;
+                if let Some(back) = back {
+                    // the next call sends it again
+                    self.broadcast(&back.tx).ok();
                 }
+                return self.pay_quoted(label, &renewal, quoted.and_then(|_| quote(renewal.units)), tip.height);
             }
         }
+        if let Some(rate) = self.raised(renewal.fee_rate, &payment.tx) {
+            let outputs = payment.tx.tx.output.get(..payment.tx.paid).unwrap_or_default();
+            if let Some(tx) = self.next_version(outputs, Some(rate), tip.height, &payment.tx)? {
+                return self.send_renewal(label, Payment { tx, ..payment.clone() });
+            }
+        }
+        if self.repeat(&payment.tx.tx, now)? {
+            self.change_payment(label, None)?;
+            return self.pay_quoted(label, &renewal, quote(renewal.units), tip.height);
+        }
+        if payment.sent {
+            return Ok(vec![News::Waits(Wait::Renewal(payment.tx.txid()))]);
+        }
+        let deed = payment.deed();
+        self.change_payment(label, Some(Payment { sent: true, ..payment.clone() }))?;
+        Ok(vec![News::Did(deed)])
+    }
+
+    /// The next version of a payment that buys nothing any more: it goes back to the wallet.
+    fn back(&mut self, renewal: &Renewal, payment: &Sent, tip: u64) -> Result<Sent, WalletError> {
+        let rate = self.fee_rate(renewal.fee_rate)?;
+        Ok(self.next_version(&[], rate, tip, payment)?.unwrap_or_else(|| payment.clone()))
     }
 
     /// Signs the payment, writes it to the disk and sends it.
-    fn pay(&mut self, label: &str, renewal: &Renewal, quote: &RenewalQuote) -> Result<Vec<News>, WalletError> {
+    fn pay_quoted(
+        &mut self,
+        label: &str,
+        renewal: &Renewal,
+        quote: Result<RenewalQuote, RenewalRefusal>,
+        tip: u64,
+    ) -> Result<Vec<News>, WalletError> {
+        let quote = match quote {
+            Ok(quote) => quote,
+            Err(refusal) => return self.refuse(label, refusal),
+        };
         let Some(rate) = self.fee_rate(renewal.fee_rate)? else {
             return Ok(vec![News::Waits(Wait::FeeRate)]);
         };
-        self.before_payment()?;
         let addresses = NameAddresses::new(self.root.key(), &self.root.contract_id(), label).map_err(Unknown::from)?;
-        let address = rgb::address(&addresses.renewal, self.network)?;
-        let psbt = match self.rgb.sign_payment(address, quote.value, whole(rate)) {
-            Err(rgb_lib::Error::InsufficientBitcoins { needed, available }) => {
+        let output = TxOut { value: Amount::from_sat(quote.value), script_pubkey: addresses.renewal };
+        let tx = match self.pay(&[output], Some(rate), tip, None) {
+            Err(WalletError::Build(BuildError::Funds { needed, available })) => {
                 return Ok(vec![News::Waits(Wait::Money { needed, available })]);
             }
-            psbt => psbt?,
+            tx => tx?,
         };
-        let (txid, units, value) = (signed(&psbt)?.compute_txid(), quote.units, quote.value);
-        let payment = Payment { psbt, txid, units, value, sent: false };
+        self.send_renewal(label, Payment { tx, units: quote.units, value: quote.value, sent: false })
+    }
+
+    fn send_renewal(&mut self, label: &str, payment: Payment) -> Result<Vec<News>, WalletError> {
         self.change_payment(label, Some(payment.clone()))?;
-        self.finish_payment(label, &payment)?;
-        Ok(vec![News::Did(Deed::Renewal { txid, units, value })])
-    }
-
-    fn finish_payment(&mut self, label: &str, payment: &Payment) -> Result<(), WalletError> {
-        self.rgb.send_payment(&payment.psbt)?;
-        self.change_payment(label, Some(Payment { sent: true, ..payment.clone() }))
-    }
-
-    /// Frees the inputs of a payment that was never sent.
-    fn drop_payment(&mut self, label: &str) -> Result<(), WalletError> {
-        self.change_payment(label, None)?;
-        let names = self.state.names.values();
-        let signed = names.filter_map(|name| Some(name.renewal.as_ref()?.payment.as_ref()?.txid));
-        Ok(self.rgb.drop_payments(&signed.collect::<Vec<Txid>>())?)
+        self.broadcast(&payment.tx.tx)?;
+        let deed = payment.deed();
+        self.change_payment(label, Some(Payment { sent: true, ..payment }))?;
+        Ok(vec![News::Did(deed)])
     }
 
     fn change_payment(&mut self, label: &str, payment: Option<Payment>) -> Result<(), WalletError> {

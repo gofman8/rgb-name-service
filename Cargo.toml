@@ -18,7 +18,8 @@ rgb-names-resolver = { path = "crates/rgb-names-resolver" }
 rgb-names-verify = { path = "crates/rgb-names-verify" }
 rgb-names-wallet = { path = "crates/rgb-names-wallet" }
 
-rgb-lib = "=0.3.0-beta.9"
+rgb-lib = { path = "vendor/rgb-lib" }
+rgb-lib-released = { package = "rgb-lib", version = "=0.3.0-beta.9" }
 rgb-ops = { version = "=0.11.2-rc.4", features = ["fs", "serde"] }
 rgb-schemas = "=0.11.2-rc.4"
 rgb-invoicing = "=0.11.2-rc.4"
@@ -49,7 +50,6 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal
 ureq = { version = "2", features = ["json"] }
 
 [patch.crates-io]
-rgb-lib = { path = "vendor/rgb-lib" }
 dnssec-prover = { path = "vendor/dnssec-prover" }
 
 [profile.dev]

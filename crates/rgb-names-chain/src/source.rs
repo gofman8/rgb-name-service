@@ -97,9 +97,14 @@ pub enum SourceError {
     NoSpender(OutPoint),
     #[error(
         "the server does not tell if the output {output} is spent: {why}; each payment of a stranger to its script \
-         makes the history longer, and a server can refuse a long one"
+         makes the history longer, and a server can refuse a long one: another server or an own node can show it"
     )]
     LongHistory { output: OutPoint, why: Box<SourceError> },
+    #[error(
+        "the server does not show the payments to the script {script}: {why}; each payment of a stranger to a script \
+         makes its history longer, and a server can refuse a long one: another server or an own node can show it"
+    )]
+    LongScript { script: ScriptBuf, why: Box<SourceError> },
     #[error("the answer belongs to another chain tip")]
     OtherTip,
     #[error("new blocks arrived during each read")]
@@ -180,7 +185,8 @@ pub trait Source: Send + Sync {
     fn place(&self, txid: &Txid, tip: &Tip) -> Result<Option<Place>, SourceError>;
 
     /// The unspent outputs with one of the scripts. A server stops after `gap` scripts in a row without a history,
-    /// and an own node looks for every script.
+    /// and an own node looks for every script. A script whose history a server refuses gives
+    /// [`SourceError::LongScript`].
     fn unspent(&self, scripts: &[ScriptBuf], gap: usize, tip: &Tip) -> Result<Vec<Unspent>, SourceError>;
 
     /// What the source shows about one output. A server that leaves a known output out without a reason gives an error.

@@ -157,20 +157,19 @@ impl WalletOnline for Wallet {
             .map(|u| u.outpoint().to_string())
             .collect();
         let db_utxos: HashSet<String> = HashSet::from_iter(db_utxos);
-        // the TX of an outgoing transfer waiting for the counterparty may have been broadcast by
-        // a recipient, which leaves its inputs unspent in the DB until the next refresh
-        let waiting_counterparty_txids: HashSet<String> = txn
+        // the TX of an outgoing transfer waiting for the counterparty, or failed, may have been
+        // broadcast by a recipient, which leaves its inputs unspent in the DB until the next
+        // refresh
+        let outgoing_txids: HashSet<String> = txn
             .iter_batch_transfers()?
             .into_iter()
-            .filter(|bt| !bt.incoming && bt.status == TransferStatus::WaitingCounterparty)
+            .filter(|bt| !bt.incoming)
             .filter_map(|bt| bt.txid)
             .collect();
         let spent_by_own_transfers: HashSet<String> = self
             .bdk_wallet()
             .transactions()
-            .filter(|wallet_tx| {
-                waiting_counterparty_txids.contains(&wallet_tx.tx_node.txid.to_string())
-            })
+            .filter(|wallet_tx| outgoing_txids.contains(&wallet_tx.tx_node.txid.to_string()))
             .flat_map(|wallet_tx| {
                 wallet_tx
                     .tx_node
@@ -1049,12 +1048,27 @@ impl Wallet {
         fee_rate: u64,
         skip_sync: bool,
     ) -> Result<u8, Error> {
+        self.create_utxos_from(online, None, up_to, num, size, fee_rate, skip_sync)
+    }
+
+    /// Create new UTXOs like [`create_utxos`](Wallet::create_utxos), spending only the provided
+    /// vanilla outputs, or without them every one that is not reserved.
+    pub fn create_utxos_from(
+        &mut self,
+        online: Online,
+        inputs: Option<&[BdkOutPoint]>,
+        up_to: bool,
+        num: Option<u8>,
+        size: Option<u32>,
+        fee_rate: u64,
+        skip_sync: bool,
+    ) -> Result<u8, Error> {
         info!(self.logger(), "Creating UTXOs...");
         self.check_xprv()?;
         self.check_online(online)?;
         let txn = self.database().begin_transaction()?;
-        let mut psbt =
-            self.create_utxos_begin_impl(&txn, up_to, num, size, fee_rate, skip_sync, false)?;
+        let mut psbt = self
+            .create_utxos_begin_impl(&txn, inputs, up_to, num, size, fee_rate, skip_sync, false)?;
         self.sign_psbt_impl(&mut psbt, None)?;
         let res = self.create_utxos_end_impl(&txn, &psbt)?;
         self.update_backup_info(&txn, false)?;
@@ -1103,8 +1117,8 @@ impl Wallet {
         info!(self.logger(), "Creating UTXOs (begin)...");
         self.check_online(online)?;
         let txn = self.database().begin_transaction()?;
-        let res =
-            self.create_utxos_begin_impl(&txn, up_to, num, size, fee_rate, skip_sync, dry_run)?;
+        let res = self
+            .create_utxos_begin_impl(&txn, None, up_to, num, size, fee_rate, skip_sync, dry_run)?;
         if !dry_run {
             self.update_backup_info(&txn, false)?;
         }

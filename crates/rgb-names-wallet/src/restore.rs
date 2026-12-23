@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use bitcoin::{OutPoint, Txid};
+use bitcoin::{OutPoint, ScriptBuf, Txid};
 use rgb_lib::ConsignmentExt;
 use rgb_names::replay::Holder;
 use rgb_names::token::name_token;
@@ -13,6 +13,7 @@ use rgb_names_verify::read_name;
 
 use crate::backup;
 use crate::error::WalletError;
+use crate::payments::placeholder;
 use crate::publisher;
 use crate::report::{Deed, End, News, Report, Wait};
 use crate::rgb::Rgb;
@@ -58,6 +59,8 @@ struct Found {
     /// A transaction that can bring a name whose token is not imported yet.
     claim: Option<Txid>,
     unknown: Vec<(String, Unknown)>,
+    /// The server does not tell what a script of the wallet holds.
+    hidden: Option<SourceError>,
     /// The outputs of old commits with the index of their key. Only a transaction of this wallet can spend them now.
     commits: Vec<(u32, Coin)>,
 }
@@ -69,7 +72,7 @@ impl Found {
 
     /// The reason why no asset may move, if there is one.
     fn is_open(&self) -> bool {
-        self.claim.is_some() || !self.unknown.is_empty()
+        self.claim.is_some() || !self.unknown.is_empty() || self.hidden.is_some()
     }
 }
 
@@ -103,6 +106,7 @@ impl State {
         }
         let before = self.restore.take().unwrap_or_default();
         self.importing = None;
+        self.gone.clear();
         self.restore = Some(Restore {
             started: now,
             from_file,
@@ -215,12 +219,15 @@ impl Wallet {
             if let Some((label, why)) = found.unknown.into_iter().next() {
                 return Err(WalletError::NameUnknown { label, why });
             }
+            if let Some(why) = found.hidden.filter(|_| self.state.restore.as_ref().is_some_and(|r| r.locked)) {
+                return Err(why.into());
+            }
             let outputs = self.unlock(now)?;
             if !outputs.is_empty() {
                 return Err(WalletError::Locked(outputs));
             }
         }
-        self.before_payment()
+        self.before_building()
     }
 
     /// Imports the names of a restored wallet and takes the bitcoin of old commits back. A look is a scan for Bitcoin
@@ -241,13 +248,13 @@ impl Wallet {
         };
         let looks = found.is_some();
         let mut found = found.unwrap_or_default();
-        let seen = (found.reports.is_empty() && found.commits.is_empty()).then_some(tip);
         for (key, coin) in std::mem::take(&mut found.commits) {
             match self.sweep(key, &coin, now) {
                 Err(e) if !e.stops_all() => found.add(None, News::Failed(e)),
                 news => news?.into_iter().for_each(|news| found.add(None, news)),
             }
         }
+        let seen = found.reports.is_empty().then_some(tip);
         if !found.is_open() {
             match self.unlock(now) {
                 Err(e) if !e.stops_all() => found.add(None, News::Failed(e)),
@@ -328,6 +335,10 @@ impl Wallet {
         for label in &restore.labels {
             if let Err(e) = self.look_at_name(&*source, label, now, &mut found) {
                 match e {
+                    WalletError::Source(why @ SourceError::LongHistory { .. }) => {
+                        found.add(Some(label), News::Failed(why.clone().into()));
+                        found.hidden = Some(why);
+                    }
                     WalletError::Unknown(why) => {
                         found.add(Some(label), News::Waits(Wait::Unknown(why.to_string())));
                         found.unknown.push((label.clone(), why));
@@ -343,7 +354,19 @@ impl Wallet {
     fn look_at_commits(&mut self, source: &dyn Source, now: u64, found: &mut Found) -> Result<(), WalletError> {
         let script = |index| Ok(transactions::key_script(&self.keys.commit(index)?));
         let scripts = (0..COMMIT_KEYS).map(script).collect::<Result<Vec<_>, WalletError>>()?;
-        let (_, outputs) = at_one_tip(source, now, |tip| source.unspent(&scripts, GAP, tip))?;
+        let mut asked = scripts.clone();
+        let outputs = loop {
+            match at_one_tip(source, now, |tip| source.unspent(&asked, GAP, tip)) {
+                // anybody can pay to the script of a sent commit, so the others count without it
+                Err(SourceError::LongScript { script, why }) if asked.contains(&script) => {
+                    asked.retain(|other| *other != script);
+                    let why = SourceError::LongScript { script, why };
+                    found.add(None, News::Failed(why.clone().into()));
+                    found.hidden = Some(why);
+                }
+                found => break found?.1,
+            }
+        };
         let open: Vec<OutPoint> = self.open_commits().collect();
         let known = self.own_spends();
         let (mut next_key, mut unspent) = (self.state.next_key, vec![]);
@@ -415,7 +438,7 @@ impl Wallet {
                 if let Some(attempt) = attempt.filter(|_| !unspent) {
                     // the lost wallet finished the registration of the file and moved the token later
                     self.drop_attempt(label, &attempt, false)?;
-                    let news = self.give_up(label, End::Moved)?;
+                    let news = self.end_name(label, End::Moved)?;
                     news.into_iter().for_each(|news| found.add(Some(label), news));
                     return Ok(());
                 }
@@ -457,32 +480,36 @@ impl Wallet {
             return Ok(Some(News::Waits(Wait::FeeRate)));
         };
         let before = restore.sweeps.iter().find(|sweep| spent_by(sweep) == Some(coin.outpoint));
-        if let Some(before) = before
-            && transactions::fee_of(rate, before.tx.weight())? <= before.fee
-        {
-            self.broadcast(&before.tx)?;
-            return Ok(Some(News::Waits(Wait::Cancel(before.txid()))));
+        let (coins, replaced) = (std::slice::from_ref(coin), before.map(|before| before.fee));
+        let build = |to: &ScriptBuf| transactions::payment(coins, &[], to, Some(rate), replaced);
+        let rises = before.is_none_or(|before| before.is_raised_by(rate));
+        // anybody can pay an output to the key of a commit that does not hold its fee
+        let is_poor = rises && matches!(build(&placeholder()), Err(BuildError::Funds { .. }));
+        if let Some(before) = before.filter(|_| is_poor || !rises) {
+            match self.broadcast(&before.tx) {
+                Err(WalletError::Source(SourceError::Refused { .. })) if is_poor => {
+                    self.change_restore(|restore| restore.sweeps.retain(|sweep| sweep != before))?;
+                }
+                sent => return sent.map(|()| Some(News::Waits(Wait::Cancel(before.txid())))),
+            }
         }
-        let to = match before.and_then(|before| before.tx.output.first()) {
-            Some(output) => output.script_pubkey.clone(),
+        if is_poor {
+            return Ok(None);
+        }
+        let to = match before.and_then(Sent::change) {
+            Some(change) => change.clone(),
             None => self.script()?,
         };
-        let replaced = before.map(|before| before.fee);
-        let tx = match transactions::cancel(coin, &self.keys.commit(key)?, &to, Some(rate), replaced) {
-            // anybody can pay such an output to the key of a commit
-            Err(BuildError::Funds { .. }) => return Ok(None),
-            tx => tx?,
-        };
-        let coins = std::slice::from_ref(coin);
-        let fee = transactions::fee(&tx, coins).ok_or(BuildError::Amount)?;
+        let tip = self.tip(now)?.height;
+        let sent = self.sign(build(&to)?, 0, coins, Some(key), tip, before)?;
+        let (tx, txid, fee) = (sent.tx.clone(), sent.txid(), sent.fee);
         let value = tx.output.iter().map(|output| output.value.to_sat()).fold(0, u64::saturating_add);
-        let sent = Sent::replacing(tx.clone(), fee, self.tip(now)?.height, before);
         self.change_restore(|restore| {
             restore.sweeps.retain(|sweep| spent_by(sweep) != Some(coin.outpoint));
             restore.sweeps.push(sent);
         })?;
         self.broadcast(&tx)?;
-        Ok(Some(News::Did(Deed::Sweep { txid: tx.compute_txid(), value })))
+        Ok(Some(News::Did(Deed::Sweep { txid, value, fee })))
     }
 }
 
@@ -507,7 +534,7 @@ mod tests {
     use bitcoin::hashes::Hash;
     use bitcoin::key::{Keypair, Secp256k1};
     use bitcoin::secp256k1::SecretKey;
-    use bitcoin::{ScriptBuf, Transaction, transaction};
+    use bitcoin::{Transaction, transaction};
     use rgb_names::numbers::Numbers;
     use rgb_names::root::{ChainNet, PaidRoot, Parameters};
     use rgb_names_chain::Limits;
@@ -523,7 +550,7 @@ mod tests {
             input: vec![],
             output: vec![],
         };
-        Sent::replacing(tx, 0, 100, None)
+        Sent { tx, fee: 0, paid: 0, tip: 100, replaced: vec![] }
     }
 
     fn attempt() -> Attempt {
@@ -533,17 +560,16 @@ mod tests {
             owner: ScriptBuf::new(),
             change: ScriptBuf::new(),
             commit: sent(1),
-            coins: vec![],
             claim: None,
             cancel: None,
             reason: None,
         }
     }
 
-    fn renewal(sent: Option<bool>) -> Renewal {
-        let payment = |sent| Payment { psbt: String::new(), txid: Txid::all_zeros(), units: 1, value: 1, sent };
+    fn renewal(is_sent: Option<bool>) -> Renewal {
+        let payment = |is_sent| Payment { tx: sent(2), units: 1, value: 1, sent: is_sent };
         let holder = OutPoint::null();
-        Renewal { units: 1, holder, accept_late: false, fee_rate: None, payment: sent.map(payment) }
+        Renewal { units: 1, holder, accept_late: false, fee_rate: None, payment: is_sent.map(payment) }
     }
 
     #[test]

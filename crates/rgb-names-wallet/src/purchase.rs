@@ -2,16 +2,16 @@
 use bitcoin::Txid;
 use rgb_lib::wallet::Invoice as RgbInvoice;
 use rgb_lib::{Assignment, ConsignmentExt, ReceiveAmountPolicy, TransferStatus};
-use rgb_names::replay::NameState;
+use rgb_names::replay::{Holder, NameState};
 use rgb_names::token::name_token;
-use rgb_names_chain::at_one_tip;
+use rgb_names_chain::{OutputState, at_one_tip};
 use rgb_names_verify::{check, read_name};
 
 use crate::assets::{INVOICE_MARGIN, LEAST_TIME, Payment};
 use crate::error::WalletError;
 use crate::holding::holder;
 use crate::report::{Deed, End, News, Wait};
-use crate::rgb::{Moving, ReceiveOrder, Target};
+use crate::rgb::{Moving, ReceiveOrder, SPARE_VALUE, Target};
 use crate::store::{Invoice, Purchase, Record, Token};
 use crate::wallet::Wallet;
 
@@ -40,18 +40,19 @@ impl Wallet {
         self.check()?;
         let source = self.source()?;
         let reading = read_name(&*source, &self.root, label, now)?;
-        let claim = &holder(&reading)?.owner;
+        let Holder { owner: claim, expiry, .. } = holder(&reading)?;
         let contract = name_token(&self.root, label, claim.outpoint)?.contract_id();
         let token = Token { holder: claim.outpoint, asset_id: contract.to_string() };
         if self.token_output(&token.asset_id)?.is_some() {
             return Err(WalletError::Known);
         }
         if let Some(purchase) = name.purchase.filter(|purchase| purchase.token == token) {
-            let paid = self.payment(&purchase)?;
-            if paid.is_some_and(|payment| payment.txid.is_some() && payment.status != TransferStatus::Failed) {
+            // nobody can pay the invoice of a failed receive any more
+            let open = self.payment(&purchase)?.filter(|payment| payment.status != TransferStatus::Failed);
+            if open.as_ref().is_some_and(|payment| payment.txid.is_some()) {
                 return Err(WalletError::PurchaseRuns);
             }
-            if now < purchase.invoice.expires {
+            if open.is_some() && now < purchase.invoice.expires {
                 return Ok(purchase);
             }
         }
@@ -84,8 +85,8 @@ impl Wallet {
             proxy,
         };
         let received = self.rgb.receive(order, target);
-        let (text, receive) = self.with_free_output(received, request.fee_rate)?;
-        let purchase = Purchase { token, invoice: Invoice { text, expires }, receive };
+        let (text, receive) = self.with_free_output(received, request.fee_rate, SPARE_VALUE)?;
+        let purchase = Purchase { token, invoice: Invoice { text, expires }, expiry: *expiry, receive };
         self.change_name(label, |name| (name.purchase, name.end) = (Some(purchase.clone()), None))?;
         Ok(purchase)
     }
@@ -95,7 +96,7 @@ impl Wallet {
     pub fn sell(&mut self, label: &str, invoice: &str, fee_rate: Option<u64>, now: u64) -> Result<Txid, WalletError> {
         Self::check_fee_rate(fee_rate)?;
         let invoice = RgbInvoice::new(invoice.to_owned())?.invoice_data();
-        let held = self.held(label, now)?;
+        let held = self.own(label, now)?;
         match &invoice.asset_id {
             None => return Err(WalletError::NoAsset),
             Some(asset_id) if *asset_id != held.asset_id => return Err(WalletError::OtherAsset(asset_id.clone())),
@@ -122,10 +123,21 @@ impl Wallet {
         let Purchase { token, invoice, .. } = purchase;
         // the token can also arrive on an older invoice
         let arrived = self.token_output(&token.asset_id)?.is_some();
+        // only a receive with an accepted transaction has its ID
+        let accepted = payment.as_ref().and_then(|payment| payment.txid.clone());
+        let ended = payment.as_ref().is_some_and(|payment| !payment.is_open());
+        if let (Some(payment), Some(txid)) = (payment.as_ref().filter(|_| ended && !arrived), &accepted)
+            && self.is_outspent(payment, now)?
+        {
+            return self.end_purchase(label, End::Outspent(txid.clone()));
+        }
         match payment.as_ref().map(|payment| payment.status) {
             _ if arrived => (),
             Some(TransferStatus::Settled) => (),
             Some(TransferStatus::Failed) | None => {
+                if let Some(txid) = accepted {
+                    return Ok(vec![News::Waits(Wait::LateToken(txid))]);
+                }
                 let found = payment.as_ref().and_then(Moving::received_contract);
                 let end = match found.filter(|found| *found != token.asset_id) {
                     None if now >= invoice.expires => End::NoToken,
@@ -172,6 +184,26 @@ impl Wallet {
     fn payment(&self, purchase: &Purchase) -> Result<Option<Moving>, WalletError> {
         let transfers = self.rgb.transfers_of(&purchase.token.asset_id)?;
         Ok(transfers.into_iter().find(|transfer| transfer.batch == purchase.receive))
+    }
+
+    /// True if the accepted transaction can never confirm, because a confirmed one spends one of its inputs.
+    fn is_outspent(&mut self, payment: &Moving, now: u64) -> Result<bool, WalletError> {
+        let Some(tx) = payment.received_transaction() else {
+            return Ok(false);
+        };
+        let source = self.source()?;
+        let (_, outspent) = at_one_tip(&*source, now, |tip| {
+            if source.place(&tx.compute_txid(), tip)?.is_some() {
+                return Ok(false);
+            }
+            for input in &tx.input {
+                if matches!(source.output(&input.previous_output, tip)?, OutputState::Spent(_)) {
+                    return Ok(true);
+                }
+            }
+            Ok::<_, WalletError>(false)
+        })?;
+        Ok(outspent)
     }
 
     fn end_purchase(&mut self, label: &str, end: End) -> Result<Vec<News>, WalletError> {

@@ -14,7 +14,7 @@ use rgb_names_chain::{Reading, at_one_tip};
 use rgb_names_verify::{Proof, Refusal, held_token, read_name};
 
 use crate::error::WalletError;
-use crate::store::{read_file, remove_file, write_file};
+use crate::store::{Token, read_file, remove_file, write_file};
 use crate::wallet::Wallet;
 
 /// The folder with the contract files of the tokens.
@@ -77,6 +77,27 @@ impl Wallet {
         let deep_at = found.height.saturating_add(self.root.numbers().confirmations.saturating_sub(1));
         let (label, script) = (label.to_owned(), found.output.script_pubkey);
         Ok(Held { label, asset_id, claim, output, script, expiry: *expiry, deep_at, tip: tip.height })
+    }
+
+    /// A name of this wallet. A token that came without a purchase gets the checks of one first, and only then the
+    /// wallet works for its name.
+    pub(crate) fn own(&mut self, label: &str, now: u64) -> Result<Held, WalletError> {
+        let held = self.held(label, now)?;
+        let name = self.state.names.get(label);
+        if name.is_none_or(|name| name.token.is_none() && name.purchase.is_none()) {
+            held.check_depth()?;
+            self.check_token(&held, now)??;
+            let token = Token { holder: held.claim, asset_id: held.asset_id.clone() };
+            self.change_name(label, |name| (name.token, name.end) = (Some(token), None))?;
+        }
+        Ok(held)
+    }
+
+    /// Checks that this wallet holds the name, also if its token came without a purchase.
+    pub fn accept(&mut self, label: &str, now: u64) -> Result<(), WalletError> {
+        self.own(label, now)?;
+        let bought = self.state.names.get(label).is_some_and(|name| name.purchase.is_some());
+        if bought { Err(WalletError::PurchaseRuns) } else { Ok(()) }
     }
 
     /// Writes the contract file of the token of a name and gives its path.

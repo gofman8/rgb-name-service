@@ -422,9 +422,7 @@ impl State {
             return Ok(OutputState::NoOutput);
         };
         self.output_of(&tx, outpoint, output).map_err(|e| match e {
-            SourceError::Refused { .. } | SourceError::TooLong | SourceError::TimeOut => {
-                SourceError::LongHistory { output: *outpoint, why: Box::new(e) }
-            }
+            e if is_too_long(&e) => SourceError::LongHistory { output: *outpoint, why: Box::new(e) },
             e => e,
         })
     }
@@ -470,6 +468,11 @@ impl State {
         let vout = usize::try_from(outpoint.vout).unwrap_or(usize::MAX);
         Ok(outputs.into_iter().nth(vout).map(|output| output.script_pubkey))
     }
+}
+
+/// True for an answer that a server can give because the history of a script is too long for it.
+fn is_too_long(e: &SourceError) -> bool {
+    matches!(e, SourceError::Refused { .. } | SourceError::TooLong | SourceError::TimeOut)
 }
 
 fn checked(text: &str, txid: &Txid) -> Result<Transaction, SourceError> {
@@ -555,7 +558,10 @@ impl Source for Electrum {
         let mut state = self.state();
         let (mut found, mut unused) = (vec![], 0);
         for script in scripts {
-            let history = state.history(script)?;
+            let history = state.history(script).map_err(|e| match e {
+                e if is_too_long(&e) => SourceError::LongScript { script: script.clone(), why: Box::new(e) },
+                e => e,
+            })?;
             if history.is_empty() {
                 unused += 1;
                 if unused >= gap {

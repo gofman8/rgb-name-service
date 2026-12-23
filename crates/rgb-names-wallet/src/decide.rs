@@ -27,6 +27,8 @@ pub enum Reason {
     Age,
     /// The claim of another program already gave the name to this wallet.
     Own,
+    /// The user gave the registration up.
+    User,
 }
 
 impl fmt::Display for Reason {
@@ -35,6 +37,7 @@ impl fmt::Display for Reason {
             Reason::Rival => "another claim took the name first",
             Reason::Age => "the commit is almost too old for a claim",
             Reason::Own => "a transaction of someone else already gave the name to this wallet",
+            Reason::User => "you gave the registration up",
         })
     }
 }
@@ -53,13 +56,13 @@ pub struct Sight<'a> {
     pub spend: Option<(Spender, u64)>,
     /// The payment of the claim that is on the disk.
     pub claim: Option<u64>,
-    /// The reason of the cancel that is on the disk.
+    /// Why the wallet cancels, if it decided so before.
     pub cancel: Option<Reason>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Sends the commit, also if it was sent before.
+    /// Sends the commit, also if it was sent before, or its next version.
     Commit,
     /// The claim is possible from the tip `from` on.
     WaitForAge {
@@ -71,7 +74,7 @@ pub enum Step {
     Claim {
         value: u64,
     },
-    /// Sends the claim on the disk, also if it was sent before.
+    /// Sends the claim on the disk, also if it was sent before, or a version with a higher fee.
     RepeatClaim,
     Cancel(Reason),
     /// The spend has its confirmation depth at the tip `at`.

@@ -1,9 +1,10 @@
 //! `rgb-names wallet name`: the purchase, the sale and the proof of a name.
 use std::fs;
+use std::io::{Write, stderr};
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
-use rgb_names_wallet::PurchaseRequest;
+use rgb_names_wallet::{PurchaseRequest, store::Purchase};
 
 use super::{Fee, Folder, advance, ask_for_backup, line, now, seconds};
 use crate::Outcome;
@@ -12,7 +13,7 @@ use crate::Outcome;
 pub enum Command {
     /// Print an invoice for the token of a name of another wallet, and for no other asset
     Invoice(Invoice),
-    /// Take the token of a bought name and check the name again
+    /// Take the token of a bought or received name and check the name again
     Accept(Accept),
     /// Send the token of an own name to the invoice of its buyer; the transaction follows with `advance` or `run`
     Sell(Sell),
@@ -51,7 +52,16 @@ impl Invoice {
     fn run(self) -> Outcome {
         let mut wallet = self.folder.open()?;
         let request = PurchaseRequest { hidden: self.blind, valid: seconds(self.hours)?, fee_rate: self.fee.fee_rate };
-        line(wallet.buy(&self.name, &request, now()?)?.invoice.text)
+        let purchase = wallet.buy(&self.name, &request, now()?)?;
+        let (Purchase { token, expiry, .. }, tip) = (&purchase, wallet.tip(now()?)?.height);
+        let left = expiry.saturating_sub(tip);
+        writeln!(
+            stderr(),
+            "{}: the claim {} resolves until height {expiry}, which is {left} blocks away",
+            self.name,
+            token.holder
+        )?;
+        line(purchase.invoice.text)
     }
 }
 
@@ -59,19 +69,14 @@ impl Invoice {
 pub struct Accept {
     #[command(flatten)]
     folder: Folder,
-    /// The bought name, without a domain
+    /// The bought or received name, without a domain
     name: String,
 }
 
 impl Accept {
     fn run(self) -> Outcome {
-        let mut wallet = advance(&self.folder, self.folder.open()?)?;
-        let names = wallet.status(now()?)?;
-        let held = names.iter().any(|name| name.label == self.name && name.own.is_some());
-        if held {
-            return line(format_args!("{}: this wallet holds the name", self.name));
-        }
-        Err(format!("this wallet does not hold the name {} yet", self.name).into())
+        advance(&self.folder, self.folder.open()?)?.accept(&self.name, now()?)?;
+        line(format_args!("{}: this wallet holds the name", self.name))
     }
 }
 

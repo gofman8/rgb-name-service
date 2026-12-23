@@ -5,7 +5,8 @@ use std::str::FromStr;
 
 use bitcoin::bip32::{ChildNumber, Xpub};
 use bitcoin::key::Secp256k1;
-use bitcoin::{OutPoint, Psbt, Script, ScriptBuf, Transaction, TxOut, Txid, Witness};
+use bitcoin::{OutPoint, Psbt, Script, ScriptBuf, Transaction, Txid};
+use rgb_lib::bdk_wallet::SignOptions;
 use rgb_lib::keys::{WitnessVersion, generate_keys, restore_keys};
 use rgb_lib::wallet::{
     AssetFilter, Assets, BtcBalance, DatabaseType, IndexerConfig, Online, OnlineOptions, Recipient, RefreshResult,
@@ -18,6 +19,7 @@ use rgb_lib::{
 };
 
 use crate::error::WalletError;
+use crate::report::Move;
 use crate::transactions::{Coin, OWNER_VALUE};
 
 /// One output holds at most one token, so a transfer of one asset never moves another one.
@@ -35,7 +37,7 @@ const SCRIPTS: u32 = 10_000;
 /// The branch of the account whose scripts take tokens.
 const RECEIVES: ChildNumber = ChildNumber::Normal { index: 0 };
 /// The value of a free coloured output in satoshis.
-const SPARE_VALUE: u32 = 3 * OWNER_VALUE as u32;
+pub(crate) const SPARE_VALUE: u64 = 3 * OWNER_VALUE;
 
 /// The confirmations after which rgb-lib counts a transfer as settled.
 const CONFIRMATIONS: u8 = 1;
@@ -81,10 +83,23 @@ impl Moving {
         !matches!(self.status, TransferStatus::Settled | TransferStatus::Failed)
     }
 
+    /// True if its transaction can still confirm for the first time. The other wallet can have the one of a failed send.
+    pub fn can_confirm(&self) -> bool {
+        self.is_open() || (self.status == TransferStatus::Failed && self.txid.is_some())
+    }
+
     /// The contract of the received consignment, which can be another one than the invoice names.
     pub fn received_contract(&self) -> Option<String> {
         let transfer = RgbTransfer::load_file(self.consignment.as_ref()?).ok()?;
         Some(transfer.contract_id().to_string())
+    }
+
+    /// The transaction of the received consignment.
+    pub fn received_transaction(&self) -> Option<Transaction> {
+        let transfer = RgbTransfer::load_file(self.consignment.as_ref()?).ok()?;
+        let txid = Txid::from_str(self.txid.as_ref()?).ok()?;
+        let mut transactions = transfer.bundles.iter().map(|bundle| bundle.tx.clone());
+        transactions.find(|tx| tx.compute_txid() == txid)
     }
 }
 
@@ -93,6 +108,12 @@ impl From<Transfer> for Moving {
         let incoming = matches!(transfer.kind, TransferKind::ReceiveBlind | TransferKind::ReceiveWitness);
         let Transfer { idx, batch_transfer_idx: batch, txid, status, invoice_string: invoice, .. } = transfer;
         Moving { idx, batch, incoming, txid, status, invoice, consignment: transfer.consignment_path }
+    }
+}
+
+impl From<Moving> for Move {
+    fn from(transfer: Moving) -> Self {
+        Move { incoming: transfer.incoming, txid: transfer.txid, status: transfer.status }
     }
 }
 
@@ -198,11 +219,22 @@ impl Rgb {
         self.wallet.get_btc_balance(Some(online), false)
     }
 
-    /// The unspent vanilla outputs with this number of confirmations, also those that a signed payment spends.
-    pub fn coins(&mut self, confirmations: u8) -> Result<Vec<Coin>, Error> {
+    /// The unspent and confirmed vanilla outputs, also those that a signed payment spends.
+    pub fn coins(&mut self) -> Result<Vec<Coin>, Error> {
         let online = self.online()?;
-        let found = self.wallet.list_unspents_vanilla(online, confirmations, false)?;
+        let mut found = self.wallet.list_unspents_vanilla(online, 0, false)?;
+        found.retain(|found| found.chain_position.is_confirmed());
         Ok(found.into_iter().map(|found| Coin { outpoint: found.outpoint, output: found.txout }).collect())
+    }
+
+    /// The transactions that only spend bitcoin of this wallet and have no confirmation. It sends no request.
+    pub fn unconfirmed(&self) -> Vec<Transaction> {
+        self.wallet.list_unconfirmed_vanilla_spends()
+    }
+
+    /// Frees the inputs of a transaction that can never confirm. It sends no request.
+    pub fn evict(&mut self, txid: Txid) -> Result<(), Error> {
+        self.wallet.evict_transaction(txid)
     }
 
     /// Signs the inputs that belong to this wallet. It sends no request.
@@ -210,17 +242,17 @@ impl Rgb {
         Psbt::from_str(&self.wallet.sign_psbt(psbt.to_string(), None)?).map_err(|_| WalletError::Psbt)
     }
 
-    /// Signs the inputs, which all spend outputs of this wallet. It sends no request.
-    pub fn sign(&self, tx: Transaction, spent: &[TxOut]) -> Result<Transaction, WalletError> {
+    /// Signs the inputs that spend outputs of rgb-lib. `coins` are all inputs. It sends no request.
+    pub fn sign(&self, tx: Transaction, coins: &[Coin]) -> Result<Transaction, WalletError> {
         let mut psbt = Psbt::from_unsigned_tx(tx).map_err(|_| WalletError::Psbt)?;
-        for (input, output) in psbt.inputs.iter_mut().zip(spent) {
-            input.witness_utxo = Some(output.clone());
+        for (input, coin) in psbt.inputs.iter_mut().zip(coins) {
+            input.witness_utxo = Some(coin.output.clone());
         }
-        let signed = self.sign_psbt(&psbt)?.extract_tx().map_err(|_| WalletError::Psbt)?;
-        if signed.input.iter().any(|input| input.witness == Witness::new()) {
-            return Err(WalletError::Psbt);
-        }
-        Ok(signed)
+        // the source checks the transaction of each coin by its ID, and a signature covers every amount
+        let options = SignOptions { trust_witness_utxo: true, ..SignOptions::default() };
+        let signed = self.wallet.sign_psbt(psbt.to_string(), Some(options))?;
+        // the user or the limit for estimates decides about the fee rate
+        Ok(Psbt::from_str(&signed).map_err(|_| WalletError::Psbt)?.extract_tx_unchecked_fee_rate())
     }
 
     /// The coloured outputs that the Electrum server shows.
@@ -338,6 +370,13 @@ impl Rgb {
         self.wallet.export_allocation_proof(asset_id.to_owned(), txid, output.vout, file)
     }
 
+    /// True if the Electrum server shows the transaction of this wallet in a block.
+    pub fn is_confirmed(&mut self, txid: &str) -> Result<bool, Error> {
+        let online = self.online()?;
+        let known = self.wallet.list_transactions(Some(online), false)?;
+        Ok(known.iter().any(|tx| tx.txid == txid && tx.confirmation_time.is_some()))
+    }
+
     /// The spendable units of an asset, which is 1 for the token of an own name.
     pub fn asset_balance(&self, asset_id: &str) -> Result<u64, Error> {
         match self.wallet.get_asset_balance(asset_id.to_owned()) {
@@ -412,53 +451,22 @@ impl Rgb {
         Ok(sent.txid)
     }
 
-    /// Creates free coloured outputs until there are `count` and gives the number of new ones.
-    pub fn create_outputs(&mut self, count: u8, up_to: bool, fee_rate: u64) -> Result<u8, Error> {
+    /// Creates free coloured outputs of this value from these inputs, with `up_to` only until there are `count`. Gives
+    /// the number of new ones.
+    pub fn create_outputs(
+        &mut self,
+        from: &[OutPoint],
+        count: u8,
+        value: u32,
+        up_to: bool,
+        fee_rate: u64,
+    ) -> Result<u8, Error> {
         let online = self.online()?;
-        match self.wallet.create_utxos(online, up_to, Some(count), Some(SPARE_VALUE), fee_rate, false) {
+        match self.wallet.create_utxos_from(online, Some(from), up_to, Some(count), Some(value), fee_rate, false) {
             Err(Error::AllocationsAlreadyAvailable) => Ok(0),
             result => result,
         }
     }
-
-    pub fn send(&mut self, address: String, value: u64, fee_rate: u64) -> Result<String, Error> {
-        let online = self.online()?;
-        self.wallet.send_btc(online, address, value, fee_rate, false)
-    }
-
-    /// Signs a payment and reserves its inputs. It is not sent.
-    pub fn sign_payment(&mut self, address: String, value: u64, fee_rate: u64) -> Result<String, Error> {
-        let online = self.online()?;
-        let psbt = self.wallet.send_btc_begin(online, address, value, fee_rate, false, false)?;
-        self.wallet.sign_psbt(psbt, None)
-    }
-
-    /// Sends a payment of `sign_payment`. A second call with the same payment pays nothing more.
-    pub fn send_payment(&mut self, psbt: &str) -> Result<(), Error> {
-        let online = self.online()?;
-        self.wallet.send_btc_end(online, psbt.to_owned()).map(|_| ())
-    }
-
-    /// Drops every signed payment that is not in `keep`, so that its inputs are free again.
-    pub fn drop_payments(&self, keep: &[Txid]) -> Result<(), Error> {
-        for pending in self.wallet.list_pending_vanilla_txs()? {
-            if !keep.iter().any(|txid| txid.to_string() == pending.txid) {
-                self.wallet.abort_pending_vanilla_tx(pending.txid)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// The transaction of a signed PSBT.
-pub(crate) fn signed(psbt: &str) -> Result<Transaction, WalletError> {
-    Psbt::from_str(psbt).ok().and_then(|psbt| psbt.extract_tx().ok()).ok_or(WalletError::Psbt)
-}
-
-/// The address of a script in the network.
-pub(crate) fn address(script: &Script, network: BitcoinNetwork) -> Result<String, WalletError> {
-    let address = bitcoin::Address::from_script(script, bitcoin::Network::from(network));
-    address.map(|address| address.to_string()).map_err(|_| WalletError::Network)
 }
 
 #[cfg(test)]

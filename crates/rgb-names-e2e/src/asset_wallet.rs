@@ -95,17 +95,6 @@ impl AssetWallet {
         issued.expect("an asset").asset_id
     }
 
-    /// The buyer of a name gets the contract of its token and asks for exactly this token.
-    pub fn buy(&mut self, contract: &Path, asset_id: &str) -> String {
-        let contract = contract.to_str().expect("a path in UTF-8").to_owned();
-        self.wallet.import_contract(contract, vec![]).expect("the contract");
-        let (online, proxy) = (Some(self.online), vec![self.proxy.clone()]);
-        let (what, policy) = (Assignment::NonFungible, ReceiveAmountPolicy::Whatever);
-        let (asset, end) = (Some(asset_id.to_owned()), now() + DAY);
-        let receive = self.wallet.witness_receive(online, asset, what, policy, end, proxy, 1, None, Some(1), None);
-        receive.expect("an invoice").invoice
-    }
-
     /// Ends a receive, as rgb-lib does after the end of its invoice.
     pub fn end_receive(&mut self, receive: i32) {
         let ended = self.wallet.fail_transfers(self.online, Some(receive), false, false);

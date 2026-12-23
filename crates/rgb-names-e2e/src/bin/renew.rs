@@ -65,8 +65,9 @@ impl Scenario {
         home.stop_at(None);
         let renewal = home.open().state().names[label].renewal.clone().expect("an open renewal");
         let payment = renewal.payment.expect("a signed payment");
-        assert!(!payment.sent && !self.stack.mempool().contains(&payment.txid));
-        payment.txid
+        let txid = payment.tx.txid();
+        assert!(!payment.sent && !self.stack.mempool().contains(&txid));
+        txid
     }
 }
 

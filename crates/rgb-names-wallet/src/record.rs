@@ -11,6 +11,7 @@ use rgb_names::{bip322, label, uri};
 
 use crate::error::WalletError;
 use crate::holding::{Signing, signed};
+use crate::publisher::PublisherError;
 use crate::report::{Deed, End, News, Wait};
 use crate::rgb::{PAYMENTS, ReceiveOrder, Target};
 use crate::store::{Invoice, Record, RecordOrder};
@@ -33,6 +34,10 @@ const LOOK_PAUSE: u64 = HOUR;
 const SEND_PAUSE: u64 = 60;
 /// The expiry of a record that ends the earlier ones. No clock is before it.
 const WITHDRAWN: u64 = 0;
+/// The longest time that a new record waits for a publisher without an answer, in seconds.
+const SILENCE: u64 = DAY;
+/// The same as a part of the life of the invoice, so that the new record comes before the end of the old one.
+const SILENT_PART: u64 = 8;
 
 /// The record that the user wants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,12 +70,17 @@ pub struct RecordStatus {
 #[derive(Default)]
 struct Look {
     texts: Vec<(String, Vec<String>)>,
-    silent: Vec<News>,
+    silent: Vec<(String, PublisherError)>,
 }
 
 impl Look {
     fn all(&self) -> Vec<String> {
         self.texts.iter().flat_map(|(_, texts)| texts).cloned().collect()
+    }
+
+    fn silent(&self) -> impl Iterator<Item = News> {
+        let silent = self.silent.iter().cloned();
+        silent.map(|(address, why)| News::Waits(Wait::Publisher { address, why }))
     }
 }
 
@@ -79,6 +89,19 @@ impl Record {
     fn present(&self) -> Option<Statement> {
         let texts = signed(&self.texts);
         texts.into_iter().map(|text| text.statement().clone()).rfind(Statement::is_record)
+    }
+
+    /// The time until which a thief of the record key can sign a record that counts, in Unix seconds.
+    fn delegated_until(&self) -> u64 {
+        let texts = signed(&self.texts);
+        let delegations = texts.iter().map(Signed::statement).filter(|text| !text.is_record());
+        delegations.map(|delegation| delegation.expires).max().unwrap_or(0)
+    }
+
+    /// True if a publisher without an answer can still give one that a new record needs. A withdrawal is urgent.
+    fn awaits_publishers(&self, now: u64) -> bool {
+        let patience = SILENCE.min(self.valid / SILENT_PART);
+        self.live && self.silent.values().any(|since| now < since.saturating_add(patience))
     }
 
     /// True if nothing is left to do or to tell.
@@ -122,7 +145,7 @@ impl Wallet {
         if label::has_alias_form(name) {
             self.alias_index(name)?;
         } else {
-            self.held(name, now)?;
+            self.own(name, now)?;
         }
         self.change_record(name, |record| {
             (record.end, record.looked) = (None, 0);
@@ -170,13 +193,15 @@ impl Wallet {
         let worn = record.live && self.is_worn(&record, now)?;
         let due = record.order.is_some() || worn;
         let pause = if complete { LOOK_PAUSE } else { SEND_PAUSE };
-        let rests = (complete && !record.live) || now < record.looked.saturating_add(pause);
-        if !due && rests {
+        let guards = record.live || !complete || now < record.delegated_until();
+        if !due && (!guards || now < record.looked.saturating_add(pause)) {
             return Ok(self.published(name));
         }
 
         let signing = match self.signing(name, now) {
             Ok(signing) => signing,
+            // a complete withdrawal needs the holder only against a thief
+            Err(e) if !due && complete && !record.live && !e.stops_all() => return Ok(vec![]),
             Err(WalletError::Unknown(why)) => return Ok(vec![News::Waits(Wait::Unknown(why.to_string()))]),
             Err(WalletError::NotHeld(state)) => return Ok(vec![News::Waits(Wait::State(state))]),
             Err(WalletError::OtherHolder(claim)) => return Ok(vec![News::Waits(Wait::Holder(claim))]),
@@ -184,11 +209,20 @@ impl Wallet {
             Err(e) => return Err(e),
         };
         let look = self.look_at_publishers(name);
+        self.change_record(name, |record| {
+            let since = |address: &String| record.silent.get(address).copied().unwrap_or(now);
+            record.silent = look.silent.iter().map(|(address, _)| (address.clone(), since(address))).collect();
+        })?;
+        let rank = place(&signing.context, &record, &look, complete, now);
+        if rank == Place::Replaced && !due {
+            self.change_record(name, |record| record.looked = now)?;
+            return Ok(vec![]);
+        }
         let mut news = vec![];
-        if due || (record.live && !counts(&signing.context, &record, &look, now)) {
+        if due || rank == Place::Beaten {
             // the number of the next text follows from the texts of every publisher
-            if !look.silent.is_empty() {
-                return Ok(look.silent);
+            if self.state.records.get(name).is_some_and(|record| record.awaits_publishers(now)) {
+                return Ok(look.silent().collect());
             }
             match self.sign_record(name, &signing.context, &look, worn, now)? {
                 News::Did(deed) => news.push(News::Did(deed)),
@@ -199,7 +233,7 @@ impl Wallet {
         // a record that no publisher keeps is not published
         let kept = self.state.records.get(name).is_some_and(|record| !record.kept_by.is_empty());
         news.retain(|_| kept);
-        news.extend(refusals.into_iter().chain(look.silent));
+        news.extend(refusals.into_iter().chain(look.silent()));
         Ok(if news.is_empty() { self.published(name) } else { news })
     }
 
@@ -244,7 +278,7 @@ impl Wallet {
             let address = publisher.address().to_owned();
             match publisher.texts(name) {
                 Ok(texts) => look.texts.push((address, texts)),
-                Err(why) => look.silent.push(News::Waits(Wait::Publisher { address, why })),
+                Err(why) => look.silent.push((address, why)),
             }
         }
         look
@@ -262,7 +296,7 @@ impl Wallet {
     ) -> Result<News, WalletError> {
         let record = self.state.records.get(name).cloned().unwrap_or_default();
         let published = signed(&look.all());
-        let withdraws = record.order == Some(RecordOrder::Withdraw);
+        let withdraws = !record.live;
         let renews = record.order == Some(RecordOrder::Publish) || worn;
         let invoice = record.invoices.last().filter(|_| !renews).cloned();
         let until = match &invoice {
@@ -273,11 +307,14 @@ impl Wallet {
         // the withdrawal has the URI of a record that it ends, which a new delegation of this wallet can hide already
         let ended = record.present().or_else(|| winner(context, &published, now));
         if withdraws && ended.is_none() {
-            return self.end_record(name, End::NoRecord);
+            // a silent publisher can have the record
+            return look.silent().next().map_or_else(|| self.end_record(name, End::NoRecord), Ok);
         }
 
+        // a thief can have the record key of the ended record
+        let mut fresh = withdraws && record.present().is_some();
         let (delegation, record_key, seq) = loop {
-            let next = match self.next(name, context, &published, until)? {
+            let next = match self.next(name, context, &published, until, fresh)? {
                 Ok(next) => next,
                 Err(why) => return self.end_record(name, End::Number(why)),
             };
@@ -289,6 +326,7 @@ impl Wallet {
                 // it has the highest number and lives longer than the record, so the next text is a record
                 Text::Delegation { index } => self.delegate(context, index, next.seq, now)?,
             }
+            fresh = false;
         };
         let (uri, expires, new) = match (ended, invoice) {
             (Some(Statement { body: Body::Record { uri }, .. }), _) if withdraws => (uri, WITHDRAWN, None),
@@ -315,17 +353,18 @@ impl Wallet {
     }
 
     /// The next text by the texts of this wallet and of the publishers. A delegation that ends before `until` is too
-    /// old for it.
+    /// old for it, and with `fresh` each one is.
     fn next(
         &self,
         name: &str,
         context: &Context,
         published: &[Signed],
         until: u64,
+        fresh: bool,
     ) -> Result<Result<Next, NoNumber>, WalletError> {
         let record = self.state.records.get(name).cloned().unwrap_or_default();
         let (own, mut record_keys) = (signed(&record.texts), vec![]);
-        for index in &record.record_keys {
+        for index in record.record_keys.iter().filter(|_| !fresh) {
             record_keys.push(public(&self.keys.record(*index)?));
         }
         let known = Known { own: &own, published, record_keys: &record_keys };
@@ -436,10 +475,27 @@ fn winner(context: &Context, texts: &[Signed], now: u64) -> Option<Statement> {
     records.max_by_key(|record| rank(record)).cloned()
 }
 
-/// True if the last record of this wallet wins against all texts of the publishers.
-fn counts(context: &Context, record: &Record, look: &Look, now: u64) -> bool {
-    let winner = winner(context, &[signed(&record.texts), signed(&look.all())].concat(), now);
-    winner.is_some() && winner == record.present()
+/// The last record of this wallet among all texts of the publishers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Counts,
+    /// Another record wins, or none counts.
+    Beaten,
+    /// It is a complete withdrawal, and the holder signed a later delegation with another copy of the wallet.
+    Replaced,
+}
+
+fn place(context: &Context, record: &Record, look: &Look, complete: bool, now: u64) -> Place {
+    let texts = [signed(&record.texts), signed(&look.all())].concat();
+    let in_force = context.delegation_in_force(&texts, now);
+    let foreign = in_force.is_some_and(|delegation| !record.texts.contains(&delegation.encode()));
+    let winner = winner(context, &texts, now);
+    match winner {
+        _ if foreign && complete && !record.live => Place::Replaced,
+        Some(_) if winner == record.present() => Place::Counts,
+        None if !record.live => Place::Counts,
+        _ => Place::Beaten,
+    }
 }
 
 /// True in the last part of the life of an invoice, and after all payments but the last part of them.

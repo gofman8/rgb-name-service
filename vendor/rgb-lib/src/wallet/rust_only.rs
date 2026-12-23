@@ -619,6 +619,32 @@ impl Wallet {
         Ok(())
     }
 
+    /// List the unconfirmed transactions that spend vanilla outputs of this wallet and no colored
+    /// one. A sync never drops them, also if the indexer does not report them any more.
+    pub fn list_unconfirmed_vanilla_spends(&self) -> Vec<BdkTransaction> {
+        let spk_index = self.bdk_wallet().spk_index();
+        let spends = |tx: &BdkTransaction, keychain: KeychainKind| {
+            tx.input.iter().any(|i| {
+                matches!(spk_index.txout(i.previous_output), Some(((kc, _), _)) if kc == keychain)
+            })
+        };
+        self.bdk_wallet()
+            .transactions()
+            .filter(|tx| matches!(tx.chain_position, ChainPosition::Unconfirmed { .. }))
+            .map(|tx| tx.tx_node.tx.as_ref().clone())
+            .filter(|tx| spends(tx, KeychainKind::Internal) && !spends(tx, KeychainKind::External))
+            .collect()
+    }
+
+    /// Forget an unconfirmed transaction that can never confirm, so that its other inputs are
+    /// unspent again. It counts again if the indexer reports it later.
+    pub fn evict_transaction(&mut self, txid: Txid) -> Result<(), Error> {
+        let now = now().unix_timestamp() as u64;
+        self.bdk_wallet_mut().apply_evicted_txs([(txid, now)]);
+        let txn = self.database().begin_transaction()?;
+        self.persist_and_commit(txn)
+    }
+
     /// List the Bitcoin unspents of the vanilla wallet, using BDK's objects, filtered by
     /// `min_confirmations`.
     ///

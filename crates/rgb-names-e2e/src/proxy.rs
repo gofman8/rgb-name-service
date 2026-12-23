@@ -34,9 +34,13 @@ impl From<Result<Value, Value>> for Reply {
 /// Gets the method, the parameters and the true answer, which is a result or an error object.
 type Change = Box<dyn FnMut(&str, &Value, Result<Value, Value>) -> Reply + Send>;
 
+/// The answer to a method and its parameters that the server never gets, or none.
+type Withhold = fn(&str, &Value) -> Option<Result<Value, Value>>;
+
 struct Shared {
     change: Change,
     calls: Vec<(String, Value)>,
+    withhold: Withhold,
 }
 
 pub struct Proxy {
@@ -66,7 +70,11 @@ impl Proxy {
 
     fn start(port: u16, serve: impl Fn(TcpStream, &Mutex<Shared>) -> io::Result<()> + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| panic!("port {port}: {e}"));
-        let shared = Arc::new(Mutex::new(Shared { change: Box::new(|_, _, answer| answer.into()), calls: vec![] }));
+        let shared = Arc::new(Mutex::new(Shared {
+            change: Box::new(|_, _, answer| answer.into()),
+            calls: vec![],
+            withhold: |_, _| None,
+        }));
         let (serve, for_threads) = (Arc::new(serve), shared.clone());
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -88,6 +96,13 @@ impl Proxy {
         let mut shared = lock(&self.shared);
         shared.change = Box::new(change);
         shared.calls.clear();
+        shared.withhold = |_, _| None;
+    }
+
+    /// Answers some calls itself from now on. The Electrum server never gets them.
+    pub fn withhold(&self, withhold: Withhold) {
+        self.honest();
+        lock(&self.shared).withhold = withhold;
     }
 
     /// Sends the true answers from now on.
@@ -155,10 +170,14 @@ fn serve_electrum(mut client: TcpStream, server: &str, shared: &Mutex<Shared>) -
         let request: Value = serde_json::from_str(&text)?;
         text.clear();
         let method = request["method"].as_str().unwrap_or_default();
-        // the client also gets the notifications of the server
-        let answer = line.ask(method, &request["params"], |push| {
-            client.write_all(push.as_bytes()).ok();
-        })?;
+        let withhold = lock(shared).withhold;
+        let answer = match withhold(method, &request["params"]) {
+            Some(answer) => answer,
+            // the client also gets the notifications of the server
+            None => line.ask(method, &request["params"], |push| {
+                client.write_all(push.as_bytes()).ok();
+            })?,
+        };
         let body = |part: Value| {
             let mut whole = json!({ "jsonrpc": "2.0", "id": request["id"] });
             whole.as_object_mut().expect("an object").extend(part.as_object().expect("an object").clone());

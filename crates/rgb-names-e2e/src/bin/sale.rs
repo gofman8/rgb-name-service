@@ -10,7 +10,7 @@ use rgb_names::replay::NameState;
 use rgb_names::token::details;
 use rgb_names_check::{equal, refused};
 use rgb_names_e2e::stack::now;
-use rgb_names_e2e::{AssetWallet, Home, IssuedRoot, Servers, Stack, WriteStop};
+use rgb_names_e2e::{AssetWallet, Home, IssuedRoot, ReleasedBuyer, Servers, Stack, WriteStop};
 use rgb_names_wallet::{
     Deed, End, MAX_INVOICE_LIFE, MIN_INVOICE_LIFE, News, PublishRequest, PurchaseRequest, ReceiveRequest,
     RenewalRequest, SendRequest, Wallet, WalletError,
@@ -73,7 +73,7 @@ impl Scenario {
     }
 }
 
-/// The program sells to a wallet that uses only calls of the released rgb-lib.
+/// The program sells to a wallet with the released rgb-lib.
 fn released_buyer(s: &mut Scenario) {
     println!("a buyer with the released rgb-lib");
     let seller = s.home();
@@ -82,11 +82,18 @@ fn released_buyer(s: &mut Scenario) {
     assert_eq!(asset_id, token);
     let file = seller.files().join("token.rgb");
     fs::write(&file, contract).expect("a file");
-    let invoice = s.other.buy(&file, &asset_id);
+    let mut buyer = ReleasedBuyer::new(&s.servers);
+    let invoice = buyer.buy(&file, &asset_id);
     let txid = seller.offer("first", &invoice).expect("a transfer");
-    seller.finish(&s.stack, &mut s.other, &txid);
-    let fact = format!("the buyer holds 1 unit of {token} after {txid}");
-    equal("REQ-40", "balance-1-at-buyer", s.other.balance(&token), 1, fact);
+    buyer.refresh();
+    seller.call("advance", &[]).expect("the wallet sends the transaction");
+    let before = buyer.balance(&token);
+    s.stack.mine(1);
+    s.stack.wait_electrs();
+    seller.call("advance", &[]).expect("the wallet sees the block");
+    buyer.refresh();
+    let fact = format!("a buyer with rgb-lib from crates.io holds 1 unit of {token} after {txid}");
+    equal("REQ-40", "balance-1-at-buyer", (before, buyer.balance(&token)), (0, 1), fact);
     assert_eq!(s.line(&seller, "first"), None);
     let status = seller.call("status", &[]).expect("the state");
     assert!(status.contains(&format!("first: the name is sold: its token left the wallet with {txid}")));

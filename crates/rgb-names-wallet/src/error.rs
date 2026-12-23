@@ -12,11 +12,13 @@ use rgb_names::text::TextError;
 use rgb_names::token::TokenError;
 use rgb_names::uri::{MAX_PUBLISHED_URI, UriError};
 use rgb_names_chain::{SourceError, Unknown};
+use rgb_names_verify::Refusal;
 
 use crate::publisher::PublisherError;
 use crate::report::Wait;
 use crate::rules::RenewalRefusal;
 use crate::transactions::BuildError;
+use crate::wallet::MAX_ESTIMATE;
 
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum WalletError {
@@ -56,7 +58,7 @@ pub enum WalletError {
     Psbt,
     #[error("the fee rate must be from 1 to {0} sat/vB")]
     FeeRate(u64),
-    #[error("the source has no fee estimate: set a fee rate")]
+    #[error("the source has no fee estimate up to {MAX_ESTIMATE} sat/vB: set a fee rate")]
     NoFeeRate,
     #[error("the name is held and its last block is {expiry}: a claim is possible from height {free_since} on")]
     Held { expiry: u64, free_since: u64 },
@@ -64,16 +66,32 @@ pub enum WalletError {
     Pending,
     #[error("the wallet already registers or holds this name")]
     Known,
-    #[error("a renewal of this name still runs")]
+    #[error("the wallet has no open registration of this name")]
+    NotOpen,
+    #[error("a renewal of this name still runs: the same order with a higher fee rate raises its fee")]
     RenewalRuns,
+    #[error("the address is damaged or belongs to another network")]
+    Address,
+    #[error("the nodes refuse an output of this address below {0} sat")]
+    Dust(u64),
+    #[error(
+        "the payment {0} of this amount to this address has no confirmation: repeat the call with a higher fee rate, \
+         or take the payment back first"
+    )]
+    PaymentRuns(Txid),
+    #[error(
+        "the payment {txid} is perhaps on its way, so do not pay with another program: {why}. The wallet sends it \
+         again when it advances its work"
+    )]
+    PaymentUnsure { txid: Txid, why: Box<WalletError> },
+    #[error("the wallet has no open payment {0}")]
+    NoPayment(Txid),
     #[error("this wallet does not hold the name: name its holder, which is {0}")]
     NameHolder(OutPoint),
     #[error(transparent)]
     Renewal(#[from] RenewalRefusal),
     #[error("the token of {0} is not imported yet, and another transaction could spend its output")]
     ImportFirst(String),
-    #[error("the Electrum server does not know the transaction that spends {0} yet")]
-    ServerBehind(OutPoint),
     #[error("the Electrum server is at height {server} and the source of the names at height {tip}: try again later")]
     ServerLate { server: u64, tip: u64 },
     #[error("{} exists already", .0.display())]
@@ -112,10 +130,17 @@ pub enum WalletError {
     NoProxy,
     #[error("the wallet has no free coloured output: advance its work, which creates one, and repeat the call")]
     NoFreeOutput,
+    #[error(
+        "the free coloured outputs hold too little bitcoin for a transfer at this fee rate: advance the work of the \
+         wallet, which creates one with {0} sat, and repeat the call"
+    )]
+    SmallOutputs(u64),
     #[error("{}, so nobody can sell, buy or publish it now", Wait::State(*.0))]
     NotHeld(NameState),
     #[error("this wallet does not hold the token of the name, whose last claim has the owner output {0}")]
     OtherHolder(OutPoint),
+    #[error("nobody accepts the proof of the token of the name: {0}")]
+    BadToken(#[from] Refusal),
     #[error("the seed of this wallet has the owner output of the name: `find` imports its token")]
     OwnClaim,
     #[error("the token of the name is on its way to another wallet")]

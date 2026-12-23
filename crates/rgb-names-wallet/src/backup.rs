@@ -34,15 +34,19 @@ impl Wallet {
         store::write_json(&self.rgb.folder().join(SAVED), &saved)?;
         let work = self.folder.join(WORK);
         store::remove_file(&work)?;
-        self.rgb.backup(&work, &password)?;
-        let copied = store::copy_new(&work, file);
-        store::remove_file(&work)?;
-        copied
+        let written = self.rgb.backup(&work, &password).map_err(WalletError::from);
+        if let Err(e) = written.and_then(|()| store::copy_new(&work, file)) {
+            // rgb-lib can count this backup as made, and the empty file tells that it is not
+            store::write_file(&work, &[]).ok();
+            return Err(e);
+        }
+        store::remove_file(&work)
     }
 
-    /// True if an asset moved after the last backup. A registration that has no token yet does not count.
+    /// True if an asset moved after the last backup, or if the last backup did not reach its file. A registration that
+    /// has no token yet does not count.
     pub fn needs_backup(&self) -> Result<bool, WalletError> {
-        Ok(self.rgb.needs_backup()?)
+        Ok(self.folder.join(WORK).exists() || self.rgb.needs_backup()?)
     }
 }
 

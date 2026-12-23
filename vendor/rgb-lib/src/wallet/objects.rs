@@ -116,6 +116,8 @@ pub struct OnlineData {
     // Ed25519 keys authenticating calls to proxies with proxy-level authentication enabled, by
     // proxy URL (see OnlineOptions::proxy_auth_keys)
     pub(crate) proxy_auth_keys: HashMap<String, ed25519_dalek::SigningKey>,
+    // the time in milliseconds that the present refresh has given to the proxies of senders
+    pub(crate) sender_proxy_time: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "_online")]

@@ -30,10 +30,14 @@ pub enum News {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Deed {
-    Commit(Txid),
+    Commit {
+        txid: Txid,
+        fee: u64,
+    },
     Claim {
         txid: Txid,
         value: u64,
+        fee: u64,
     },
     Cancel {
         txid: Txid,
@@ -50,6 +54,7 @@ pub enum Deed {
         txid: Txid,
         units: u64,
         value: u64,
+        fee: u64,
     },
     Renewed {
         expiry: u64,
@@ -58,6 +63,7 @@ pub enum Deed {
     Sweep {
         txid: Txid,
         value: u64,
+        fee: u64,
     },
     /// The transfer of an asset has a new status.
     Transfer(Move),
@@ -126,6 +132,8 @@ pub enum Wait {
     /// Each output can hold an asset that the wallet does not know.
     UnknownOutputs(Vec<OutPoint>),
     Transfer(Move),
+    /// The accepted transaction with the token is not in the mempool any more.
+    LateToken(String),
     /// The chain does not show this wallet as the holder, so it signs no record.
     Holder(OutPoint),
     /// The user has to accept the number of the next text.
@@ -191,8 +199,12 @@ pub enum End {
     Claim(NoEffect),
     /// The claim took effect, but its term and the grace period are over.
     Over,
-    /// Another transaction spends the bitcoin of the commit.
+    /// The bitcoin of the commit does not exist any more.
     Commit(Txid),
+    /// The bitcoin that the transaction spends does not exist any more.
+    Gone(Txid),
+    /// The user gave the registration up.
+    GivenUp,
     Renewal(RenewalRefusal),
     /// The renewal confirmed without an effect.
     RenewalLost(NoEffect),
@@ -202,6 +214,8 @@ pub enum End {
     Moved,
     /// Nobody paid the invoice for the token in time.
     NoToken,
+    /// Another transaction spent the token before the one that the wallet accepted.
+    Outspent(String),
     /// The wallet refused what came to the invoice for the token.
     Refused {
         /// The contract of the refused consignment, if it is another one.
@@ -239,8 +253,10 @@ impl fmt::Display for News {
 impl fmt::Display for Deed {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Deed::Commit(txid) => write!(f, "sent the commit {txid}"),
-            Deed::Claim { txid, value } => write!(f, "sent the claim {txid}, which pays {value} sat"),
+            Deed::Commit { txid, fee } => write!(f, "sent the commit {txid} with a fee of {fee} sat"),
+            Deed::Claim { txid, value, fee } => {
+                write!(f, "sent the claim {txid}, which pays {value} sat, with a fee of {fee} sat")
+            }
             Deed::Cancel { txid, fee, reason } => {
                 write!(f, "sent {txid} with a fee of {fee} sat, which takes the bitcoin of the commit back: {reason}")
             }
@@ -248,13 +264,17 @@ impl fmt::Display for Deed {
                 write!(f, "the name is registered until height {expiry}, and the wallet holds its token {asset_id}")
             }
             Deed::Spare => f.write_str("created a free coloured output for the next transfer"),
-            Deed::Renewal { txid, units, value } => {
-                write!(f, "sent the renewal {txid}, which pays {value} sat for {units} term units")
+            Deed::Renewal { txid, units, value, fee } => {
+                write!(
+                    f,
+                    "sent the renewal {txid}, which pays {value} sat for {units} term units, with a fee of {fee} sat"
+                )
             }
             Deed::Renewed { expiry } => write!(f, "the renewal took effect: the name resolves until height {expiry}"),
-            Deed::Sweep { txid, value } => {
-                write!(f, "sent {txid}, which takes {value} sat of a commit from before the restore back")
-            }
+            Deed::Sweep { txid, value, fee } => write!(
+                f,
+                "sent {txid} with a fee of {fee} sat, which takes {value} sat of a commit from before the restore back"
+            ),
             Deed::Transfer(transfer) => write!(f, "{transfer}"),
             Deed::Bought { asset_id, expiry } => write!(
                 f,
@@ -276,6 +296,13 @@ impl fmt::Display for Move {
         self.txid.iter().try_for_each(|txid| write!(f, " {txid}"))?;
         f.write_str(match self.status {
             TransferStatus::Settled => " is complete",
+            TransferStatus::Failed if !self.incoming && self.txid.is_some() => {
+                " ended, and this wallet knows of no acceptance. If the other wallet accepted it, that one can still send \
+                 the transaction, until you move the asset with another one"
+            }
+            TransferStatus::Failed if self.txid.is_some() => {
+                " did not reach the chain in time, and the wallet takes the asset if it still does"
+            }
             TransferStatus::Failed => " failed",
             TransferStatus::WaitingConfirmations => " has no confirmation yet",
             TransferStatus::WaitingBroadcast => " is not sent to the chain yet",
@@ -297,7 +324,7 @@ impl fmt::Display for Wait {
             Wait::Claim(txid) => write!(f, "the claim {txid} has no confirmation"),
             Wait::Cancel(txid) => write!(f, "the transaction {txid} has no confirmation"),
             Wait::Depth { at } => write!(f, "the confirmation depth is reached at height {at}"),
-            Wait::FeeRate => f.write_str("the source has no fee estimate, so set a fee rate"),
+            Wait::FeeRate => write!(f, "{}", WalletError::NoFeeRate),
             Wait::Money { needed, available } => {
                 write!(f, "{needed} sat are needed, and {available} sat are confirmed and free")
             }
@@ -317,6 +344,11 @@ impl fmt::Display for Wait {
                 list(outputs)
             ),
             Wait::Transfer(transfer) => write!(f, "{transfer}"),
+            Wait::LateToken(txid) => write!(
+                f,
+                "the seller sent the token with {txid}, which is not in the mempool any more. The wallet takes the \
+                 token if it still confirms, and you can already ask for a new invoice"
+            ),
             Wait::Holder(claim) => write!(f, "{}, so it signs no record", WalletError::OtherHolder(*claim)),
             Wait::Jump { seq } => write!(
                 f,
@@ -344,7 +376,13 @@ impl fmt::Display for End {
             }
             End::Claim(why) => write!(f, "the claim has no effect: {why}"),
             End::Over => f.write_str("the claim took effect, but its term and the grace period are over"),
-            End::Commit(txid) => write!(f, "another transaction spends the bitcoin of the commit {txid}"),
+            End::Commit(txid) => {
+                write!(f, "the commit {txid} can never confirm: its bitcoin is spent or does not exist any more")
+            }
+            End::Gone(txid) => {
+                write!(f, "the transaction {txid} can never confirm: its bitcoin is spent or does not exist any more")
+            }
+            End::GivenUp => f.write_str("you gave the registration up"),
             End::Renewal(refusal) => write!(f, "{refusal}"),
             End::RenewalLost(why) => write!(f, "the renewal has no effect: {why}"),
             End::OldOrder => f.write_str(
@@ -355,6 +393,9 @@ impl fmt::Display for End {
                 "the token of the name was moved or belongs to another wallet: only a backup file can hold it",
             ),
             End::NoToken => f.write_str("the invoice for the token ended, and no token came"),
+            End::Outspent(txid) => {
+                write!(f, "the seller spent the token in another transaction, so {txid} can never confirm")
+            }
             End::Refused { found, expected } => {
                 write!(f, "the wallet refused the transfer to the invoice for the token {expected}")?;
                 found.iter().try_for_each(|found| write!(f, ": its consignment is for the contract {found}"))

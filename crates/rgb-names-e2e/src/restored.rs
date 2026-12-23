@@ -77,7 +77,7 @@ impl Home {
         stack.wait_electrs();
         self.open().register(label, Some(RATE), now()).expect("a free name");
         let news = self.advance(stack);
-        assert!(news.iter().any(|news| matches!(news, News::Did(Deed::Commit(_)))), "{news:?}");
+        assert!(news.iter().any(|news| matches!(news, News::Did(Deed::Commit { .. }))), "{news:?}");
     }
 
     /// Advances until the claim is in the mempool.

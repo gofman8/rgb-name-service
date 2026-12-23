@@ -174,14 +174,15 @@ fn main() {
     println!("every wallet went on after its stop");
 }
 
-/// Each wallet renews its own name with a stop at the order, the signed payment, its end or the end of the renewal.
+/// Each wallet renews its own name with a stop at the order, the signed payment, its broadcast, its end or the end of
+/// the renewal.
 fn renewals(stack: &Stack, root: &IssuedRoot, mut cases: Vec<Case>) {
     let unit = root.root.numbers().term_unit;
     let expiry = |label: &str| {
         let reading = root.test.read(&stack.core(), label).expect("a known state");
         reading.standing.confirmed.state.holder.expect("a holder").expiry
     };
-    let stops = stops(1..5, 1..1);
+    let stops = stops(1..5, 1..2);
     cases.truncate(stops.len());
     println!("{} renewals", cases.len());
     let mut before = vec![];
@@ -227,7 +228,7 @@ fn renewals(stack: &Stack, root: &IssuedRoot, mut cases: Vec<Case>) {
     let sent = stack.mempool();
     let payment = home.open().state().names[&label].renewal.clone().and_then(|renewal| renewal.payment);
     let payment = payment.expect("a signed payment");
-    assert_eq!((&sent, payment.sent), (&vec![payment.txid], false));
+    assert_eq!((&sent, payment.sent), (&vec![payment.tx.txid()], false));
     server.honest();
     let news = home.advance(stack);
     assert!(matches!(news[..], [News::Did(Deed::Renewal { txid, .. })] if txid == sent[0]), "{news:?}");

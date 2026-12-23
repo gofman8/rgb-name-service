@@ -5,8 +5,8 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bitcoin::{FeeRate, OutPoint, Transaction, Txid};
-use rgb_lib::{BitcoinNetwork, ConsignmentExt};
+use bitcoin::{Amount, FeeRate, OutPoint, Transaction, TxOut};
+use rgb_lib::{BitcoinNetwork, ConsignmentExt, TransferStatus};
 use rgb_names::keys::NameKeys;
 use rgb_names::replay::NameState;
 use rgb_names::root::{Header, PaidRoot};
@@ -15,10 +15,12 @@ use rgb_names_chain::{Core, Electrum, Limits, Source, SourceError, Tip};
 use rgb_names_verify::read_name;
 
 use crate::error::WalletError;
+use crate::payments::placeholder;
 use crate::publisher::{self, Publisher};
-use crate::report::{Deed, News, Report, Wait};
-use crate::rgb::{self, Rgb};
+use crate::report::{Deed, Move, News, Report, Wait};
+use crate::rgb::{self, Moving, Rgb, SPARE_VALUE};
 use crate::store::{self, Name, Settings, State, StateFile, Store};
+use crate::transactions::BuildError;
 
 const SEED: &str = "seed";
 const ROOT: &str = "root.rgb";
@@ -28,6 +30,8 @@ pub(crate) const RGB: &str = "rgb-lib";
 const ONLY_OWNER: u32 = 0o700;
 /// The highest fee rate of a user in sat/vB. Bitcoin Core refuses to send above it by default.
 const MAX_FEE_RATE: u64 = 10_000;
+/// The highest estimate in sat/vB that counts without a question to the user. A wrong one costs bitcoin.
+pub(crate) const MAX_ESTIMATE: u64 = 300;
 
 pub struct Wallet {
     pub(crate) folder: PathBuf,
@@ -103,12 +107,7 @@ impl Wallet {
         let folder = folder.to_owned();
         let store = Box::new(StateFile(path));
         let publishers = publisher::open_all(&settings.publishers)?;
-        let wallet =
-            Wallet { folder, settings, limits, network, root, keys, rgb, source: None, store, publishers, state };
-        // a stop before the write of a signed payment leaves its inputs reserved
-        let signed = wallet.state.names.values().filter_map(|name| name.renewal.as_ref()?.payment.as_ref());
-        wallet.rgb.drop_payments(&signed.map(|payment| payment.txid).collect::<Vec<_>>())?;
-        Ok(wallet)
+        Ok(Wallet { folder, settings, limits, network, root, keys, rgb, source: None, store, publishers, state })
     }
 
     /// Reads names from another source than the one of the settings.
@@ -185,11 +184,14 @@ impl Wallet {
         }
     }
 
-    /// The rate of the user, or else the estimate of the source for the next block.
+    /// The rate of the user, or else the estimate of the source for the next block. None without a credible estimate.
     pub(crate) fn fee_rate(&mut self, user: Option<u64>) -> Result<Option<FeeRate>, WalletError> {
-        match user {
-            Some(rate) => Ok(FeeRate::from_sat_per_vb(rate)),
-            None => Ok(self.source()?.fee_rate()?),
+        if let Some(rate) = user {
+            return Ok(FeeRate::from_sat_per_vb(rate));
+        }
+        match self.source()?.fee_rate() {
+            Err(SourceError::Form(_) | SourceError::Refused { .. }) => Ok(None),
+            estimate => Ok(estimate?.filter(|rate| rate.to_sat_per_vb_ceil() <= MAX_ESTIMATE)),
         }
     }
 
@@ -197,7 +199,8 @@ impl Wallet {
     pub(crate) fn broadcast(&mut self, tx: &Transaction) -> Result<(), WalletError> {
         let source = self.source()?;
         match source.broadcast(tx) {
-            Err(SourceError::Refused { .. }) if is_waiting(&*source, tx)? => Ok(()),
+            // a server can also refuse to tell what waits in its mempool
+            Err(SourceError::Refused { .. }) if is_waiting(&*source, tx).unwrap_or(false) => Ok(()),
             result => Ok(result?),
         }
     }
@@ -211,6 +214,9 @@ impl Wallet {
             reports.extend(news.into_iter().map(|news| Report { label: label.map(str::to_owned), news }));
             Ok::<_, WalletError>(())
         };
+        for news in self.advance_payments(now)? {
+            add(None, Ok(vec![news]))?;
+        }
         let mut labels: Vec<String> = self.state.names.keys().cloned().collect();
         let importing = self.state.importing.as_ref().map(|importing| importing.label.clone());
         labels.sort_by_key(|label| importing.as_ref() != Some(label));
@@ -249,9 +255,9 @@ impl Wallet {
             let Some(rate) = self.fee_rate(spare.fee_rate)? else {
                 return Ok(vec![News::Waits(Wait::FeeRate)]);
             };
-            self.before_payment()?;
-            let created = match self.rgb.create_outputs(1, true, whole(rate)) {
-                Err(rgb_lib::Error::InsufficientBitcoins { needed, available }) => {
+            let (value, up_to) = (spare.value.unwrap_or(SPARE_VALUE), spare.value.is_none());
+            let created = match self.make_outputs(1, value, up_to, rate) {
+                Err(WalletError::Build(BuildError::Funds { needed, available })) => {
                     return Ok(vec![News::Waits(Wait::Money { needed, available })]);
                 }
                 result => result?,
@@ -271,19 +277,6 @@ impl Wallet {
         Ok(news)
     }
 
-    /// The outputs that signed transactions of open work spend.
-    pub(crate) fn used_coins(&self) -> Result<Vec<OutPoint>, WalletError> {
-        let mut used = vec![];
-        for name in self.state.names.values() {
-            used.extend(name.attempt.iter().flat_map(|attempt| attempt.coins.iter().copied()));
-            if let Some(payment) = name.renewal.as_ref().and_then(|renewal| renewal.payment.as_ref()) {
-                let tx = rgb::signed(&payment.psbt)?;
-                used.extend(tx.input.iter().map(|input| input.previous_output));
-            }
-        }
-        Ok(used)
-    }
-
     /// Comes before each call that builds a transaction. An output whose token is not imported would be free.
     pub(crate) fn before_building(&mut self) -> Result<(), WalletError> {
         self.check()?;
@@ -296,28 +289,6 @@ impl Wallet {
         Ok(())
     }
 
-    /// Comes before each payment whose inputs rgb-lib selects. It must not spend an input of an open commit.
-    pub(crate) fn before_payment(&mut self) -> Result<(), WalletError> {
-        self.before_building()?;
-        let mut commits = vec![];
-        for attempt in self.state.names.values().filter_map(|name| name.attempt.as_ref()) {
-            commits.push((attempt.commit.tx.clone(), attempt.coins.clone()));
-        }
-        if commits.is_empty() {
-            return Ok(());
-        }
-        let coins = self.rgb.coins(0)?;
-        let free = |inputs: &[OutPoint]| coins.iter().map(|coin| coin.outpoint).find(|coin| inputs.contains(coin));
-        let open: Vec<_> = commits.iter().filter_map(|(tx, inputs)| Some((tx, free(inputs)?))).collect();
-        for (tx, _) in &open {
-            self.broadcast(tx)?;
-        }
-        match open.first() {
-            Some((_, coin)) => Err(WalletError::ServerBehind(*coin)),
-            None => Ok(()),
-        }
-    }
-
     /// A new address for bitcoin. Only a restored wallet needs its server, to find its last used address.
     pub fn address(&mut self) -> Result<String, WalletError> {
         self.check()?;
@@ -326,45 +297,58 @@ impl Wallet {
 
     pub fn balance(&mut self) -> Result<Money, WalletError> {
         self.check()?;
+        let confirmed = self.free_coins()?.iter().map(|coin| coin.output.value.to_sat()).fold(0, u64::saturating_add);
         let balance = self.rgb.balance()?;
         let open = self.state.names.values().filter_map(|name| name.attempt.as_ref());
         let open = open.filter(|attempt| attempt.claim.is_none() && attempt.cancel.is_none());
+        let open = open.filter(|attempt| !self.state.gone.contains_key(&attempt.commit.txid()));
         let commits = open.filter_map(|attempt| Some(attempt.coin()?.output.value.to_sat()));
         Ok(Money {
-            confirmed: balance.vanilla.settled,
+            confirmed,
             pending: balance.vanilla.future.saturating_sub(balance.vanilla.settled),
             coloured: balance.colored.future,
             commits: commits.fold(0, u64::saturating_add),
         })
     }
 
-    /// Pays bitcoin to an address.
-    pub fn send(&mut self, address: &str, value: u64, fee_rate: Option<u64>) -> Result<Txid, WalletError> {
-        Self::check_fee_rate(fee_rate)?;
-        let rate = self.fee_rate(fee_rate)?.ok_or(WalletError::NoFeeRate)?;
-        self.before_payment()?;
-        let txid = self.rgb.send(address.to_owned(), value, whole(rate))?;
-        txid.parse().map_err(|_| WalletError::Psbt)
-    }
-
     /// Creates free coloured outputs.
     pub fn create_outputs(&mut self, count: u8, fee_rate: Option<u64>) -> Result<u8, WalletError> {
         Self::check_fee_rate(fee_rate)?;
         let rate = self.fee_rate(fee_rate)?.ok_or(WalletError::NoFeeRate)?;
-        self.before_payment()?;
         // a new output would look like an unknown one
         if self.state.restore.as_ref().is_some_and(|restore| restore.locked) {
             return Err(WalletError::Locked(self.unknown_outputs()?));
         }
-        Ok(self.rgb.create_outputs(count, false, whole(rate))?)
+        self.make_outputs(count, SPARE_VALUE, false, rate)
+    }
+
+    /// Creates coloured outputs, with `up_to` only until `count` are free, and gives the number of new ones.
+    fn make_outputs(&mut self, count: u8, value: u64, up_to: bool, rate: FeeRate) -> Result<u8, WalletError> {
+        self.before_building()?;
+        let output = TxOut { value: Amount::from_sat(value), script_pubkey: placeholder() };
+        let least = TxOut { value: output.script_pubkey.minimal_non_dust(), ..output.clone() };
+        let mut outputs = vec![output; count.into()];
+        // rgb-lib adds the change
+        outputs.push(least);
+        let rate = whole(rate);
+        let (coins, missing) = match self.coins_for(&outputs, FeeRate::from_sat_per_vb(rate), None) {
+            Err(WalletError::Build(missing @ BuildError::Funds { .. })) => (vec![], Some(missing)),
+            coins => (coins?, None),
+        };
+        let inputs: Vec<OutPoint> = coins.iter().map(|coin| coin.outpoint).collect();
+        let value = u32::try_from(value).unwrap_or(u32::MAX);
+        match (self.rgb.create_outputs(&inputs, count, value, up_to, rate), missing) {
+            (Err(rgb_lib::Error::InsufficientBitcoins { .. }), Some(missing)) => Err(missing.into()),
+            (created, _) => Ok(created?),
+        }
     }
 
     /// The names that the wallet works for or whose token it has. It shows a name as its own only while the chain
-    /// confirms the claim and the output with the token.
+    /// confirms the claim and the output with the token, or no block has the transaction that sends the token away.
     pub fn status(&mut self, now: u64) -> Result<Vec<NameStatus>, WalletError> {
         self.check()?;
         let source = self.source()?;
-        let labels: BTreeSet<String> = self.state.names.keys().cloned().chain(self.token_labels()?).collect();
+        let labels: BTreeSet<String> = self.state.names.keys().cloned().collect();
         let mut names = vec![];
         for label in labels {
             let name = self.state.names.get(&label).cloned().unwrap_or_default();
@@ -383,8 +367,14 @@ impl Wallet {
             let (mut own, mut moved) = (None, false);
             if let Some((holder, _)) = holder.filter(|_| shown) {
                 let asset_id = name_token(&self.root, &label, holder)?.contract_id().to_string();
-                if let Some(output) = self.token_output(&asset_id)?.filter(|_| self.token_balance(&asset_id) == Ok(1)) {
-                    (own, moved) = (Some(asset_id), output != holder);
+                let transfers = self.rgb.transfers_of(&asset_id)?;
+                let sent = transfers.last().filter(|last| !last.incoming && last.can_confirm());
+                let txid = sent.and_then(|sent| sent.txid.as_deref());
+                let left = txid.map(|txid| self.rgb.is_confirmed(txid)).transpose()?.unwrap_or_default();
+                if !left && self.token_output(&asset_id)?.is_some() {
+                    let bought = |transfer: &Moving| transfer.incoming && transfer.status == TransferStatus::Settled;
+                    (own, moved) = (Some(asset_id), transfers.iter().any(bought));
+                    work.extend(sent.map(|sent| Move::from(sent.clone()).to_string()));
                 }
             }
             if own.is_none() && state.is_ok() && name.token.is_some() {
@@ -460,7 +450,7 @@ fn open_work(name: &Name) -> Vec<String> {
     }
     if let Some(renewal) = &name.renewal {
         work.push(match &renewal.payment {
-            Some(payment) => format!("renewal {}", payment.txid),
+            Some(payment) => format!("renewal {}", payment.tx.txid()),
             None => "the renewal is not signed yet".into(),
         });
     }

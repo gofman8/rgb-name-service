@@ -94,7 +94,7 @@ impl Program {
         (
             attempt.and_then(|attempt| attempt.coin()).map(|coin| coin.outpoint),
             attempt.and_then(|attempt| attempt.claim.as_ref()).map(|claim| claim.txid()),
-            payment.map(|payment| payment.txid),
+            payment.map(|payment| payment.tx.txid()),
         )
     }
 }
@@ -191,11 +191,11 @@ fn main() {
     stack.mine(1);
     stack.wait_electrs();
     assert_eq!(stack.mempool(), []);
-    hold(&electrum, "blockchain.transaction.broadcast");
+    hold(&node, "sendrawtransaction");
     let process = program.start("renew", &[&[LABEL, "--units", "1"], &RATE[..]].concat());
     let renewal = sent(&stack);
     process.end();
-    electrum.honest();
+    node.honest();
     assert_eq!(program.on_disk().2, Some(renewal));
     let process = program.run();
     wait("the program knows its renewal", || process.text().contains(&renewal.to_string()));

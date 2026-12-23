@@ -849,9 +849,9 @@ pub trait WalletCore {
             return Ok(HashMap::new());
         }
 
-        // incoming witness receives that are pending or failed within the grace time, by script
-        // and by asset transfer: any other receive is not pending (outgoing transfers can pay one
-        // of this wallet's scripts too, when sending to oneself)
+        // incoming witness receives that are pending or failed within the grace time, by script:
+        // any other receive is not pending (outgoing transfers can pay one of this wallet's
+        // scripts too, when sending to oneself)
         let now = now().unix_timestamp();
         let failed_since = now - self.failed_witness_receive_grace_secs() as i64;
         // a script can be paid by several transfers (reusable invoice or reused address), so it is
@@ -880,7 +880,6 @@ pub trait WalletCore {
                 },
             );
         }
-        let mut receives_by_asset_transfer: HashMap<i32, DbBatchTransfer> = HashMap::new();
         for (transfer, batch_transfer) in
             txn.get_pending_or_recently_failed_incoming_transfers(failed_since)?
         {
@@ -899,7 +898,6 @@ pub trait WalletCore {
             let entry = receives.entry(script.to_hex_string()).or_default();
             entry.pending |= batch_transfer.status.pending();
             entry.shared |= transfer.receive_dir.is_some();
-            receives_by_asset_transfer.insert(transfer.asset_transfer_idx, batch_transfer);
         }
 
         let mut kept_scripts = HashMap::new();
@@ -922,21 +920,18 @@ pub trait WalletCore {
             pending_witness_txos.iter().map(|t| t.idx).collect(),
         )?;
         for txo in pending_witness_txos {
-            // the receive the TXO belongs to: via its receive coloring once the consignment has
-            // been accepted, via the script it pays otherwise (detected by a sync before that)
-            let receive_pending = match receive_colorings
-                .iter()
-                .filter(|c| c.txo_idx == txo.idx)
-                .find_map(|c| receives_by_asset_transfer.get(&c.asset_transfer_idx))
-            {
-                Some(batch_transfer) => batch_transfer.status.pending(),
-                None => self
-                    .bdk_wallet()
-                    .tx_graph()
-                    .get_txout(txo.outpoint().into())
-                    .and_then(|txout| receives.get(&txout.script_pubkey.to_hex_string()))
-                    .is_some_and(|r| r.pending),
-            };
+            // the TXO of an accepted consignment holds its asset, also after a failed receive,
+            // whose TX can still confirm
+            if receive_colorings.iter().any(|c| c.txo_idx == txo.idx) {
+                continue;
+            }
+            // detected by a sync before the consignment has been accepted
+            let receive_pending = self
+                .bdk_wallet()
+                .tx_graph()
+                .get_txout(txo.outpoint().into())
+                .and_then(|txout| receives.get(&txout.script_pubkey.to_hex_string()))
+                .is_some_and(|r| r.pending);
             if receive_pending {
                 continue;
             }

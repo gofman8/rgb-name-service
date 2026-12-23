@@ -6,13 +6,13 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use bitcoin::consensus::serde::{Hex, With};
-use bitcoin::{BlockHash, OutPoint, ScriptBuf, Transaction, Txid};
+use bitcoin::{Amount, BlockHash, FeeRate, OutPoint, ScriptBuf, Transaction, Txid};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::decide::Reason;
 use crate::error::WalletError;
-use crate::transactions::{COMMIT_OUTPUT, Coin};
+use crate::transactions::{self, COMMIT_OUTPUT, Coin};
 
 const PRIVATE: u32 = 0o600;
 const PUBLIC: u32 = 0o644;
@@ -161,6 +161,10 @@ pub struct State {
     pub old_receives: Vec<i32>,
     /// A later transfer needs one more free coloured output.
     pub spare: Option<Spare>,
+    /// The payments of bitcoin that do not have the confirmation depth yet.
+    pub sends: Vec<Sent>,
+    /// The refused transactions with an input that does not exist or is spent, by the first chain tip that showed it.
+    pub gone: BTreeMap<Txid, u64>,
     /// The wallet comes from a seed or a backup file and can miss names, commits and assets.
     pub restore: Option<Restore>,
     /// The published records by label or alias.
@@ -216,6 +220,8 @@ pub struct Purchase {
     /// The token that the root, the label and the holder of the replay give.
     pub token: Token,
     pub invoice: Invoice,
+    /// The name resolved until this height when the wallet made the invoice.
+    pub expiry: u64,
     /// The receive of rgb-lib for the invoice.
     pub receive: i32,
 }
@@ -258,6 +264,8 @@ pub struct Record {
     pub kept_by: BTreeSet<String>,
     /// The last look at the publishers in Unix seconds.
     pub looked: u64,
+    /// The publishers that gave no answer at the last look, by the first look without one in Unix seconds.
+    pub silent: BTreeMap<String, u64>,
     /// Why the wallet does not keep the record published any more.
     pub end: Option<String>,
 }
@@ -282,8 +290,6 @@ pub struct Attempt {
     pub owner: ScriptBuf,
     /// The script of the wallet that takes the change of the claim or the bitcoin of a cancel.
     pub change: ScriptBuf,
-    /// The outputs that the commit spends.
-    pub coins: Vec<OutPoint>,
     pub commit: Sent,
     pub claim: Option<Sent>,
     pub cancel: Option<Sent>,
@@ -291,7 +297,7 @@ pub struct Attempt {
 }
 
 impl Attempt {
-    /// The output of the commit that the claim or the cancel spends.
+    /// The output of the commit that the claim or the cancel spends. None after the wallet took the commit back.
     pub fn coin(&self) -> Option<Coin> {
         Coin::of(&self.commit.tx, COMMIT_OUTPUT)
     }
@@ -304,6 +310,8 @@ pub struct Sent {
     #[serde(with = "With::<Hex>")]
     pub tx: Transaction,
     pub fee: u64,
+    /// The number of outputs before the change.
+    pub paid: usize,
     /// The height of the chain tip when the wallet signed it.
     pub tip: u64,
     /// The versions with a lower fee. One of them can still confirm.
@@ -320,10 +328,24 @@ impl Sent {
         self.replaced.iter().copied().chain([self.txid()])
     }
 
-    /// The version that takes the place of `before`.
-    pub fn replacing(tx: Transaction, fee: u64, tip: u64, before: Option<&Sent>) -> Self {
-        let replaced = before.map(|before| before.versions().collect()).unwrap_or_default();
-        Sent { tx, fee, tip, replaced }
+    /// True if a node takes `next` for this transaction.
+    pub(crate) fn yields_to(&self, next: &Sent) -> bool {
+        transactions::replaces(next.fee, next.tx.weight(), self.fee)
+    }
+
+    /// True if the fee at this rate is high enough for the next version.
+    pub(crate) fn is_raised_by(&self, rate: FeeRate) -> bool {
+        let weight = self.tx.weight();
+        transactions::fee_of(rate, weight).is_ok_and(|fee| transactions::replaces(fee, weight, self.fee))
+    }
+
+    /// The script of the change.
+    pub fn change(&self) -> Option<&ScriptBuf> {
+        self.tx.output.get(self.paid).map(|output| &output.script_pubkey)
+    }
+
+    pub fn rate(&self) -> FeeRate {
+        Amount::from_sat(self.fee) / self.tx.weight()
     }
 }
 
@@ -351,6 +373,8 @@ pub struct Importing {
 pub struct Spare {
     /// The fee rate that the user set, in sat/vB.
     pub fee_rate: Option<u64>,
+    /// A refused call needs one more output of at least this value in satoshis. None if one free output is enough.
+    pub value: Option<u64>,
 }
 
 /// What the user wants to pay, and the payment once it is signed.
@@ -368,12 +392,10 @@ pub struct Renewal {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Payment {
-    /// The signed PSBT.
-    pub psbt: String,
-    pub txid: Txid,
+    pub tx: Sent,
     pub units: u64,
     pub value: u64,
-    /// rgb-lib finished the payment.
+    /// The source took the transaction.
     pub sent: bool,
 }
 

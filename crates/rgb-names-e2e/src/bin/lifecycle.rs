@@ -48,7 +48,7 @@ impl Scenario {
         home.commit(&self.stack, LABEL);
         self.stack.mine(1);
         let (txid, paid) = home.advance_until(&self.stack, 4, |news| match news {
-            News::Did(Deed::Claim { txid, value }) => Some((*txid, *value)),
+            News::Did(Deed::Claim { txid, value, .. }) => Some((*txid, *value)),
             _ => None,
         });
         self.stack.mine(1);

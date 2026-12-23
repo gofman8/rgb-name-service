@@ -11,6 +11,7 @@ bitcoin.workspace = true
 hickory-proto.workspace = true
 rand.workspace = true
 rgb-lib.workspace = true
+rgb-lib-released.workspace = true
 rgb-names.workspace = true
 rgb-names-chain.workspace = true
 rgb-names-check.workspace = true

@@ -1,0 +1,2 @@
+# The vendored crates keep the format of their releases.
+disable_all_formatting = true

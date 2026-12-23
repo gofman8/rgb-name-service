@@ -12,6 +12,7 @@ use bitcoin::{Address, Amount, OutPoint, ScriptBuf, Transaction, Txid};
 use rgb_names::numbers::Numbers;
 use rgb_names::root::PaidRoot;
 use rgb_names_chain::{Limits, Source};
+use rgb_names_wallet::transactions::BuildError;
 use rgb_names_wallet::{CoreLogin, News, Report, Settings, Wallet, WalletError};
 use serde_json::json;
 use tempfile::TempDir;
@@ -147,12 +148,12 @@ impl Home {
         stack.wait_electrs();
     }
 
-    /// Calls the wallet again until its Electrum server knows the transactions of the node.
+    /// Calls the wallet again until its Electrum server shows its confirmed bitcoin.
     pub fn retry<T>(&self, mut call: impl FnMut(&mut Wallet) -> Result<T, WalletError>) -> T {
         let mut result = None;
-        wait("the Electrum server knows the mempool", || {
+        wait("the Electrum server shows the bitcoin", || {
             match call(&mut self.open()) {
-                Err(WalletError::ServerBehind(_)) => (),
+                Err(WalletError::Build(BuildError::Funds { .. })) => (),
                 other => result = Some(other.expect("the wallet does it")),
             }
             result.is_some()

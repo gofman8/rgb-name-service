@@ -73,6 +73,10 @@ fn bought_name(s: &mut Scenario) {
     s.stack.mine(1);
     seller.sell(&s.stack, &s.servers, &token, &mut s.other);
     buyer.receive(&s.stack, &mut s.other, &token, NonFungible);
+    // the wallet checks a name that came without a purchase at the confirmation depth
+    s.stack.mine(1);
+    s.stack.wait_electrs();
+    buyer.call("name accept", &["bought"]).expect("the name of the buyer");
     let bought = s.shown(&buyer, "bought").expect("the name in the wallet of the buyer");
     let after = buyer.backup("after");
     s.register(&buyer, "later");

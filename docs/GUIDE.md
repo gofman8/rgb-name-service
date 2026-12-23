@@ -193,6 +193,7 @@ Carol bought the name, so her seed words alone do not bring it back. She has to 
 - `has no confirmation yet`: the transfer waits for the other wallet or for a block.
 - `waits: the record 1 is published and valid before the Unix time ...`: all is well, and there is nothing to do until then.
 - `created a free coloured output for the next transfer`: the wallet has set aside a small bitcoin output, because an RGB transfer needs one for the rest of the asset.
+- `received assets look like the tokens of ...`: somebody sent the wallet a token, and the wallet has not checked its name. `rgb-names wallet name accept` checks one name.
 - `an asset moved, so make a new backup file`: older backup files do not hold the present state. [Seed and backup](#seed-and-backup) explains this.
 - `signed by: a record key under ...`: the holder of the name has allowed this key to sign records. The key of the token itself signs only this permission.
 - `root` of a free name is always the same contract. It has no operator and no prices.
@@ -215,6 +216,20 @@ Run it all the time, or at least `advance` often, for these reasons:
 
 ```sh
 rgb-names wallet renew --wallet alice-wallet alice --units 1
+```
+
+### When a transaction does not confirm
+
+The wallet spends only confirmed bitcoin. So a second payment can have to wait for the block with the first one.
+
+A transaction with a low fee can wait for a long time. Do not pay again with another program. `rgb-names wallet send` prints the ID of its payment, and `advance` and `run` send an open payment again until it is confirmed. You can do two things:
+
+- **Raise the fee.** Repeat the same `send`, `register` or `renew` with a higher `--fee-rate`. The same amount to the same address is one payment until it is in a block.
+- **Take the bitcoin back.** `take-back` replaces an open payment by one to your own wallet. `give-up` ends a registration before its claim is confirmed.
+
+```sh
+rgb-names wallet take-back --wallet alice-wallet 5df6e0e2761359d30a8275058e299fcc0381534545f55cf43e41983f5d4c9456 --fee-rate 20
+rgb-names wallet give-up --wallet alice-wallet bobby --fee-rate 20
 ```
 
 ### Seed and backup
@@ -240,7 +255,7 @@ A restore goes into a new folder. Use only this folder from then on, and never t
 
 Name more than one publisher, so that your name does not depend on one server. The wallet gives each record to all of them.
 
-- **One silent publisher stops every new record.** Each record has a number, and the wallet asks all its publishers for the last one before it signs the next. If one of them does not answer, the wallet waits and says which one it is. The old record stays until its invoice ends.
+- **A silent publisher delays a new record.** Each record has a number, and the wallet asks all its publishers for the last one before it signs the next. If one of them does not answer, the wallet waits for it and says which one it is. After one day, or earlier if the invoice is short, it signs the new record for the others. A withdrawal does not wait. When the publisher answers again, it gets the newest texts.
 - **Take a publisher out if it stays silent.** The list can change at any time. A removed publisher can still show the last record that it has until this record ends.
 
 ```sh

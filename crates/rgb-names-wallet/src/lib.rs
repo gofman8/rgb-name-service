@@ -8,6 +8,7 @@ mod backup;
 pub mod decide;
 pub mod error;
 mod holding;
+mod payments;
 pub mod publisher;
 mod purchase;
 mod record;

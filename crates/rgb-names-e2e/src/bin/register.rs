@@ -58,7 +58,7 @@ fn count(streams: &[Vec<u8>], form: &[u8]) -> usize {
 
 fn sent_claim(news: &News) -> Option<(Txid, u64)> {
     match news {
-        News::Did(Deed::Claim { txid, value }) => Some((*txid, *value)),
+        News::Did(Deed::Claim { txid, value, .. }) => Some((*txid, *value)),
         _ => None,
     }
 }
@@ -116,6 +116,38 @@ fn check_requests(watched: &[&Watched], claims: &[Transaction]) {
     holds("REQ-63", "owner-script-not-sent", early == 0 && in_claims == watched.len(), fact);
 }
 
+/// REQ-59: a claim that waits follows the estimate and the rate of the user, also above what its commit holds. Gives
+/// the last version of the claim.
+fn check_fee_rates(stack: &Stack, wallet: &Watched, first: Transaction, estimate: &dyn Fn(f64)) -> Transaction {
+    let output = first.input[0].previous_output;
+    let mut claims = vec![first];
+    for (estimated, user) in [(Some(9.0), None), (None, Some(12)), (None, Some(60))] {
+        estimated.into_iter().for_each(estimate);
+        if user.is_some() {
+            assert_eq!(wallet.home.open().register(wallet.label, user, now()), Ok(None));
+        }
+        wallet.home.advance(stack);
+        let waiting = stack.mempool().into_iter().map(|txid| stack.transaction(&txid));
+        claims.extend(waiting.filter(|tx| tx.input[0].previous_output == output));
+    }
+    let paid: Vec<_> = claims.iter().map(|claim| (fee(stack, claim), claim.vsize() as u64)).collect();
+    let sizes = paid.iter().map(|(_, size)| *size).chain(std::iter::repeat(0));
+    let expected: Vec<_> = [7, 9, 12, 60].into_iter().zip(sizes).map(|(rate, size)| (rate * size, size)).collect();
+    let inputs: Vec<_> = claims.iter().map(|claim| claim.input.len()).collect();
+    let fact = format!(
+        "(sat, vB) of the versions of one claim: {paid:?} at the estimates 7 and 9 sat/vB for the next block, then at \
+         12 and 60 sat/vB of the user; {inputs:?} inputs"
+    );
+    equal("REQ-59", "fee-from-next-block-estimate", paid, expected, fact);
+    // the commit does not hold the last fee
+    assert_eq!(inputs, [1, 1, 1, 2]);
+    let first = claims.remove(0);
+    assert!(claims.iter().all(|claim| claim.version == first.version && claim.output[..2] == first.output[..2]));
+    // a second call at the same rate changes nothing
+    assert!(wallet.home.advance(stack).iter().all(|news| matches!(news, News::Waits(Wait::Claim(_)))));
+    claims.remove(claims.len() - 1)
+}
+
 fn check_alias(home: &Home) {
     let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".parse().expect("a key");
     let alias = alias::encode(&key);
@@ -155,10 +187,11 @@ fn main() {
     let commit = |wallet: &Watched, rate: u64| {
         let news = wallet.home.advance(&stack);
         let attempt = wallet.attempt();
-        assert_eq!(news, [News::Did(Deed::Commit(attempt.commit.txid()))]);
-        let tx = stack.transaction(&attempt.commit.txid());
-        assert_eq!((stack.mempool(), &tx), (vec![tx.compute_txid()], &attempt.commit.tx));
-        assert_eq!(fee(&stack, &tx), rate * tx.vsize() as u64);
+        let (txid, paid) = (attempt.commit.txid(), attempt.commit.fee);
+        assert_eq!(news, [News::Did(Deed::Commit { txid, fee: paid })]);
+        let tx = stack.transaction(&txid);
+        assert_eq!((stack.mempool(), &tx), (vec![txid], &attempt.commit.tx));
+        assert_eq!((fee(&stack, &tx), paid), (rate * tx.vsize() as u64, paid));
         stack.mine(1);
         (tx, attempt)
     };
@@ -195,11 +228,9 @@ fn main() {
     equal("REQ-59", "one-unit-plus-premium", (paid, bob_paid), (PRICE + next_premium, PRICE + now_premium), fact);
     let asked: Vec<_> = node.calls().into_iter().filter(|(method, _)| method == "estimatesmartfee").collect();
     assert!(!asked.is_empty() && asked.iter().all(|(_, params)| params[0] == 1), "{asked:?}");
-    let (sat, size) = (fee(&stack, &claim), claim.vsize() as u64);
-    let fact = format!("{sat} sat for {size} vB at an estimate of 7 sat/vB for the next block");
-    equal("REQ-59", "fee-from-next-block-estimate", sat, 7 * size, fact);
     assert_eq!(fee(&stack, &bob_claim), 3 * bob_claim.vsize() as u64);
     check_requests(&[&alice, &bob], &[claim.clone(), bob_claim]);
+    let claim = check_fee_rates(&stack, &alice, claim, &estimate);
 
     println!("the token");
     let (asset_id, expiry) = alice.home.advance_until(&stack, 3, import);
@@ -232,14 +263,14 @@ fn late_claim(stack: &Stack, root: &IssuedRoot) {
     let mut home = Home::new(root, &Servers::of(stack));
     home.fund(stack, 3, 40_000);
     home.open().register("carol", Some(2), now()).expect("a free name");
-    let sent = |news: &News| matches!(news, News::Did(Deed::Commit(_))).then_some(());
+    let sent = |news: &News| matches!(news, News::Did(Deed::Commit { .. })).then_some(());
     home.advance(stack).iter().find_map(sent).expect("a commit");
     let commit = home.open().state().names["carol"].attempt.clone().expect("a commit").commit.txid();
     let output = OutPoint { txid: commit, vout: 1 };
 
     let made = home.retry(|wallet| wallet.create_outputs(2, Some(2)));
     let to = address(&TestWallet::new(9).script()).to_string();
-    let paid = home.retry(|wallet| wallet.send(&to, 5_000, Some(2)));
+    let paid = home.retry(|wallet| wallet.send(&to, 5_000, Some(2), now())).txid();
     stack.mine(1);
     let committed = stack.height();
     assert_eq!((stack.confirmations(&commit), stack.confirmations(&paid)), (1, 1));

@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use bitcoin::{BlockHash, OutPoint};
+use bitcoin::{BlockHash, OutPoint, Txid};
 use clap::{Args, Subcommand};
 use rgb_names::replay::NameState;
 use rgb_names_chain::Limits;
 use rgb_names_wallet::{
     Asset, CoreLogin, NameStatus, News, Pause, ReceiveRequest, RenewalRequest, Report, RestoreOrder, SendRequest,
-    Settings, Wait, Wallet, WalletError,
+    Settings, Wait, Wallet, WalletError, store::Sent,
 };
 
 use crate::Outcome;
@@ -42,10 +42,14 @@ pub enum Command {
     Address(Folder),
     /// Print the bitcoin of the wallet
     Balance(Folder),
-    /// Pay bitcoin to an address
+    /// Pay bitcoin to an address; `advance` or `run` sends the payment again until it is confirmed
     Send(Send),
+    /// Take a payment of bitcoin back that has no confirmation: its bitcoin goes to the wallet with a higher fee
+    TakeBack(TakeBack),
     /// Register a free name: send its commit now; the claim and the token follow with `advance` or `run`
     Register(Register),
+    /// End the registration of a name before its claim is confirmed, and take the bitcoin of its commit back
+    GiveUp(GiveUp),
     /// Pay more term units for a name, also for the name of another wallet
     Renew(Renew),
     /// The purchase, the sale and the proof of a name
@@ -86,7 +90,9 @@ impl Command {
             Command::Address(folder) => line(folder.open()?.address()?),
             Command::Balance(folder) => balance(&folder),
             Command::Send(send) => send.run(),
+            Command::TakeBack(back) => back.run(),
             Command::Register(register) => register.run(),
+            Command::GiveUp(end) => end.run(),
             Command::Renew(renew) => renew.run(),
             Command::Name(command) => command.run(),
             Command::Alias(alias) => line(alias.folder.open()?.alias(alias.index)?),
@@ -331,7 +337,28 @@ pub struct Send {
 
 impl Send {
     fn run(self) -> Outcome {
-        line(self.folder.open()?.send(&self.address, self.amount, self.fee.fee_rate)?)
+        paid(&self.folder.open()?.send(&self.address, self.amount, self.fee.fee_rate, now()?)?)
+    }
+}
+
+fn paid(sent: &Sent) -> Outcome {
+    line(sent.txid())?;
+    line(format_args!("fee: {} sat", sent.fee))
+}
+
+#[derive(Args)]
+pub struct TakeBack {
+    #[command(flatten)]
+    folder: Folder,
+    /// ID of the payment
+    payment: Txid,
+    #[command(flatten)]
+    fee: Fee,
+}
+
+impl TakeBack {
+    fn run(self) -> Outcome {
+        paid(&self.folder.open()?.take_back(&self.payment, self.fee.fee_rate, now()?)?)
     }
 }
 
@@ -358,6 +385,24 @@ impl Register {
         if let Some(payment) = wallet.register(&self.name, self.fee.fee_rate, now)? {
             line(format_args!("the claim pays at most {payment} sat"))?;
         }
+        advance(&self.folder, wallet).map(|_| ())
+    }
+}
+
+#[derive(Args)]
+pub struct GiveUp {
+    #[command(flatten)]
+    folder: Folder,
+    /// The name whose registration ends, without a domain
+    name: String,
+    #[command(flatten)]
+    fee: Fee,
+}
+
+impl GiveUp {
+    fn run(self) -> Outcome {
+        let mut wallet = self.folder.open()?;
+        wallet.give_up(&self.name, self.fee.fee_rate)?;
         advance(&self.folder, wallet).map(|_| ())
     }
 }
@@ -512,6 +557,16 @@ fn status(wallet: &mut Wallet) -> Outcome {
         for work in work {
             line(format_args!("{label}: {work}"))?;
         }
+    }
+    let unchecked: Vec<String> = wallet.unchecked_labels()?.into_iter().collect();
+    if !unchecked.is_empty() {
+        line(format_args!(
+            "wallet: received assets look like the tokens of {}: `name accept` checks one of these names",
+            unchecked.join(", ")
+        ))?;
+    }
+    for sent in &wallet.state().sends {
+        line(format_args!("wallet: the payment {} waits for its confirmations", sent.txid()))?;
     }
     record::status(wallet)
 }

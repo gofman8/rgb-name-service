@@ -26,6 +26,10 @@ reorg	15	scripts/e2e.sh reorg dns
 lifecycle	15	scripts/e2e.sh lifecycle
 sale	15	scripts/e2e.sh sale
 texts	15	scripts/e2e.sh texts
+funds	15	scripts/e2e.sh funds
+answers	15	scripts/e2e.sh answers
+transfers	15	scripts/e2e.sh transfers
+strangers	15	scripts/e2e.sh strangers
 uploads	15	scripts/e2e.sh uploads dns
 pay	15	scripts/e2e.sh pay dns
 guide	15	python3 -I scripts/check_guide.py

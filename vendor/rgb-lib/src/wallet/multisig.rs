@@ -2426,7 +2426,7 @@ impl MultisigWallet {
         self.check_is_cosigner()?;
         let txn = self.database().begin_transaction()?;
         let psbt =
-            self.create_utxos_begin_impl(&txn, up_to, num, size, fee_rate, skip_sync, true)?;
+            self.create_utxos_begin_impl(&txn, None, up_to, num, size, fee_rate, skip_sync, true)?;
         let res = self.post_operation(OperationType::CreateUtxos, PostData::Psbt(psbt))?;
         self.persist_and_commit(txn)?;
         info!(self.logger(), "Initiate creating UTXOs completed");

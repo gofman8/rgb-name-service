@@ -12,6 +12,8 @@ const JSON: &str = "application/json";
 const OCTET_STREAM: &str = "application/octet-stream";
 const CONNECT_TIMEOUT: u64 = 10;
 const READ_WRITE_TIMEOUT: u64 = 120;
+#[cfg(feature = "_online")]
+const SENDER_PROXY_TIMEOUT: u64 = 5;
 /// Maximum number of entries of a reject list, whether kept by an EVM contract or served at a URL
 ///
 /// The source a reject list is read from is chosen by the contract issuer, so it is not trusted: a

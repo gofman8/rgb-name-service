@@ -79,7 +79,7 @@ impl Scenario {
         self.stack.wait_electrs();
         buyer.home.open().register(buyer.label, Some(2), now()).expect("a free name");
         let news = buyer.home.advance(&self.stack);
-        assert!(matches!(news[..], [News::Did(Deed::Commit(_))]), "{news:?}");
+        assert!(matches!(news[..], [News::Did(Deed::Commit { .. })]), "{news:?}");
     }
 
     /// The commit of the rival. Its claim is good after the minimum age.

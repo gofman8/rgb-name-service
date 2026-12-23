@@ -1,5 +1,5 @@
 //! Other RGB assets: what the wallet holds, and how it receives and sends them. The token of a name stays where it is.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bitcoin::Txid;
 use rgb_lib::no_wallet::script_buf_from_recipient_id;
@@ -9,7 +9,7 @@ use rgb_names::token;
 
 use crate::error::WalletError;
 use crate::report::{Deed, Move, News, Report, Wait};
-use crate::rgb::{Moving, ReceiveOrder, Target};
+use crate::rgb::{Moving, ReceiveOrder, SPARE_VALUE, Target};
 use crate::store::Spare;
 use crate::transactions::OWNER_VALUE;
 use crate::wallet::{Wallet, whole};
@@ -20,6 +20,8 @@ const NAME_DETAILS: &str = "rgb-names:";
 const TRANSFER_TIME: u64 = 60 * 60;
 /// The time between the end of a transfer and the end of its invoice that rgb-lib asks for, in seconds.
 pub(crate) const INVOICE_MARGIN: u64 = 10 * 60;
+/// The size of a transfer in virtual bytes that spends the output with the asset and one free output.
+const TRANSFER_SIZE: u64 = 300;
 /// The shortest time for a transfer: rgb-lib asks for 5 minutes, and one more passes until it has built it.
 pub(crate) const LEAST_TIME: u64 = 6 * 60;
 
@@ -105,12 +107,14 @@ impl Wallet {
         Ok(assets)
     }
 
-    /// The labels that the tokens in the wallet carry for its root. Anybody can issue an asset with such a text.
-    pub(crate) fn token_labels(&self) -> Result<Vec<String>, WalletError> {
+    /// The labels of received assets that look like tokens of names of the root and that no work of this wallet asked
+    /// for. Anybody can issue such an asset, so only [`Wallet::accept`] tells if one is the token of the name.
+    pub fn unchecked_labels(&self) -> Result<BTreeSet<String>, WalletError> {
         let own = token::details(&self.root.contract_id(), "");
         let tokens = self.rgb.assets()?.uda.unwrap_or_default();
         let labels = tokens.iter().filter_map(|uda| uda.details.as_deref()?.strip_prefix(&own));
-        Ok(labels.filter(|label| self.root.check_label(label).is_ok()).map(str::to_owned).collect())
+        let labels = labels.filter(|label| self.root.check_label(label).is_ok());
+        Ok(labels.filter(|label| !self.state.names.contains_key(*label)).map(str::to_owned).collect())
     }
 
     /// Gives an invoice for another asset. [`Wallet::advance`] takes the transfer further.
@@ -131,7 +135,7 @@ impl Wallet {
         let expiry = now.saturating_add(valid);
         let order = ReceiveOrder { asset_id, assignment, policy, expiry, proxy };
         let result = self.rgb.receive(order, if blind { Target::Hidden } else { Target::New });
-        Ok(self.with_free_output(result, fee_rate)?.0)
+        Ok(self.with_free_output(result, fee_rate, SPARE_VALUE)?.0)
     }
 
     /// Sends another asset to an invoice. The transaction follows when the other wallet has accepted the transfer.
@@ -192,31 +196,40 @@ impl Wallet {
             encryption: invoice.encryption,
             expiration_timestamp: invoice.expiration_timestamp,
         };
-        let sent = self.rgb.transfer(asset_id, to, expiry, proxy, whole(rate));
-        let txid = self.with_free_output(sent, fee_rate)?;
+        let rate = whole(rate);
+        let needed = TRANSFER_SIZE.saturating_mul(rate).saturating_add(OWNER_VALUE).max(SPARE_VALUE);
+        let sent = self.rgb.transfer(asset_id, to, expiry, proxy, rate);
+        let txid = self.with_free_output(sent, fee_rate, needed)?;
         // the transfer can have used the last free output
-        self.change(|state| state.spare = Some(Spare { fee_rate }))?;
+        self.change(|state| {
+            let value = state.spare.as_ref().and_then(|spare| spare.value);
+            state.spare = Some(Spare { fee_rate, value });
+        })?;
         txid.parse().map_err(|_| WalletError::Psbt)
     }
 
-    /// Orders a free coloured output if the call needs one.
+    /// Orders one more free coloured output of this value if the call lacks one.
     pub(crate) fn with_free_output<T>(
         &mut self,
         result: Result<T, rgb_lib::Error>,
         fee_rate: Option<u64>,
+        value: u64,
     ) -> Result<T, WalletError> {
-        if matches!(result, Err(rgb_lib::Error::InsufficientAllocationSlots)) {
-            self.change(|state| {
-                let before = state.spare.take().and_then(|spare| spare.fee_rate);
-                state.spare = Some(Spare { fee_rate: fee_rate.or(before) });
-            })?;
-            return Err(WalletError::NoFreeOutput);
+        if !matches!(result, Err(rgb_lib::Error::InsufficientAllocationSlots)) {
+            return Ok(result?);
         }
-        Ok(result?)
+        self.change(|state| {
+            let before = state.spare.take();
+            let rate = fee_rate.or(before.as_ref().and_then(|spare| spare.fee_rate));
+            let value = before.and_then(|spare| spare.value).unwrap_or_default().max(value);
+            state.spare = Some(Spare { fee_rate: rate, value: Some(value) });
+        })?;
+        Err(if value > SPARE_VALUE { WalletError::SmallOutputs(value) } else { WalletError::NoFreeOutput })
     }
 
-    /// Takes each open transfer of an asset one step further. It calls no RGB proxy if there is none and no published
-    /// invoice. A send of a backup file goes on, because its receiver has the signed transaction already.
+    /// Takes each open transfer of an asset one step further, and each failed one whose transaction can still confirm.
+    /// It calls no RGB proxy if there is none and no published invoice. A send of a backup file goes on, because its
+    /// receiver has the signed transaction already.
     pub(crate) fn advance_transfers(&mut self, now: u64) -> Result<Vec<Report>, WalletError> {
         let before = self.rgb.transfers()?;
         let records = self.state.records.iter();
@@ -226,9 +239,11 @@ impl Wallet {
                 live.map(|invoice| (invoice.text.clone(), name.clone()))
             })
             .collect();
-        if published.is_empty() && !before.iter().any(Moving::is_open) {
+        if published.is_empty() && !before.iter().any(Moving::can_confirm) {
             return Ok(vec![]);
         }
+        // a wrong clock would end the receives that protect the owner outputs
+        self.tip(now)?;
         let result = self.rgb.refresh()?;
         let labels = self.labels_of_transfers()?;
         let mut reports = vec![];
@@ -244,7 +259,7 @@ impl Wallet {
                 continue;
             }
             let label = label.or_else(|| labels.get(&after.batch)).cloned();
-            let moved = Move { incoming: after.incoming, txid: after.txid, status: after.status };
+            let moved = Move::from(after);
             let news = match failure {
                 Some(failure) if !changed => News::Failed(failure.into()),
                 _ if changed => News::Did(Deed::Transfer(moved)),

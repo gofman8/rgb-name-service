@@ -399,9 +399,19 @@ pub(crate) fn map_proxy_error(err: JsonRpcError) -> Error {
 
 impl ProxyClient {
     pub(crate) fn new(base_url: &str) -> Result<Self, Error> {
+        Self::with_timeout(base_url, READ_WRITE_TIMEOUT)
+    }
+
+    /// A client for the proxy of a sender, which picks it: a silent one must not hold up the
+    /// recipient, and its answers are small.
+    pub(crate) fn of_sender(base_url: &str) -> Result<Self, Error> {
+        Self::with_timeout(base_url, SENDER_PROXY_TIMEOUT)
+    }
+
+    fn with_timeout(base_url: &str, timeout: u64) -> Result<Self, Error> {
         let client = RestClient::builder()
             .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT))
-            .timeout(Duration::from_secs(READ_WRITE_TIMEOUT))
+            .timeout(Duration::from_secs(timeout))
             .build()?;
         Ok(Self {
             client,
