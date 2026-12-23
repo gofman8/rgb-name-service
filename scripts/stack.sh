@@ -41,13 +41,23 @@ sys.exit(0 if json.loads(s.makefile().readline())["result"]["height"] >= 111 els
 P
 }
 proxy_ready() { curl -fsS -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"server.info"}' "http://127.0.0.1:$RNS_PROXY_PORT/json-rpc" | grep -q '"version":"0.4.0"'; }
+start_bitcoin() {
+  dc up -d --quiet-pull --wait bitcoind &&
+    cli createwallet miner >/dev/null &&
+    cli -rpcwallet=miner -generate 111 >/dev/null &&
+    dc up -d --quiet-pull && retry electrs_ready && retry proxy_ready &&
+    echo "height $(cli getblockcount)"
+}
+# Under amd64 emulation a service can die before its first output, so a failed start is repeated with new containers.
 bitcoin_up() {
-  dc up -d --quiet-pull --wait bitcoind
-  cli createwallet miner >/dev/null
-  cli -rpcwallet=miner -generate 111 >/dev/null
-  dc up -d --quiet-pull
-  retry electrs_ready; retry proxy_ready
-  echo "height $(cli getblockcount)"
+  local attempt
+  for attempt in 1 2 3; do
+    start_bitcoin && return 0
+    echo "start $attempt of 3 failed" >&2
+    dc ps -a --format '{{.Service}} {{.Status}}' >&2
+    remove >/dev/null 2>&1
+  done
+  return 1
 }
 knot() { dc exec -T knot "$1" -c /config/knot.conf "${@:2}"; }
 # The DS record of a signed zone: key tag, algorithm, type and digest. Type 2 is SHA-256.
