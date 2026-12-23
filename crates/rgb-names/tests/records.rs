@@ -264,12 +264,10 @@ const REFUSALS: &[(TextError, &[&str])] = &[
 #[test]
 fn one_text_for_one_content() {
     let golden = golden();
-    let mut equal_texts = 0;
-    for entry in golden["texts"].as_array().unwrap() {
-        let signed = text(entry, "signed");
-        assert_eq!(Signed::parse(signed).unwrap().encode(), signed);
-        equal_texts += 1;
-    }
+    let texts: Vec<_> = golden["texts"].as_array().unwrap().iter().map(|entry| text(entry, "signed")).collect();
+    let written = |signed: &str| Signed::parse(signed).map(|read| read.encode());
+    let mut different: Vec<_> = texts.iter().map(|t| (t.to_string(), written(t))).collect();
+    different.retain(|(signed, written)| written.as_ref() != Ok(signed));
     // each other byte at each place: the parser refuses the text, or it writes the same text
     let (mut taken, mut left) = (0, 0);
     for name in ["record 1", "delegation 1"] {
@@ -280,19 +278,18 @@ fn one_text_for_one_content() {
                 let mut changed = signed.to_vec();
                 changed[place] = byte;
                 let changed = String::from_utf8(changed).unwrap();
-                match Signed::parse(&changed) {
-                    Ok(read) => {
-                        assert_eq!(read.encode(), changed);
-                        taken += 1;
-                    }
+                match written(&changed) {
+                    Ok(same) if same == changed => taken += 1,
+                    Ok(other) => different.push((changed, Ok(other))),
                     Err(_) => left += 1,
                 }
             }
         }
     }
     let fact =
-        format!("{equal_texts} texts; of all changes of one byte {taken} are written the same, {left} are refused");
-    holds("REQ-44", "parse-and-write-equal", equal_texts == 40 && taken > 0 && left > taken, fact);
+        format!("{} texts; of all changes of one byte {taken} are written the same, {left} are refused", texts.len());
+    let found = (different.first(), texts.len(), taken > 0 && left > taken);
+    equal("REQ-44", "parse-and-write-equal", found, (None, 40, true), fact);
 
     let refusals = golden["refused"].as_object().unwrap();
     let answer = |(why, signed): (&String, &Value)| (why.clone(), Signed::parse(signed.as_str().unwrap()).err());
@@ -463,13 +460,21 @@ fn the_highest_delegation_counts() {
 fn the_highest_record_counts() {
     for party in [paid(), free()] {
         let (r1, r2) = (party.record(1, LATER, "a"), party.record(2, LATER, "b"));
-        let fact = format!("seq 2 of 1 and 2: record {}", short(r2.statement().digest()));
-        holds("REQ-48", "highest-record-counts", party.wins(&r2, &[&r1, &r2]) && party.wins(&r1, &[&r1]), fact);
+        // the sequence number of the selected record, and whether the answer has its URI
+        let sequence = |texts: &[&Signed], now| {
+            let texts: Vec<_> = texts.iter().map(|text| text.encode()).collect();
+            let selected = party.context.select(&texts, now)?;
+            Ok((selected.record.statement().seq, selected.uri == uri_of(&selected.record)))
+        };
+        // the signature of another record
+        let forged = Signed::new(party.record(3, LATER, "c").statement().clone(), r2.signature().into()).unwrap();
+        let found = [&[&r1][..], &[&r1, &r2], &[&r2, &r1], &[&r1, &r2, &forged]].map(|texts| sequence(texts, NOW));
+        let fact = format!("of 1; of 1 and 2 in both orders; of 1, 2 and a forged 3: {found:?}");
+        equal("REQ-48", "highest-record-counts", found, [1, 2, 2, 2].map(|seq| Ok((seq, true))), fact);
         let ended = party.record(3, NOW, "c");
-        let fact = format!("record 3 with the expiry {NOW} leaves none at {NOW}");
-        let found = party.gives_none(&[&r1, &r2, &ended], NoAnswer::Expired);
-        let before = party.context.select(&[r1.encode(), ended.encode()], NOW - 1).unwrap().record == ended;
-        holds("REQ-48", "expired-highest-leaves-none", found && before, fact);
+        let found = [NOW - 1, NOW].map(|now| sequence(&[&r1, &r2, &ended], now));
+        let fact = format!("record 3 with the expiry {NOW}, one second before and then: {found:?}");
+        equal("REQ-48", "expired-highest-leaves-none", found, [Ok((3, true)), Err(NoAnswer::Expired)], fact);
         let mut equals = [r2, party.record(2, LATER, "d")];
         equals.sort_by_key(|r| r.statement().digest());
         let [low, high] = &equals;
@@ -541,7 +546,7 @@ fn a_changed_byte_is_refused() {
             };
             checked.map_err(|e| e.to_string())
         };
-        let (mut parse, mut verify) = (0, 0);
+        let (mut parse, mut verify, mut accepted) = (0, 0, vec![]);
         for signed in texts.map(|t| t.encode()) {
             assert_eq!(check(&signed), Ok(()));
             for place in 0..signed.len() {
@@ -555,13 +560,14 @@ fn a_changed_byte_is_refused() {
                 let mut changed = signed.clone().into_bytes();
                 changed[place] = next;
                 let changed = String::from_utf8(changed).unwrap();
-                assert!(check(&changed).is_err(), "{changed}");
+                accepted.extend(check(&changed).is_ok().then(|| changed.clone()));
                 if Signed::parse(&changed).is_ok() { verify += 1 } else { parse += 1 }
             }
         }
         let fact =
             format!("each byte of 3 texts: {parse} refused by the parser, {verify} by the signature or the name");
-        holds("REQ-49", "changed-byte-refused", parse > 0 && verify > 300, fact);
+        let found = (accepted.first(), parse > 0 && verify > 300);
+        equal("REQ-49", "changed-byte-refused", found, (None, true), fact);
     }
 }
 

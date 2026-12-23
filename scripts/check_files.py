@@ -25,7 +25,9 @@ VECTORS = {"spec/v1/aliases.json", "spec/v1/records.json"}
 def main():
     listed = subprocess.run(["git", "-C", str(TOP), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                             stdout=subprocess.PIPE, check=True).stdout.decode().split("\0")
-    files = [f for f in listed if f and not f.startswith("vendor/") and f != "tests/acceptance.tsv" and (TOP / f).is_file()]
+    # Git names a file with a merge conflict more than once
+    names = sorted(f for f in set(listed) if f and not f.startswith("vendor/") and f != "tests/acceptance.tsv")
+    files = [f for f in names if (TOP / f).is_file()]
     for sample in (b"// TO" b"DO later", b"to" b"do!()", b"un" b"implemented!()", b"a TB" b"D b", b"FIX" b"ME:"):
         assert MARKS.search(sample), sample
     for sample in (b"/Us" b"ers/name/x", b"/ho" b"me/name", b"C:\\Us" b"ers\\name"):

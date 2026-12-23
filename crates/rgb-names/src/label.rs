@@ -93,7 +93,9 @@ mod tests {
         let broken = alias.replace("z4z2", "z4z3");
         assert!(crate::alias::decode(alias).is_ok() && crate::alias::decode(&broken).is_err());
         refused("REQ-08", "valid-alias-refused", rule(alias), "form of an alias");
-        refused("REQ-08", "bad-checksum-refused", rule(&broken), "form of an alias");
+        for text in [broken, format!("k1{}", "b".repeat(58)), format!("k1{}", "-".repeat(58))] {
+            refused("REQ-08", "bad-checksum-refused", rule(&text), "form of an alias");
+        }
         equal("REQ-08", "length-59-ok", (alias[..59].len(), rule(&alias[..59])), (59, Ok(())), &alias[..59]);
         assert_eq!(rule(&format!("{alias}a")), Ok(()));
     }

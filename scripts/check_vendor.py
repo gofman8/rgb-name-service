@@ -36,6 +36,7 @@ def tree(top):
 
 
 def main():
+    others = {p.name for p in (TOP / "vendor").iterdir() if p.is_dir()} - {name for name, _, _ in CRATES}
     for name, version, digest in CRATES:
         data = download(f"https://static.crates.io/crates/{name}/{name}-{version}.crate")
         found = hashlib.sha256(data).hexdigest()
@@ -56,6 +57,8 @@ def main():
             changed = sorted(f for f in expected if expected[f] != before.get(f))
             wrong = sorted(f for f in expected.keys() | vendored.keys() if expected.get(f) != vendored.get(f))
             assert changed and set(before) == set(expected), f"{name}: the patch adds or removes a file, or changes none"
+            if name == CRATES[-1][0]:
+                wrong += [f"vendor/{other} without a release" for other in sorted(others)]
             cases.equal("RUN-02", f"{name}-equals-release-plus-patch", wrong, [],
                         f"{len(expected)} files, SHA-256 {digest[:12]}, patched: {', '.join(changed)}")
 

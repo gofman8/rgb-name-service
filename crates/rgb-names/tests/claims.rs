@@ -203,8 +203,12 @@ fn the_first_claim_takes_the_name() {
     let later = chain.register(176, 2, 9 * UNIT, &owner(2));
     assert_eq!((chain.effect(later).is_ok(), chain.holder()), (true, owner(2)));
     let first = chain.register(176, 1, UNIT, &owner(1));
-    let fact = format!("{:?} in block 176 at place 1", chain.effect(first));
-    equal("REQ-13", "first-claim-takes-name", (chain.effect(first), chain.holder()), (TAKEN, owner(1)), fact);
+    // an earlier claim without a commit
+    let void = chain.claim(175, 1, &[], 9 * UNIT, &owner(3));
+    let effects = [void, first].map(|at| chain.effect(at));
+    let fact = format!("at 175 {:?}, in block 176 at place 1 {:?}", effects[0], effects[1]);
+    let expected = ([Err(NoEffect::NoCommit), TAKEN], owner(1));
+    equal("REQ-13", "first-claim-takes-name", (effects, chain.holder()), expected, fact);
     refused("REQ-13", "later-claim-no-effect", chain.effect(later), "the name is not free");
 
     let mut chain = Chain::new();
@@ -297,17 +301,16 @@ fn renewed(height: u64, paid: u64) -> (Result<Effect, NoEffect>, u64) {
 #[test]
 fn a_renewal_adds_its_units_to_the_old_expiry() {
     let renewal = |expiry| (Ok(Effect::Renewal { expiry }), expiry);
-    let in_term = renewed(180, UNIT);
-    equal("REQ-21", "renewal-in-term", in_term, renewal(216), format!("at 180: {in_term:?}"));
     // the maximum term ahead cuts the second unit
-    assert_eq!(renewed(180, 2 * UNIT), renewal(235));
+    let in_term = [UNIT, 2 * UNIT].map(|paid| renewed(180, paid));
+    equal("REQ-21", "renewal-in-term", in_term, [216, 235].map(renewal), format!("at 180: {in_term:?}"));
     let in_grace = renewed(200, UNIT);
     equal("REQ-21", "renewal-in-grace-from-old-expiry", in_grace, renewal(216), format!("at 200: {in_grace:?}"));
     let four = renewed(204, 4 * UNIT);
     equal("REQ-21", "four-units-in-last-grace-block-give-259", four, renewal(259), format!("at 204: {four:?}"));
-    let (effect, expiry) = renewed(204, UNIT - 1);
-    assert_eq!((expiry, renewed(204, UNIT)), (196, renewal(216)));
-    refused("REQ-21", "below-one-unit-no-effect", effect, "does not pay one term unit");
+    let found = [UNIT - 1, UNIT].map(|paid| renewed(204, paid));
+    let expected = [(Err(NoEffect::RenewalValue), 196), renewal(216)];
+    equal("REQ-21", "below-one-unit-no-effect", found, expected, format!("999 and 1000 sat at 204: {found:?}"));
 }
 
 #[test]
@@ -354,10 +357,9 @@ fn a_root_starts_at_its_start_height() {
         let claim = chain.register(height, 1, paid, &owner(1));
         chain.effect(claim)
     };
-    assert_eq!(claim(150, 4_999), Err(NoEffect::ClaimValue));
-    let first = claim(150, 5_000);
-    let expected = Ok(Effect::Claim { expiry: 170 });
-    equal("REQ-27", "full-premium-at-start-height", first, expected, format!("5000 sat at 150: {first:?}"));
+    let found = [4_999, 5_000].map(|paid| claim(150, paid));
+    let expected = [Err(NoEffect::ClaimValue), Ok(Effect::Claim { expiry: 170 })];
+    equal("REQ-27", "full-premium-at-start-height", found, expected, format!("4999 and 5000 sat at 150: {found:?}"));
     refused("REQ-27", "below-start-height-no-effect", claim(149, 5_000), "below the start height");
 
     let mut chain = Chain::new();
@@ -406,21 +408,28 @@ fn payments_apply_in_the_order_of_the_chain() {
     chain.renew(225, 0, 9 * UNIT);
     chain.register(230, 1, 3 * UNIT, &owner(3));
     let expected = chain.replay();
-    assert_eq!(expected.effects.iter().filter(|(_, effect)| effect.is_ok()).count(), 3);
+    let taken = expected.effects.iter().filter(|(_, effect)| effect.is_ok()).count();
     let shuffled = orders(&chain.payments());
     let equal_states = shuffled.iter().filter(|p| replay(&chain.numbers, LABEL, p) == expected).count();
-    let fact = format!("{equal_states} orders of 6 payments give the expiry {}", chain.expiry());
-    equal("REQ-31", "shuffled-input-same-state", (equal_states, shuffled.len()), (720, 720), fact);
+    let found = (equal_states, shuffled.len(), taken, chain.expiry());
+    let fact = format!("{equal_states} orders of 6 payments: {taken} take effect and give the expiry {}", found.3);
+    equal("REQ-31", "shuffled-input-same-state", found, (720, 720, 3, 250), fact);
     // the same output twice is one payment
     let twice = [chain.payments(), chain.payments()].concat();
     assert_eq!(replay(&chain.numbers, LABEL, &twice), expected);
 
-    // two rivals in one block, read in both orders
+    // two rivals in one block, read in both orders; the payment at the lower position has the higher output index
     let mut winners = vec![];
-    for (first, second) in [(1, 2), (2, 1)] {
+    for positions in [[1, 2], [2, 1]] {
         let mut chain = Chain::new();
-        chain.register(176, first, UNIT, &owner(1));
-        chain.register(176, second, UNIT, &owner(2));
+        for (position, n) in positions.into_iter().zip([1, 2]) {
+            let spent = chain.good_commit(173, &owner(n));
+            let mut outputs = vec![(UNIT, chain.addresses.claim.clone()), (1_000, owner(n))];
+            if position == 1 {
+                outputs.insert(0, (1_000, owner(9)));
+            }
+            chain.mine(176, position, &[spent], &outputs);
+        }
         winners.push(chain.holder());
     }
     let fact = format!("holders {:x} and {:x}", winners[0], winners[1]);

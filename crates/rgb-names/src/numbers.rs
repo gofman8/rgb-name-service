@@ -132,7 +132,7 @@ mod tests {
     fn the_premium_falls_in_steps() {
         let regtest = Numbers::regtest();
         let steps: Vec<_> = (0..16).map(|d| regtest.premium_after(d)).collect();
-        assert_eq!(steps, [[4_000; 4], [2_000; 4], [1_000; 4], [500; 4]].concat());
+        let expected = [[4_000; 4], [2_000; 4], [1_000; 4], [500; 4]].concat();
         let sets = [regtest, Numbers::signet(200_000), Numbers::unit_tests()];
         let (mut count, mut wrong) = (0, vec![]);
         for set in &sets {
@@ -140,7 +140,7 @@ mod tests {
             wrong.extend((0..set.premium_window).filter(|d| set.premium_after(*d) != halved(set, *d)));
         }
         let fact = format!("{count} heights of {} roots, differences {wrong:?}", sets.len());
-        holds("REQ-26", "steps-equal-rules", count > 0 && wrong.is_empty(), fact);
+        equal("REQ-26", "steps-equal-rules", (steps, count > 0, wrong), (expected, true, vec![]), fact);
     }
 
     #[test]

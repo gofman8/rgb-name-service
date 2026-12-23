@@ -300,6 +300,22 @@ fn forged_branch(s: &Scenario) {
         tx.output[0].value = bitcoin::Amount::from_sat(3 * PRICE);
     });
     faults.expect("node", s.core(HELD), "transactions that its header names");
+    // the commit with another value, and then in a block that does not have it
+    let (commit, block) = (s.commit, s.block_hash(s.claim_height));
+    s.core.change(edit("getrawtransaction", move |params, result| {
+        if params == &json!([commit, 0]) {
+            let mut tx: Transaction = deserialize_hex(result.as_str().expect("a transaction")).expect("a transaction");
+            tx.output[1].value += bitcoin::Amount::ONE_SAT;
+            *result = json!(serialize_hex(&tx));
+        }
+    }));
+    faults.expect("commit of the node", s.core(HELD), "does not have the ID");
+    s.core.change(edit("getrawtransaction", move |params, result| {
+        if params == &json!([commit, 1]) {
+            result["blockhash"] = block.clone();
+        }
+    }));
+    faults.expect("commit of the node", s.core(HELD), "Merkle branch does not lead");
     s.electrum.change(edit("blockchain.transaction.get", move |params, result| {
         if params == &json!([claim]) {
             let mut tx: Transaction = deserialize_hex(result.as_str().expect("a transaction")).expect("a transaction");

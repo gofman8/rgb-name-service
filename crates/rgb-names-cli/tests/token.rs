@@ -2,10 +2,12 @@
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
-use bitcoin::hex::FromHex;
+use bitcoin::hex::{DisplayHex, FromHex};
 use rgb_names::numbers::Numbers;
 use rgb_names::root::{ChainNet, PaidRoot, Parameters};
+use rgb_names::token::name_token;
 use rgb_names_check::{equal, holds};
+use rgbstd::Operation;
 
 const KEY: &str = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
 
@@ -29,18 +31,21 @@ fn two_processes_compute_one_contract_id() {
     let parameters = Parameters::new(network, 1_798_000_000, key, Numbers::regtest());
     let file = |name: &str, parameters: &Parameters| {
         let path = folder.path().join(name);
-        std::fs::write(&path, PaidRoot::issue(parameters, network).unwrap().1).unwrap();
-        path
+        let (root, file) = PaidRoot::issue(parameters, network).unwrap();
+        std::fs::write(&path, file).unwrap();
+        (path, root)
     };
-    let root = file("root", &parameters);
+    let (root, paid) = file("root", &parameters);
     let output = format!("{}:1", "4b".repeat(32));
+    let token = name_token(&paid, "alice", output.parse().unwrap()).unwrap();
+    let expected = token.genesis.contract_id().to_byte_array().to_lower_hex_string();
 
     let (first, second) = (start(&root, "alice", &output), start(&root, "alice", &output));
     let processes = (first.id(), second.id());
     let (first, second) = (finish(first).unwrap(), finish(second).unwrap());
-    assert!(processes.0 != processes.1 && first.len() == 64);
-    let fact = format!("{first} from the processes {} and {}", processes.0, processes.1);
-    equal("REQ-37", "same-id-in-two-processes", &second, &first, fact);
+    assert_ne!(processes.0, processes.1);
+    let fact = format!("{first} from the genesis and from the processes {} and {}", processes.0, processes.1);
+    equal("REQ-37", "same-id-in-two-processes", [&first, &second], [&expected; 2], fact);
 
     let id = |root: &Path, label: &str, owner: &str| finish(start(root, label, owner)).unwrap();
     let label = id(&root, "alicf", &output);
@@ -52,7 +57,7 @@ fn two_processes_compute_one_contract_id() {
 
     let mut later = parameters;
     later.numbers.start_height += 1;
-    assert_ne!(id(&file("other", &later), "alice", &output), first);
+    assert_ne!(id(&file("other", &later).0, "alice", &output), first);
     assert_eq!(
         finish(start(&root, "Alice", &output)).unwrap_err(),
         "error: the label has a character other than a-z, 0-9 and hyphen"

@@ -3560,6 +3560,7 @@ dependencies = [
  "rgb-lib 0.3.0-beta.9",
  "rgb-names",
  "rgb-names-chain",
+ "rgb-names-check",
  "rgb-ops",
  "rgb-schemas",
  "rgb-strict-encoding",

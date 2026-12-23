@@ -334,14 +334,14 @@ fn ends(s: &Scenario, publishers: &[TestPublisher; 2], [invoice, record, delegat
 
     let cases =
         [(INVOICE, "ends-before-invoice"), (RECORD, "ends-before-record"), (DELEGATION, "ends-before-delegation")];
-    // shortly before the removal
+    // shortly before the first removal, so that only a record that stays too long stays behind
     let mut offset = 0;
     for publisher in publishers {
-        for (label, _) in cases {
+        let until = cases.map(|(label, _)| {
             assert_eq!(publisher.texts(label)[0].ttl, MAX_TTL);
-            let until = publisher.get(&format!("/v1/names/{label}/status")).1["zone"]["until"].as_u64();
-            offset = distance(until.expect("the time of the removal") - 3);
-        }
+            publisher.get(&format!("/v1/names/{label}/status")).1["zone"]["until"].as_u64()
+        });
+        offset = distance(until.into_iter().min().flatten().expect("the time of the removal") - 3);
         publisher.move_clock(offset);
     }
     // the last time at which each server gave the record, on the clock of the publishers

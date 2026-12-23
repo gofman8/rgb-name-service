@@ -377,7 +377,7 @@ fn the_program_prints_every_field_from_the_file() {
     let file = issue(&folder, &p).unwrap();
     let schema = "ffaae3ca67f719313ce3495be49a179b6685c04f1e5829379828ce7fe994ced1";
     let token = r#"{"index":0,"ticker":null,"name":null,"details":null,"preview":null,"media":null,"attachments":{},"reserves":null}"#;
-    let expected = [
+    let mut expected = [
         "root: paid".into(),
         format!("contract ID: {}", id_of(&file)),
         "network: regtest".into(),
@@ -418,9 +418,15 @@ fn the_program_prints_every_field_from_the_file() {
         "reserved label: bank".into(),
         "reserved label: wallet".into(),
     ];
-    let printed = show(&folder, &file, &[]).unwrap();
-    let printed: Vec<_> = printed.lines().map(str::to_owned).collect();
+    let lines = |file: &[u8]| show(&folder, file, &[]).unwrap().lines().map(str::to_owned).collect::<Vec<_>>();
+    let printed = lines(&file);
     let fact = format!("{} lines for the root {}", printed.len(), id_of(&file));
+    equal("REQ-02", "fields-printed", printed, expected.to_vec(), fact);
+    p.network = ChainNet::BitcoinSignet;
+    let signet = unchecked_root(&file, &p);
+    (expected[1], expected[2]) = (format!("contract ID: {}", id_of(&signet)), "network: signet".into());
+    let printed = lines(&signet);
+    let fact = format!("{} lines for the root {}, {}", printed.len(), id_of(&signet), printed[2]);
     equal("REQ-02", "fields-printed", printed, expected.to_vec(), fact);
 
     let other = show(&folder, &unchecked(&file, |genesis| genesis.issuer = "ssi:other".into()), &[]).unwrap();

@@ -61,7 +61,7 @@ def wait(path, login, ready):
 
 
 def check_jobs():
-    """Every command except ci and blocked runs in a job of the workflow."""
+    """Every command except ci and blocked runs in a job of the workflow. Gives their number and the jobs."""
     text = (TOP / ".github/workflows" / WORKFLOW).read_text("utf-8")
     names = [line.split("\t")[0] for line in (TOP / "tests/commands.tsv").read_text("utf-8").splitlines()
              if line.strip() and not line.startswith("#")]
@@ -74,11 +74,14 @@ def check_jobs():
             in_jobs |= {n for n in names if not re.fullmatch(left_out, n)}
     missing = [n for n in names if n not in in_jobs]
     assert not missing, f"commands in no job of the workflow: {', '.join(missing)}"
-    return len(names)
+    jobs = re.findall(r"^  ([\w-]+):$", text.split("\njobs:\n")[1], re.M)
+    assert jobs, "the workflow has no job"
+    assert "continue-on-error" not in text, "GitHub gives success to a step whose failure does not count"
+    return len(names), jobs
 
 
 def main():
-    count = check_jobs()
+    count, jobs = check_jobs()
     commit = git("rev-parse", "HEAD")
     url = git("remote", "get-url", "origin")
     repo = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$", url).group(1)
@@ -96,8 +99,12 @@ def main():
         return last
 
     run = wait(f"repos/{repo}/actions/workflows/{WORKFLOW}/runs?head_sha={commit}&per_page=20", login, finished)
-    cases.equal("RUN-11", "ci-success", run["conclusion"], "success",
-                f"run {run['id']} of commit {commit[:12]}, {count} commands")
+    # the run is a success also without a job or a step that was left out
+    ran = wait(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", login, lambda a: a["jobs"])
+    found = {job["name"]: [job["conclusion"]] + [step["conclusion"] for step in job["steps"]
+                                                 if "accept.py --here" in step["name"]] for job in ran}
+    cases.equal("RUN-11", "ci-success", (run["conclusion"], found), ("success", dict.fromkeys(jobs, ["success"] * 2)),
+                f"run {run['id']} of commit {commit[:12]}, {count} commands, jobs with success: {', '.join(found)}")
     seen = wait(f"repos/{repo}/commits/{commit}", login, lambda a: a if a["sha"] == commit else None)
     check = seen["commit"]["verification"]
     cases.equal("RUN-11", "commit-verified", check["verified"], True, f"commit {commit[:12]}, reason {check['reason']}")

@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo fmt --all -- --check
-files="$(git ls-files -co --exclude-standard 'crates/*.rs' | wc -l | tr -d ' ')"
+files="$(find crates -name '*.rs' | wc -l | tr -d ' ')"
 python3 -c 'import sys; sys.path.insert(0, "scripts"); import cases; cases.holds("RUN-03", "format-clean", int(sys.argv[1]) > 0, sys.argv[1] + " files formatted")' "$files"
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT

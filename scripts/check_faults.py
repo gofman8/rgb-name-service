@@ -19,7 +19,7 @@ LEAST = 20
 AREAS = ["check 1", "check 2", "check 3", "check 4", "check 5", "check 6",
          "replay", "token template", "record parser", "publisher", "resolver", "claim of the wallet"]
 KEYS = {"area", "case", "check", "file"}
-LINE = re.compile(rb"^CASE ([A-Z]+-\d+ [a-z0-9-]+) (ok|FAIL)\b", re.M)
+LINE = re.compile(rb"^CASE ([A-Z]+-\d+ [a-z0-9-]+) (ok|FAIL)\b ?(.*)", re.M)
 
 
 def read_faults():
@@ -73,14 +73,14 @@ class Copy:
         self.env = dict(os.environ, RNS_RUN="faults", CARGO_TARGET_DIR=str(folder / "target"))
 
     def run(self, command, log):
-        """The exit code of the command and the words of its CASE lines."""
+        """The exit code of the command, and for each case the pairs of word and fact of its CASE lines."""
         path = self.logs / log
         with open(path, "wb") as out:
             code = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", command], cwd=self.code, env=self.env,
                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT).returncode
         found = {}
-        for case, word in LINE.findall(path.read_bytes()):
-            found.setdefault(case.decode(), set()).add(word.decode())
+        for case, *line in LINE.findall(path.read_bytes()):
+            found.setdefault(case.decode(), set()).add(tuple(part.decode("utf-8", "replace") for part in line))
         return code, found
 
     def tail(self, log):
@@ -88,8 +88,8 @@ class Copy:
         text = (self.logs / log).read_text("utf-8", "replace").replace("CASE ", "case ")
         return "\n".join("  | " + line for line in text.splitlines()[-40:])
 
-    def plant(self, fault):
-        """Why the fault is not caught, or None."""
+    def plant(self, fault, facts):
+        """Why the fault is not caught, or None. `facts` are the ok facts of its case in the unchanged copy."""
         name, path = fault["name"], self.code / fault["file"]
         right = path.read_text("utf-8")
         assert right.count(fault["old"]) == 1, f"{name}: the lines stand {right.count(fault['old'])} times in the file"
@@ -100,9 +100,12 @@ class Copy:
             code, found = self.run(fault["check"], name + ".log")
         finally:
             path.write_text(right, "utf-8")
-        failed = sorted(case for case, words in found.items() if "FAIL" in words)
+        wrong = {case: {fact for word, fact in lines if word == "FAIL"} for case, lines in found.items()}
+        failed = sorted(case for case in wrong if wrong[case])
         if code == 0 or failed != [fault["case"]]:
             return f"exit code {code}, failed cases {failed}\n" + self.tail(name + ".log")
+        if same := wrong[fault["case"]] & facts:
+            return f"{fault['case']} fails with a fact of the unchanged copy and not with the wrong value: {same.pop()}"
         return None
 
 
@@ -112,18 +115,19 @@ def main():
         faults = [f for f in faults if f["name"] in sys.argv[1:]]
         assert len(faults) == len(set(sys.argv[1:])), "tests/faults.txt does not have each of these names"
     with tempfile.TemporaryDirectory(prefix="rgb-names-faults-") as folder:
-        copy = Copy(Path(folder))
+        copy, facts = Copy(Path(folder)), {}
         for number, check in enumerate(sorted({f["check"] for f in faults})):
             log = f"unchanged-{number}.log"
             code, found = copy.run(check, log)
             named = {f["case"] for f in faults if f["check"] == check}
-            missing = sorted(case for case in named if found.get(case) != {"ok"})
+            missing = sorted(case for case in named if {word for word, _ in found.get(case, ())} != {"ok"})
             if code != 0 or missing:
                 sys.exit(f"the unchanged copy: {check}: exit code {code}, not ok: {missing}\n{copy.tail(log)}")
+            facts |= {(check, case): {fact for _, fact in found[case]} for case in named}
             print(f"unchanged copy: {check}: {len(named)} named cases ok", flush=True)
         missed = []
         for fault in faults:
-            why = copy.plant(fault)
+            why = copy.plant(fault, facts[fault["check"], fault["case"]])
             print(f"{fault['name']}: {'not caught: ' + why if why else 'caught by ' + fault['case']}", flush=True)
             missed += [fault["name"]] if why else []
     if sys.argv[1:]:

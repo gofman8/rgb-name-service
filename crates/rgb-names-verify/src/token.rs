@@ -273,6 +273,7 @@ mod tests {
     use rgb_lib::no_wallet::ValidationWarning;
     use rgb_names_chain::Unknown;
     use rgb_names_chain::proof::ProofError;
+    use rgb_names_check::equal;
     use rgbstd::containers::{FileContent, Transfer, WitnessBundle};
     use rgbstd::contract::IssuerWrapper;
     use rgbstd::{BuilderSeal, GraphSeal, Opout};
@@ -360,6 +361,32 @@ mod tests {
             name.chain.height += 1;
         }
         assert_eq!(outpoint(&name, &consignment), Ok(name.output));
+    }
+
+    #[test]
+    fn a_shallow_transaction_after_a_deep_one_is_refused() {
+        let depth = moved(0).root.numbers().confirmations;
+        // the transaction IDs decide which of the two validation reads first
+        let [first, last] = [true, false].map(|is_read_first| {
+            let mut names = (4..20).map(|byte| {
+                let mut name = moved(1);
+                let tx = name.transfer(&Key::new(byte));
+                name.chain.add(&tx);
+                name
+            });
+            let mut name = names
+                .find(|name| {
+                    outpoint(name, &name.consignment()).ok();
+                    (name.chain.asked.lock().unwrap()[0].1 == name.output.txid) == is_read_first
+                })
+                .expect("a history in this order");
+            let shallow = outpoint(&name, &name.consignment());
+            name.chain.height += depth - 1;
+            let fault = TokenFault::Shallow { txid: name.output.txid, confirmations: 1, depth };
+            ([shallow, outpoint(&name, &name.consignment())], [Err(fault.into()), Ok(name.output)])
+        });
+        let fact = format!("the second transaction, read first and read last: {:?}", [&first.0, &last.0]);
+        equal("REQ-41", "shallow-transaction-refused", [first.0, last.0], [first.1, last.1], fact);
     }
 
     #[test]
@@ -526,10 +553,12 @@ mod tests {
             validate_consignment_with_resolver(path, &source, None, None, Some(height), &options)
         };
         let height = u32::try_from(name.chain.place(&name.output.txid, &tip).unwrap().unwrap().height).unwrap();
-        assert_eq!(accepted(validate(height)), Ok(()));
         // a transaction above the safe height gives a warning
         let warning = ValidationWarning::UnsafeHistory { txids: vec![name.output.txid.to_string()] };
-        assert_eq!(accepted(validate(height - 1)), Err(TokenFault::Warning(format!("{warning:?}")).into()));
+        let found = [height, height - 1].map(|safe_height| accepted(validate(safe_height)));
+        let expected = [Ok(()), Err(TokenFault::Warning(format!("{warning:?}")).into())];
+        let fact = format!("safe heights {height} and {}: {found:?}", height - 1);
+        equal("REQ-41", "invalid-consignment-refused", found, expected, fact);
     }
 
     #[test]
