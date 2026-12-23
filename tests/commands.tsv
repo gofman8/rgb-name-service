@@ -15,4 +15,15 @@ proofs	15	scripts/e2e.sh proofs
 publisher	15	scripts/e2e.sh publisher dns
 names	15	scripts/e2e.sh names dns
 publishers	15	scripts/e2e.sh publishers dns
+register	15	scripts/e2e.sh register
+renew	15	scripts/e2e.sh renew
+cancel	15	scripts/e2e.sh cancel
+steps	15	scripts/e2e.sh steps
+stops	15	scripts/e2e.sh stops
+restore	15	scripts/e2e.sh restore
+backup	15	scripts/e2e.sh backup
+reorg	15	scripts/e2e.sh reorg
+lifecycle	15	scripts/e2e.sh lifecycle
+sale	15	scripts/e2e.sh sale
+texts	15	scripts/e2e.sh texts
 ci	60	python3 -I scripts/check_ci.py

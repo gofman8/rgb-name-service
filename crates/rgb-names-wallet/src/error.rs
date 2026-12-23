@@ -1,0 +1,158 @@
+//! Why the wallet refuses a call or cannot finish it.
+use std::path::PathBuf;
+
+use bitcoin::{OutPoint, Txid};
+use rgb_names::bip322::Bip322Error;
+use rgb_names::keys::KeyError;
+use rgb_names::label::LabelError;
+use rgb_names::replay::NameState;
+use rgb_names::root::RootError;
+use rgb_names::select::Refused;
+use rgb_names::text::TextError;
+use rgb_names::token::TokenError;
+use rgb_names::uri::{MAX_PUBLISHED_URI, UriError};
+use rgb_names_chain::{SourceError, Unknown};
+
+use crate::report::Wait;
+use crate::rules::RenewalRefusal;
+use crate::transactions::BuildError;
+
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum WalletError {
+    #[error("{}: {error}", path.display())]
+    File { path: PathBuf, error: String },
+    #[error("the state of the wallet cannot be written to {}: {error}", path.display())]
+    Save { path: PathBuf, error: String },
+    #[error("others can read the secret in {}: set the mode of the file to 0600", .0.display())]
+    SecretMode(PathBuf),
+    #[error("the first line of {} has no password", .0.display())]
+    NoPassword(PathBuf),
+    #[error("{} already holds a wallet or other files", .0.display())]
+    NotEmpty(PathBuf),
+    #[error("another program has the wallet open")]
+    InUse,
+    #[error("{} has no user:password", .0.display())]
+    Login(PathBuf),
+    #[error("the network of the root is not supported")]
+    Network,
+    #[error(transparent)]
+    Key(#[from] KeyError),
+    #[error(transparent)]
+    Root(#[from] RootError),
+    #[error(transparent)]
+    Label(#[from] LabelError),
+    #[error(transparent)]
+    Token(#[from] TokenError),
+    #[error("the state of the name is unknown: {0}")]
+    Unknown(#[from] Unknown),
+    #[error("{0}")]
+    Source(#[from] SourceError),
+    #[error("rgb-lib: {0}")]
+    Rgb(#[from] rgb_lib::Error),
+    #[error("{0}")]
+    Build(#[from] BuildError),
+    #[error("the PSBT is damaged")]
+    Psbt,
+    #[error("the fee rate must be from 1 to {0} sat/vB")]
+    FeeRate(u64),
+    #[error("the source has no fee estimate: set a fee rate")]
+    NoFeeRate,
+    #[error("the name is held and its last block is {expiry}: a claim is possible from height {free_since} on")]
+    Held { expiry: u64, free_since: u64 },
+    #[error("a claim for the name waits for its confirmation depth")]
+    Pending,
+    #[error("the wallet already registers or holds this name")]
+    Known,
+    #[error("a renewal of this name still runs")]
+    RenewalRuns,
+    #[error("this wallet does not hold the name: name its holder, which is {0}")]
+    NameHolder(OutPoint),
+    #[error(transparent)]
+    Renewal(#[from] RenewalRefusal),
+    #[error("the token of {0} is not imported yet, and another transaction could spend its output")]
+    ImportFirst(String),
+    #[error("the Electrum server does not know the transaction that spends {0} yet")]
+    ServerBehind(OutPoint),
+    #[error("the Electrum server is at height {server} and the source of the names at height {tip}: try again later")]
+    ServerLate { server: u64, tip: u64 },
+    #[error("{} exists already", .0.display())]
+    Exists(PathBuf),
+    #[error("the backup file belongs to another seed")]
+    OtherSeed,
+    #[error("the backup file belongs to another root")]
+    OtherRoot,
+    #[error("the backup file is older than a send of an asset: restore a newer file into a new folder")]
+    OldBackup,
+    #[error("the transaction {0} can bring a name to this wallet: no asset moves before its token is imported")]
+    ClaimOnItsWay(Txid),
+    #[error("the wallet was not restored, or its restore is complete")]
+    NotRestored,
+    #[error("the wallet can hold the name {label}, but its state is unknown: {why}")]
+    NameUnknown { label: String, why: Unknown },
+    #[error("each of these outputs can hold an asset that the wallet does not know: {}. Accept their loss first, or restore a newer backup file", list(.0))]
+    Locked(Vec<OutPoint>),
+    #[error("the token of the name {0} never leaves the wallet as an ordinary asset: only `name sell` sends it")]
+    NameToken(String),
+    #[error("the invoice does not name the asset: name it")]
+    NoAsset,
+    #[error("the invoice is for the asset {0}")]
+    OtherAsset(String),
+    #[error("the invoice has no amount: name it")]
+    NoAmount,
+    #[error("the invoice is for the amount {0}")]
+    OtherAmount(u64),
+    #[error("an asset that exists once has no amount")]
+    Single,
+    #[error("the invoice ends too early for a transfer")]
+    InvoiceTime,
+    #[error("the invoice names no RGB proxy")]
+    NoEndpoint,
+    #[error("the settings of the wallet have no RGB proxy")]
+    NoProxy,
+    #[error("the wallet has no free coloured output: advance its work, which creates one, and repeat the call")]
+    NoFreeOutput,
+    #[error("{}, so nobody can sell, buy or publish it now", Wait::State(*.0))]
+    NotHeld(NameState),
+    #[error("this wallet does not hold the token of the name, whose last claim has the owner output {0}")]
+    OtherHolder(OutPoint),
+    #[error("the seed of this wallet has the owner output of the name: `find` imports its token")]
+    OwnClaim,
+    #[error("the token of the name is on its way to another wallet")]
+    SaleRuns,
+    #[error("the purchase of the name is not finished: advance the work of the wallet first")]
+    PurchaseRuns,
+    #[error("the output with the token reaches the confirmation depth at height {at}")]
+    Shallow { at: u64 },
+    #[error("the alias belongs to none of the first {0} name keys of the seed")]
+    OtherAlias(u32),
+    #[error("the index of a name key must be below {0}")]
+    AliasIndex(u32),
+    #[error("the settings of the wallet have no publisher")]
+    NoPublisher,
+    #[error("a published invoice is valid for {least} to {most} seconds")]
+    InvoiceLife { least: u64, most: u64 },
+    #[error("the URI with the invoice has more than the {MAX_PUBLISHED_URI} bytes that a publisher takes")]
+    LongUri,
+    #[error("the invoice does not fit into a record: {0}")]
+    Uri(#[from] UriError),
+    #[error("the wallet cannot write the signed text: {0}")]
+    Text(#[from] TextError),
+    #[error("rgb-lib gives no signature for the output with the token: {0}")]
+    Signature(#[from] Bip322Error),
+    #[error("the wallet does not have the record key of its delegation")]
+    NoRecordKey,
+    #[error("the wallet signed a delegation that does not verify: {0}")]
+    BadDelegation(#[from] Refused),
+}
+
+/// The outputs in one line.
+pub(crate) fn list(outputs: &[OutPoint]) -> String {
+    outputs.iter().map(OutPoint::to_string).collect::<Vec<_>>().join(", ")
+}
+
+impl WalletError {
+    /// The state on the disk can differ from the state in the memory, so nothing may go on.
+    pub(crate) fn stops_all(&self) -> bool {
+        matches!(self, WalletError::Save { .. })
+    }
+}

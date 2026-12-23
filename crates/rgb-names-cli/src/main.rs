@@ -8,6 +8,7 @@ mod publisher;
 mod resolve;
 mod root;
 mod token;
+mod wallet;
 
 type Outcome = Result<(), Box<dyn Error>>;
 
@@ -27,6 +28,9 @@ enum Group {
     /// The token of a readable name
     #[command(subcommand)]
     Token(token::Command),
+    /// A wallet that registers, renews, buys and sells readable names and publishes their records
+    #[command(subcommand)]
+    Wallet(wallet::Command),
     /// Check the proofs of names and serve them, with their records in a DNS zone or as a mirror without one
     #[command(subcommand)]
     Publisher(publisher::Command),
@@ -38,6 +42,7 @@ fn main() -> ExitCode {
     let outcome = match Program::parse().group {
         Group::Root(command) => command.run(),
         Group::Token(command) => command.run(),
+        Group::Wallet(command) => command.run(),
         Group::Publisher(command) => command.run(),
         Group::Resolve(command) => command.run(),
     };

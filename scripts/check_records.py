@@ -22,6 +22,7 @@ import cases  # noqa: E402
 
 SPEC = TOP / "spec/v1"
 BIP322 = TOP / "crates/rgb-names/tests/vectors/bip-0322-basic-test-vectors.json"
+ED25519 = TOP / "tests/ed25519-test-key.json"
 NOW, MONTH, YEAR, LAST = 1_800_000_000, 1_802_592_000, 1_831_536_000, 2**53 - 1
 
 
@@ -334,11 +335,10 @@ def check_code():
     assert xonly(3).hex() == "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
     assert schnorr_sign(3, bytes(32)).hex() == ("e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca8215"
                                                 "25f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0")
-    # RFC 8032, 7.1, test 1
-    secret = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
-    assert ed_public(secret).hex() == "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
-    assert ed_sign(secret, b"").hex() == ("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
-                                          "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+    ed25519 = json.loads(ED25519.read_text("utf-8"))
+    secret = bytes.fromhex(ed25519["secret"])
+    assert ed_public(secret).hex() == ed25519["public"]
+    assert ed_sign(secret, bytes.fromhex(ed25519["message"])).hex() == ed25519["signature"]
 
 
 # The text of a record and of a delegation, its parser and the selection

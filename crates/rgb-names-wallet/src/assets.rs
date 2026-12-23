@@ -1,0 +1,275 @@
+//! Other RGB assets: what the wallet holds, and how it receives and sends them. The token of a name stays where it is.
+use std::collections::BTreeMap;
+
+use bitcoin::Txid;
+use rgb_lib::no_wallet::script_buf_from_recipient_id;
+use rgb_lib::wallet::{Invoice, InvoiceData, Recipient, WitnessData};
+use rgb_lib::{Assignment, ReceiveAmountPolicy};
+use rgb_names::token;
+
+use crate::error::WalletError;
+use crate::report::{Deed, Move, News, Report, Wait};
+use crate::rgb::{Moving, ReceiveOrder, Target};
+use crate::store::Spare;
+use crate::transactions::OWNER_VALUE;
+use crate::wallet::{Wallet, whole};
+
+/// The details of the token of a name start with this text, for every root.
+const NAME_DETAILS: &str = "rgb-names:";
+/// How long the other wallet can take to accept a transfer, in seconds.
+const TRANSFER_TIME: u64 = 60 * 60;
+/// The time between the end of a transfer and the end of its invoice that rgb-lib asks for, in seconds.
+pub(crate) const INVOICE_MARGIN: u64 = 10 * 60;
+/// The shortest time for a transfer: rgb-lib asks for 5 minutes, and one more passes until it has built it.
+pub(crate) const LEAST_TIME: u64 = 6 * 60;
+
+/// An asset that is not the token of a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asset {
+    pub asset_id: String,
+    pub ticker: String,
+    pub name: String,
+    /// The number of decimals of an amount.
+    pub precision: u8,
+    /// The asset exists once and has no amount.
+    pub single: bool,
+    /// The confirmed amount in the smallest unit.
+    pub settled: u64,
+    /// The part that no open transfer uses.
+    pub spendable: u64,
+}
+
+/// What the wallet asks another one for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReceiveRequest {
+    /// An asset that the wallet knows. None for any asset.
+    pub asset_id: Option<String>,
+    /// In the smallest unit of the asset. None leaves the amount to the sender.
+    pub amount: Option<u64>,
+    /// The asset goes to a free coloured output that the wallet has, and the invoice hides this output.
+    pub blind: bool,
+    /// How long the invoice is valid, in seconds.
+    pub valid: u64,
+    /// In sat/vB, for a free coloured output if the wallet has to create one.
+    pub fee_rate: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SendRequest<'a> {
+    pub invoice: &'a str,
+    /// Needed if the invoice names no asset.
+    pub asset_id: Option<&'a str>,
+    /// In the smallest unit of the asset. Needed if the invoice has no amount.
+    pub amount: Option<u64>,
+    /// In sat/vB.
+    pub fee_rate: Option<u64>,
+}
+
+/// One transfer to an invoice.
+pub(crate) struct Payment {
+    pub asset_id: String,
+    pub assignment: Assignment,
+    pub invoice: InvoiceData,
+    pub fee_rate: Option<u64>,
+}
+
+impl Wallet {
+    /// The assets of the wallet without the tokens of names.
+    pub fn assets(&self) -> Result<Vec<Asset>, WalletError> {
+        let known = self.rgb.assets()?;
+        let mut assets = vec![];
+        for nia in known.nia.unwrap_or_default() {
+            assets.push(Asset {
+                asset_id: nia.asset_id,
+                ticker: nia.ticker,
+                name: nia.name,
+                precision: nia.precision,
+                single: false,
+                settled: nia.balance.settled,
+                spendable: nia.balance.spendable,
+            });
+        }
+        for uda in known.uda.unwrap_or_default() {
+            if name_details(uda.details.as_deref()).is_none() {
+                assets.push(Asset {
+                    asset_id: uda.asset_id,
+                    ticker: uda.ticker,
+                    name: uda.name,
+                    precision: uda.precision,
+                    single: true,
+                    settled: uda.balance.settled,
+                    spendable: uda.balance.spendable,
+                });
+            }
+        }
+        Ok(assets)
+    }
+
+    /// The labels that the tokens in the wallet carry for its root. Anybody can issue an asset with such a text.
+    pub(crate) fn token_labels(&self) -> Result<Vec<String>, WalletError> {
+        let own = token::details(&self.root.contract_id(), "");
+        let tokens = self.rgb.assets()?.uda.unwrap_or_default();
+        let labels = tokens.iter().filter_map(|uda| uda.details.as_deref()?.strip_prefix(&own));
+        Ok(labels.filter(|label| self.root.check_label(label).is_ok()).map(str::to_owned).collect())
+    }
+
+    /// Gives an invoice for another asset. [`Wallet::advance`] takes the transfer further.
+    pub fn receive_asset(&mut self, request: &ReceiveRequest, now: u64) -> Result<String, WalletError> {
+        let ReceiveRequest { asset_id, amount, blind, valid, fee_rate } = request.clone();
+        Self::check_fee_rate(fee_rate)?;
+        let proxy = self.settings.rgb_proxy.clone().ok_or(WalletError::NoProxy)?;
+        // only a blind receive puts the asset on an output that can hold another one already
+        if blind {
+            self.before_moving(now)?
+        } else {
+            self.before_building()?
+        }
+        let (assignment, policy) = match amount {
+            Some(amount) => (Assignment::Fungible(amount), ReceiveAmountPolicy::AtLeast),
+            None => (Assignment::Any, ReceiveAmountPolicy::Whatever),
+        };
+        let expiry = now.saturating_add(valid);
+        let order = ReceiveOrder { asset_id, assignment, policy, expiry, proxy };
+        let result = self.rgb.receive(order, if blind { Target::Hidden } else { Target::New });
+        Ok(self.with_free_output(result, fee_rate)?.0)
+    }
+
+    /// Sends another asset to an invoice. The transaction follows when the other wallet has accepted the transfer.
+    pub fn send_asset(&mut self, request: &SendRequest, now: u64) -> Result<Txid, WalletError> {
+        Self::check_fee_rate(request.fee_rate)?;
+        let invoice = Invoice::new(request.invoice.to_owned())?.invoice_data();
+        let asset_id = match (request.asset_id, &invoice.asset_id) {
+            (Some(asked), Some(asset_id)) if asked != asset_id => {
+                return Err(WalletError::OtherAsset(asset_id.clone()));
+            }
+            (asked, asset_id) => asked.or(asset_id.as_deref()).ok_or(WalletError::NoAsset)?.to_owned(),
+        };
+        let tokens = self.rgb.assets()?.uda.unwrap_or_default();
+        let token = tokens.iter().find(|uda| uda.asset_id == asset_id);
+        if let Some(details) = token.and_then(|uda| name_details(uda.details.as_deref())) {
+            let label = details.rsplit(':').next().unwrap_or_default();
+            return Err(WalletError::NameToken(label.to_owned()));
+        }
+        let assignment = if token.is_some() {
+            if request.amount.is_some() {
+                return Err(WalletError::Single);
+            }
+            Assignment::NonFungible
+        } else {
+            let asked = match invoice.assignment {
+                Assignment::Fungible(amount) if amount > 0 => Some(amount),
+                _ => None,
+            };
+            match (request.amount, asked) {
+                (Some(amount), Some(asked)) if amount != asked => return Err(WalletError::OtherAmount(asked)),
+                (amount, asked) => Assignment::Fungible(amount.or(asked).ok_or(WalletError::NoAmount)?),
+            }
+        };
+        self.transfer(Payment { asset_id, assignment, invoice, fee_rate: request.fee_rate }, now)
+    }
+
+    /// Sends an asset. Nothing leaves the wallet before a restore has found the names.
+    pub(crate) fn transfer(&mut self, payment: Payment, now: u64) -> Result<Txid, WalletError> {
+        let Payment { asset_id, assignment, invoice, fee_rate } = payment;
+        let proxy = self.settings.rgb_proxy.clone().ok_or(WalletError::NoProxy)?;
+        if invoice.transport_endpoints.is_empty() {
+            return Err(WalletError::NoEndpoint);
+        }
+        let last = invoice.expiration_timestamp.unwrap_or(u64::MAX).saturating_sub(INVOICE_MARGIN);
+        let expiry = now.saturating_add(TRANSFER_TIME).min(last);
+        if expiry < now.saturating_add(LEAST_TIME) {
+            return Err(WalletError::InvoiceTime);
+        }
+        let rate = self.fee_rate(fee_rate)?.ok_or(WalletError::NoFeeRate)?;
+        self.before_moving(now)?;
+        let witness = script_buf_from_recipient_id(invoice.recipient_id.clone())?;
+        let to = Recipient {
+            recipient_id: invoice.recipient_id,
+            witness_data: witness.map(|_| WitnessData { amount_sat: OWNER_VALUE, blinding: None }),
+            assignment,
+            transport_endpoints: invoice.transport_endpoints,
+            public_key: invoice.public_key,
+            encryption: invoice.encryption,
+            expiration_timestamp: invoice.expiration_timestamp,
+        };
+        let sent = self.rgb.transfer(asset_id, to, expiry, proxy, whole(rate));
+        let txid = self.with_free_output(sent, fee_rate)?;
+        // the transfer can have used the last free output
+        self.change(|state| state.spare = Some(Spare { fee_rate }))?;
+        txid.parse().map_err(|_| WalletError::Psbt)
+    }
+
+    /// Orders a free coloured output if the call needs one.
+    pub(crate) fn with_free_output<T>(
+        &mut self,
+        result: Result<T, rgb_lib::Error>,
+        fee_rate: Option<u64>,
+    ) -> Result<T, WalletError> {
+        if matches!(result, Err(rgb_lib::Error::InsufficientAllocationSlots)) {
+            self.change(|state| {
+                let before = state.spare.take().and_then(|spare| spare.fee_rate);
+                state.spare = Some(Spare { fee_rate: fee_rate.or(before) });
+            })?;
+            return Err(WalletError::NoFreeOutput);
+        }
+        Ok(result?)
+    }
+
+    /// Takes each open transfer of an asset one step further. It calls no RGB proxy if there is none and no published
+    /// invoice. A send of a backup file goes on, because its receiver has the signed transaction already.
+    pub(crate) fn advance_transfers(&mut self, now: u64) -> Result<Vec<Report>, WalletError> {
+        let before = self.rgb.transfers()?;
+        let records = self.state.records.iter();
+        let published: BTreeMap<String, String> = records
+            .flat_map(|(name, record)| {
+                let live = record.invoices.iter().filter(|invoice| invoice.takes_payments(now));
+                live.map(|invoice| (invoice.text.clone(), name.clone()))
+            })
+            .collect();
+        if published.is_empty() && !before.iter().any(Moving::is_open) {
+            return Ok(vec![]);
+        }
+        let result = self.rgb.refresh()?;
+        let labels = self.labels_of_transfers()?;
+        let mut reports = vec![];
+        // a payment to a published invoice is a new transfer
+        for after in self.rgb.transfers()? {
+            let label = after.invoice.as_ref().and_then(|invoice| published.get(invoice));
+            let known = before.iter().find(|before| before.idx == after.idx).map(|before| before.status);
+            let (changed, open) = (known != Some(after.status), after.is_open());
+            let failure = result.get(&after.batch).and_then(|result| result.failure.clone());
+            // the receive that waits for the first payment to a published invoice, also at its end
+            let idle = label.is_some() && after.txid.is_none() && after.consignment.is_none();
+            if (!changed && !open) || (idle && failure.is_none()) {
+                continue;
+            }
+            let label = label.or_else(|| labels.get(&after.batch)).cloned();
+            let moved = Move { incoming: after.incoming, txid: after.txid, status: after.status };
+            let news = match failure {
+                Some(failure) if !changed => News::Failed(failure.into()),
+                _ if changed => News::Did(Deed::Transfer(moved)),
+                _ => News::Waits(Wait::Transfer(moved)),
+            };
+            reports.push(Report { label, news });
+        }
+        Ok(reports)
+    }
+
+    /// The names whose tokens move, by the number of the transfer.
+    fn labels_of_transfers(&self) -> Result<BTreeMap<i32, String>, WalletError> {
+        let mut labels = BTreeMap::new();
+        for (label, name) in &self.state.names {
+            let bought = name.purchase.as_ref().map(|purchase| &purchase.token);
+            for token in name.token.iter().chain(bought) {
+                let transfers = self.rgb.transfers_of(&token.asset_id)?;
+                labels.extend(transfers.into_iter().map(|transfer| (transfer.batch, label.clone())));
+            }
+        }
+        Ok(labels)
+    }
+}
+
+/// The details of an asset that looks like the token of a name.
+fn name_details(details: Option<&str>) -> Option<&str> {
+    details.filter(|details| details.starts_with(NAME_DETAILS))
+}

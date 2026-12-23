@@ -13,7 +13,7 @@ use rgb_names::select::{Context, Selected};
 use rgb_names::spec::free_root_id;
 use rgb_names_chain::{Source, SourceError, Unknown, Unspent};
 
-pub use name::{Held, check_name, read_state};
+pub use name::{Held, check_name, read_name, read_state};
 pub use proof::{MAX_PROOF, MAX_TEXTS, Proof, ProofFormError};
 pub use reason::{Reason, Refusal};
 pub use record::{NoRecord, TextFault, check_record};
@@ -67,8 +67,8 @@ pub fn verify_under(source: &dyn Source, root: &PaidRoot, proof: &Proof, now: u6
     Ok(Verified { held, output, selected, on_trust_of: source.server().map(str::to_owned) })
 }
 
-/// The checks 2 to 5 at one chain tip.
-fn held_token(source: &dyn Source, root: &PaidRoot, proof: &Proof, now: u64) -> Result<(Held, Unspent), Refusal> {
+/// The checks 2 to 5 at one chain tip. The wallet of a buyer runs them on the token that it received.
+pub fn held_token(source: &dyn Source, root: &PaidRoot, proof: &Proof, now: u64) -> Result<(Held, Unspent), Refusal> {
     let mut last = Refusal::new(check::TOKEN, Unknown::from(SourceError::NewBlocks)).by(source);
     for _ in 0..READS {
         let held = check_name(source, root, &proof.name, now)?;

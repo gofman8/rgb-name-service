@@ -1,9 +1,13 @@
 //! What the regtest scenarios share. A scenario ends with a panic at the first wrong value.
+pub mod asset_wallet;
 pub mod dns_proxy;
+pub mod home;
 pub mod http_server;
 pub mod program;
 pub mod proxy;
+pub mod restored;
 pub mod stack;
+pub mod stop;
 pub mod tap;
 pub mod test_chain;
 pub mod test_dns;
@@ -13,11 +17,15 @@ pub mod test_rgb;
 pub mod test_root;
 pub mod test_user;
 pub mod test_wallet;
+pub mod trade;
 
+pub use asset_wallet::AssetWallet;
 pub use dns_proxy::{DnsProxy, DnsReply};
+pub use home::{Home, IssuedRoot, Servers};
 pub use http_server::HttpServer;
 pub use proxy::{Proxy, Reply};
 pub use stack::Stack;
+pub use stop::{StoppingSource, WriteStop};
 pub use tap::Tap;
 pub use test_chain::TestChain;
 pub use test_dns::TestDns;
@@ -26,3 +34,4 @@ pub use test_publisher::TestPublisher;
 pub use test_root::TestRoot;
 pub use test_user::TestUser;
 pub use test_wallet::{Coin, TestWallet};
+pub use trade::Checked;

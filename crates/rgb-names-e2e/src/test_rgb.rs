@@ -1,23 +1,21 @@
 //! Holders of name tokens with wallets of rgb-lib. A buyer pays and receives with calls of the released rgb-lib only.
 //! After a receive on a hidden output, the export of the proof needs `export_allocation_proof` of the patch.
 use std::collections::HashMap;
-use std::env;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use bitcoin::{Address, Amount, Network, OutPoint, Psbt, Script, ScriptBuf, Sequence, Transaction, Txid};
+use bitcoin::{Amount, OutPoint, Psbt, Script, ScriptBuf, Sequence, Transaction};
 use rgb_lib::keys::{WitnessVersion, generate_keys};
-use rgb_lib::wallet::{
-    DatabaseType, IndexerConfig, Invoice, Online, OnlineOptions, Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline,
-    SinglesigKeys, Wallet, WalletData, WitnessData,
-};
-use rgb_lib::{AssetSchema, Assignment, BitcoinNetwork, ReceiveAmountPolicy};
+use rgb_lib::wallet::{Invoice, Online, Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline, Wallet, WitnessData};
+use rgb_lib::{Assignment, BitcoinNetwork, ReceiveAmountPolicy};
 use rgb_names::root::{ChainNet, PaidRoot, Parameters};
 use rgb_names::text::{Signed, Statement};
 use rgb_names::{bip322, uri};
 use rgbstd::containers::{Contract, FileContent, ValidContract};
 use tempfile::TempDir;
 
+use crate::asset_wallet::{endpoint, go_online, open};
+use crate::home::{Servers, script};
 use crate::stack::{Stack, now};
 use crate::test_root::TestRoot;
 use crate::test_wallet::{Coin, FEE, output, unsigned};
@@ -67,31 +65,13 @@ impl RgbWallet {
     /// A new wallet with bitcoin. Its first output for a token is the owner output of a claim.
     pub fn without_spare(stack: &Stack) -> Self {
         let dir = tempfile::tempdir().expect("a folder");
-        let data = WalletData {
-            data_dir: text(dir.path()),
-            bitcoin_network: BitcoinNetwork::Regtest,
-            database_type: DatabaseType::Sqlite,
-            max_allocations_per_utxo: 1,
-            supported_schemas: vec![AssetSchema::Uda],
-            allow_reckless_schemas: false,
-            address_reuse_vanilla: false,
-            address_reuse_colored_auto: false,
-        };
         let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
-        let mut wallet = Wallet::new(data, SinglesigKeys::from_keys(&keys, None)).expect("a wallet");
+        let mut wallet = open(dir.path(), &keys.mnemonic);
         stack.pay(&script(&wallet.get_address().expect("an address")), Amount::from_sat(1_000_000));
         mine(stack, 1);
-        let options = OnlineOptions {
-            indexer_config: IndexerConfig::Electrum { url: format!("tcp://{}", stack.electrs()) },
-            skip_consistency_check: false,
-            vanilla_sync_lookback: 20,
-            failed_witness_receive_grace_secs: 3_600,
-            proxy_auth_keys: HashMap::new(),
-            evm_chains: HashMap::new(),
-        };
-        let online = wallet.go_online(options).expect("the Electrum server answers");
-        let port = env::var("RNS_PROXY_PORT").expect("RNS_PROXY_PORT is not set: use scripts/e2e.sh");
-        RgbWallet { wallet, online, dir, proxy: format!("rpc://127.0.0.1:{port}/json-rpc") }
+        let servers = Servers::of(stack);
+        let online = go_online(&mut wallet, &servers);
+        RgbWallet { wallet, online, dir, proxy: endpoint(&servers) }
     }
 
     /// The wallet goes on with its transfers: it reads the proxy and the chain.
@@ -169,7 +149,7 @@ impl RgbWallet {
         buyer.refresh();
         self.refresh();
         let consignment = std::fs::read(self.wallet.get_send_consignment_path(asset, &txid)).expect("the consignment");
-        (transaction(stack, &txid), consignment)
+        (stack.transaction(&txid.parse().expect("an ID")), consignment)
     }
 
     /// The output of this wallet that holds the token.
@@ -247,17 +227,6 @@ pub fn contract_file(contract: &Contract) -> Vec<u8> {
 /// The text of a contract ID in rgb-lib.
 pub fn asset_id(contract_id: [u8; 32]) -> String {
     rgb_lib::ContractId::from(contract_id).to_string()
-}
-
-fn transaction(stack: &Stack, txid: &str) -> Transaction {
-    let txid: Txid = txid.parse().expect("an ID");
-    let raw = stack.rpc("getrawtransaction", serde_json::json!([txid]));
-    bitcoin::consensus::encode::deserialize_hex(raw.as_str().expect("a transaction")).expect("a transaction")
-}
-
-fn script(address: &str) -> ScriptBuf {
-    let address: Address<_> = address.parse().expect("an address");
-    address.require_network(Network::Regtest).expect("an address of regtest").script_pubkey()
 }
 
 fn text(path: &Path) -> String {

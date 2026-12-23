@@ -3427,9 +3427,11 @@ dependencies = [
  "bitcoin",
  "clap",
  "rgb-names",
+ "rgb-names-chain",
  "rgb-names-check",
  "rgb-names-publisher",
  "rgb-names-resolver",
+ "rgb-names-wallet",
  "rgb-ops",
  "rgb-strict-encoding",
  "serde",
@@ -3452,6 +3454,7 @@ dependencies = [
  "rgb-names-publisher",
  "rgb-names-resolver",
  "rgb-names-verify",
+ "rgb-names-wallet",
  "rgb-ops",
  "rgb-schemas",
  "serde_json",
@@ -3507,6 +3510,21 @@ dependencies = [
  "rgb-ops",
  "rgb-schemas",
  "rgb-strict-encoding",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.22",
+]
+
+[[package]]
+name = "rgb-names-wallet"
+version = "0.1.0"
+dependencies = [
+ "bitcoin",
+ "rgb-lib",
+ "rgb-names",
+ "rgb-names-chain",
+ "rgb-names-verify",
  "serde",
  "serde_json",
  "tempfile",

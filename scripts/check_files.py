@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""RUN-12: no mark of unfinished work and no path of a user directory in the files of the project."""
+"""RUN-12: no mark of unfinished work and no path of a user directory in the files of the project.
+
+It also fails if a file without `test` in its path holds a secret key or a seed. The vectors of the rules are test keys too.
+"""
 import re
 import subprocess
 import sys
@@ -13,6 +16,11 @@ import cases  # noqa: E402
 MARKS = re.compile(rb"\b(?:TO" rb"DO|TB" rb"D|FIX" rb"ME)\b|\b(?:to" rb"do|un" rb"implemented)!")
 PATHS = re.compile(rb"/(?:Us" rb"ers|ho" rb"me)/[A-Za-z0-9_.-]+|[A-Za-z]:\\Us" rb"ers\\")
 
+SECRETS = re.compile(rb"(?i)(?:secret|private|seed|entropy|password)[^\n]{0,40}?"
+                     rb"\b(?:[0-9a-f]{64}|[A-Za-z0-9+/]{43}=)(?![0-9A-Za-z])"
+                     rb"|BEGIN [A-Z ]*PRIVATE" rb" KEY|\b[KLc][1-9A-HJ-NP-Za-km-z]{51}\b")
+VECTORS = {"spec/v1/aliases.json", "spec/v1/records.json"}
+
 
 def main():
     listed = subprocess.run(["git", "-C", str(TOP), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
@@ -22,11 +30,17 @@ def main():
         assert MARKS.search(sample), sample
     for sample in (b"/Us" b"ers/name/x", b"/ho" b"me/name", b"C:\\Us" b"ers\\name"):
         assert PATHS.search(sample), sample
-    marks, paths = [], []
+    for sample in (b'"secret": "' + b"0a" * 32 + b'"', b"seed = " + b"A" * 43 + b"=", b"BEGIN PRIVATE" b" KEY", b"c" + b"N" * 51):
+        assert SECRETS.search(sample), sample
+    marks, paths, secrets = [], [], []
     for name in files:
         text = (TOP / name).read_bytes()
         marks += [f"{name}: {m.group().decode()}" for m in MARKS.finditer(text)]
         paths += [f"{name}: {m.group().decode('utf-8', 'replace')}" for m in PATHS.finditer(text)]
+        if "test" not in name.lower() and name not in VECTORS:
+            secrets += [name for _ in SECRETS.finditer(text)]
+    if secrets:
+        sys.exit(f"a secret stands in a file without `test` in its path: {', '.join(secrets)}")
     cases.equal("RUN-12", "no-unfinished-marks", marks, [], f"{len(files)} files, {len(marks)} marks")
     cases.equal("RUN-12", "no-local-paths", paths, [], f"{len(files)} files, {len(paths)} paths")
 
