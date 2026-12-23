@@ -102,7 +102,8 @@ impl fmt::Display for Anchor {
 pub struct Proved {
     pub uri: String,
     pub invoice: Invoice,
-    /// Unix seconds. The first signature of the proof expires then.
+    /// The first and the last Unix second in which every signature of the proof is valid.
+    pub valid_from: u64,
     pub valid_until: u64,
     /// The lowest signed TTL of the proof, in seconds.
     pub max_ttl: u32,
@@ -178,7 +179,8 @@ pub fn check(
     if invoice.is_expired(now) {
         return Err(ProofError::InvoiceExpired);
     }
-    Ok(Proved { uri, invoice, valid_until: verified.expires, max_ttl: verified.max_cache_ttl })
+    let (valid_from, valid_until) = (verified.valid_from, verified.expires);
+    Ok(Proved { uri, invoice, valid_from, valid_until, max_ttl: verified.max_cache_ttl })
 }
 
 #[cfg(test)]

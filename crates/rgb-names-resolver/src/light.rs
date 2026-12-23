@@ -92,15 +92,29 @@ impl Resolver {
         Resolver { limit, ..self }
     }
 
-    /// Reads `name@domain` and gives its payment instruction for the network at the time `now`.
+    /// Reads `name@domain` and gives its payment instruction for the network. `clock` gives the Unix seconds.
     ///
     /// A wrong alias is refused, and a name that is nearly an alias needs `confirmed`, both before any query.
-    pub fn resolve(&self, name: &str, confirmed: bool, network: ChainNet, now: u64) -> Result<Answer, ResolveError> {
-        let input = input::read(name)?;
-        if input.ask_first && !confirmed {
-            return Err(ResolveError::AskFirst);
-        }
+    pub fn resolve(
+        &self,
+        name: &str,
+        confirmed: bool,
+        network: ChainNet,
+        clock: impl Fn() -> u64,
+    ) -> Result<Answer, ResolveError> {
+        self.answer(read(name, confirmed)?, network, clock)
+    }
+
+    /// Asks for the name that the user typed.
+    pub(crate) fn answer(
+        &self,
+        input: Input,
+        network: ChainNet,
+        clock: impl Fn() -> u64,
+    ) -> Result<Answer, ResolveError> {
         let (proof, ttl) = self.query(&input)?;
+        // a slow server must not make an invoice or a signature look valid that ended meanwhile
+        let now = clock();
         let found = proof::check(&proof, &input, &self.anchors, network, now)?;
         let mut cache_until = now.saturating_add(ttl.min(found.max_ttl).into()).min(found.valid_until);
         if let Some(expiry) = found.invoice.expiry {
@@ -129,6 +143,12 @@ impl Resolver {
         }
         builder.finish_proof().map_err(|()| ResolveError::TooManyAnswers)
     }
+}
+
+/// Reads the text of the user before any query.
+pub(crate) fn read(name: &str, confirmed: bool) -> Result<Input, ResolveError> {
+    let input = input::read(name)?;
+    if input.ask_first && !confirmed { Err(ResolveError::AskFirst) } else { Ok(input) }
 }
 
 /// The header of an answer without an error and without a record.
@@ -184,7 +204,7 @@ mod tests {
     }
 
     fn ask(resolver: &Resolver, name: &str, confirmed: bool) -> ResolveError {
-        resolver.resolve(name, confirmed, ChainNet::BitcoinRegtest, 1_798_000_000).unwrap_err()
+        resolver.resolve(name, confirmed, ChainNet::BitcoinRegtest, || 1_798_000_000).unwrap_err()
     }
 
     #[test]

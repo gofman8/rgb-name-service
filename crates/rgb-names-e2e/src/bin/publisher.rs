@@ -1,0 +1,484 @@
+//! Two publishers as programs: one with the node and one with the Electrum server, each with its zone in Knot DNS.
+use rgb_names::bip322::Bip322Error;
+use rgb_names::label::LabelError;
+use rgb_names::numbers::Numbers;
+use rgb_names::replay::NameState;
+use rgb_names::root::RootError;
+use rgb_names::select::{NoAnswer, Refused};
+use rgb_names::text::{Body, Signed, Signer, Statement};
+use rgb_names_chain::{SourceError, Unknown};
+use rgb_names_check::{equal, holds};
+use rgb_names_e2e::stack::{now, reaches, wait};
+use rgb_names_e2e::test_dns::invoice_uri;
+use rgb_names_e2e::test_names::{FreeName, NETWORK, Name, TestNames, delegation_to, key_pair, record_by};
+use rgb_names_e2e::test_publisher::{TestPublisher, Text, core_source, distance, electrum_source, hex};
+use rgb_names_e2e::test_rgb::{RgbWallet, mine};
+use rgb_names_e2e::{Coin, DnsProxy, Proxy, Reply, Stack, TestDns};
+use rgb_names_publisher::dns::{MAX_TTL, PAYER_TIME};
+use rgb_names_resolver::{Anchor, ProofError, ResolveError, Resolver};
+use rgb_names_verify::{NoRecord, Proof, Reason, TokenFault, check, verify_paid};
+use serde_json::{Value, json};
+
+const HOUR: u64 = 3_600;
+const DAY: u64 = 24 * HOUR;
+/// The most bytes of one string in a text record.
+const PART: usize = 255;
+
+/// This name gets a renewal and keeps its record until the end of the scenario.
+const ALICE: &str = "alice";
+const INVOICE: &str = "invoice-ends";
+const RECORD: &str = "record-ends";
+const DELEGATION: &str = "delegation-ends";
+const WHILE_STOPPED: &str = "ends-while-stopped";
+const SPENT: &str = "spent";
+const SPENT_WHILE_STOPPED: &str = "spent-while-stopped";
+const NOT_RENEWED: &str = "not-renewed";
+const UNDONE: &str = "undone";
+const SOLD: &str = "sold";
+const NAMES: [&str; 8] = [ALICE, INVOICE, RECORD, DELEGATION, WHILE_STOPPED, SPENT, SPENT_WHILE_STOPPED, NOT_RENEWED];
+
+struct Scenario {
+    stack: Stack,
+    dns: TestDns,
+    names: TestNames,
+    /// The servers between the publishers and their sources.
+    sources: [Proxy; 2],
+    /// A time soon after the start, for the ends of the records.
+    start: u64,
+}
+
+/// An invoice that ends long after the scenario.
+fn lasting_uri(s: &Scenario) -> String {
+    invoice_uri(s.start + 30 * DAY, 20)
+}
+
+fn main() {
+    let mut s = Scenario::new();
+    s.stack.mine_until(s.names.open());
+    let names = s.names.register(&s.stack, &NAMES);
+    let name = |label: &str| names.iter().find(|name| name.label == label).expect("a name of the scenario");
+    let [core, electrs] = &s.sources;
+    let new = |domain, source| {
+        TestPublisher::new((&s.stack, &s.dns), domain, &s.names.test, &s.names.file, source, json!({}))
+    };
+    let mut publishers =
+        [new("names.example", core_source(&core.address())), new("other.example", electrum_source(&electrs.address()))];
+    for publisher in &mut publishers {
+        publisher.start();
+        publisher.follow(&s.stack);
+    }
+
+    six_checks(&s, &publishers, name(ALICE), name(SPENT));
+    let alice = records(&s, &publishers, name(ALICE));
+    let free = free_name(&s, &publishers);
+    let stays = [(ALICE, alice.as_str()), (free.0.as_str(), free.1.as_str())];
+    let uri = lasting_uri(&s);
+    for label in [SPENT, SPENT_WHILE_STOPPED, NOT_RENEWED] {
+        publish(&publishers, name(label), &[&name(label).record(1, s.start + 30 * DAY, &uri)], &uri);
+    }
+    ends(&s, &publishers, [INVOICE, RECORD, DELEGATION].map(name));
+    unknown_state(&s, &publishers, name(SPENT), name(ALICE));
+    while_stopped(&s, &mut publishers, name(WHILE_STOPPED), name(SPENT_WHILE_STOPPED), &stays);
+    s.names.renew(&s.stack, ALICE);
+    reorganization(&mut s, &publishers);
+    end_of_term(&s, &publishers, name(NOT_RENEWED), &stays);
+    sale(&mut s, &publishers);
+    publishers.iter_mut().for_each(TestPublisher::stop);
+}
+
+impl Scenario {
+    fn new() -> Self {
+        let (stack, dns) = (Stack::from_env(), TestDns::from_env());
+        let names = TestNames::new(&stack, Numbers::regtest(), 0x41, NAMES.len() + 3);
+        let node = stack.core_url().strip_prefix("http://").expect("the address of the node");
+        let sources = [Proxy::core(stack.port(), node), Proxy::electrum(stack.port(), stack.electrs())];
+        Scenario { stack, dns, names, sources, start: now() }
+    }
+}
+
+/// Uploads the proof to every publisher and waits for its record.
+fn publish(publishers: &[TestPublisher], name: &Name, texts: &[&Signed], uri: &str) {
+    for publisher in publishers {
+        let (status, answer) = publisher.add_proof(&name.proof(texts));
+        assert_eq!(status, 200, "{}: {answer}", name.label);
+        publisher.wait_uri(name.label, uri);
+    }
+}
+
+/// The status, the number of the check and the reason of a refused proof.
+type Answer = (u16, Value, String);
+
+fn answer((status, answer): (u16, Value)) -> Answer {
+    // a refused text has its own reason
+    let reason = answer["texts"][0]["reason"].as_str().or(answer["reason"].as_str());
+    (status, answer["check"].clone(), reason.unwrap_or_default().to_owned())
+}
+
+/// One proof with one fault for each check. The proof without a fault comes last.
+fn six_checks(s: &Scenario, publishers: &[TestPublisher; 2], alice: &Name, other: &Name) {
+    let uri = lasting_uri(s);
+    let record = alice.record(1, s.start + 30 * DAY, &uri);
+    let good = alice.proof(&[&record]);
+    let with = |change: &dyn Fn(&mut Proof)| {
+        let mut proof = good.clone();
+        change(&mut proof);
+        proof
+    };
+    let other_root = [0x55; 32];
+    let expected = alice.root;
+    // the text of the holder with the signature of another key
+    let foreign = record.statement().clone().sign_bip322(&other.claimed.owner.output.script_pubkey, &other.key);
+    let foreign = foreign.expect("a signature");
+    let faults: [(&str, u8, Proof, [Reason; 2]); 6] = [
+        ("check-1-refused", check::ROOT, with(&|proof| proof.root = other_root), {
+            let reason = || RootError::ContractId { found: other_root, expected }.into();
+            [reason(), reason()]
+        }),
+        (
+            "check-2-refused",
+            check::LABEL,
+            with(&|proof| proof.name = "alice!".into()),
+            [LabelError::Character.into(), LabelError::Character.into()],
+        ),
+        ("check-3-refused", check::PAYMENTS, good.clone(), {
+            let refused = SourceError::Refused { code: -1, message: "no scan".into() };
+            [Unknown::from(refused).into(), Unknown::from(SourceError::HistoryCut).into()]
+        }),
+        (
+            "check-4-refused",
+            check::REPLAY,
+            with(&|proof| proof.name = "nobody".into()),
+            [Reason::NotHeld(NameState::Free), Reason::NotHeld(NameState::Free)],
+        ),
+        ("check-5-refused", check::TOKEN, with(&|proof| proof.consignment = Some(other.claimed.token.clone())), {
+            let reason = || TokenFault::OtherContract { found: other.claimed.id, expected: alice.claimed.id }.into();
+            [reason(), reason()]
+        }),
+        ("check-6-refused", check::RECORD, with(&|proof| proof.texts = vec![foreign.encode()]), {
+            let fault = Refused::Signature(Bip322Error::Signature.into());
+            let reason = || NoRecord { why: NoAnswer::NoRecord, texts: vec![(0, fault.into())] }.into();
+            [reason(), reason()]
+        }),
+    ];
+    let [core, electrs] = &s.sources;
+    for (case, number, proof, reasons) in faults {
+        if number == check::PAYMENTS {
+            core.change(|method, _, answer| match method {
+                "scanblocks" => Reply::Error(-1, "no scan".into()),
+                _ => answer.into(),
+            });
+            // the server hides the payments
+            electrs.change(|method, _, answer| match method {
+                "blockchain.scripthash.get_history" => Reply::Result(json!([])),
+                _ => answer.into(),
+            });
+        }
+        let status = if number == check::PAYMENTS { 503 } else { 422 };
+        let found = publishers.each_ref().map(|publisher| answer(publisher.add_proof(&proof)));
+        let expected = reasons.map(|reason| (status, json!(number), reason.to_string()));
+        let mut texts = found.each_ref().map(|(_, _, reason)| reason.as_str()).to_vec();
+        texts.dedup();
+        let fact = format!("status {status}, check {number}: {}", texts.join(" | "));
+        let zones = publishers.each_ref().map(TestPublisher::names);
+        equal("REQ-50", case, (found.clone(), zones), (expected, [vec![], vec![]]), fact);
+        core.honest();
+        electrs.honest();
+    }
+    for publisher in publishers {
+        assert_eq!(publisher.get("/v1/names/alice").0, 404);
+        publisher.follow(&s.stack);
+    }
+    let statuses = publishers.each_ref().map(|publisher| publisher.add_proof(&good).0);
+    reaches(|| has(publishers, ALICE) == [true; 2]);
+    let found = (statuses, publishers.each_ref().map(TestPublisher::names));
+    let fact = format!("status {} and {}, the two zones have the names {:?}", statuses[0], statuses[1], found.1);
+    equal("REQ-50", "good-proof-published", found, ([200; 2], [(); 2].map(|()| vec![ALICE.to_owned()])), fact);
+}
+
+/// A new record with a long URI and with parameters for other payments. Gives the URI.
+fn records(s: &Scenario, publishers: &[TestPublisher; 2], alice: &Name) -> String {
+    let other = ["lno=lno1example", "sp=sp1example"];
+    let uri = format!("{}&{}", invoice_uri(s.start + 30 * DAY, 60), other.join("&"));
+    let record = alice.record(2, s.start + 30 * DAY, &uri);
+    let statuses = publishers.each_ref().map(|publisher| publisher.add_texts(ALICE, &[record.encode()]).0);
+    let texts = || publishers.each_ref().map(|publisher| publisher.texts(ALICE));
+    let whole = |texts: &Vec<Text>| texts.iter().any(|text| text.uri() == uri);
+    reaches(|| texts().iter().all(whole));
+    let texts = texts();
+    let counts = texts.each_ref().map(Vec::len);
+    let carries = |texts: &Vec<Text>| {
+        let uri = texts.first().map(Text::uri).unwrap_or_default();
+        uri.starts_with("bitcoin:") && uri.matches("bitcoin:").count() == 1 && uri.contains("rgb=")
+    };
+    let one = statuses == [200; 2] && counts == [1; 2] && texts.iter().all(carries);
+    let fact = format!("status {} and {}, then {} and {} records", statuses[0], statuses[1], counts[0], counts[1]);
+    holds("REQ-51", "one-txt-record", one, fact);
+    let lengths = texts.each_ref().map(|texts| texts.iter().flat_map(|text| &text.parts).map(String::len).collect());
+    let lengths: [Vec<usize>; 2] = lengths;
+    let long = |parts: &Vec<usize>| parts.iter().sum::<usize>() > PART && parts.iter().all(|part| *part <= PART);
+    let fact = format!("{} bytes come in strings of {:?} and {:?} bytes", uri.len(), lengths[0], lengths[1]);
+    holds("REQ-51", "long-uri-read-whole", texts.iter().all(whole) && lengths.iter().all(long), fact);
+
+    let proxy = DnsProxy::recursive(s.stack.port(), s.dns.server);
+    let anchor = s.dns.anchor.to_string();
+    let last = if anchor.ends_with('0') { "1" } else { "0" };
+    let wrong: Anchor = format!("{}{last}", &anchor[..anchor.len() - 1]).parse().expect("a key");
+    let resolve = |publisher: &TestPublisher, anchor: &Anchor| {
+        let resolver = Resolver::new(proxy.address()).with_anchors(vec![anchor.clone()]);
+        let answer = resolver.resolve(&format!("{ALICE}@{}", publisher.domain), false, NETWORK, now);
+        answer.map(|answer| answer.uri).map_err(|e| e.to_string())
+    };
+    let signed = publishers.each_ref().map(|publisher| resolve(publisher, &s.dns.anchor));
+    let refused = publishers.each_ref().map(|publisher| resolve(publisher, &wrong));
+    let expected = (
+        [Ok(uri.clone()), Ok(uri.clone())],
+        [(); 2].map(|()| Err::<String, _>(ResolveError::from(ProofError::Signature).to_string())),
+    );
+    let fact = format!("the resolver follows the signatures from the root key; with another key: {:?}", refused[0]);
+    equal("REQ-51", "signed-by-dnssec", (signed.clone(), refused), expected, fact);
+    let kept = |uri: &Result<String, String>| {
+        uri.as_ref().is_ok_and(|uri| other.iter().all(|parameter| uri.split(['?', '&']).any(|part| part == *parameter)))
+    };
+    let last = |uri: &Result<String, String>| {
+        uri.as_ref()
+            .map(|uri| uri.split_at(uri.len().saturating_sub(other.join("&").len())).1.to_owned())
+            .map_err(String::clone)
+    };
+    let fact = format!("the URIs of the resolver end with {:?}", signed.each_ref().map(last));
+    holds("REQ-51", "other-parameters-kept", signed.iter().all(kept), fact);
+    fetched_proof(s, publishers, &uri);
+    uri
+}
+
+/// A wallet that knows only the address of a publisher checks the proof with its own node.
+fn fetched_proof(s: &Scenario, publishers: &[TestPublisher; 2], uri: &str) {
+    let verify = |json: &str| {
+        let proof = Proof::from_json(json.as_bytes()).map_err(|e| e.to_string())?;
+        let verified = verify_paid(&s.stack.core(), &s.names.file, &s.names.root.contract_id(), NETWORK, &proof, now());
+        verified.map(|verified| verified.selected.uri).map_err(|refusal| refusal.to_string())
+    };
+    let found = publishers.each_ref().map(|publisher| {
+        let (_, known) = publisher.get("/.well-known/rgb-names.json");
+        assert_eq!(known["paidRoot"], hex(&s.names.root.contract_id()));
+        let url = format!("{}/v1/names/{ALICE}", known["interface"].as_str().unwrap_or_default());
+        let response = ureq::get(&url).call().map_err(|e| e.to_string())?;
+        let tag = response.header("etag").unwrap_or_default().to_owned();
+        let json = response.into_string().map_err(|e| e.to_string())?;
+        let changed = verify(&json.replace("lno1example", "lno1changed"));
+        assert!(changed.is_err_and(|why| why.starts_with("check 6")));
+        let again = ureq::get(&url).set("if-none-match", &tag).call().map_err(|e| e.to_string())?;
+        assert_eq!(again.status(), 304);
+        verify(&json).map(|uri| (uri, json.len()))
+    });
+    let sizes = found.each_ref().map(|found| found.as_ref().map_or(0, |(_, size)| *size));
+    let found = found.map(|found| found.map(|(uri, _)| uri));
+    let fact = format!("proofs of {} and {} bytes pass the six checks with the node", sizes[0], sizes[1]);
+    equal("REQ-55", "proof-fetched", found, [(); 2].map(|()| Ok(uri.to_owned())), fact);
+}
+
+/// A free name with one record, which needs no Bitcoin data. Gives the alias and the URI.
+fn free_name(s: &Scenario, publishers: &[TestPublisher; 2]) -> (String, String) {
+    let (free, uri) = (FreeName::new(0x61), lasting_uri(s));
+    let record = free.record(1, s.start + 30 * DAY, &uri).encode();
+    for publisher in publishers {
+        let (status, answer) = publisher.add_texts(&free.alias, std::slice::from_ref(&record));
+        assert_eq!(status, 200, "{answer}");
+        publisher.wait_uri(&free.alias, &uri);
+    }
+    (free.alias, uri)
+}
+
+/// Three names whose records end at the same time, each for another reason.
+fn ends(s: &Scenario, publishers: &[TestPublisher; 2], [invoice, record, delegation]: [&Name; 3]) {
+    let (end, late, uri) = (now() + HOUR, s.start + 30 * DAY, lasting_uri(s));
+    let short = invoice_uri(end + PAYER_TIME, 20);
+    publish(publishers, invoice, &[&invoice.record(1, late, &short)], &short);
+    publish(publishers, record, &[&record.record(1, end, &uri)], &uri);
+    let key = key_pair(0x42);
+    let by_holder = delegation.sign(1, end, delegation_to(&key));
+    publish(publishers, delegation, &[&by_holder, &record_by(&key, &by_holder, 1, late, &uri)], &uri);
+
+    let cases =
+        [(INVOICE, "ends-before-invoice"), (RECORD, "ends-before-record"), (DELEGATION, "ends-before-delegation")];
+    // shortly before the removal
+    let mut offset = 0;
+    for publisher in publishers {
+        for (label, _) in cases {
+            assert_eq!(publisher.texts(label)[0].ttl, MAX_TTL);
+            let until = publisher.get(&format!("/v1/names/{label}/status")).1["zone"]["until"].as_u64();
+            offset = distance(until.expect("the time of the removal") - 3);
+        }
+        publisher.move_clock(offset);
+    }
+    // the last time at which each server gave the record, on the clock of the publishers
+    let mut last = [[None; 2]; 3];
+    let mut served = [[true; 2]; 3];
+    reaches(|| {
+        for ((last, served), (label, _)) in last.iter_mut().zip(&mut served).zip(cases) {
+            for ((last, served), publisher) in last.iter_mut().zip(served).zip(publishers) {
+                *served = publisher.uri(label).is_some();
+                if *served {
+                    *last = Some(now().saturating_add_signed(offset));
+                }
+            }
+        }
+        !served.as_flattened().contains(&true)
+    });
+    for ((last, served), (_, case)) in last.into_iter().zip(served).zip(cases) {
+        let before = last.map(|last| last.map_or(0, |last| end.saturating_sub(last)));
+        let good = served == [false; 2] && before.iter().all(|before| *before >= MAX_TTL.into());
+        let fact = format!("TTL {MAX_TTL} s, the last answers came {} s and {} s before the end", before[0], before[1]);
+        holds("REQ-52", case, good, fact);
+    }
+    assert!(publishers.iter().all(|publisher| publisher.uri(ALICE).is_some()));
+}
+
+/// The sources fail while the token of a name moves. The records stay until the publishers know more.
+fn unknown_state(s: &Scenario, publishers: &[TestPublisher; 2], spent: &Name, alice: &Name) {
+    let uri = lasting_uri(s);
+    s.sources.iter().for_each(|source| source.change(|_, _, _| Reply::Error(-1, "down".into())));
+    s.names.spend(&s.stack, spent);
+    let later = alice.record(3, s.start + 30 * DAY, &uri).encode();
+    for publisher in publishers {
+        wait("the state is unknown", || publisher.get("/v1/status").1["chain"] == "unknown");
+        assert_eq!(publisher.uri(SPENT).as_ref(), Some(&uri));
+        let (status, answer) = publisher.add_texts(ALICE, std::slice::from_ref(&later));
+        assert_eq!((status, &answer["error"]), (503, &json!("unknown")));
+    }
+    let before = has(publishers, SPENT);
+    s.sources.iter().for_each(Proxy::honest);
+    let gone = publishers.each_ref().map(|publisher| publisher.loses(SPENT));
+    left("gone-after-spend", publishers, SPENT, before, gone);
+}
+
+/// Which zones have a record of the name.
+fn has(publishers: &[TestPublisher; 2], label: &str) -> [bool; 2] {
+    publishers.each_ref().map(|publisher| publisher.uri(label).is_some())
+}
+
+/// Reports a record that was in both zones before an event and in none after it.
+fn left(case: &str, publishers: &[TestPublisher; 2], label: &str, before: [bool; 2], gone: [bool; 2]) {
+    let states = publishers.each_ref().map(|publisher| publisher.state(label));
+    let good = before == [true; 2] && gone == [true; 2] && states.iter().all(|(state, _)| state == "not-good");
+    let mut texts = states.map(|(state, reason)| format!("{state}: {reason}")).to_vec();
+    texts.dedup();
+    let fact = format!("served before {before:?}, gone after {gone:?}, {}", texts.join(" | "));
+    holds("REQ-53", case, good, fact);
+}
+
+/// A record ends, a token moves and a stranger changes the zones while no publisher runs.
+fn while_stopped(s: &Scenario, publishers: &mut [TestPublisher; 2], ends: &Name, spent: &Name, stays: &[(&str, &str)]) {
+    let (uri, end) = (lasting_uri(s), s.start + 2 * HOUR);
+    publish(publishers, ends, &[&ends.record(1, end, &uri)], &uri);
+    publishers[0].stop();
+    publishers[1].kill();
+    s.names.spend(&s.stack, spent);
+    for publisher in &*publishers {
+        publisher.move_clock(distance(end));
+        publisher.zone.set("stranger", &uri, MAX_TTL).expect("a change of the zone");
+        publisher.zone.remove(ALICE).expect("a change of the zone");
+    }
+    let before = [WHILE_STOPPED, SPENT_WHILE_STOPPED].map(|label| has(publishers, label));
+    let start = now().saturating_add_signed(distance(end));
+    publishers.iter_mut().for_each(TestPublisher::start);
+    let gone =
+        [WHILE_STOPPED, SPENT_WHILE_STOPPED].map(|label| publishers.each_ref().map(|publisher| publisher.loses(label)));
+    let (served, gone_at_start, state) = (before[0], gone[0], publishers[0].state(WHILE_STOPPED).0);
+    let fact =
+        format!("served without a publisher {served:?}, gone after the start {gone_at_start:?}, the name is {state}");
+    let good = served == [true; 2] && gone_at_start == [true; 2] && start >= end && state == "good";
+    holds("REQ-53", "gone-after-record-expiry", good, fact);
+    left("gone-after-spend-while-stopped", publishers, SPENT_WHILE_STOPPED, before[1], gone[1]);
+    for publisher in &*publishers {
+        assert!(publisher.loses("stranger"));
+        stays.iter().for_each(|(name, uri)| publisher.wait_uri(name, uri));
+    }
+}
+
+/// The token goes to a buyer, who starts with a lower number than the last one of the seller.
+fn sale(s: &mut Scenario, publishers: &[TestPublisher; 2]) {
+    let [mut seller, mut buyer] = [(); 2].map(|()| RgbWallet::new(&s.stack));
+    let owner = seller.owner();
+    let claimed = s.names.claim(&s.stack, &[(SOLD, owner.script.clone())]).remove(0);
+    seller.take(&owner);
+    let asset = seller.import(&claimed.token);
+    let root = s.names.root.contract_id();
+    let sign = |wallet: &RgbWallet, holder: &Coin, seq: u64, uri: &str| {
+        let (signer, body) = (Signer::Output(holder.outpoint), Body::Record { uri: uri.into() });
+        let statement = Statement { root, name: SOLD.into(), signer, seq, expires: s.start + 30 * DAY, body };
+        wallet.sign(&holder.output.script_pubkey, statement).encode()
+    };
+    let proof = |consignment: &[u8], text: String| Proof {
+        root,
+        name: SOLD.into(),
+        consignment: Some(consignment.to_vec()),
+        texts: vec![text],
+    };
+    let uris = [seller.uri(), buyer.uri()];
+    let first = proof(&claimed.token, sign(&seller, &claimed.owner, 9, &uris[0]));
+    for publisher in publishers {
+        assert_eq!(publisher.add_proof(&first).0, 200);
+        publisher.wait_uri(SOLD, &uris[0]);
+    }
+
+    let invoice = buyer.buy(&claimed.token, &asset, false);
+    let (tx, consignment) = seller.sell(&s.stack, &asset, &invoice, &mut buyer);
+    mine(&s.stack, 1);
+    assert!(publishers.iter().all(|publisher| publisher.loses(SOLD)));
+    mine(&s.stack, s.names.test.numbers.confirmations - 1);
+    buyer.refresh();
+    let outpoint = buyer.holding(&asset).expect("the buyer has the token");
+    let holder = Coin { outpoint, output: tx.output[outpoint.vout as usize].clone() };
+    let second = proof(&consignment, sign(&buyer, &holder, 1, &uris[1]));
+    for publisher in publishers {
+        assert_eq!(answer(publisher.add_proof(&first)).1, json!(check::TOKEN));
+        assert_eq!(publisher.add_proof(&second).0, 200);
+        publisher.wait_uri(SOLD, &uris[1]);
+        let old = publisher.add_texts(SOLD, &[sign(&seller, &claimed.owner, 10, &uris[0])]);
+        let reason = Refused::OtherHolder.to_string();
+        assert_eq!(answer(old), (422, json!(check::RECORD), reason));
+    }
+    // the name is read again while the depth of the last blocks grows
+    mine(&s.stack, s.names.test.numbers.confirmations);
+    for publisher in publishers {
+        publisher.follow(&s.stack);
+        assert_eq!(publisher.uri(SOLD).as_ref(), Some(&uris[1]));
+    }
+}
+
+/// The block with the claim leaves the chain. Later the claim gets into another block.
+fn reorganization(s: &mut Scenario, publishers: &[TestPublisher; 2]) {
+    let names = s.names.register(&s.stack, &[UNDONE]);
+    let [name] = &names[..] else { panic!("not one name") };
+    let uri = lasting_uri(s);
+    publish(publishers, name, &[&name.record(1, s.start + 30 * DAY, &uri)], &uri);
+    // after these blocks only a reorganization or an event of the name makes the publishers read it again
+    mine(&s.stack, s.names.test.numbers.confirmations);
+    publishers.iter().for_each(|publisher| publisher.follow(&s.stack));
+    let (tip, before) = (s.stack.height(), has(publishers, UNDONE));
+    s.stack.remove_blocks(name.claimed.height);
+    // blocks without the claim, which waits in the mempool again
+    (name.claimed.height..=tip + 1).for_each(|_| _ = s.stack.block(&[]));
+    s.stack.wait_electrs();
+    let gone = publishers.each_ref().map(|publisher| publisher.loses(UNDONE));
+    left("gone-after-reorganization", publishers, UNDONE, before, gone);
+    mine(&s.stack, s.names.test.numbers.confirmations);
+    publishers.iter().for_each(|publisher| publisher.wait_uri(UNDONE, &uri));
+}
+
+/// The term of a name without a renewal ends with a block.
+fn end_of_term(s: &Scenario, publishers: &[TestPublisher; 2], name: &Name, stays: &[(&str, &str)]) {
+    let expiry = name.claimed.height + s.names.test.numbers.term_unit;
+    s.stack.mine_until(expiry);
+    s.stack.wait_electrs();
+    publishers.iter().for_each(|publisher| publisher.follow(&s.stack));
+    let before = has(publishers, NOT_RENEWED);
+    mine(&s.stack, 1);
+    let gone = publishers.each_ref().map(|publisher| publisher.loses(NOT_RENEWED));
+    left("gone-after-name-expiry", publishers, NOT_RENEWED, before, gone);
+    for publisher in publishers {
+        let refused = answer(publisher.add_proof(&name.proof(&[&name.record(2, s.start + 30 * DAY, &lasting_uri(s))])));
+        assert_eq!(refused, (422, json!(check::REPLAY), Reason::NotHeld(NameState::Grace).to_string()));
+        stays.iter().for_each(|(name, uri)| assert_eq!(publisher.uri(name).as_deref(), Some(*uri)));
+    }
+}

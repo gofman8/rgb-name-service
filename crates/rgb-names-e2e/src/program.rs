@@ -1,10 +1,16 @@
 //! The program `rgb-names` beside the running scenario.
 use std::env;
+use std::path::PathBuf;
 use std::process::Command;
+
+/// The file of the program, which `scripts/e2e.sh` builds beside the scenario.
+pub fn path() -> PathBuf {
+    env::current_exe().expect("the path of the scenario").with_file_name("rgb-names")
+}
 
 /// Runs `rgb-names` and returns its output, or the text of its error.
 pub fn run(arguments: &[&str]) -> Result<String, String> {
-    let program = env::current_exe().expect("the path of the scenario").with_file_name("rgb-names");
+    let program = path();
     let output = Command::new(&program).args(arguments).output();
     let output = output.unwrap_or_else(|e| panic!("{}: {e}: use scripts/e2e.sh", program.display()));
     let text = |bytes| String::from_utf8(bytes).expect("text").trim_end().to_owned();

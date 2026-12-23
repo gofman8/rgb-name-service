@@ -1,6 +1,6 @@
 [package]
 name = "rgb-names-resolver"
-description = "Finds the payment URI of a name in the DNS and checks its DNSSEC proof"
+description = "Finds the payment URI of a name in the DNS and checks its DNSSEC proof and the proof of the name"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,4 +10,12 @@ publish.workspace = true
 bitcoin.workspace = true
 dnssec-prover.workspace = true
 rgb-names.workspace = true
+rgb-names-chain.workspace = true
+rgb-names-verify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

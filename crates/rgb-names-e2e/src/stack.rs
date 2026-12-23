@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use crate::proxy::ElectrumLine;
 
-const USER: &str = "user";
-const PASSWORD: &str = "default_password";
+pub(crate) const USER: &str = "user";
+pub(crate) const PASSWORD: &str = "default_password";
 const WALLET: &str = "wallet/miner";
 /// The services of the stack take the ports below this distance from the first one.
 const FIRST_PROXY: u16 = 20;
@@ -149,12 +149,20 @@ pub fn address(script: &Script) -> Address {
 }
 
 /// Polls until the condition holds and panics after a minute.
-pub fn wait(what: &str, mut condition: impl FnMut() -> bool) {
+pub fn wait(what: &str, condition: impl FnMut() -> bool) {
+    assert!(reaches(condition), "time-out: {what}");
+}
+
+/// Polls until the condition holds, for a minute at most. True if it holds at the end.
+pub fn reaches(mut condition: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + LIMIT;
     while !condition() {
-        assert!(Instant::now() < end, "time-out: {what}");
+        if Instant::now() >= end {
+            return false;
+        }
         thread::sleep(POLL);
     }
+    true
 }
 
 /// The clock in Unix seconds.

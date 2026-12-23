@@ -12,4 +12,7 @@ payments	15	scripts/e2e.sh payments
 sources	15	scripts/e2e.sh sources
 dns	15	scripts/e2e.sh dns only-dns
 proofs	15	scripts/e2e.sh proofs
+publisher	15	scripts/e2e.sh publisher dns
+names	15	scripts/e2e.sh names dns
+publishers	15	scripts/e2e.sh publishers dns
 ci	60	python3 -I scripts/check_ci.py

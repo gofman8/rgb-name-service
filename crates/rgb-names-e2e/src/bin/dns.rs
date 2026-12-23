@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -63,7 +65,7 @@ struct Test {
 
 impl Test {
     fn resolve(&self, name: &str) -> Result<Answer, ResolveError> {
-        self.resolver.resolve(name, false, REGTEST, now())
+        self.resolver.resolve(name, false, REGTEST, now)
     }
 
     /// The URI, or the reason of the refusal.
@@ -280,19 +282,79 @@ fn cache_times(test: &Test) {
         answer.to_vec().unwrap()
     });
     has_ttl(7);
+    // the server gives a higher TTL than the signed one in every answer that the proof uses
+    test.proxy.change(|_, answer| {
+        let mut answer = Message::from_vec(&answer).unwrap();
+        answer.answers.iter_mut().chain(&mut answer.authorities).for_each(|record| record.ttl = 1_000_000);
+        DnsReply::Message(answer.to_vec().unwrap())
+    });
+    has_ttl(ZONE_TTL);
     test.proxy.honest();
 
     // the invoice ends before the TTL
     let (zone, start) = (test.dns.zone("names.example"), now());
     let ttl = stay(start + DAY, start).unwrap().ttl;
     zone.set("soon", &invoice_uri(start + 40, 20), ttl).unwrap();
-    let at = |now| test.resolver.resolve("soon@names.example", false, REGTEST, now).map(|answer| answer.cache_until);
+    let soon = "soon@names.example";
+    let at = |now| test.resolver.resolve(soon, false, REGTEST, || now).map(|answer| answer.cache_until);
     assert_eq!([at(start), at(start + 39)], [Ok(start + 40), Ok(start + 40)]);
     assert_eq!(at(start + 40), Err(ProofError::InvoiceExpired.into()));
+    slow_answers(test, soon, start);
     zone.remove("soon").unwrap();
+    signature_ends(test);
 
-    let network = test.resolver.resolve(name, false, ChainNet::BitcoinSignet, now());
+    let network = test.resolver.resolve(name, false, ChainNet::BitcoinSignet, now);
     assert_eq!(network, Err(ProofError::OtherNetwork.into()));
+}
+
+/// Queries that take so long that the invoice of the name, which ends 40 s after `start`, ends meanwhile.
+fn slow_answers(test: &Test, name: &str, start: u64) {
+    let end = start + 40;
+    let at_the_last_answer = |time: u64| {
+        let clock = Arc::new(AtomicU64::new(end - 1));
+        let in_proxy = clock.clone();
+        test.proxy.change(move |_, answer| {
+            in_proxy.store(time, Ordering::SeqCst);
+            DnsReply::Message(answer)
+        });
+        let answer = test.resolver.resolve(name, false, REGTEST, || clock.load(Ordering::SeqCst));
+        answer.map(|answer| answer.cache_until)
+    };
+    assert_eq!(at_the_last_answer(end - 1), Ok(end));
+    assert_eq!(at_the_last_answer(end), Err(ProofError::InvoiceExpired.into()));
+
+    // the program has the clock of the computer
+    let (zone, end) = (test.dns.zone("names.example"), now() + 4);
+    zone.set("late", &invoice_uri(end, 20), MIN_TTL).unwrap();
+    let asked = Arc::new(AtomicU64::new(u64::MAX));
+    let in_proxy = asked.clone();
+    test.proxy.change(move |_, answer| {
+        in_proxy.fetch_min(now(), Ordering::SeqCst);
+        while now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        DnsReply::Message(answer)
+    });
+    let found = test.program("late@names.example", Some(&test.dns.anchor), &[]);
+    assert_eq!((found, asked.load(Ordering::SeqCst) < end), (refusal(ProofError::InvoiceExpired), true));
+    test.proxy.honest();
+    zone.remove("late").unwrap();
+}
+
+/// A record whose invoice ends after its signatures: the TTL ends with the first signature.
+fn signature_ends(test: &Test) {
+    let name = "mixed@cases.example";
+    let until = signed_time(test, name).1;
+    let at = |now| test.resolver.resolve(name, false, REGTEST, || now).map(|answer| answer.cache_until);
+    assert_eq!([at(until - ZONE_TTL - 1), at(until - 5), at(until)], [Ok(until - 1), Ok(until), Ok(until)]);
+}
+
+/// The first and the last second in which every signature for the name is valid.
+fn signed_time(test: &Test, name: &str) -> (u64, u64) {
+    let answer = test.resolve(name).unwrap();
+    let proved =
+        proof::check(&answer.proof, &answer.input, std::slice::from_ref(&test.dns.anchor), REGTEST, now()).unwrap();
+    (proved.valid_from, proved.valid_until)
 }
 
 /// Leaves out the records of one type in the answer and in the section behind it.
@@ -308,7 +370,7 @@ fn unsigned_answers(test: &Test, alice: &str) {
     let invalid = || refusal(ProofError::Signature);
     let whole = || Ok(alice.to_owned());
     let at = |name, now| {
-        let answer = test.resolver.resolve(name, false, REGTEST, now);
+        let answer = test.resolver.resolve(name, false, REGTEST, || now);
         answer.map(|answer| answer.uri).map_err(|e| e.to_string())
     };
     test.proxy.honest();
@@ -330,6 +392,10 @@ fn unsigned_answers(test: &Test, alice: &str) {
     let mark = test.both(name);
     test.proxy.honest();
     let [accepted_name, accepted_wildcard] = accepted;
+    // the invoice of this record ends later than the signatures
+    let long = "mixed@cases.example";
+    let (from, until) = signed_time(test, long);
+    assert!(from < now() && now() < until, "{from} to {until}");
     table(
         "REQ-56",
         "unsigned-refused",
@@ -339,13 +405,10 @@ fn unsigned_answers(test: &Test, alice: &str) {
             ("no key in the parent zone", parent, invalid()),
             ("a wildcard without the proof that no other name matches", other_name, invalid()),
             ("an answer that the server does not mark", mark, refusal(ResolveError::NotSigned)),
-            ("before the time of the signatures", at(name, now() - 3 * DAY), refusal(ProofError::NotYetValid)),
-            // the invoice of this record ends later than the signatures
-            (
-                "after the time of the signatures",
-                at("mixed@cases.example", now() + 3 * DAY),
-                refusal(ProofError::Expired),
-            ),
+            ("one second before the time of the signatures", at(long, from - 1), refusal(ProofError::NotYetValid)),
+            ("the first second of the signatures", at(long, from), marked("mixed")),
+            ("the last second of the signatures", at(long, until), marked("mixed")),
+            ("one second after the time of the signatures", at(long, until + 1), refusal(ProofError::Expired)),
             ("the whole answer", accepted_name, whole()),
             ("the whole answer with the wildcard", accepted_wildcard, marked("wildcard")),
         ],
@@ -453,7 +516,7 @@ fn changed_messages(test: &Test, name: &str, uri: &str, seed: u64) -> Outcomes {
     const ROUNDS: u64 = 200;
     let resolver = test.resolver.clone().with_limit(Duration::from_secs(5));
     test.proxy.honest();
-    resolver.resolve(name, false, REGTEST, now()).unwrap();
+    resolver.resolve(name, false, REGTEST, now).unwrap();
     let (_, answers) = test.proxy.count();
     let mut outcomes = Outcomes::default();
     for round in 0..ROUNDS {
@@ -474,7 +537,7 @@ fn changed_messages(test: &Test, name: &str, uri: &str, seed: u64) -> Outcomes {
             }
             DnsReply::Message(answer)
         });
-        outcomes.count(uri, || resolver.resolve(name, false, REGTEST, now()).ok().map(|answer| answer.uri));
+        outcomes.count(uri, || resolver.resolve(name, false, REGTEST, now).ok().map(|answer| answer.uri));
     }
     test.proxy.honest();
     outcomes
@@ -500,7 +563,7 @@ fn other_anchors(test: &Test, alice: &str) {
     let last = if text.ends_with('0') { "1" } else { "0" };
     let changed: Anchor = format!("{}{last}", &text[..text.len() - 1]).parse().unwrap();
     let library = |resolver: Resolver| {
-        resolver.resolve(name, false, REGTEST, now()).map(|answer| answer.uri).map_err(|e| e.to_string())
+        resolver.resolve(name, false, REGTEST, now).map(|answer| answer.uri).map_err(|e| e.to_string())
     };
     let with =
         |anchors: &[&Anchor]| library(test.resolver.clone().with_anchors(anchors.iter().copied().cloned().collect()));
@@ -578,7 +641,7 @@ fn records_that_are_no_instruction(test: &Test) {
 
     let silent = test.resolver.clone().with_limit(Duration::from_millis(300));
     test.proxy.change(|_, _| DnsReply::Silence);
-    assert_eq!(silent.resolve("alice@names.example", false, REGTEST, now()), Err(ResolveError::TimeLimit));
+    assert_eq!(silent.resolve("alice@names.example", false, REGTEST, now), Err(ResolveError::TimeLimit));
     test.proxy.honest();
 }
 
@@ -602,7 +665,7 @@ fn aliases(test: &Test) {
         test.proxy.honest();
         let wrong = format!("{wrong}@names.example");
         // the confirmation of the user changes nothing
-        let confirmed = test.resolver.resolve(&wrong, true, REGTEST, now()).map(|answer| answer.uri);
+        let confirmed = test.resolver.resolve(&wrong, true, REGTEST, now).map(|answer| answer.uri);
         let (found, confirmed) = (test.both(&wrong), confirmed.map_err(|e| e.to_string()));
         let (connections, queries) = test.proxy.count();
         test.proxy.honest();
@@ -629,7 +692,7 @@ fn near_aliases(test: &Test) {
         let text = format!("{name}@names.example");
         test.proxy.honest();
         assert_eq!((test.both(&text), test.proxy.count()), (refusal(ResolveError::AskFirst), (0, 0)), "{name}");
-        let answer = test.resolver.resolve(&text, true, REGTEST, now());
+        let answer = test.resolver.resolve(&text, true, REGTEST, now);
         assert_eq!(answer.map(|answer| answer.uri).as_ref(), Ok(&uri), "{name}");
         assert_eq!(test.program(&text, Some(&test.dns.anchor), &["--confirmed"]).as_ref(), Ok(&uri), "{name}");
         let queries = test.proxy.queries();

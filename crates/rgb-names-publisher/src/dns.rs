@@ -22,15 +22,18 @@ pub const MAX_TTL: u32 = 300;
 pub const MIN_TTL: u32 = 30;
 /// The time that a payer needs between the answer of the DNS and the expiry of the invoice, in seconds.
 pub const PAYER_TIME: u64 = 15 * 60;
-/// The time that a removal needs until no server of the zone gives the record, in seconds.
-pub const REMOVAL_TIME: u64 = 10;
-/// The time for one update, or for the whole content of the zone.
-pub const TIME_LIMIT: Duration = Duration::from_secs(30);
+/// The time from the planned removal until no server of the zone gives the record, in seconds. It covers an update that
+/// already runs, the removal behind it and the transfer to other servers.
+pub const REMOVAL_TIME: u64 = 30;
+/// The time for one update. A later answer is an error.
+pub const TIME_LIMIT: Duration = Duration::from_secs(10);
+/// The time for the whole content of the zone.
+pub const READ_LIMIT: Duration = Duration::from_secs(60);
 
 /// The longest string of a TXT record.
 const MAX_STRING: usize = 255;
 /// So many changes with the longest URI and the longest name fit into one message.
-const CHANGES_IN_MESSAGE: usize = 40;
+pub(crate) const CHANGES_IN_MESSAGE: usize = 40;
 /// The shortest secret that is as strong as HMAC-SHA-256, in bytes.
 const MIN_SECRET: usize = 32;
 const ALGORITHM: &str = "hmac-sha256";
@@ -176,6 +179,7 @@ pub struct Zone {
     origin: Name,
     signer: TSigner,
     limit: Duration,
+    read_limit: Duration,
 }
 
 impl Zone {
@@ -185,12 +189,13 @@ impl Zone {
         input::read(&format!("a@{domain}"))?;
         let origin = absolute(&domain)?;
         let signer = TSigner::new(key.secret.clone(), TsigAlgorithm::HmacSha256, key.name.clone(), FUDGE);
-        Ok(Zone { server, domain, origin, signer: signer.map_err(|_| DnsError::Message)?, limit: TIME_LIMIT })
+        let signer = signer.map_err(|_| DnsError::Message)?;
+        Ok(Zone { server, domain, origin, signer, limit: TIME_LIMIT, read_limit: READ_LIMIT })
     }
 
     /// Ends each update, and each reading of the zone, after this time.
     pub fn with_limit(self, limit: Duration) -> Self {
-        Zone { limit, ..self }
+        Zone { limit, read_limit: limit, ..self }
     }
 
     /// Makes the URI the only TXT record of the name. No query sees two records or none during the change.
@@ -212,7 +217,7 @@ impl Zone {
             message.metadata.recursion_desired = false;
             message.add_zone(Query::query(self.origin.clone(), RecordType::SOA));
             message.add_updates(part.iter().flatten().cloned());
-            self.ask(message)?.next()?;
+            self.ask(message, self.limit)?.next()?;
         }
         Ok(())
     }
@@ -222,7 +227,7 @@ impl Zone {
         let mut message = Message::query();
         message.metadata.recursion_desired = false;
         message.add_query(Query::query(self.origin.clone(), RecordType::AXFR));
-        let mut exchange = self.ask(message)?;
+        let mut exchange = self.ask(message, self.read_limit)?;
         let mut served = vec![];
         // the content stands between two copies of the SOA record
         let mut ends = 0;
@@ -273,11 +278,11 @@ impl Zone {
     }
 
     /// Signs the message and sends it.
-    fn ask(&self, mut message: Message) -> Result<Exchange, DnsError> {
+    fn ask(&self, mut message: Message, limit: Duration) -> Result<Exchange, DnsError> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| DnsError::Message)?.as_secs();
         let verifier = message.finalize(&self.signer, now).ok().flatten().ok_or(DnsError::Message)?;
         let bytes = message.to_vec().map_err(|_| DnsError::Message)?;
-        let mut line = Line::open(self.server, self.limit)?;
+        let mut line = Line::open(self.server, limit)?;
         line.send(&bytes)?;
         Ok(Exchange { line, verifier, id: message.metadata.id, op_code: message.metadata.op_code })
     }
@@ -343,11 +348,16 @@ mod tests {
     use hickory_proto::rr::rdata::TSIG;
     use hickory_proto::rr::rdata::tsig::make_tsig_record;
 
-    const SECRET: &str = "bmFtZXMuZXhhbXBsZSB0ZXN0IGtleSwgMzIgYnl0ZXM=";
+    fn secret() -> String {
+        BASE64_STANDARD.encode([7; MIN_SECRET])
+    }
+
+    fn key() -> Key {
+        format!("hmac-sha256:names:{}", secret()).parse().unwrap()
+    }
 
     fn zone() -> Zone {
-        let key = format!("hmac-sha256:names:{SECRET}").parse().unwrap();
-        Zone::new("127.0.0.1:1".parse().unwrap(), "Names.Example", &key).unwrap()
+        Zone::new("127.0.0.1:1".parse().unwrap(), "Names.Example", &key()).unwrap()
     }
 
     #[test]
@@ -366,17 +376,19 @@ mod tests {
         let now = 1_000_000;
         let ttl = |left: u64| stay(now + left, now).map(|stay| stay.ttl);
         assert_eq!(
-            [0, 40, 41, 61, 62, 598, 600, 100_000].map(ttl),
-            [None, None, Some(30), Some(30), Some(31), Some(299), Some(300), Some(300)]
+            [0, 60, 61, 62, 598, 600, 100_000].map(ttl),
+            [None, None, Some(30), Some(31), Some(299), Some(300), Some(300)]
         );
         for left in 0..2_000 {
             let Some(Stay { ttl, until }) = stay(now + left, now) else { continue };
             assert!((MIN_TTL..=MAX_TTL).contains(&ttl) && until > now, "{left}");
-            // a cache that gets the record while the removal runs
+            // a cache gets the record at the end of the slowest removal, which waited for the slowest update
+            let last = until + 2 * TIME_LIMIT.as_secs();
+            assert!(last + u64::from(ttl) <= now + left, "{left}");
             assert_eq!(until + REMOVAL_TIME + u64::from(ttl), now + left);
         }
         assert_eq!((stay(now - 1, now), stay(0, 0), stay(5, u64::MAX)), (None, None, None));
-        assert_eq!(stay(u64::MAX, 0), Some(Stay { ttl: 300, until: u64::MAX - 310 }));
+        assert_eq!(stay(u64::MAX, 0), Some(Stay { ttl: 300, until: u64::MAX - 330 }));
     }
 
     #[test]
@@ -403,16 +415,14 @@ mod tests {
         for name in ["", "a.b", "*", "al ice", "xn--a", "k1".repeat(30).as_str()] {
             assert!(matches!(zone.remove(name), Err(DnsError::Name(_))), "{name}");
         }
-        let key = format!("hmac-sha256:names:{SECRET}").parse().unwrap();
-        let other = Zone::new("127.0.0.1:1".parse().unwrap(), "names.example.", &key).map(|_| ());
+        let other = Zone::new("127.0.0.1:1".parse().unwrap(), "names.example.", &key()).map(|_| ());
         assert_eq!(other, Err(InputError::Domain.into()));
     }
 
     #[test]
     fn the_longest_changes_fit_into_one_message() {
         let domain = [["d".repeat(63), "e".repeat(63)].join("."), "f".repeat(30)].join(".");
-        let key = format!("hmac-sha256:names:{SECRET}").parse().unwrap();
-        let zone = Zone::new("127.0.0.1:1".parse().unwrap(), &domain, &key).unwrap();
+        let zone = Zone::new("127.0.0.1:1".parse().unwrap(), &domain, &key()).unwrap();
         let uri = format!("bitcoin:?rgb={}", "a".repeat(MAX_PUBLISHED_URI - "bitcoin:?rgb=".len()));
         let mut message = Message::query();
         for index in 0..CHANGES_IN_MESSAGE {
@@ -470,13 +480,14 @@ mod tests {
     #[test]
     fn the_text_of_a_key() {
         let read = |text: &str| text.parse::<Key>().map(|key| format!("{key:?}"));
+        let secret = secret();
         // the secret does not show
-        assert_eq!(read(&format!("hmac-sha256:names:{SECRET}\n")), Ok("Key(names)".into()));
+        assert_eq!(read(&format!("hmac-sha256:names:{secret}\n")), Ok("Key(names)".into()));
         for (bad, why) in [
-            (format!("names:{SECRET}"), KeyError::Form),
-            (format!("hmac-sha1:names:{SECRET}"), KeyError::Form),
-            (format!("hmac-sha256::{SECRET}"), KeyError::Form),
-            (format!("hmac-sha256:.:{SECRET}"), KeyError::Form),
+            (format!("names:{secret}"), KeyError::Form),
+            (format!("hmac-sha1:names:{secret}"), KeyError::Form),
+            (format!("hmac-sha256::{secret}"), KeyError::Form),
+            (format!("hmac-sha256:.:{secret}"), KeyError::Form),
             ("hmac-sha256:names:?".into(), KeyError::Form),
             ("hmac-sha256:names:c2hvcnQ=".into(), KeyError::Short),
         ] {

@@ -1,0 +1,534 @@
+//! The publisher: the uploads, the answers and the tasks that run beside them.
+use std::fmt::Display;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use bitcoin::{Amount, TxOut};
+use rgb_names::alias;
+use rgb_names::label::has_alias_form;
+use rgb_names_chain::Unspent;
+use rgb_names_verify::{Proof, check, check_record, verify_free};
+use tokio::sync::Notify;
+
+use crate::chain::{Chain, NotProved, Remote};
+use crate::clock::Clock;
+use crate::config::{Config, ConfigError, Roots};
+use crate::copy::{self, Other};
+use crate::log::{Log, note};
+use crate::plan::Planned;
+use crate::rate::Rate;
+use crate::store::{ChainState, Entry, NotStored, Rules, Store, StoreError};
+use crate::texts::Report;
+use crate::watch::{WatchError, follow};
+use crate::zone::{self, Server};
+
+const DAY: u64 = 24 * 60 * 60;
+/// How often a check starts again after a new block between the check and the store.
+const READS: usize = 3;
+/// The longest sleep of the task that changes the zone. It bounds the delay of a planned removal.
+const TICK: Duration = Duration::from_secs(1);
+/// The wait after a failed comparison of the zone.
+const COMPARE_AGAIN: Duration = Duration::from_secs(10);
+
+/// The store and the signals between the tasks.
+pub(crate) struct Shared {
+    store: Mutex<Store>,
+    stop: AtomicBool,
+    /// Counts the changes that the zone waits for.
+    signal: (Mutex<u64>, Condvar),
+    stopped: Notify,
+}
+
+impl Shared {
+    pub fn new(store: Store) -> Self {
+        Shared {
+            store: Mutex::new(store),
+            stop: AtomicBool::new(false),
+            signal: Default::default(),
+            stopped: Notify::new(),
+        }
+    }
+
+    /// Nobody waits for the network or for a client while the store is locked.
+    pub fn lock(&self) -> MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn stops(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn wake(&self) {
+        *self.signal.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.signal.1.notify_all();
+    }
+
+    /// Sleeps until the next change after `seen`, or for this time.
+    fn sleep(&self, seen: &mut u64, time: Duration) {
+        let count = self.signal.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let same = |count: &mut u64| *count == *seen && !self.stops();
+        let waited = self.signal.1.wait_timeout_while(count, time, same);
+        *seen = *waited.unwrap_or_else(PoisonError::into_inner).0;
+    }
+
+    /// Sleeps for this time, or until the publisher stops.
+    fn pause(&self, time: Duration) {
+        let count = self.signal.0.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(self.signal.1.wait_timeout_while(count, time, |_| !self.stops()));
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.wake();
+        self.stopped.notify_waiters();
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("a task cannot start: {0}")]
+    Task(#[from] std::io::Error),
+}
+
+/// Why an upload does not count.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Refused {
+    #[error("check {check}: {why}")]
+    Check { check: u8, why: String },
+    #[error("the publisher has no proof of this name that is good now")]
+    NoName,
+    /// A later try can pass. `check` is the check of the proof that has no result.
+    #[error("the state of the name is unknown now: {why}")]
+    Unknown { check: Option<u8>, why: String },
+    #[error("the consignment is larger than the limit of this publisher")]
+    TooLarge,
+    #[error("the publisher takes no more free names")]
+    Aliases,
+    #[error("too many new free names from this address")]
+    NewAliases { wait: u64 },
+    #[error("the publisher has an internal error")]
+    Internal,
+}
+
+impl Refused {
+    fn check(check: u8, why: impl Display) -> Self {
+        Refused::Check { check, why: why.to_string() }
+    }
+}
+
+impl From<StoreError> for Refused {
+    fn from(e: StoreError) -> Self {
+        note(e);
+        Refused::Internal
+    }
+}
+
+impl From<NotStored> for Refused {
+    fn from(e: NotStored) -> Self {
+        match e {
+            NotStored::NoName => Refused::NoName,
+            NotStored::Unknown | NotStored::Moved => Refused::Unknown { check: None, why: e.to_string() },
+            NotStored::Aliases => Refused::Aliases,
+            NotStored::Store(e) => e.into(),
+        }
+    }
+}
+
+/// An upload that passed the checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Accepted {
+    /// One report for each text, in the order of the upload.
+    pub texts: Vec<Report>,
+    /// The name after the upload. None if it was new and the publisher keeps none of the texts.
+    pub name: Option<Published>,
+}
+
+/// What the publisher knows and shows of one name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Published {
+    pub name: String,
+    /// The signer line of the holder.
+    pub holder: String,
+    /// False if the proof was no longer good at the last reading. None if it was good and the state is unknown now.
+    pub good: Option<bool>,
+    pub why: Option<String>,
+    /// The expiry height of a paid name.
+    pub expiry: Option<u64>,
+    /// The digest of the record that counts.
+    pub record: Option<[u8; 32]>,
+    /// The URI, the TTL and the time of the removal of the record in the zone.
+    pub shown: Option<(String, u32, u64)>,
+    /// True if the server of the zone has the present state.
+    pub sent: bool,
+}
+
+/// How far the publisher has read the chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    /// The height of the last block.
+    pub block: Option<u64>,
+    /// False before the first complete reading and after a failure of the source.
+    pub known: bool,
+    /// The names whose state was not read since a block that can change it.
+    pub waiting: u64,
+}
+
+pub struct Publisher {
+    pub(crate) shared: Shared,
+    pub(crate) config: Config,
+    pub(crate) roots: Roots,
+    chain: Option<Box<dyn Chain>>,
+    /// The server of the zone, if the publisher has a zone.
+    server: Option<Box<dyn Server>>,
+    /// The publisher whose proofs this one copies.
+    other: Option<Other>,
+    pub(crate) clock: Clock,
+    new_aliases: Rate,
+}
+
+/// The parts of a publisher that reach the network.
+pub(crate) struct Remotes {
+    pub chain: Option<Box<dyn Chain>>,
+    pub server: Option<Box<dyn Server>>,
+    pub other: Option<Other>,
+}
+
+impl Publisher {
+    /// Reads the files of the configuration and opens the database. It asks no server yet.
+    pub fn open(config: Config, clock: Clock) -> Result<Arc<Self>, StartError> {
+        config.check()?;
+        let roots = config.roots()?;
+        let chain = match (&roots.paid, &config.source) {
+            (Some(_), Some(source)) => {
+                let remote = Remote::new(source.clone(), roots.network).map_err(ConfigError::from)?;
+                Some(Box::new(remote) as Box<dyn Chain>)
+            }
+            _ => None,
+        };
+        let server = config.zone()?.map(|zone| Box::new(zone) as Box<dyn Server>);
+        let other = config.other()?.map(Other::new);
+        let store = Store::open(&config.database, Self::rules(&config, &roots), clock.now())?;
+        Ok(Self::with(config, roots, store, Remotes { chain, server, other }, clock))
+    }
+
+    /// The address of the HTTP interface.
+    pub fn listen(&self) -> SocketAddr {
+        self.config.listen
+    }
+
+    pub(crate) fn rules(config: &Config, roots: &Roots) -> Rules {
+        let (limits, unknown_seconds) = (config.limits.clone(), config.unknown_seconds);
+        Rules { roots: roots.clone(), limits, unknown_seconds }
+    }
+
+    pub(crate) fn with(config: Config, roots: Roots, store: Store, remotes: Remotes, clock: Clock) -> Arc<Self> {
+        let new_aliases = Rate::new(DAY, config.limits.new_aliases_per_day);
+        let (Remotes { chain, server, other }, shared) = (remotes, Shared::new(store));
+        Arc::new(Publisher { shared, config, roots, chain, server, other, clock, new_aliases })
+    }
+
+    /// Checks a proof and keeps it with its texts. `client` counts for the limit of new free names.
+    pub fn add_proof(&self, proof: &Proof, client: Option<IpAddr>) -> Result<Accepted, Refused> {
+        if Some(proof.root) == self.roots.free {
+            return self.add_free(&proof.name, &proof.texts, client, true);
+        }
+        let (Some(root), Some(chain)) = (&self.roots.paid, &self.chain) else {
+            return Err(Refused::check(check::ROOT, "the publisher does not serve this root"));
+        };
+        let consignment = proof.consignment.as_deref().unwrap_or_default();
+        if consignment.len() > self.config.limits.consignment_bytes {
+            return Err(Refused::TooLarge);
+        }
+        for _ in 0..READS {
+            let now = self.clock.now();
+            let known = {
+                let store = self.shared.lock();
+                let has = proof.root == root.contract_id() && store.has_proof(&proof.name, consignment)?;
+                if has { store.name(&proof.name)? } else { None }
+            };
+            // the same consignment needs no second reading of the chain
+            if let Some((outpoint, script_pubkey)) = known.and_then(|name| name.token_output()) {
+                let output = TxOut { value: Amount::ZERO, script_pubkey };
+                let output = Unspent { outpoint, output, height: 0 };
+                check_record(root, &proof.name, &output, &proof.texts, now)
+                    .map_err(|refusal| Refused::check(check::RECORD, refusal.reason))?;
+                return self.add_texts(&proof.name, &proof.texts, client);
+            }
+            let proved = chain.verify(root, proof, now).map_err(|e| match e {
+                NotProved::Refused { check, why } => Refused::Check { check, why },
+                NotProved::Unknown { check, why } => {
+                    note(format_args!("a proof has no result: {why}"));
+                    Refused::Unknown { check: Some(check), why }
+                }
+            })?;
+            let added = self.shared.lock().add_proof(&proof.name, &proved, consignment, &proof.texts, now);
+            match added {
+                Err(NotStored::Moved) => {}
+                result => return self.accepted(&proof.name, result?),
+            }
+        }
+        Err(NotStored::Moved.into())
+    }
+
+    /// Keeps texts of a name whose proof the publisher has, or of a free name.
+    pub fn add_texts(&self, name: &str, texts: &[String], client: Option<IpAddr>) -> Result<Accepted, Refused> {
+        if has_alias_form(name) {
+            return self.add_free(name, texts, client, false);
+        }
+        let Some(root) = &self.roots.paid else {
+            return Err(Refused::check(check::ROOT, "the publisher serves no readable names"));
+        };
+        root.check_label(name).map_err(|e| Refused::check(check::LABEL, e))?;
+        let reports = self.shared.lock().add_texts(name, texts, self.clock.now())?;
+        self.accepted(name, reports)
+    }
+
+    /// `whole` asks for a record that counts, as a proof does. A new alias always needs one.
+    fn add_free(&self, name: &str, texts: &[String], client: Option<IpAddr>, whole: bool) -> Result<Accepted, Refused> {
+        if self.roots.free.is_none() {
+            return Err(Refused::check(check::ROOT, "the publisher serves no free names"));
+        }
+        alias::decode(name).map_err(|e| Refused::check(check::LABEL, e))?;
+        let now = self.clock.now();
+        let new = self.shared.lock().is_new_alias(name, now)?;
+        if new || whole {
+            verify_free(self.roots.network, name, texts, now)
+                .map_err(|refusal| Refused::check(refusal.check, refusal.reason))?;
+        }
+        if new && let Some(client) = client {
+            self.new_aliases.count(client).map_err(|wait| Refused::NewAliases { wait })?;
+        }
+        let reports = self.shared.lock().add_texts(name, texts, now)?;
+        self.accepted(name, reports)
+    }
+
+    fn accepted(&self, name: &str, texts: Vec<Report>) -> Result<Accepted, Refused> {
+        self.shared.wake();
+        Ok(Accepted { texts, name: self.published(name)? })
+    }
+
+    pub fn published(&self, name: &str) -> Result<Option<Published>, StoreError> {
+        let store = self.shared.lock();
+        let Some(row) = store.name(name)? else { return Ok(None) };
+        let (plan, sent) = store.zone(name)?.unzip();
+        let shown = plan.filter(|plan: &Planned| plan.shown && self.server.is_some());
+        let shown = shown.and_then(|plan| Some((plan.wanted?.uri, plan.ttl, plan.until)));
+        let good = (!row.held || store.is_known(&row)).then_some(row.held);
+        let (sent, expiry) = (sent.unwrap_or(false), row.expiry);
+        Ok(Some(Published {
+            name: row.name,
+            holder: row.holder,
+            good,
+            why: row.why,
+            expiry,
+            record: row.record,
+            shown,
+            sent,
+        }))
+    }
+
+    /// A value that changes with each change of the proof, or None without a good proof of the name.
+    pub fn proof_tag(&self, name: &str) -> Result<Option<[u8; 32]>, StoreError> {
+        self.shared.lock().proof_tag(name)
+    }
+
+    /// The proof of a name with the texts that can count. Its record can have expired.
+    pub fn proof(&self, name: &str) -> Result<Option<Proof>, StoreError> {
+        self.shared.lock().proof(name)
+    }
+
+    /// The identity of the feed of changes. The places of another feed mean other changes.
+    pub fn feed(&self) -> Result<String, StoreError> {
+        self.shared.lock().feed()
+    }
+
+    /// The names that changed after this place, with their new places. A mirror asks for the proof of each of them.
+    pub fn changes(&self, after: u64, count: u64) -> Result<Vec<(u64, String)>, StoreError> {
+        self.shared.lock().changes(after, count)
+    }
+
+    /// At most `count` names of a root behind the name `after`. None for a root that the publisher does not serve.
+    pub fn directory(&self, root: &[u8; 32], after: &str, count: u64) -> Result<Option<Vec<Entry>>, StoreError> {
+        let free = Some(*root) == self.roots.free;
+        if !free && Some(*root) != self.roots.paid.as_ref().map(|root| root.contract_id()) {
+            return Ok(None);
+        }
+        self.shared.lock().directory(free, after, count, self.clock.now()).map(Some)
+    }
+
+    /// How far the publisher has read the chain.
+    pub fn progress(&self) -> Result<Progress, StoreError> {
+        let store = self.shared.lock();
+        let block = store.blocks()?.first().map(|(height, _)| *height);
+        Ok(Progress { block, known: store.chain == ChainState::Known, waiting: store.waiting()? })
+    }
+
+    // the tasks
+
+    /// Starts the watch on the chain, the updates of the zone and the copies from another publisher.
+    pub fn start(self: &Arc<Self>) -> Result<Tasks, StartError> {
+        let mut tasks = Tasks { publisher: self.clone(), threads: vec![] };
+        let compare = self.server.as_ref().map(|_| ("compare", Publisher::compare as fn(&Publisher)));
+        let mirror = self.other.as_ref().map(|_| ("mirror", Publisher::mirror as fn(&Publisher)));
+        let always: [Task; 2] = [("watch", Publisher::watch), ("zone", Publisher::keep_zone)];
+        for (name, run) in always.into_iter().chain(compare).chain(mirror) {
+            let publisher = self.clone();
+            let thread = thread::Builder::new().name(name.into()).spawn(move || {
+                // a publisher without one of its tasks would serve old records, so it stops as a whole
+                let _end = StopAtEnd(&publisher.shared);
+                run(&publisher);
+            })?;
+            tasks.threads.push(thread);
+        }
+        Ok(tasks)
+    }
+
+    /// Ends the tasks and the HTTP interface.
+    pub fn stop(&self) {
+        self.shared.stop();
+    }
+
+    /// Waits for the end of the tasks.
+    pub async fn stopped(&self) {
+        let stopped = self.shared.stopped.notified();
+        tokio::pin!(stopped);
+        // registers before the question, so no signal is lost
+        stopped.as_mut().enable();
+        if !self.shared.stops() {
+            stopped.await;
+        }
+    }
+
+    fn watch(&self) {
+        let mut log = Log::default();
+        while !self.shared.stops() {
+            if let (Some(root), Some(chain)) = (&self.roots.paid, &self.chain) {
+                let now = self.clock.now();
+                let state = match follow(chain.as_ref(), root, &self.shared, now) {
+                    Ok(tip) => {
+                        log.say(format_args!("the chain is read to the block {}", tip.height));
+                        ChainState::Known
+                    }
+                    Err(WatchError::Stopped) => return,
+                    Err(e) => {
+                        log.say(e);
+                        ChainState::Unknown
+                    }
+                };
+                if let Err(e) = self.shared.lock().set_chain(state, now) {
+                    log.say(e);
+                }
+                self.shared.wake();
+            }
+            self.shared.pause(Duration::from_secs(self.config.poll_seconds));
+        }
+    }
+
+    fn keep_zone(&self) {
+        let (mut log, mut seen) = (Log::default(), 0);
+        while !self.shared.stops() {
+            match zone::update(self.server.as_deref(), &self.shared, self.clock.now()) {
+                Ok(true) => {
+                    if self.server.is_some() {
+                        log.say("the zone takes the changes");
+                    }
+                    self.shared.sleep(&mut seen, TICK);
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    log.say(e);
+                    self.shared.pause(TICK);
+                }
+            }
+        }
+    }
+
+    fn mirror(&self) {
+        let Some(other) = &self.other else { return };
+        let poll = Duration::from_secs(self.config.mirror_of.as_ref().map_or(0, |mirror| mirror.poll_seconds));
+        let mut log = Log::default();
+        while !self.shared.stops() {
+            // before its first reading of the chain the publisher takes no proof of a paid name
+            if self.chain.is_some() && self.shared.lock().chain == ChainState::NotRead {
+                self.shared.pause(TICK);
+                continue;
+            }
+            let wait = match copy::round(self, other) {
+                Ok(()) => {
+                    log.say("the names of the other publisher are read");
+                    poll
+                }
+                Err(e) => {
+                    log.say(format_args!("the other publisher: {e}"));
+                    poll.max(e.wait())
+                }
+            };
+            self.shared.pause(wait);
+        }
+    }
+
+    fn compare(&self) {
+        let Some(server) = &self.server else { return };
+        let (mut log, mut next, mut seen) = (Log::default(), Instant::now(), 0);
+        while !self.shared.stops() {
+            // the first comparison waits until every later block is read
+            let ready = self.chain.is_none() || self.shared.lock().chain == ChainState::Known;
+            if ready && Instant::now() >= next {
+                let time = match zone::compare(server.as_ref(), &self.shared) {
+                    Ok(differences) => {
+                        log.say("the zone is compared with the database");
+                        if differences > 0 {
+                            note(format_args!("{differences} names differ in the zone and are sent again"));
+                            self.shared.wake();
+                        }
+                        Duration::from_secs(self.config.compare_seconds)
+                    }
+                    Err(e) => {
+                        log.say(e);
+                        COMPARE_AGAIN
+                    }
+                };
+                next = Instant::now().checked_add(time).unwrap_or(next);
+            }
+            self.shared.sleep(&mut seen, TICK);
+        }
+    }
+}
+
+/// The name of a thread and what it does until the publisher stops.
+type Task = (&'static str, fn(&Publisher));
+
+struct StopAtEnd<'a>(&'a Shared);
+
+impl Drop for StopAtEnd<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// The running tasks. They end when this value is dropped.
+pub struct Tasks {
+    publisher: Arc<Publisher>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Tasks {
+    /// Ends the tasks and waits for them. False if one of them had failed.
+    pub fn end(mut self) -> bool {
+        self.publisher.stop();
+        self.threads.drain(..).map(JoinHandle::join).filter(Result::is_err).count() == 0
+    }
+}
+
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        self.publisher.stop();
+    }
+}

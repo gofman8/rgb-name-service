@@ -21,3 +21,4 @@ rgb-ops.workspace = true
 rgb-schemas.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+ureq.workspace = true
