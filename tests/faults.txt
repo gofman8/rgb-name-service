@@ -1,0 +1,263 @@
+# Faults for scripts/check_faults.py. A line with "-" goes and a line with "+" comes; the lines that go stand once in the file.
+
+# A mistyped alias can be registered as a readable name, and its owner gets the payments.
+[only-a-valid-alias-is-no-label]
+area: check 2
+case: REQ-08 bad-checksum-refused
+check: cargo test --locked -p rgb-names --lib -- --nocapture --exact label::tests::labels_with_the_form_of_an_alias
+file: crates/rgb-names/src/label.rs
+-    label.len() == ALIAS_LEN && label.starts_with("k1")
++    crate::alias::decode(label).is_ok()
+
+# A stranger can hold a label that the root reserves.
+[reserved-label-is-for-sale]
+area: check 2
+case: REQ-07 reserved-refused
+check: cargo test --locked -p rgb-names --test root_contract -- --nocapture --exact a_root_sells_the_labels_of_its_range_that_are_not_reserved
+file: crates/rgb-names/src/label.rs
+-        Ok(_) => Err(LabelError::Reserved),
++        Ok(_) => Ok(()),
+
+# A stranger who sees a claim can take the name with the same commit.
+[commit-leaves-out-the-owner]
+area: check 3
+case: REQ-15 other-owner-no-effect
+check: cargo test --locked -p rgb-names --test claims -- --nocapture --exact a_commit_names_the_label_the_root_and_the_owner
+file: crates/rgb-names/src/commit.rs
+-    tagged(TAG_COMMIT, &[contract_id, &label_hash(label), owner_script.as_bytes()])
++    tagged(TAG_COMMIT, &[contract_id, &label_hash(label)])
+
+# One transaction can carry commits for many names.
+[any-op-return-output-is-a-commit]
+area: check 3
+case: REQ-12 two-op-returns-no-effect
+check: cargo test --locked -p rgb-names --test claims -- --nocapture --exact a_commit_is_one_exact_output
+file: crates/rgb-names/src/commit.rs
+-    matches!((outputs.next(), outputs.next()), (Some(only), None) if *only == script(value))
++    outputs.any(|output| *output == script(value))
+
+# The user pays addresses that no other program reads.
+[address-hashes-the-root-id-before-the-key]
+area: check 3
+case: REQ-09 rust-vectors
+check: cargo test --locked -p rgb-names --test test_vectors -- --nocapture --exact addresses_equal_the_vectors
+file: crates/rgb-names/src/address.rs
+-        let hash = tagged(address.tag(), &[&self.key.serialize(), contract_id, &label_hash(label)]);
++        let hash = tagged(address.tag(), &[contract_id, &self.key.serialize(), &label_hash(label)]);
+
+# The user loses the payment of a claim that the rules accept.
+[commit-of-the-maximum-age-is-too-old]
+area: check 3
+case: REQ-14 maximum-age-ok
+check: cargo test --locked -p rgb-names --test claims -- --nocapture --exact the_commit_age_has_two_inclusive_bounds
+file: crates/rgb-names/src/numbers.rs
+-        (self.commit_min..=self.commit_max).contains(&age)
++        (self.commit_min..self.commit_max).contains(&age)
+
+# A payer pays a holder whose term is over.
+[name-resolves-in-the-grace-period]
+area: check 4
+case: REQ-23 not-one-block-later
+check: cargo test --locked -p rgb-names --test claims -- --nocapture --exact a_name_resolves_until_its_expiry
+file: crates/rgb-names/src/replay.rs
+-        Some(holder) if tip <= holder.expiry => NameState::Held,
++        Some(holder) if tip <= holder.expiry.saturating_add(numbers.grace) => NameState::Held,
+
+# A renewal in the last block of the grace period is lost, and another wallet takes the name.
+[last-grace-block-is-free]
+area: check 4
+case: REQ-25 renewal-in-last-grace-block-ok
+check: cargo test --locked -p rgb-names --test claims -- --nocapture --exact the_last_grace_block_is_expiry_plus_grace
+file: crates/rgb-names/src/replay.rs
+-        self.free_since = expiry.saturating_add(numbers.grace).saturating_add(1);
++        self.free_since = expiry.saturating_add(numbers.grace);
+
+# A payer pays an old record that the holder has replaced.
+[older-record-replaces-an-expired-one]
+area: check 6
+case: REQ-48 expired-highest-leaves-none
+check: cargo test --locked -p rgb-names --test records -- --nocapture --exact the_highest_record_counts
+file: crates/rgb-names/src/select.rs
+-        let records = texts.iter().filter(|text| text.statement().is_record());
++        let records = texts.iter().filter(|text| text.statement().is_record() && now < text.statement().expires);
+
+# A record counts under a root for which the holder did not sign it.
+[record-of-another-root-counts]
+area: check 6
+case: REQ-49 other-root-refused
+check: cargo test --locked -p rgb-names --test records -- --nocapture --exact texts_for_another_name_are_refused
+file: crates/rgb-names/src/select.rs
+-        if statement.root != self.root {
+-            return Err(Refused::OtherRoot);
+-        }
+
+# An early renewal takes the rest of the term from the holder.
+[renewal-counts-from-its-height]
+area: replay
+case: REQ-21 renewal-in-term
+check: cargo test --locked -p rgb-names --test claims -- --nocapture --exact a_renewal_adds_its_units_to_the_old_expiry
+file: crates/rgb-names/src/replay.rs
+-        let expiry = add_units(numbers, label, payment.value, holder.expiry, height).ok_or(NoEffect::RenewalValue)?;
++        let expiry = add_units(numbers, label, payment.value, height, height).ok_or(NoEffect::RenewalValue)?;
+
+# A claim that pays the right price has no effect.
+[premium-ends-one-block-late]
+area: replay
+case: REQ-26 zero-from-window
+check: cargo test --locked -p rgb-names --lib -- --nocapture --exact numbers::tests::the_premium_ends_with_the_window
+file: crates/rgb-names/src/numbers.rs
+-        if free_blocks >= self.premium_window {
++        if free_blocks > self.premium_window {
+
+# Two verifiers name two holders for one name.
+[payments-of-one-block-apply-in-any-order]
+area: replay
+case: REQ-31 shuffled-input-same-state
+check: cargo test --locked -p rgb-names --test claims -- --nocapture --exact payments_apply_in_the_order_of_the_chain
+file: crates/rgb-names/src/replay.rs
+-    sorted.sort_by_key(|p| p.key());
++    sorted.sort_by_key(|p| p.at.height);
+
+# The name belongs to the output of the root and not to the user who paid.
+[holder-is-the-output-of-the-payment]
+area: replay
+case: REQ-13 owner-is-next-output
+check: cargo test --locked -p rgb-names --test claims -- --nocapture --exact the_first_claim_takes_the_name
+file: crates/rgb-names/src/replay.rs
+-                .map(|&(vout, next)| Owner { outpoint: OutPoint { txid, vout }, script: next.script_pubkey.clone() });
++                .map(|&(_, next)| Owner { outpoint: OutPoint { txid, vout }, script: next.script_pubkey.clone() });
+
+# The user pays the price of another length.
+[price-list-starts-at-length-1]
+area: replay
+case: REQ-19 root-that-starts-at-length-3
+check: cargo test --locked -p rgb-names --lib -- --nocapture --exact numbers::tests::the_price_follows_the_length
+file: crates/rgb-names/src/numbers.rs
+-        let item = label.len().saturating_sub(usize::from(self.min_label));
++        let item = label.len().saturating_sub(1);
+
+# The token of a name under one root is the token of the same name under another root.
+[token-details-leave-out-the-root]
+area: token template
+case: REQ-38 fields-equal-template
+check: cargo test --locked -p rgb-names --lib -- --nocapture --exact token::tests::every_field_of_the_token_comes_from_the_root_the_name_and_the_output
+file: crates/rgb-names/src/token.rs
+-    format!("rgb-names:1:{root}:{label}")
++    format!("rgb-names:1:{label}")
+
+# Everybody can sign for a record key of small order.
+[record-key-of-small-order-passes]
+area: record parser
+case: REQ-44 non-canonical-refused
+check: cargo test --locked -p rgb-names --test records -- --nocapture --exact one_text_for_one_content
+file: crates/rgb-names/src/text.rs
+-            if key.is_weak() || key.to_edwards().compress().to_bytes() != bytes {
++            if key.to_edwards().compress().to_bytes() != bytes {
+
+# Two programs pay two invoices for one record.
+[last-of-two-rgb-parameters-counts]
+area: record parser
+case: REQ-44 non-canonical-refused
+check: cargo test --locked -p rgb-names --test records -- --nocapture --exact one_text_for_one_content
+file: crates/rgb-names/src/uri.rs
+-        if key == "rgb" && rgb.replace(value).is_some() {
+-            return Err(UriError::SecondRgb);
+-        }
++        if key == "rgb" {
++            rgb = Some(value);
++        }
+
+# The payer ignores a condition that the payee marked as required.
+[unknown-required-parameter-passes]
+area: record parser
+case: REQ-44 non-canonical-refused
+check: cargo test --locked -p rgb-names --test records -- --nocapture --exact one_text_for_one_content
+file: crates/rgb-names/src/uri.rs
+-        if key.starts_with("req-") {
+-            return Err(UriError::Required);
+-        }
+
+# No other program accepts a record under a delegation of this wallet.
+[delegation-has-the-tag-of-a-record]
+area: record parser
+case: REQ-44 golden-texts-equal
+check: cargo test --locked -p rgb-names --test records -- --nocapture --exact texts_of_the_rule_set
+file: crates/rgb-names/src/text.rs
+-        hash::tagged(self.tag(), &[self.text().as_bytes()])
++        hash::tagged(TAG_RECORD, &[self.text().as_bytes()])
+
+# The user pays into a root with other prices and another root key.
+[root-with-another-contract-id-passes]
+area: check 1
+case: REQ-03 changed-genesis-refused
+check: cargo test --locked -p rgb-names-cli --test root -- --nocapture --exact a_changed_genesis_is_another_contract
+file: crates/rgb-names/src/root/mod.rs
+-    if found != *contract_id {
+-        return Err(RootError::ContractId { found, expected: *contract_id });
+-    }
+
+# The verifier reads a root by rules that the root does not have.
+[root-with-other-rules-passes]
+area: check 1
+case: REQ-04 other-rule-set-refused
+check: cargo test --locked -p rgb-names-cli --test root -- --nocapture --exact a_root_of_another_rule_set_is_refused
+file: crates/rgb-names/src/root/mod.rs
+-    if rule_set != RULE_SET {
+-        return Err(RootError::RuleSet(rule_set));
+-    }
+
+# A root with another token template passes, and other programs refuse the tokens of its names.
+[template-with-another-blinding-passes]
+area: token template
+case: REQ-05 wrong-template-refused
+check: cargo test --locked -p rgb-names-cli --test root -- --nocapture --exact the_issue_command_and_the_verifier_refuse_each_broken_bound
+file: crates/rgb-names/src/root/mod.rs
+-        ("seal blinding", |t| bytes(&t.blinding)),
++        ("seal blinding", |t| bytes(&t.token)),
+
+# The wallet computes a token that no other program accepts.
+[token-id-ignores-the-output-index]
+area: check 5
+case: REQ-37 other-output-other-id
+check: cargo test --locked -p rgb-names-cli --test token -- --nocapture --exact two_processes_compute_one_contract_id
+file: crates/rgb-names/src/token.rs
+-    let seal = GenesisSeal::with_blinding(owner.txid, owner.vout, template.blinding);
++    let seal = GenesisSeal::with_blinding(owner.txid, 0, template.blinding);
+
+# A payer pays a buyer whose transfer a reorganization can still remove.
+[token-transfer-counts-without-the-depth]
+area: check 5
+case: REQ-41 shallow-transaction-refused
+check: scripts/e2e.sh proofs
+file: crates/rgb-names-verify/src/token.rs
+-        if confirmations < self.depth {
++        if confirmations < 1 {
+
+# A dishonest zone sends the payments for a name to another payee.
+[wrong-record-of-the-zone-passes]
+area: resolver
+case: REQ-57 wrong-dns-record-detected
+check: scripts/e2e.sh names dns
+file: crates/rgb-names-resolver/src/full.rs
+-        if *signed != answer.uri {
+-            let (dns, signed) = (answer.uri, signed.clone());
+-            return Err(FullError::OtherUri { dns, signed, ask_again: answer.cache_until });
+-        }
+
+# The wallet pays for a claim that has no effect.
+[claim-of-the-wallet-leaves-out-the-premium]
+area: claim of the wallet
+case: REQ-59 one-unit-plus-premium
+check: scripts/e2e.sh register
+file: crates/rgb-names-wallet/src/rules.rs
+-    numbers.price(label).checked_add(numbers.premium_after(free_blocks))
++    Some(numbers.price(label))
+
+# A cache gives payers a record whose invoice has expired.
+[record-stays-until-its-end]
+area: publisher
+case: REQ-52 ends-before-invoice
+check: scripts/e2e.sh publisher dns
+file: crates/rgb-names-publisher/src/dns.rs
+-    let until = end.checked_sub(u64::from(ttl) + REMOVAL_TIME)?;
++    let until = end.checked_sub(REMOVAL_TIME)?;

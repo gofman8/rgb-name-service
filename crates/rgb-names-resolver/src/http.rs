@@ -153,6 +153,8 @@ pub fn more_time(limit: u64) -> Duration {
 #[derive(Clone, Debug)]
 pub struct Client {
     agent: Agent,
+    /// Keeps no connection for the next upload: one that the server closes meanwhile would lose the upload.
+    uploads: Agent,
     limit: Duration,
 }
 
@@ -166,7 +168,8 @@ impl Client {
     /// Ends each question after this time. A question that allows a large answer gets [`more_time`].
     pub fn new(limit: Duration) -> Self {
         // a redirect could lead to a server of this computer
-        Client { agent: AgentBuilder::new().redirects(0).build(), limit }
+        let agent = || AgentBuilder::new().redirects(0);
+        Client { agent: agent().build(), uploads: agent().max_idle_connections(0).build(), limit }
     }
 
     /// Reads at most `limit` bytes.
@@ -201,7 +204,7 @@ impl Client {
 
     fn send(&self, method: &str, url: &str, json: &str) -> Result<(), HttpError> {
         let time = self.limit.saturating_add(more_time(json.len() as u64));
-        let request = self.agent.request(method, url).timeout(time).set("Content-Type", "application/json");
+        let request = self.uploads.request(method, url).timeout(time).set("Content-Type", "application/json");
         let response = answered(request.send_string(json))?;
         match response.status() {
             200 => body(response, MAX_DOCUMENT).map(|_| ()),
@@ -364,7 +367,8 @@ mod tests {
         let client = Client::new(Duration::from_millis(500));
         let answers = |status: u16, headers: &str, body: &str| {
             let bytes = answer(status, headers, body.as_bytes());
-            let server = TestServer::new(move |_| bytes.clone());
+            // it reads one request of each connection, so an upload on a used one has no answer
+            let server = TestServer::open(move |_| bytes.clone());
             let found = client.add_proof(&server.address(), r#"{"root":"ab"}"#);
             assert_eq!(client.add_texts(&server.address(), "alice", &["a\nb".into()]), found);
             let [proof, texts] = &server.requests()[..] else { panic!("two requests") };

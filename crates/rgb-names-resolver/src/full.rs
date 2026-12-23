@@ -462,19 +462,25 @@ mod tests {
     #[test]
     fn a_record_that_ends_during_the_check() {
         let name = FreeName::new(7);
-        let dns = uri("a", Some(NOW + 10));
-        let proof = name.proof(&[name.record(1, NOW + 1_000, &dns)]).to_json().unwrap();
-        let server = publisher(document(free_root_id(NETWORK)), proof);
-        let answer = from_dns(&name, &dns);
-        let run = |later: u64| {
-            let (full, asked) = (with_publisher(&server), std::cell::Cell::new(0));
-            let clock = || if asked.replace(asked.get() + 1) == 0 { NOW + 9 } else { later };
-            let root = full.root(&answer.input, NETWORK).unwrap();
-            full.check(answer.clone(), &root, NETWORK, None, &clock)
-        };
-        // nobody uses the answer after the end of the record
-        assert_eq!(run(NOW + 9).unwrap().answer.cache_until, NOW + 10);
-        assert!(matches!(run(NOW + 10), Err(FullError::Ended)));
+        let (endless, ends) = (uri("a", None), uri("a", Some(NOW + 10)));
+        // the first one to end is the invoice, the record or its delegation
+        for (dns, texts) in [
+            (&ends, vec![name.record(1, NOW + 1_000, &ends)]),
+            (&endless, vec![name.record(1, NOW + 10, &endless)]),
+            (&endless, name.delegated(NOW + 10, NOW + 1_000, &endless).to_vec()),
+        ] {
+            let server = publisher(document(free_root_id(NETWORK)), name.proof(&texts).to_json().unwrap());
+            let answer = from_dns(&name, dns);
+            let run = |later: u64| {
+                let (full, asked) = (with_publisher(&server), std::cell::Cell::new(0));
+                let clock = || if asked.replace(asked.get() + 1) == 0 { NOW + 9 } else { later };
+                let root = full.root(&answer.input, NETWORK).unwrap();
+                full.check(answer.clone(), &root, NETWORK, None, &clock)
+            };
+            // nobody uses the answer after this end
+            assert_eq!(run(NOW + 9).unwrap().answer.cache_until, NOW + 10, "{texts:?}");
+            assert!(matches!(run(NOW + 10), Err(FullError::Ended)), "{texts:?}");
+        }
     }
 
     #[test]

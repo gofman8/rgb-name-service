@@ -480,7 +480,7 @@ fn errors(s: &Scenario) {
     // the scan of another program
     let busy = || Reply::Error(-8, "Scan already in progress, use action \"abort\" or \"status\"".into());
     s.core.change(on("scanblocks", move |_, _| busy()));
-    let short = Limits { busy: Duration::from_millis(500), ..Limits::default() };
+    let short = Limits { busy: Duration::from_secs(3), ..Limits::default() };
     faults.expect("node", s.core_with(short, HELD), "scan of another program");
     let scans = |calls: &[(String, Value)]| calls.iter().filter(|(method, _)| method == "scanblocks").count();
     let calls = s.core.calls();

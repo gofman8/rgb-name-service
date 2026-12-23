@@ -8,7 +8,7 @@ use bitcoin::key::{Keypair, Secp256k1};
 use bitcoin::secp256k1::SecretKey;
 use rgb_names::root::ChainNet;
 use rgb_names::spec::free_root_id;
-use rgb_names::text::{Body, Signer, Statement};
+use rgb_names::text::{Body, RecordKey, Signer, Statement};
 use rgb_names::{alias, uri};
 use rgb_names_verify::Proof;
 
@@ -108,6 +108,24 @@ impl FreeName {
         let (signer, body) = (Signer::NameKey(self.key.x_only_public_key().0), Body::Record { uri: uri.into() });
         let statement = Statement { root: self.root, name: self.alias.clone(), signer, seq, expires, body };
         statement.sign_bip340(&self.key).unwrap().encode()
+    }
+
+    /// A delegation to a record key, and a record of this key.
+    pub fn delegated(&self, delegation_expires: u64, record_expires: u64, uri: &str) -> [String; 2] {
+        let record_key = Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[99; 32]).unwrap());
+        let text = |signer, expires, body| Statement {
+            root: self.root,
+            name: self.alias.clone(),
+            signer,
+            seq: 1,
+            expires,
+            body,
+        };
+        let body = Body::Delegation { record_key: RecordKey::Bip340(record_key.x_only_public_key().0) };
+        let delegation = text(Signer::NameKey(self.key.x_only_public_key().0), delegation_expires, body);
+        let signer = Signer::Delegation(delegation.digest());
+        let record = text(signer, record_expires, Body::Record { uri: uri.into() });
+        [delegation.sign_bip340(&self.key).unwrap().encode(), record.sign_bip340(&record_key).unwrap().encode()]
     }
 
     pub fn proof(&self, texts: &[String]) -> Proof {

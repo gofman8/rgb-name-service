@@ -68,8 +68,10 @@ def check_jobs():
     names = [n for n in names if n not in ("ci", "blocked")]
     lists = re.findall(r"accept\.py --here (.+)", text) + re.findall(r"commands: (.+)", text)
     in_jobs = {word for line in lists for word in line.split()}
-    if any("tests/commands.tsv" in line for line in lists):
-        in_jobs |= set(names)
+    for line in lists:
+        if "tests/commands.tsv" in line:
+            left_out = re.search(r"grep -vxE '([^']+)'", line).group(1)
+            in_jobs |= {n for n in names if not re.fullmatch(left_out, n)}
     missing = [n for n in names if n not in in_jobs]
     assert not missing, f"commands in no job of the workflow: {', '.join(missing)}"
     return len(names)

@@ -592,6 +592,20 @@ mod tests {
     }
 
     #[test]
+    fn two_open_outputs_give_no_holder() {
+        let name = moved(1);
+        let mut shown = name.history();
+        let holder = |shown: &Transfer| match History::of(shown, &name.contract.genesis) {
+            Ok(History::Moved(holder)) => holder,
+            _ => panic!("a token that moved"),
+        };
+        assert_eq!(holder(&shown), Some(name.output));
+        shown.bundles.push(shown.bundles.last().unwrap().clone()).unwrap();
+        assert_eq!(holder(&shown), None);
+        assert!(outpoint(&name, &file(&shown)).is_err());
+    }
+
+    #[test]
     fn another_genesis_is_refused() {
         let name = moved(0);
         let expected = name.contract_id();
