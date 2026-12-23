@@ -1,0 +1,33 @@
+name: Format code
+
+on:
+  push:
+    branches: [ "master" ]
+  pull_request:
+    branches: [ "master" ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: rustfmt
+      - name: Format
+        run: cargo fmt --all -- --check --config format_code_in_doc_comments=true
+      - name: Format c-ffi bindings
+        working-directory: ./bindings/c-ffi
+        run: |
+          make format
+          git diff --exit-code
+      - name: Format napi bindings
+        working-directory: ./bindings/napi
+        run: cargo fmt -- --check
+      - name: Format uniffi bindings
+        working-directory: ./bindings/uniffi
+        run: cargo fmt -- --check

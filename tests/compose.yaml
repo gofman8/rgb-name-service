@@ -1,0 +1,25 @@
+# Regtest services of the end-to-end test. Ports are set by the environment, so that a run can sit beside another stack.
+# Without this name Compose takes the folder name "tests", and "down" removes the containers of another project.
+name: ${RNS_PROJECT:?call scripts/stack.sh}
+services:
+  bitcoind:
+    image: registry.gitlab.com/hashbeam/docker/bitcoind:32.1@sha256:27030f60f7b1e3019b3e26854453007ab3b17839af7cdc493408b1ec6a7e0391
+    platform: linux/amd64
+    command: "-fallbackfee=0.0002 -blockfilterindex=1"
+    ports: ["127.0.0.1:${RNS_BITCOIND_PORT:?call scripts/stack.sh}:18443"]
+    healthcheck:
+      test: ["CMD-SHELL", "gosu blits bitcoin-cli -regtest getblockchaininfo"]
+      interval: 2s
+      retries: 60
+  electrs:
+    image: registry.gitlab.com/hashbeam/docker/electrs:0.12.1@sha256:adc77ff9dc1f715f944d8d13ad52114a7aa6e63e11c4cae64208936dabcf4ef4
+    platform: linux/amd64
+    # under amd64 emulation electrs can die with exit code 139 at start
+    restart: on-failure:5
+    ports: ["127.0.0.1:${RNS_ELECTRS_PORT:?call scripts/stack.sh}:50001"]
+    depends_on:
+      bitcoind: { condition: service_healthy }
+  proxy:
+    image: ghcr.io/rgb-tools/rgb-proxy-server:0.4.0@sha256:9c0740f1421078a5c4bf243140a4c551a8e4818cb4f2c727d4e429427b8c47ce
+    platform: linux/amd64
+    ports: ["127.0.0.1:${RNS_PROXY_PORT:?call scripts/stack.sh}:3000"]

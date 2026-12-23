@@ -1,0 +1,9 @@
+[package]
+name = "rgb-names-check"
+description = "Prints one line for each acceptance case"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]

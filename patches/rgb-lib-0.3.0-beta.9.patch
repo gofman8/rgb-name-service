@@ -1,0 +1,149 @@
+--- a/src/wallet/core.rs
++++ b/src/wallet/core.rs
+@@ -1229,9 +1229,9 @@
+     /// `pending_witness_scripts`), as its receive is still pending: the TXO of a replacement
+     /// paying it, or of the same TX if the indexer reports it again, gets flagged in turn.
+     ///
+-    /// A TXO a receive refers to (with receive colorings only) is not dropped but marked as not
+-    /// existing, the state it was in when its consignment was accepted, before its TX was seen:
+-    /// the transfer keeps its colorings, and the TXO exists again if its TX is reported again. The
++    /// A TXO a receive or an issuance refers to (with receive and issue colorings only) is not
++    /// dropped but marked as not existing, the state it was in before its TX was seen: the
++    /// transfer keeps its colorings, and the TXO exists again if its TX is reported again. The
+     /// TXOs with any other coloring, which the wallet created, are kept, and still fail the
+     /// consistency check. The ones not broadcast yet are kept too, as they are not marked as
+     /// existing.
+@@ -1258,13 +1258,13 @@
+         if replaced_txos.is_empty() {
+             return Ok(());
+         }
+-        // by TXO, whether all its colorings are receive ones
++        // by TXO, whether all its colorings are receive or issue ones (see `import_issued_uda`)
+         let mut colored_txo_idxs: HashMap<i32, bool> = HashMap::new();
+         for coloring in
+             txn.get_colorings_by_txo_idxs(replaced_txos.iter().map(|t| t.idx).collect())?
+         {
+             *colored_txo_idxs.entry(coloring.txo_idx).or_insert(true) &=
+-                coloring.r#type == ColoringType::Receive;
++                [ColoringType::Receive, ColoringType::Issue].contains(&coloring.r#type);
+         }
+         for txo in replaced_txos {
+             match colored_txo_idxs.get(&txo.idx) {
+--- a/src/wallet/rust_only.rs
++++ b/src/wallet/rust_only.rs
+@@ -510,6 +510,115 @@
+         Ok(())
+     }
+ 
++    /// Import the UDA contract at the provided path as an asset issued on a colored UTXO of this
++    /// wallet: the genesis was built outside of the wallet, with a revealed seal on that UTXO.
++    ///
++    /// The UTXO must be known to the wallet, unspent and without RGB allocations.
++    pub fn import_issued_uda(&self, contract_path: String) -> Result<AssetUDA, Error> {
++        info!(self.logger(), "Importing issued UDA...");
++        self.check_schema_support(&AssetSchema::Uda)?;
++        let contract = Contract::load_file(&contract_path).map_err(|_| Error::InvalidContract {
++            file_path: contract_path.clone(),
++        })?;
++        let schema: AssetSchema = contract.schema_id().try_into()?;
++        if schema != AssetSchema::Uda {
++            return Err(Error::InvalidContract {
++                file_path: contract_path,
++            });
++        }
++        let valid_contract = validate_consignment_internal(
++            &contract,
++            None,
++            &DumbResolver,
++            ClaimResolution::Resolver(None),
++            &ValidationConfig {
++                chain_net: self.chain_net(),
++                ..Default::default()
++            },
++        )?;
++        let contract_id = valid_contract.contract_id();
++        let asset_id = contract_id.to_string();
++
++        let txn = self.database().begin_transaction()?;
++        if txn.get_asset(asset_id.clone())?.is_some() {
++            return Err(Error::AssetAlreadyKnown { asset_id });
++        }
++        // the free colored UTXOs, by the same rule an issuance uses
++        let unspents: Vec<LocalUnspent> = txn.get_rgb_allocations(
++            txn.get_unspent_txos(txn.iter_txos()?)?,
++            None,
++            None,
++            None,
++            None,
++        )?;
++        let reserved = self.get_reserved_colored_outpoints(&txn)?;
++        let free = self.get_available_allocations(unspents, &reserved, Some(0))?;
++
++        let mut stock = self.rgb_stock(&txn)?;
++        stock.import_contract(valid_contract.clone(), &DumbResolver)?;
++        let mut issue_utxos = HashMap::new();
++        for unspent in free {
++            let outpoint: OutPoint = unspent.utxo.outpoint().into();
++            if !stock
++                .contract_assignments_for(contract_id, [outpoint])?
++                .is_empty()
++            {
++                issue_utxos.insert(unspent.utxo.idx, vec![Assignment::NonFungible]);
++            }
++        }
++        // the transaction is dropped, so the contract isn't kept in the stock
++        if issue_utxos.is_empty() {
++            return Err(Error::InsufficientAllocationSlots);
++        }
++
++        let asset_data = self.extract_asset_data(
++            &stock,
++            contract_id,
++            AssetSchema::Uda,
++            valid_contract.clone(),
++            None,
++        )?;
++        let path = self.get_issue_consignment_path(&asset_id);
++        atomic_write_with(&path, |tmp| Ok(valid_contract.save_file(tmp)?))?;
++        let issue_data = IssueData {
++            asset_data,
++            valid_contract,
++            #[cfg(feature = "_online")]
++            contract_path: path,
++            issue_utxos,
++        };
++        let asset = self.import_and_save_contract(&txn, &issue_data, &mut stock)?;
++        let res = AssetUDA::from_issuance(&txn, self, &asset, &issue_data)?;
++        self.update_backup_info(&txn, false)?;
++        txn.commit()?;
++        info!(self.logger(), "Import issued UDA completed");
++        Ok(res)
++    }
++
++    /// Compose the consignment that proves the allocation of the asset on the provided UTXO, with
++    /// the seal of that UTXO revealed, and save it to the provided path.
++    pub fn export_allocation_proof(
++        &self,
++        asset_id: String,
++        txid: String,
++        vout: u32,
++        destination_path: String,
++    ) -> Result<(), Error> {
++        let txn = self.database().begin_transaction()?;
++        txn.check_asset_exists(asset_id.clone())?;
++        let contract_id = ContractId::from_str(&asset_id).expect("asset ID in DB should be valid");
++        let txid = RgbTxid::from_str(&txid).map_err(|_| Error::InvalidTxid)?;
++        let (consignment, _) = self.rgb_stock(&txn)?.transfer(
++            contract_id,
++            [ExplicitSeal::with(txid, vout)],
++            [],
++            None,
++            self.spv_resolver(),
++        )?;
++        consignment.save_file(&destination_path)?;
++        Ok(())
++    }
++
+     /// List the Bitcoin unspents of the vanilla wallet, using BDK's objects, filtered by
+     /// `min_confirmations`.
+     ///

@@ -1,0 +1,15 @@
+[package]
+name = "rgb-names"
+description = "Rules, addresses, replay, roots, name token, records and signatures of the RGB Name Service; no network"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bech32.workspace = true
+bitcoin.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rgb-names-check.workspace = true

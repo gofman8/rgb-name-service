@@ -12,7 +12,7 @@ The model takes each payment as already read from chain data:
   value     satoshis of the output
   owner     for a claim: the owner output (the output after the payment; the first UTXO of the
             name token), or None if that output is missing
-  ages      for a claim: for each input that spends a commit output for (label, owner output key),
+  ages      for a claim: for each input that spends a commit output for (label, owner output script),
             h minus the height of the block that confirms that commit output
 
 Root rules (all fixed in the genesis of the root):
@@ -44,10 +44,6 @@ def valid_rules(r):
             and r.HALF >= 1 and r.P0 >= 0 and r.W >= 0)
 
 
-def max_units(r):
-    return -(-r.M // r.U)  # ceil(M / U): more units than this cannot count
-
-
 def premium(r, blocks_free):
     """Release premium for a claim confirmed `blocks_free` blocks after the name became free."""
     if blocks_free >= r.W:
@@ -76,11 +72,11 @@ def apply(state, p, r):
         if not any(r.NMIN <= a <= r.NMAX for a in p.ages):
             return state, None
         prem = premium(r, p.h - free_since(state, r))
-        units = min((p.value - prem) // r.PRICE, max_units(r)) if p.value >= prem else 0
+        units = (p.value - prem) // r.PRICE if p.value >= prem else 0
         if units < 1:
             return state, None
         return (p.owner, p.h + min(units * r.U, r.M), since), "claim"
-    units = min(p.value // r.PRICE, max_units(r))
+    units = p.value // r.PRICE
     if units < 1 or is_free(state, p.h, r):
         return state, None
     return (holder, min(exp + units * r.U, p.h + r.M), since), "renew"

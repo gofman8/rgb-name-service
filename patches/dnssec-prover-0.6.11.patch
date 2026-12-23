@@ -1,0 +1,25 @@
+--- a/src/validation.rs
++++ b/src/validation.rs
+@@ -341,6 +341,11 @@
+ /// You MUST check that the current UNIX time is between [`VerifiedRRStream::valid_from`] and
+ /// [`VerifiedRRStream::expires`].
+ pub fn verify_rr_stream<'a>(inp: &'a [RR]) -> Result<VerifiedRRStream<'a>, ValidationError> {
++	verify_rr_stream_with_anchors(inp, &root_hints())
++}
++
++/// [`verify_rr_stream`] with the DS records of another DNS root.
++pub fn verify_rr_stream_with_anchors<'a>(inp: &'a [RR], anchors: &[DS]) -> Result<VerifiedRRStream<'a>, ValidationError> {
+ 	let mut zone = ".";
+ 	let mut res = Vec::new();
+ 	let mut rrs_needing_non_existence_proofs = Vec::new();
+@@ -371,9 +376,8 @@
+ 		let dnskeys = inp.iter()
+ 			.filter_map(|rr| if let RR::DnsKey(dnskey) = rr { Some(dnskey) } else { None })
+ 			.filter(move |dnskey| dnskey.name.as_str() == zone);
+-		let root_hints = root_hints();
+ 		let verified_dnskey_rrsig = if zone == "." {
+-			verify_dnskeys(dnskey_rrsigs, &root_hints, dnskeys.clone().collect())?
++			verify_dnskeys(dnskey_rrsigs, anchors, dnskeys.clone().collect())?
+ 		} else {
+ 			debug_assert!(next_ds_set.is_some());
+ 			if next_ds_set.is_none() { break 'next_zone; }

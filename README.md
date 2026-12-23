@@ -48,5 +48,8 @@ Open decisions, verifier rules, the full tables and sources: [Details](DETAILS.m
 - [`figures/architecture.svg`](figures/architecture.svg): the diagram of the concept note.
 - [`model/name_address_model.py`](model/name_address_model.py): a reference model of the claim and renewal rules for one label, with property checks. Run it with `python3 model/name_address_model.py`.
 - [`model/registrar_term_rule_check.py`](model/registrar_term_rule_check.py): a brute-force check of the term rule of the registrar alternative. Run it with `python3 model/registrar_term_rule_check.py`.
+- `crates/`: the Rust workspace of the name service. `rgb-names` holds the rules without network access.
+- `vendor/`: the released crates rgb-lib 0.3.0-beta.9 (MIT) and dnssec-prover 0.6.11 (MIT or Apache-2.0), each with one added patch from `patches/`.
+- `tests/`: the acceptance list, the commands that check it and the regtest services. `scripts/`: the programs that run them. `python3 -I scripts/accept.py --here` runs every check in the checkout.
 
-The design is a concept: no code in this repository implements the name service.
+The software runs on Bitcoin regtest only. It has no external audit.

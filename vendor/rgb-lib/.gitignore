@@ -1,0 +1,12 @@
+**/data
+**/example
+**/rgblib.h*
+**/target
+/migration/tests/tmp
+**/tests/tmp_srv
+**/tests/tmp_nosrv
+**/tests/lists
+**/tests/hub
+/.vim
+/.vscode
+/coverage.lcov
