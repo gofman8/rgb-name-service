@@ -1,6 +1,13 @@
 # name	minutes	command
 stack	2	scripts/stack.sh check
+files	2	python3 -I scripts/check_files.py
 model	10	python3 -I scripts/check_model.py
+vectors	5	python3 -I scripts/check_vectors.py
+records	2	python3 -I scripts/check_records.py
 vendor	10	python3 -I scripts/check_vendor.py
 lint	30	scripts/check_lint.sh
 unit	30	scripts/check_tests.sh
+replay	15	python3 -I scripts/check_replay.py
+payments	15	scripts/e2e.sh payments
+sources	15	scripts/e2e.sh sources
+ci	60	python3 -I scripts/check_ci.py

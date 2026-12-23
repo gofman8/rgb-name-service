@@ -32,11 +32,11 @@ pub fn decode(alias: &str) -> Result<XOnlyPublicKey, AliasError> {
     if alias.len() != ALIAS_LEN {
         return Err(AliasError::Length);
     }
-    if !alias.starts_with("k1") {
-        return Err(AliasError::Prefix);
-    }
     if alias.bytes().any(|b| b.is_ascii_uppercase()) {
         return Err(AliasError::Case);
+    }
+    if !alias.starts_with("k1") {
+        return Err(AliasError::Prefix);
     }
     let text = CheckedHrpstring::new::<Bech32m>(alias).map_err(|_| AliasError::Checksum)?;
     let key = XOnlyPublicKey::from_slice(&text.byte_iter().collect::<Vec<_>>()).map_err(|_| AliasError::Key)?;

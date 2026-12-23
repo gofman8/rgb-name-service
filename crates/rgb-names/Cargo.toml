@@ -7,9 +7,22 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+amplify.workspace = true
 bech32.workspace = true
+bip39.workspace = true
 bitcoin.workspace = true
+ed25519-dalek.workspace = true
+percent-encoding.workspace = true
+rgb-consensus.workspace = true
+rgb-invoicing.workspace = true
+rgb-ops.workspace = true
+rgb-schemas.workspace = true
+rgb-strict-encoding.workspace = true
+rgb-strict-types.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+bitcoinconsensus.workspace = true
 rgb-names-check.workspace = true
+serde_json.workspace = true

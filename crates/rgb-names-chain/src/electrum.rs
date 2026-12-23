@@ -1,0 +1,509 @@
+//! An Electrum server as the source. The program checks headers, IDs and Merkle branches; the server can hide.
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+use std::io::{self, ErrorKind, Read, Write as _};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use bitcoin::block::Header;
+use bitcoin::consensus::encode::{deserialize, serialize_hex};
+use bitcoin::hashes::{Hash, sha256};
+use bitcoin::hex::FromHex;
+use bitcoin::{BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxMerkleNode, Txid};
+use rgb_names::address::NameAddresses;
+use rgb_names::replay::{Payment, payments};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::answer::{Answer, Limited, Question, from_hex, io_error, json_error, known, read_line};
+use crate::headers::Headers;
+use crate::proof::{ProofError, check_branch, check_transaction};
+use crate::source::{Limits, Place, Source, SourceError, Tip, Unspent, check_age, fee_rate};
+
+const PROTOCOL: &str = "1.4";
+const HEADER_SIZE: usize = 80;
+/// The most headers that servers send in one answer.
+const HEADERS_PART: u64 = 2016;
+/// How often a program asks again while a new block or a transaction in the mempool changes the answers.
+const READS: usize = 5;
+const NEXT_BLOCK: u32 = 1;
+
+/// A server that speaks the Electrum protocol over TCP.
+pub struct Electrum {
+    address: String,
+    trusted: bool,
+    network: Network,
+    state: Mutex<State>,
+}
+
+struct State {
+    address: String,
+    limits: Limits,
+    line: Option<Line>,
+    headers: Headers,
+    /// The number of levels of the Merkle tree of each block that the program looked at.
+    levels: HashMap<BlockHash, usize>,
+}
+
+/// One connection.
+struct Line {
+    stream: TcpStream,
+    rest: Vec<u8>,
+    last_id: u64,
+}
+
+#[derive(Deserialize)]
+struct Announced {
+    height: u64,
+    hex: String,
+}
+
+#[derive(Deserialize)]
+struct HeadersPart {
+    hex: String,
+}
+
+/// The height is 0 or below for a transaction in the mempool.
+#[derive(Debug, Deserialize)]
+struct Entry {
+    tx_hash: Txid,
+    height: i64,
+}
+
+#[derive(Deserialize)]
+struct Listed {
+    tx_hash: Txid,
+    tx_pos: u32,
+    height: i64,
+}
+
+#[derive(Deserialize)]
+struct Verbose {
+    hex: String,
+    blockhash: Option<BlockHash>,
+    confirmations: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Branch {
+    merkle: Vec<TxMerkleNode>,
+    pos: u32,
+}
+
+#[derive(Deserialize)]
+struct FirstTransaction {
+    tx_hash: Txid,
+    merkle: Vec<TxMerkleNode>,
+}
+
+impl Electrum {
+    /// `address` is `host:port`. Refuses a server that cannot prove the height of a transaction by its ID.
+    pub fn connect(address: &str, trusted: bool, network: Network, limits: Limits) -> Result<Self, SourceError> {
+        let headers = Headers::new(network).ok_or(SourceError::NoHeaderRules)?;
+        let address = address.strip_prefix("tcp://").unwrap_or(address).to_owned();
+        let mut state = State { address: address.clone(), limits, line: None, headers, levels: HashMap::new() };
+        state.check_verbose_form()?;
+        Ok(Electrum { address, trusted, network, state: Mutex::new(state) })
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Line {
+    fn open(address: &str, limits: &Limits) -> Result<Self, SourceError> {
+        let mut last = io::Error::from(ErrorKind::NotFound);
+        for address in address.to_socket_addrs().map_err(|e| io_error(&e))? {
+            match TcpStream::connect_timeout(&address, limits.call) {
+                Ok(stream) => {
+                    stream.set_nodelay(true).map_err(|e| io_error(&e))?;
+                    let mut line = Line { stream, rest: vec![], last_id: 0 };
+                    let version = json!(["", [PROTOCOL, PROTOCOL]]);
+                    line.ask::<(String, String)>("server.version", &version, limits)?.result()?;
+                    return Ok(line);
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(io_error(&last))
+    }
+
+    /// Sends one request and reads until its answer. The size limit also holds for the notifications before it.
+    fn ask<T: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: &Value,
+        limits: &Limits,
+    ) -> Result<Answer<T>, SourceError> {
+        self.last_id += 1;
+        let question = Question { jsonrpc: "2.0", id: self.last_id, method, params };
+        let mut text = serde_json::to_vec(&question).map_err(|e| json_error(&e))?;
+        text.push(b'\n');
+        let end = Instant::now() + limits.call;
+        self.stream.set_write_timeout(Some(limits.call)).map_err(|e| io_error(&e))?;
+        self.stream.write_all(&text).map_err(|e| io_error(&e))?;
+        let mut answer = Limited { inner: Timed { stream: &self.stream, end }, left: limits.answer };
+        loop {
+            let line = read_line(&mut answer, &mut self.rest).map_err(|e| io_error(&e))?;
+            let found: Answer<T> = serde_json::from_slice(&line).map_err(|e| json_error(&e))?;
+            // a server gives no ID in the error for a request that it cannot read
+            if found.id == Some(self.last_id) || (found.id.is_none() && found.error.is_some()) {
+                return Ok(found);
+            }
+        }
+    }
+}
+
+/// Reads until a fixed time, however slowly the bytes arrive.
+struct Timed<'a> {
+    stream: &'a TcpStream,
+    end: Instant,
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, part: &mut [u8]) -> io::Result<usize> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left < Duration::from_millis(1) {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(part)
+    }
+}
+
+/// The hash that names a script in the protocol, with its bytes reversed.
+pub fn script_hash(script: &ScriptBuf) -> String {
+    let mut bytes = sha256::Hash::hash(script.as_bytes()).to_byte_array();
+    bytes.reverse();
+    sha256::Hash::from_byte_array(bytes).to_string()
+}
+
+/// The status of a history by the protocol. None for an empty history.
+fn status(history: &[Entry]) -> Option<sha256::Hash> {
+    let mut text = String::new();
+    for entry in history {
+        write!(text, "{}:{}:", entry.tx_hash, entry.height).ok()?;
+    }
+    (!history.is_empty()).then(|| sha256::Hash::hash(text.as_bytes()))
+}
+
+/// The heights of the confirmed transactions of a history.
+fn confirmed(history: &[Entry]) -> BTreeMap<Txid, u64> {
+    let height = |e: &Entry| u64::try_from(e.height).ok().filter(|height| *height > 0);
+    history.iter().filter_map(|e| Some((e.tx_hash, height(e)?))).collect()
+}
+
+impl State {
+    fn call<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T, SourceError> {
+        loop {
+            let (mut line, is_new) = match self.line.take() {
+                Some(line) => (line, false),
+                None => (Line::open(&self.address, &self.limits)?, true),
+            };
+            match line.ask(method, &params, &self.limits) {
+                Ok(answer) => {
+                    self.line = Some(line);
+                    return answer.result();
+                }
+                // the server closed the connection since the last call
+                Err(SourceError::Cut | SourceError::Connection(_)) if !is_new => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Asks for the verbose form of the first transaction above the genesis block.
+    fn check_verbose_form(&mut self) -> Result<(), SourceError> {
+        let first: Txid = self.call("blockchain.transaction.id_from_pos", json!([1, 0]))?;
+        match self.verbose(&first) {
+            Ok(Some(Verbose { blockhash: Some(_), confirmations: Some(_), .. })) => Ok(()),
+            Ok(_) | Err(SourceError::Refused { .. } | SourceError::Form(_)) => Err(SourceError::NoVerboseForm),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn verbose(&mut self, txid: &Txid) -> Result<Option<Verbose>, SourceError> {
+        known(self.call("blockchain.transaction.get", json!([txid, true])))
+    }
+
+    fn transaction(&mut self, txid: &Txid) -> Result<Option<Transaction>, SourceError> {
+        let text: Option<String> = known(self.call("blockchain.transaction.get", json!([txid])))?;
+        text.map(|text| checked(&text, txid)).transpose()
+    }
+
+    /// A transaction that a history names.
+    fn listed(&mut self, txid: &Txid) -> Result<Transaction, SourceError> {
+        self.transaction(txid)?.ok_or(SourceError::NoTransaction(*txid))
+    }
+
+    /// Reads the headers from the last block that the known chain and the server share up to `height`.
+    fn follow(&mut self, height: u64) -> Result<(), SourceError> {
+        if height > self.limits.headers {
+            return Err(SourceError::TooLong);
+        }
+        let (mut from, mut back) = (self.headers.height().min(height), 1);
+        let mut part = self.headers_part(from, height)?;
+        while part.first().map(Header::block_hash) != self.headers.hash_at(from) {
+            if from == 0 {
+                return Err(SourceError::Network);
+            }
+            from = from.saturating_sub(back);
+            back = back.saturating_mul(2);
+            part = self.headers_part(from, height)?;
+        }
+        let mut next = from;
+        let mut later = vec![];
+        loop {
+            next += part.len() as u64;
+            later.append(&mut part);
+            if next > height {
+                break;
+            }
+            part = self.headers_part(next, height)?;
+        }
+        let mut branch = self.headers.branch(from);
+        for header in later.into_iter().skip(1) {
+            branch.push(header)?;
+        }
+        Ok(branch.adopt()?)
+    }
+
+    /// At least one and at most the headers up to `last`.
+    fn headers_part(&mut self, from: u64, last: u64) -> Result<Vec<Header>, SourceError> {
+        let count = (last.saturating_sub(from) + 1).min(HEADERS_PART);
+        let part: HeadersPart = self.call("blockchain.block.headers", json!([from, count]))?;
+        let bytes = Vec::from_hex(&part.hex).map_err(|e| SourceError::Form(e.to_string()))?;
+        let headers = bytes.chunks(HEADER_SIZE).map(deserialize).collect::<Result<Vec<Header>, _>>();
+        let headers = headers.map_err(|e| SourceError::Form(e.to_string()))?;
+        match headers.len() as u64 {
+            0 => Err(SourceError::Cut),
+            found if found > count => Err(SourceError::Form("more headers than the program asked for".into())),
+            _ => Ok(headers),
+        }
+    }
+
+    /// The history of a script, if it has the status that the server gives for the script.
+    fn history(&mut self, script: &ScriptBuf) -> Result<Vec<Entry>, SourceError> {
+        let hash = script_hash(script);
+        for _ in 0..READS {
+            let named: Option<sha256::Hash> = self.call("blockchain.scripthash.subscribe", json!([hash]))?;
+            let history: Vec<Entry> = self.call("blockchain.scripthash.get_history", json!([hash]))?;
+            if named == status(&history) {
+                return Ok(history);
+            }
+        }
+        Err(SourceError::HistoryCut)
+    }
+
+    /// Proves that the block at the height holds the transaction, and gives its position.
+    fn prove(&mut self, txid: &Txid, height: u64) -> Result<u32, SourceError> {
+        let header = *self.headers.at(height).ok_or(SourceError::OtherTip)?;
+        let Branch { merkle, pos } = self.call("blockchain.transaction.get_merkle", json!([txid, height]))?;
+        check_branch(txid, pos, &merkle, &header.merkle_root)?;
+        // an inner node that a server sells as a transaction has a shorter branch, and its child a longer one
+        if merkle.len() != self.levels(height, &header)? {
+            return Err(ProofError::Length.into());
+        }
+        Ok(pos)
+    }
+
+    /// The length of the branch of the coinbase transaction.
+    fn levels(&mut self, height: u64, header: &Header) -> Result<usize, SourceError> {
+        let hash = header.block_hash();
+        if let Some(levels) = self.levels.get(&hash) {
+            return Ok(*levels);
+        }
+        let first: FirstTransaction = self.call("blockchain.transaction.id_from_pos", json!([height, 0, true]))?;
+        if !self.listed(&first.tx_hash)?.is_coinbase() {
+            return Err(ProofError::Coinbase.into());
+        }
+        check_branch(&first.tx_hash, 0, &first.merkle, &header.merkle_root)?;
+        self.levels.insert(hash, first.merkle.len());
+        Ok(first.merkle.len())
+    }
+
+    /// The outputs with the script that no confirmed transaction spends, or only the given one of them.
+    fn unspent_of(
+        &mut self,
+        script: &ScriptBuf,
+        history: &[Entry],
+        only: Option<&OutPoint>,
+    ) -> Result<Vec<Unspent>, SourceError> {
+        let heights = confirmed(history);
+        let listed: Vec<Listed> = self.call("blockchain.scripthash.listunspent", json!([script_hash(script)]))?;
+        let mut outpoints: BTreeSet<_> =
+            listed.iter().filter(|o| o.height > 0).map(|o| OutPoint { txid: o.tx_hash, vout: o.tx_pos }).collect();
+        // the list leaves out an output that a transaction in the mempool spends
+        for entry in history.iter().filter(|e| e.height <= 0) {
+            let spent = self.transaction(&entry.tx_hash)?.map(|tx| tx.input).unwrap_or_default();
+            outpoints.extend(spent.iter().map(|i| i.previous_output).filter(|o| heights.contains_key(&o.txid)));
+        }
+        let mut found = vec![];
+        for outpoint in outpoints.into_iter().filter(|o| only.is_none_or(|only| only == o)) {
+            let height = *heights.get(&outpoint.txid).ok_or(SourceError::HistoryCut)?;
+            let outputs = self.listed(&outpoint.txid)?.output;
+            let output = usize::try_from(outpoint.vout).ok().and_then(|vout| outputs.into_iter().nth(vout));
+            let Some(output) = output.filter(|output| output.script_pubkey == *script) else {
+                continue;
+            };
+            self.prove(&outpoint.txid, height)?;
+            found.push(Unspent { outpoint, output, height });
+        }
+        Ok(found)
+    }
+
+    /// The script of an output, if the server knows its transaction.
+    fn script_of(&mut self, outpoint: &OutPoint) -> Result<Option<ScriptBuf>, SourceError> {
+        let outputs = self.transaction(&outpoint.txid)?.map(|tx| tx.output).unwrap_or_default();
+        let vout = usize::try_from(outpoint.vout).unwrap_or(usize::MAX);
+        Ok(outputs.into_iter().nth(vout).map(|output| output.script_pubkey))
+    }
+}
+
+fn checked(text: &str, txid: &Txid) -> Result<Transaction, SourceError> {
+    let tx = from_hex(text)?;
+    check_transaction(&tx, txid)?;
+    Ok(tx)
+}
+
+impl Source for Electrum {
+    fn server(&self) -> Option<&str> {
+        Some(&self.address)
+    }
+
+    fn is_trusted(&self) -> bool {
+        self.trusted
+    }
+
+    fn tip(&self, now: u64) -> Result<Tip, SourceError> {
+        let mut state = self.state();
+        for _ in 0..READS {
+            let Announced { height, hex } = state.call("blockchain.headers.subscribe", json!([]))?;
+            let hash = from_hex::<Header>(&hex)?.block_hash();
+            if state.headers.height() != height || state.headers.hash_at(height) != Some(hash) {
+                state.follow(height)?;
+            }
+            let known = state.headers.tip();
+            if known.block_hash() != hash {
+                continue;
+            }
+            let tip = Tip { hash, height, time: known.time.into() };
+            if self.network != Network::Regtest {
+                check_age(&tip, now)?;
+            }
+            return Ok(tip);
+        }
+        Err(SourceError::OtherTip)
+    }
+
+    fn payments(&self, addresses: &NameAddresses, from: u64, tip: &Tip) -> Result<Vec<Payment>, SourceError> {
+        let mut state = self.state();
+        let mut heights = BTreeSet::new();
+        for script in [&addresses.claim, &addresses.renewal] {
+            heights.extend(confirmed(&state.history(script)?).into_iter().map(|(txid, height)| (height, txid)));
+        }
+        let mut found = vec![];
+        for (height, txid) in heights.into_iter().filter(|(height, _)| *height >= from) {
+            if height > tip.height {
+                return Err(SourceError::OtherTip);
+            }
+            let tx = state.listed(&txid)?;
+            // the history also names the transactions that spend a payment
+            if payments(&tx, height, 0, addresses).is_empty() {
+                continue;
+            }
+            found.extend(payments(&tx, height, state.prove(&txid, height)?, addresses));
+        }
+        Ok(found)
+    }
+
+    fn transaction(&self, txid: &Txid) -> Result<Option<Transaction>, SourceError> {
+        self.state().transaction(txid)
+    }
+
+    fn place(&self, txid: &Txid, tip: &Tip) -> Result<Option<Place>, SourceError> {
+        let mut state = self.state();
+        let Some(Verbose { hex, blockhash: Some(hash), confirmations: Some(count @ 1..) }) = state.verbose(txid)?
+        else {
+            return Ok(None);
+        };
+        checked(&hex, txid)?;
+        // the node behind the server can already count blocks that the server does not know
+        let from = tip.height_of(count)?;
+        let height = (from..=tip.height).take(READS).find(|height| state.headers.hash_at(*height) == Some(hash));
+        let height = height.ok_or(ProofError::Height)?;
+        Ok(Some(Place { height, index: state.prove(txid, height)? }))
+    }
+
+    fn unspent(&self, scripts: &[ScriptBuf], gap: usize, _tip: &Tip) -> Result<Vec<Unspent>, SourceError> {
+        let mut state = self.state();
+        let (mut found, mut unused) = (vec![], 0);
+        for script in scripts {
+            let history = state.history(script)?;
+            if history.is_empty() {
+                unused += 1;
+                if unused >= gap {
+                    break;
+                }
+                continue;
+            }
+            unused = 0;
+            found.extend(state.unspent_of(script, &history, None)?);
+        }
+        Ok(found)
+    }
+
+    fn unspent_output(&self, outpoint: &OutPoint, _tip: &Tip) -> Result<Option<Unspent>, SourceError> {
+        let mut state = self.state();
+        let Some(script) = state.script_of(outpoint)? else {
+            return Ok(None);
+        };
+        let history = state.history(&script)?;
+        Ok(state.unspent_of(&script, &history, Some(outpoint))?.pop())
+    }
+
+    fn spender(&self, outpoint: &OutPoint) -> Result<Option<Txid>, SourceError> {
+        let mut state = self.state();
+        let Some(script) = state.script_of(outpoint)? else {
+            return Ok(None);
+        };
+        for entry in state.history(&script)?.iter().filter(|e| e.height <= 0) {
+            let spent = state.transaction(&entry.tx_hash)?.map(|tx| tx.input).unwrap_or_default();
+            if spent.iter().any(|input| input.previous_output == *outpoint) {
+                return Ok(Some(entry.tx_hash));
+            }
+        }
+        Ok(None)
+    }
+
+    fn fee_rate(&self) -> Result<Option<FeeRate>, SourceError> {
+        // the server gives -1 without an estimate
+        let estimate: f64 = self.state().call("blockchain.estimatefee", json!([NEXT_BLOCK]))?;
+        (estimate > 0.0).then(|| fee_rate(estimate)).transpose()
+    }
+
+    fn broadcast(&self, tx: &Transaction) -> Result<(), SourceError> {
+        let txid: Txid = self.state().call("blockchain.transaction.broadcast", json!([serialize_hex(tx)]))?;
+        Ok(check_transaction(tx, &txid)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_hashes_and_statuses() {
+        // the example of the protocol documentation: the first address that a block paid
+        let script = ScriptBuf::from_hex("76a91462e907b15cbf27d5425399ebf6f0fb50ebb88f1888ac").expect("a script");
+        assert_eq!(script_hash(&script), "8b01df4e368ea28f8dc0423bcf7a4923e3a12d307c875e47a0cfbf90b5c39161");
+        assert_eq!(status(&[]), None);
+        let entry = |n: u8, height| Entry { tx_hash: Txid::from_byte_array([n; 32]), height };
+        let text = format!("{}:7:{}:-1:", "01".repeat(32), "02".repeat(32));
+        assert_eq!(status(&[entry(1, 7), entry(2, -1)]), Some(sha256::Hash::hash(text.as_bytes())));
+        assert_eq!(confirmed(&[entry(1, 7), entry(2, -1), entry(3, 0)]), [(entry(1, 0).tx_hash, 7)].into());
+    }
+}

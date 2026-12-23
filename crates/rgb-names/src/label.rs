@@ -67,10 +67,12 @@ mod tests {
 
     #[test]
     fn labels_that_the_rule_takes_and_refuses() {
+        let single: String = (0..=0x7f_u8).map(char::from).filter(|c| rule(&c.to_string()).is_ok()).collect();
+        equal("REQ-06", "length-1-ok", single.as_str(), "-0123456789abcdefghijklmnopqrstuvwxyz", &single);
         let (longest, too_long) = ("a".repeat(63), "a".repeat(64));
-        equal("REQ-06", "length-1-ok", rule("a"), Ok(()), "label a");
         equal("REQ-06", "length-63-ok", rule(&longest), Ok(()), format!("{} bytes", longest.len()));
-        equal("REQ-06", "hyphen-at-both-ends-ok", (rule("-a-"), rule("-")), (Ok(()), Ok(())), "labels -a- and -");
+        let hyphens: Vec<_> = ["-a-", "-", "a--b", "---"].into_iter().filter(|l| rule(l).is_ok()).collect();
+        equal("REQ-06", "hyphen-at-both-ends-ok", hyphens.len(), 4, hyphens.join(" "));
         refused("REQ-06", "empty-refused", rule(""), "is empty");
         refused("REQ-06", "length-64-refused", rule(&too_long), "more than 63 bytes");
         refused("REQ-06", "uppercase-refused", rule("Alice"), "a-z, 0-9 and hyphen");

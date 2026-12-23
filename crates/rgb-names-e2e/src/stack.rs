@@ -1,0 +1,163 @@
+//! The regtest services that `scripts/stack.sh` starts.
+use std::env;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bitcoin::consensus::encode::serialize_hex;
+use bitcoin::{Address, Amount, BlockHash, Network, Script, Transaction, Txid};
+use rgb_names_chain::{Core, Electrum, Limits};
+use serde_json::{Value, json};
+
+use crate::proxy::ElectrumLine;
+
+const USER: &str = "user";
+const PASSWORD: &str = "default_password";
+const WALLET: &str = "wallet/miner";
+/// The services of the stack take the ports below this distance from the first one.
+const FIRST_PROXY: u16 = 20;
+const POLL: Duration = Duration::from_millis(100);
+const LIMIT: Duration = Duration::from_secs(60);
+
+pub struct Stack {
+    core: Core,
+    miner: Core,
+    core_url: String,
+    electrs: String,
+    next_port: AtomicU16,
+}
+
+impl Stack {
+    /// Takes the variables that `scripts/stack.sh env` prints.
+    pub fn from_env() -> Self {
+        let port = |name: &str| -> u16 {
+            let value = env::var(name).unwrap_or_else(|_| panic!("{name} is not set: use scripts/e2e.sh"));
+            value.parse().expect("a port")
+        };
+        let first = port("RNS_BITCOIND_PORT");
+        let core_url = format!("http://127.0.0.1:{first}");
+        Stack {
+            core: core_at(&core_url, Network::Regtest, Limits::default()),
+            miner: core_at(&format!("{core_url}/{WALLET}"), Network::Regtest, Limits::default()),
+            core_url,
+            electrs: format!("127.0.0.1:{}", port("RNS_ELECTRS_PORT")),
+            next_port: AtomicU16::new(first + FIRST_PROXY),
+        }
+    }
+
+    pub fn core_url(&self) -> &str {
+        &self.core_url
+    }
+
+    /// `host:port` of the Electrum server.
+    pub fn electrs(&self) -> &str {
+        &self.electrs
+    }
+
+    /// The node as a source.
+    pub fn core(&self) -> Core {
+        core_at(&self.core_url, Network::Regtest, Limits::default())
+    }
+
+    /// The Electrum server as a source.
+    pub fn electrum(&self, trusted: bool) -> Electrum {
+        let source = Electrum::connect(&self.electrs, trusted, Network::Regtest, Limits::default());
+        source.expect("the Electrum server answers")
+    }
+
+    /// A free port for a service of the scenario.
+    pub fn port(&self) -> u16 {
+        self.next_port.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The error of the node, if it refuses the call.
+    pub fn try_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.core.call(method, params).map_err(|e| e.to_string())
+    }
+
+    pub fn rpc(&self, method: &str, params: Value) -> Value {
+        self.try_rpc(method, params).unwrap_or_else(|e| panic!("{method}: {e}"))
+    }
+
+    pub fn height(&self) -> u64 {
+        self.rpc("getblockcount", json!([])).as_u64().expect("a height")
+    }
+
+    pub fn best_hash(&self) -> BlockHash {
+        self.core.call("getbestblockhash", json!([])).expect("a hash")
+    }
+
+    /// A new address, so that no block equals a block that left the chain.
+    fn new_address(&self) -> String {
+        self.miner.call("getnewaddress", json!([])).expect("an address")
+    }
+
+    /// Mines blocks with the transactions of the mempool.
+    pub fn mine(&self, blocks: u64) {
+        self.rpc("generatetoaddress", json!([blocks, self.new_address()]));
+    }
+
+    pub fn mine_until(&self, height: u64) {
+        self.mine(height.checked_sub(self.height()).expect("a later height"));
+    }
+
+    /// Mines one block whose coinbase transaction pays the script.
+    pub fn mine_to(&self, script: &Script) {
+        self.rpc("generatetoaddress", json!([1, address(script).to_string()]));
+    }
+
+    /// Mines one block with exactly these transactions and gives its height. The first one has the position 1.
+    pub fn block(&self, transactions: &[&Transaction]) -> u64 {
+        let raw: Vec<_> = transactions.iter().map(|tx| serialize_hex(*tx)).collect();
+        self.rpc("generateblock", json!([self.new_address(), raw]));
+        self.height()
+    }
+
+    /// Removes the block at the height and every later one. Their transactions return to the mempool.
+    pub fn remove_blocks(&self, height: u64) {
+        self.rpc("invalidateblock", json!([self.core.block_hash(height).expect("a block")]));
+    }
+
+    /// Sends coins of the miner to a script. The transaction waits in the mempool.
+    pub fn pay(&self, script: &Script, value: Amount) -> Transaction {
+        let sent = self.miner.call("sendtoaddress", json!([address(script).to_string(), value.to_btc()]));
+        let txid: Txid = sent.expect("the miner pays");
+        let raw: String = self.core.call("getrawtransaction", json!([txid, 0])).expect("the payment");
+        bitcoin::consensus::encode::deserialize_hex(&raw).expect("a transaction")
+    }
+
+    /// Waits until the Electrum server has the best block of the node.
+    pub fn wait_electrs(&self) {
+        let best = self.best_hash().to_string();
+        let mut line = None;
+        wait("the Electrum server reaches the node", || {
+            let open = line.get_or_insert_with(|| ElectrumLine::open(&self.electrs).expect("a connection"));
+            let tip = open.call("blockchain.headers.subscribe", &json!([])).expect("the tip");
+            let header: bitcoin::block::Header =
+                bitcoin::consensus::encode::deserialize_hex(tip["hex"].as_str().expect("a header")).expect("a header");
+            header.block_hash().to_string() == best
+        });
+    }
+}
+
+pub fn core_at(url: &str, network: Network, limits: Limits) -> Core {
+    Core::new(url, USER, PASSWORD, network, limits)
+}
+
+pub fn address(script: &Script) -> Address {
+    Address::from_script(script, Network::Regtest).expect("a script with an address")
+}
+
+/// Polls until the condition holds and panics after a minute.
+pub fn wait(what: &str, mut condition: impl FnMut() -> bool) {
+    let end = Instant::now() + LIMIT;
+    while !condition() {
+        assert!(Instant::now() < end, "time-out: {what}");
+        thread::sleep(POLL);
+    }
+}
+
+/// The clock in Unix seconds.
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).expect("a clock after 1970").as_secs()
+}
