@@ -4,7 +4,7 @@ use rgb_names::label::LabelError;
 use rgb_names::replay::NameState;
 use rgb_names::root::RootError;
 use rgb_names::token::TokenError;
-use rgb_names_chain::{SourceError, Unknown};
+use rgb_names_chain::{Source, SourceError, Unknown};
 
 use crate::check;
 use crate::record::NoRecord;
@@ -12,21 +12,28 @@ use crate::token::TokenFault;
 
 /// The first check that fails and its reason.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("check {check} ({}): {reason}", name_of(*.check))]
+#[error("check {check} ({}{}): {reason}", name_of(*.check), trust(.on_trust_of))]
 pub struct Refusal {
     /// From [`check::ROOT`] to [`check::RECORD`].
     pub check: u8,
     pub reason: Reason,
+    /// The server whose answers this check and the checks before it used. None if they used no source or an own node.
+    pub on_trust_of: Option<String>,
 }
 
 impl Refusal {
+    /// A refusal that rests on no source.
     pub(crate) fn new(check: u8, reason: impl Into<Reason>) -> Self {
-        Refusal { check, reason: reason.into() }
+        Refusal { check, reason: reason.into(), on_trust_of: None }
+    }
+
+    pub(crate) fn by(self, source: &dyn Source) -> Self {
+        Refusal { on_trust_of: source.server().map(str::to_owned), ..self }
     }
 
     /// True if the check has no result. The name and its proof can be good, and a later try can pass.
     pub fn is_unknown(&self) -> bool {
-        matches!(self.reason, Reason::Unknown(_) | Reason::NoFile(_))
+        matches!(self.reason, Reason::Unknown(_) | Reason::Unproven(_) | Reason::NoFile(_))
     }
 }
 
@@ -40,11 +47,15 @@ pub enum Reason {
     Alias(#[from] AliasError),
     #[error("the state is unknown: {0}")]
     Unknown(#[from] Unknown),
+    /// The answer of a server that can leave out what exists. Only a user who trusts the server takes it as a fault.
+    #[error("the state is unknown: {0}, and the user does not trust the server")]
+    Unproven(TokenFault),
     #[error("the name is not held: {}", state(*.0))]
     NotHeld(NameState),
     #[error(transparent)]
     Issue(#[from] TokenError),
-    #[error("this program cannot write the consignment to a temporary file: {0}")]
+    /// A failure of this program, for example no space for a temporary file. It says nothing about the proof.
+    #[error("this program cannot check the consignment: {0}")]
     NoFile(String),
     #[error(transparent)]
     Token(#[from] TokenFault),
@@ -56,6 +67,10 @@ impl From<SourceError> for Reason {
     fn from(e: SourceError) -> Self {
         Reason::Unknown(e.into())
     }
+}
+
+fn trust(server: &Option<String>) -> String {
+    server.as_ref().map(|server| format!(", on trust of {server}")).unwrap_or_default()
 }
 
 fn name_of(number: u8) -> &'static str {

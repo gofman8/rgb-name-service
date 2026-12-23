@@ -4,39 +4,57 @@ use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::hashes::Hash;
 use bitcoin::key::{Keypair, Secp256k1};
 use bitcoin::secp256k1::SecretKey;
-use bitcoin::{Amount, Block, Network, OutPoint, Transaction, Txid};
+use bitcoin::{Amount, Block, Network, OutPoint, Script, Sequence, Transaction, Txid};
 use rgb_names::numbers::Numbers;
 use rgb_names::replay::NameState;
 use rgb_names::root::{ChainNet, PaidRoot};
 use rgb_names::select::{NoAnswer, Refused};
 use rgb_names::text::{Body, RecordKey, Signed, Signer, Statement};
 use rgb_names::token::{details, name_token};
-use rgb_names_chain::{Electrum, Limits, Source};
+use rgb_names_chain::electrum::script_hash;
+use rgb_names_chain::{Electrum, Limits, Source, SourceError, Unknown};
 use rgb_names_check::holds;
 use rgb_names_e2e::proxy::ElectrumLine;
 use rgb_names_e2e::stack::{core_at, now};
 use rgb_names_e2e::test_rgb::{Owner, RgbWallet, asset_id, contract_file, issue_root, mine};
+use rgb_names_e2e::test_wallet::{FEE, output};
 use rgb_names_e2e::{Coin, Proxy, Reply, Stack, TestRoot, TestWallet};
 use rgb_names_verify::{
     Held, NoRecord, Proof, Reason, Refusal, TokenFault, check, check_name, check_token, verify_paid,
 };
-use rgbstd::containers::{Contract, FileContent, Transfer};
+use rgbstd::containers::{Contract, FileContent, Transfer, WitnessBundle};
 use rgbstd::contract::{ContractBuilder, IssuerWrapper};
 use rgbstd::stl::Details;
-use rgbstd::{Allocation, BuilderSeal, GenesisSeal, GraphSeal, Operation, OwnedFraction};
+use rgbstd::validation::Failure;
+use rgbstd::{Allocation, BuilderSeal, GenesisSeal, GraphSeal, KnownTransition, Operation, OwnedFraction, Proof as _};
 use schemata::UniqueDigitalAsset;
 use serde_json::{Value, json};
 
 const NETWORK: ChainNet = ChainNet::BitcoinRegtest;
 const DAY: u64 = 86_400;
 const HEADER_DIGITS: usize = 160;
+/// The questions for the history of a script, and the answer of a server to which it is too long.
+const HISTORY: [&str; 2] = ["blockchain.scripthash.subscribe", "blockchain.scripthash.get_history"];
+const TOO_LONG: &str = "history too large";
 
 const SOLD: &str = "sold-name";
 const ISSUED: &str = "other-issue";
 const LAPSED: &str = "lapsed-name";
 
 type Answer = Result<Value, Value>;
-type Outcome = Result<OutPoint, Refusal>;
+
+/// The answer of the verifier with one source.
+struct Outcome {
+    server: Option<String>,
+    is_trusted: bool,
+    result: Result<OutPoint, Refusal>,
+}
+
+impl Outcome {
+    fn new(source: &dyn Source, result: Result<OutPoint, Refusal>) -> Self {
+        Outcome { server: source.server().map(str::to_owned), is_trusted: source.is_trusted(), result }
+    }
+}
 
 struct Scenario {
     stack: Stack,
@@ -69,9 +87,14 @@ impl Case {
         Case { id, name, good: true, found: vec![] }
     }
 
+    /// Every refusal of this program rests on the source, so it has to name the server.
     fn add(&mut self, what: &str, outcomes: &[Outcome], good: impl Fn(&Outcome) -> bool) {
-        self.good &= !outcomes.is_empty() && outcomes.iter().all(good);
-        let texts = outcomes.iter().map(|outcome| match outcome {
+        let names_server = |outcome: &Outcome| match &outcome.result {
+            Ok(_) => true,
+            Err(refusal) => refusal.on_trust_of == outcome.server,
+        };
+        self.good &= !outcomes.is_empty() && outcomes.iter().all(|outcome| names_server(outcome) && good(outcome));
+        let texts = outcomes.iter().map(|outcome| match &outcome.result {
             Ok(output) => format!("passes with the holder {output}"),
             Err(refusal) => refusal.to_string(),
         });
@@ -81,18 +104,30 @@ impl Case {
     }
 
     fn passes(&mut self, what: &str, outcomes: &[Outcome], holder: OutPoint) {
-        self.add(what, outcomes, |outcome| *outcome == Ok(holder));
+        self.add(what, outcomes, |outcome| outcome.result == Ok(holder));
     }
 
     fn fails(&mut self, what: &str, outcomes: &[Outcome], check: u8, reason: impl Into<Reason>) {
-        let refusal = Refusal { check, reason: reason.into() };
-        self.add(what, outcomes, |outcome| *outcome == Err(refusal.clone()));
+        let reason = reason.into();
+        let fits = |refusal: &Refusal| refusal.check == check && refusal.reason == reason;
+        self.add(what, outcomes, |outcome| outcome.result.as_ref().is_err_and(fits));
+    }
+
+    /// The source leaves something out. From a server without the trust of the user this is no fault of the token.
+    fn left_out(&mut self, what: &str, outcomes: &[Outcome], fault: TokenFault) {
+        let [known, unknown] = [Reason::Token(fault.clone()), Reason::Unproven(fault)];
+        self.add(what, outcomes, |outcome| {
+            let reason = if outcome.is_trusted { &known } else { &unknown };
+            outcome.result.as_ref().is_err_and(|refusal| {
+                (refusal.check, &refusal.reason) == (check::TOKEN, reason) && refusal.is_unknown() != outcome.is_trusted
+            })
+        });
     }
 
     /// For a reason with a text of another program.
     fn fails_with(&mut self, what: &str, outcomes: &[Outcome], check: u8, words: &str) {
         let fits = |refusal: &Refusal| refusal.check == check && refusal.reason.to_string().contains(words);
-        self.add(what, outcomes, |outcome| outcome.as_ref().is_err_and(fits));
+        self.add(what, outcomes, |outcome| outcome.result.as_ref().is_err_and(fits));
     }
 
     fn report(self) {
@@ -126,7 +161,7 @@ impl Scenario {
         let mut test = TestRoot::new(0x71, Numbers::regtest());
         let (root, root_file) = issue_root(&mut test);
         let payer = TestWallet::new(0x41);
-        let coins = payer.fund(&stack, 4, 100_000);
+        let coins = payer.fund(&stack, 5, 100_000);
         let record_key = SecretKey::from_slice(&[0x42; 32]).expect("a key");
         let record_key = Keypair::from_secret_key(&Secp256k1::new(), &record_key);
         Scenario { stack, test, root, root_file, payer, coins, record_key }
@@ -179,12 +214,16 @@ impl Scenario {
     fn outcomes(&self, proof: &Proof) -> [Outcome; 2] {
         let proof = Proof::from_json(proof.to_json().expect("the JSON form").as_bytes()).expect("the JSON form");
         let (node, server) = (self.stack.core(), self.stack.electrum(false));
-        [&node as &dyn Source, &server].map(|source| {
-            let contract_id = self.root.contract_id();
-            let verified = verify_paid(source, &self.root_file, &contract_id, NETWORK, &proof, now())?;
+        [&node as &dyn Source, &server].map(|source| self.outcome(source, &proof))
+    }
+
+    fn outcome(&self, source: &dyn Source, proof: &Proof) -> Outcome {
+        let verified = verify_paid(source, &self.root_file, &self.root.contract_id(), NETWORK, proof, now());
+        let result = verified.map(|verified| {
             assert_eq!(verified.on_trust_of.as_deref(), source.server());
-            Ok(verified.output.outpoint)
-        })
+            verified.output.outpoint
+        });
+        Outcome::new(source, result)
     }
 
     fn statement(&self, label: &str, signer: Signer, seq: u64, body: Body) -> Statement {
@@ -286,7 +325,7 @@ fn sale(s: &Scenario, [seller, buyer, last]: [&mut RgbWallet; 3], token: &Token)
     let moved = s.proof(SOLD, &consignment, &[&new[0]]);
     let depth = s.root.numbers().confirmations;
     let mut shallow = Case::new("REQ-41", "shallow-transaction-refused");
-    shallow.fails("mempool", &s.outcomes(&moved), check::TOKEN, TokenFault::NotConfirmed(txid));
+    shallow.left_out("mempool", &s.outcomes(&moved), TokenFault::NotConfirmed(txid));
     for confirmations in 1..depth {
         mine(&s.stack, 1);
         let fault = TokenFault::Shallow { txid, confirmations, depth };
@@ -350,12 +389,48 @@ fn sale(s: &Scenario, [seller, buyer, last]: [&mut RgbWallet; 3], token: &Token)
 
     let mut spent = Case::new("REQ-42", "spent-output-refused");
     spent.passes("before", &s.outcomes(&exported), in_wallet);
+    let server = Proxy::electrum(s.stack.port(), s.stack.electrs());
+    let electrum = || Electrum::connect(&server.address(), false, Network::Regtest, Limits::default());
+    let by_server = || [s.outcome(&electrum().expect("a server"), &exported)];
+    let script = json!(script_hash(&last_holder.output.script_pubkey));
+    let change = |methods: &'static [&'static str], reply: fn() -> Reply| {
+        let script = script.clone();
+        server.change(
+            move |method, params, answer| {
+                if methods.contains(&method) && params[0] == script { reply() } else { answer.into() }
+            },
+        );
+    };
+    let refuse_history = || change(&HISTORY, || Reply::Error(1, TOO_LONG.into()));
+    let source_error = |error: SourceError| Reason::from(Unknown::from(error));
+    change(&["blockchain.scripthash.listunspent"], || Reply::Result(json!([])));
+    let no_spender = source_error(SourceError::NoSpender(in_wallet));
+    spent.fails("a server hides that it is unspent", &by_server(), check::TOKEN, no_spender);
+    stranger_payments(s, &last_holder.output.script_pubkey);
+    spent.passes("after payments of a stranger to its script", &s.outcomes(&exported), in_wallet);
+    refuse_history();
+    spent.passes("a server refuses the longer history", &by_server(), in_wallet);
+
     let payment = last.spend(&last_holder, &s.payer.script());
     s.stack.block(&[&payment]);
     s.stack.wait_electrs();
     let what = format!("after the payment {} spends it", payment.compute_txid());
     spent.fails(&what, &s.outcomes(&exported), check::TOKEN, TokenFault::Spent(in_wallet));
+    refuse_history();
+    let why = Box::new(SourceError::Refused { code: 1, message: TOO_LONG.into() });
+    let long_history = source_error(SourceError::LongHistory { output: in_wallet, why });
+    spent.fails("a server refuses the longer history", &by_server(), check::TOKEN, long_history);
     spent.report();
+}
+
+/// Payments to the script of the holder, which make the history of the script longer.
+fn stranger_payments(s: &Scenario, script: &Script) {
+    let count = 20;
+    let rest = s.coins[0].output.value.to_sat() - FEE - count * 1_000;
+    let mut outputs = vec![output(1_000, script.into()); count as usize];
+    outputs.push(output(rest, s.payer.script()));
+    s.stack.block(&[&s.payer.sign(2, &[(&s.coins[0], Sequence::MAX)], outputs)]);
+    s.stack.wait_electrs();
 }
 
 /// The output that the transfer in this transaction reveals.
@@ -368,34 +443,44 @@ fn seal_of(consignment: &[u8], txid: Txid) -> Option<OutPoint> {
     seal.expect("a seal").revealed().map(|seal| seal.resolve(txid).to_outpoint())
 }
 
-/// Changes to a good consignment that RGB validation refuses.
+/// Changes to a good consignment that RGB validation refuses, each with its own reason.
 fn broken_consignments(s: &Scenario, consignment: &[u8], record: &Signed, owner: &Coin, holder: &Coin) {
-    let changed = |change: &dyn Fn(&mut Transfer)| {
-        let mut transfer = Transfer::load(consignment).expect("a transfer");
-        change(&mut transfer);
+    let check_transfer = |transfer: &Transfer| {
         let mut file = Vec::new();
         transfer.save(&mut file).expect("a file");
         s.outcomes(&s.proof(SOLD, &file, &[record]))
     };
+    let transfer = Transfer::load(consignment).expect("a transfer");
     let mut case = Case::new("REQ-41", "invalid-consignment-refused");
-    let invalid = "RGB validation refuses the consignment";
+    let mut refused = |what: &str, change: &dyn Fn(&mut WitnessBundle) -> Failure| {
+        let mut transfer = transfer.clone();
+        let failure = change(&mut transfer.bundles[0]);
+        case.fails(what, &check_transfer(&transfer), check::TOKEN, TokenFault::Invalid(failure.to_string()));
+    };
     let thief = GraphSeal::with_blinding(s.coins[0].outpoint.txid, s.coins[0].outpoint.vout, 0);
-    let move_to_thief = |transfer: &mut Transfer, own_id: bool| {
-        let known = &mut transfer.bundles[0].bundle.known_transitions[0];
+    let move_to_thief = |known: &mut KnownTransition| {
         let seals = known.transition.assignments.values_mut().flat_map(|assigned| assigned.seals_mut());
         seals.for_each(|seal| *seal = BuilderSeal::Revealed(thief));
-        if own_id {
-            known.opid = known.transition.id();
-        }
     };
-    let other_output = changed(&|transfer| move_to_thief(transfer, false));
-    case.fails_with("another output", &other_output, check::TOKEN, invalid);
-    let other_output = changed(&|transfer| move_to_thief(transfer, true));
-    case.fails_with("another output with its own transition ID", &other_output, check::TOKEN, invalid);
+    refused("another output", &|witness| {
+        let known = &mut witness.bundle.known_transitions[0];
+        move_to_thief(known);
+        assert_ne!(known.opid, known.transition.id());
+        Failure::TransitionIdMismatch(known.opid, known.transition.id())
+    });
+    refused("another output with its own transition ID", &|witness| {
+        let known = &mut witness.bundle.known_transitions[0];
+        move_to_thief(known);
+        known.opid = known.transition.id();
+        let (opid, input) = (known.opid, *known.transition.inputs.iter().next().expect("an input"));
+        Failure::InputMapTransitionMismatch(witness.bundle.bundle_id(), opid, input)
+    });
     let claim = s.transaction(&owner.outpoint.txid);
-    let other_transaction = changed(&|transfer| transfer.bundles[0].tx = claim.clone());
-    case.fails_with("another confirmed transaction", &other_transaction, check::TOKEN, invalid);
-    case.passes("without a change", &changed(&|_| {}), holder.outpoint);
+    refused("another confirmed transaction", &|witness| {
+        witness.tx = claim.clone();
+        Failure::InvalidProofType(claim.compute_txid(), witness.anchor.dbc_proof.method())
+    });
+    case.passes("without a change", &check_transfer(&transfer), holder.outpoint);
     case.report();
 }
 
@@ -440,11 +525,13 @@ fn witness_transactions(s: &Scenario, proof: &Proof, tx: &Transaction) {
     let limits = Limits::default;
     let core = || core_at(&format!("http://{}", node.address()), Network::Regtest, limits());
     // each new source reads every header again
-    let electrum = || Electrum::connect(&server.address(), false, Network::Regtest, limits()).expect("a server");
+    let connect = |trusted| Electrum::connect(&server.address(), trusted, Network::Regtest, limits());
+    let electrum = || connect(false).expect("a server");
     let held: Held = check_name(&core(), &s.root, SOLD, now()).expect("a held name");
     let consignment = proof.consignment.as_ref().expect("a consignment");
     let run = |source: &dyn Source| -> [Outcome; 1] {
-        [check_token(source, &s.root, SOLD, &held, consignment, now()).map(|output| output.outpoint)]
+        let output = check_token(source, &s.root, SOLD, &held, consignment, now());
+        [Outcome::new(source, output.map(|output| output.outpoint))]
     };
 
     let info = s.stack.rpc("getrawtransaction", json!([txid, true]));
@@ -509,6 +596,28 @@ fn witness_transactions(s: &Scenario, proof: &Proof, tx: &Transaction) {
     case.fails_with("server, forged header", &run(&electrum()), check::TOKEN, "does not follow");
     node.change(edit_block(block, |block| block.header = later(block.header)));
     case.fails_with("node, forged header", &run(&core()), check::TOKEN, "does not have the hash");
+
+    // the source does not know the transaction, or does not name its block
+    let unknown = move |method: &str, params: &Value, answer: Answer| match method {
+        "blockchain.transaction.get" | "getrawtransaction" if params[0] == json!(txid) => {
+            Reply::Error(-5, "No such mempool or blockchain transaction".into())
+        }
+        _ => answer.into(),
+    };
+    let missing = || TokenFault::NotConfirmed(txid);
+    server.change(unknown);
+    case.left_out("server, no transaction", &run(&electrum()), missing());
+    case.left_out("trusted server, no transaction", &run(&connect(true).expect("a server")), missing());
+    node.change(unknown);
+    case.left_out("node, no transaction", &run(&core()), missing());
+    server.change(edit("blockchain.transaction.get", move |params, result| {
+        if params == &json!([txid, true]) {
+            result.as_object_mut().expect("the verbose form").remove("blockhash");
+        }
+    }));
+    case.left_out("server, no block hash", &run(&electrum()), missing());
+    server.honest();
+    case.passes("server, true answers again", &run(&electrum()), holder);
     case.report();
 }
 

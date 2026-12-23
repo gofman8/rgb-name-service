@@ -33,7 +33,8 @@ impl fmt::Display for NoRecord {
 
 impl std::error::Error for NoRecord {}
 
-/// Check 6: the selection for the output that [`crate::check_token`] gives.
+/// Check 6: the selection for the output that [`crate::check_token`] gives. A refusal does not name the server of the
+/// output, because this check asks no source.
 pub fn check_record<T: AsRef<str>>(
     root: &PaidRoot,
     label: &str,

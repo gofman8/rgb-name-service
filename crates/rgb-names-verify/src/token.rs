@@ -1,23 +1,31 @@
 //! Check 5: the consignment of the name token and the unspent output that holds it.
 use std::cell::RefCell;
-use std::io::Write;
+use std::collections::BTreeSet;
+use std::io::{self, Write};
 use std::num::NonZeroU32;
+use std::path::Path;
 
-use bitcoin::{OutPoint, Transaction, Txid};
+use bitcoin::{OutPoint, Txid};
 use rgb_lib::BitcoinNetwork;
-use rgb_lib::no_wallet::{ValidationOptions, validate_consignment_with_resolver};
+use rgb_lib::no_wallet::{ConsignmentValidation, ValidationOptions, validate_consignment_with_resolver};
 use rgb_names::root::{ChainNet, PaidRoot};
 use rgb_names::token::name_token;
-use rgb_names_chain::{Source, SourceError, Tip, Unspent, at_one_tip};
+use rgb_names_chain::{OutputState, Source, SourceError, Tip, Unspent, at_one_tip};
 use rgbstd::containers::{Consignment, UniversalFile};
 use rgbstd::validation::{ResolveWitness, WitnessResolverError, WitnessStatus};
 use rgbstd::vm::{WitnessOrd, WitnessPos};
-use rgbstd::{ContractId, ExposedSeal, Genesis, Operation};
+use rgbstd::{ContractId, ExposedSeal, Genesis, OpId, Operation};
+use tempfile::NamedTempFile;
 
+use crate::name::check_network;
 use crate::{Held, Reason, Refusal, check};
 
-/// The most bytes of a consignment, which has the whole history of the token.
-pub const MAX_CONSIGNMENT: usize = 4 << 20;
+/// The bytes that name the kind of an RGB file, and the most bytes behind them.
+const FILE_KIND: usize = 7;
+const FILE_CONTENT: usize = 64 << 20;
+/// The most bytes of a consignment: every size that an RGB file can have. A lower limit would lose names, because the
+/// consignment has the whole history of the token and each seller can make it longer.
+pub const MAX_CONSIGNMENT: usize = FILE_KIND + FILE_CONTENT;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TokenFault {
@@ -54,6 +62,8 @@ pub enum TokenFault {
 }
 
 /// Check 5: the unspent output that holds the token of the name, whose state is `held` at the same chain tip.
+///
+/// The wallet of a buyer runs this check on the consignment that it receives, before it accepts the purchase.
 pub fn check_token(
     source: &dyn Source,
     root: &PaidRoot,
@@ -62,7 +72,8 @@ pub fn check_token(
     consignment: &[u8],
     now: u64,
 ) -> Result<Unspent, Refusal> {
-    token_output(source, root, label, held, consignment, now).map_err(|reason| Refusal::new(check::TOKEN, reason))
+    let output = token_output(source, root, label, held, consignment, now);
+    output.map_err(|reason| Refusal::new(check::TOKEN, reason).by(source))
 }
 
 fn token_output(
@@ -75,10 +86,8 @@ fn token_output(
 ) -> Result<Unspent, Reason> {
     let owner = held.holder.owner.outpoint;
     let read = History::read(consignment, &name_token(root, label, owner)?.genesis)?;
-    let no_file = |e: std::io::Error| Reason::NoFile(e.to_string());
-    let mut file = tempfile::NamedTempFile::new().map_err(no_file)?;
-    file.write_all(consignment).map_err(no_file)?;
-    let path = file.path().to_str().ok_or_else(|| Reason::NoFile("its path is no UTF-8 text".into()))?;
+    let file = temporary(&tempfile::env::temp_dir(), consignment)?;
+    let path = file.path().to_str().ok_or_else(|| Reason::NoFile("the path of its file is no UTF-8 text".into()))?;
 
     let (_, output) = at_one_tip(source, now, |tip| {
         if tip.hash != held.reading.tip.hash {
@@ -101,15 +110,31 @@ fn token_output(
     Ok(output)
 }
 
+/// Writes the consignment to a file, because rgb-lib takes only a path. The file ends with the value.
+fn temporary(folder: &Path, consignment: &[u8]) -> Result<NamedTempFile, Reason> {
+    // the text of the error holds the path
+    let no_file = |e: io::Error| Reason::NoFile(format!("no temporary file: {}", e.kind()));
+    let mut file = NamedTempFile::new_in(folder).map_err(no_file)?;
+    file.write_all(consignment).map_err(no_file)?;
+    Ok(file)
+}
+
 fn unspent(source: &dyn Source, outpoint: &OutPoint, tip: &Tip) -> Result<Unspent, Reason> {
-    if let Some(output) = source.unspent_output(outpoint, tip)? {
-        return Ok(output);
+    match source.output(outpoint, tip)? {
+        OutputState::Unspent(output) => Ok(output),
+        // the source has proven the transaction that spends it
+        OutputState::Spent(Some(_)) => Err(TokenFault::Spent(*outpoint).into()),
+        OutputState::Spent(None) => Err(left_out(source, TokenFault::Spent(*outpoint))),
+        // the transaction ID proves it
+        OutputState::NoOutput => Err(TokenFault::NoOutput(*outpoint).into()),
+        OutputState::NotConfirmed => Err(left_out(source, TokenFault::NoOutput(*outpoint))),
     }
-    let has_output = |tx: Transaction| usize::try_from(outpoint.vout).is_ok_and(|vout| vout < tx.output.len());
-    if source.transaction(&outpoint.txid)?.is_some_and(has_output) && source.place(&outpoint.txid, tip)?.is_some() {
-        return Err(TokenFault::Spent(*outpoint).into());
-    }
-    Err(TokenFault::NoOutput(*outpoint).into())
+}
+
+/// A fault that follows only from what the source does not show. A server without the trust of the user proves no fault
+/// in this way.
+fn left_out(source: &dyn Source, fault: TokenFault) -> Reason {
+    if source.is_trusted() { fault.into() } else { Reason::Unproven(fault) }
 }
 
 /// What a consignment of the name token says about the holder. It counts only after RGB validation.
@@ -152,9 +177,13 @@ impl History {
         if consignment.bundles.is_empty() {
             return Ok(History::Unmoved);
         }
-        let last = consignment.terminal_ops();
+        // An input map can name any operation as the spender of the token, and RGB validation accepts such an entry. So
+        // only a known transition spends here. A hidden one has to spend the output in the chain: `unspent` finds that.
+        let known = consignment.bundles.iter().flat_map(|witness| &witness.bundle.known_transitions);
+        let inputs = known.flat_map(|known| &known.transition.inputs);
+        let spent: BTreeSet<OpId> = inputs.map(|input| input.op).collect();
         let mut seals = consignment.bundles.iter().flat_map(|witness| {
-            let transitions = witness.bundle.known_transitions.iter().filter(|known| last.contains(&known.opid));
+            let transitions = witness.bundle.known_transitions.iter().filter(|known| !spent.contains(&known.opid));
             let assignments = transitions.flat_map(|known| known.transition.assignments.values());
             let seals = assignments.flat_map(|assigned| assigned.seals());
             seals.map(|seal| {
@@ -180,28 +209,21 @@ struct Witnesses<'a> {
 
 impl Witnesses<'_> {
     fn validate(self, path: &str, held: &Held) -> Result<(), Reason> {
-        let invalid = |e: rgb_lib::Error| TokenFault::Invalid(e.to_string());
         let options = ValidationOptions {
-            bitcoin_network: BitcoinNetwork::try_from(self.network).map_err(invalid)?,
+            bitcoin_network: BitcoinNetwork::try_from(self.network).map_err(|_| SourceError::Network)?,
             offchain_txid: None,
             expected_asset_id: Some(ContractId::from(held.token).to_string()),
             inspect: None,
         };
-        let safe_height = (self.tip.height.saturating_add(1)).saturating_sub(self.depth);
-        let safe_height = u32::try_from(safe_height).ok().and_then(NonZeroU32::new);
-        let result = validate_consignment_with_resolver(path, &self, None, None, safe_height, &options);
-        if let Some(fault) = self.fault.take() {
-            return Err(fault);
-        }
-        match result.map_err(invalid)?.warnings.first() {
-            Some(warning) => Err(TokenFault::Warning(format!("{warning:?}")).into()),
-            None => Ok(()),
-        }
+        // no safe height: `look_up` alone checks the confirmation depth
+        let result = validate_consignment_with_resolver(path, &self, None, None, None, &options);
+        self.fault.take().map_or_else(|| accepted(result), Err)
     }
 
     fn look_up(&self, txid: &Txid) -> Result<WitnessStatus, Reason> {
-        let tx = self.source.transaction(txid)?.ok_or(TokenFault::NotConfirmed(*txid))?;
-        let place = self.source.place(txid, self.tip)?.ok_or(TokenFault::NotConfirmed(*txid))?;
+        let not_confirmed = || left_out(self.source, TokenFault::NotConfirmed(*txid));
+        let tx = self.source.transaction(txid)?.ok_or_else(not_confirmed)?;
+        let place = self.source.place(txid, self.tip)?.ok_or_else(not_confirmed)?;
         let confirmations = self.tip.height.saturating_add(1).saturating_sub(place.height);
         if confirmations < self.depth {
             return Err(TokenFault::Shallow { txid: *txid, confirmations, depth: self.depth }.into());
@@ -215,6 +237,20 @@ impl Witnesses<'_> {
     }
 }
 
+/// Accepts a consignment only if RGB validation accepts it without a warning.
+fn accepted(result: Result<ConsignmentValidation, rgb_lib::Error>) -> Result<(), Reason> {
+    match result {
+        Ok(valid) => match valid.warnings.first() {
+            Some(warning) => Err(TokenFault::Warning(format!("{warning:?}")).into()),
+            None => Ok(()),
+        },
+        Err(rgb_lib::Error::ConsignmentValidationFailed { details }) => Err(TokenFault::Invalid(details).into()),
+        // The program has read the same bytes before, so another error is no fault of the consignment. Its text can
+        // hold the path of the file.
+        Err(_) => Err(Reason::NoFile("rgb-lib gives no result for the temporary file".into())),
+    }
+}
+
 impl ResolveWitness for Witnesses<'_> {
     fn resolve_witness(&self, txid: Txid) -> Result<WitnessStatus, WitnessResolverError> {
         self.look_up(&txid).map_err(|reason| {
@@ -224,32 +260,40 @@ impl ResolveWitness for Witnesses<'_> {
     }
 
     fn check_chain_net(&self, network: ChainNet) -> Result<(), WitnessResolverError> {
-        if network == self.network { Ok(()) } else { Err(WitnessResolverError::WrongChainNet) }
+        check_network(self.source, network).map_err(|e| {
+            self.fault.borrow_mut().get_or_insert(e.into());
+            WitnessResolverError::WrongChainNet
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
+    use bitcoin::{Network, ScriptBuf};
+    use rgb_lib::no_wallet::ValidationWarning;
     use rgb_names_chain::Unknown;
     use rgb_names_chain::proof::ProofError;
     use rgbstd::containers::{FileContent, Transfer, WitnessBundle};
     use rgbstd::contract::IssuerWrapper;
-    use rgbstd::{BuilderSeal, GraphSeal};
-    use schemata::NonInflatableAsset;
+    use rgbstd::{BuilderSeal, GraphSeal, Opout};
+    use schemata::{NonInflatableAsset, OS_ASSET};
 
     use super::*;
     use crate::check_name;
     use crate::test_name::{Call, Key, NAME, NOW, TestName, root, spend};
 
     fn check(name: &TestName, consignment: &[u8]) -> Result<Unspent, Reason> {
-        let held = check_name(&name.chain, &name.root, NAME, NOW).unwrap();
+        check_held(name, &check_name(&name.chain, &name.root, NAME, NOW).unwrap(), consignment)
+    }
+
+    fn check_held(name: &TestName, held: &Held, consignment: &[u8]) -> Result<Unspent, Reason> {
         name.chain.asked.lock().unwrap().clear();
-        let checked = check_token(&name.chain, &name.root, NAME, &held, consignment, NOW);
+        let checked = check_token(&name.chain, &name.root, NAME, held, consignment, NOW);
         checked.map_err(|refusal| {
             assert_eq!(refusal.check, check::TOKEN);
-            assert_eq!(refusal.is_unknown(), matches!(refusal.reason, Reason::Unknown(_)));
+            assert_eq!(refusal.on_trust_of, name.chain.server);
+            let is_unknown = matches!(refusal.reason, Reason::Unknown(_) | Reason::Unproven(_));
+            assert_eq!(refusal.is_unknown(), is_unknown);
             refusal.reason
         })
     }
@@ -281,7 +325,7 @@ mod tests {
         let output = check(&name, &name.consignment()).unwrap();
         assert_eq!((output.outpoint, output.output.script_pubkey), (name.owner, Key::new(2).1));
         // a genesis has no transaction, so only the output is read
-        assert_eq!(*name.chain.asked.lock().unwrap(), [(Call::Unspent, name.owner.txid)]);
+        assert_eq!(*name.chain.asked.lock().unwrap(), [(Call::Output, name.owner.txid)]);
         // the same genesis in a transfer file
         assert_eq!(outpoint(&name, &file(&name.history())), Ok(name.owner));
     }
@@ -323,7 +367,7 @@ mod tests {
         let mut name = moved(1);
         let held = check_name(&name.chain, &name.root, NAME, NOW).unwrap();
         let error = SourceError::Proof(ProofError::Height);
-        for call in [Call::Tip, Call::Transaction, Call::Place, Call::Unspent] {
+        for call in [Call::Tip, Call::Transaction, Call::Place, Call::Output] {
             name.chain.fault = Some((call, error.clone()));
             let refusal = check_token(&name.chain, &name.root, NAME, &held, &name.consignment(), NOW).unwrap_err();
             assert_eq!(refusal, Refusal::new(check::TOKEN, Unknown::Source(error.clone())), "{call:?}");
@@ -335,6 +379,56 @@ mod tests {
         name.chain.height += 1;
         let refusal = check_token(&name.chain, &name.root, NAME, &held, &name.consignment(), NOW).unwrap_err();
         assert_eq!(refusal.reason, Unknown::Source(SourceError::OtherTip).into());
+    }
+
+    #[test]
+    fn a_source_of_another_network_is_no_refusal() {
+        let mut name = moved(1);
+        let held = check_name(&name.chain, &name.root, NAME, NOW).unwrap();
+        let mut token = |network| {
+            name.chain.network = Some(network);
+            check_token(&name.chain, &name.root, NAME, &held, &name.consignment(), NOW).map(|output| output.outpoint)
+        };
+        let other = Refusal::new(check::TOKEN, Unknown::Source(SourceError::Network));
+        assert!(other.is_unknown());
+        assert_eq!(token(Network::Signet), Err(other));
+        assert_eq!(token(Network::Regtest), Ok(name.output));
+    }
+
+    #[test]
+    fn what_a_server_leaves_out_is_no_refusal() {
+        let mut name = moved(1);
+        let (consignment, holder) = (name.consignment(), name.output);
+        let unproven = |fault| Err(Reason::Unproven(fault));
+        let server = || Some("server:50002".to_owned());
+        let (transaction, missing) = (Some(holder.txid), TokenFault::NotConfirmed(holder.txid));
+        for (server, hidden, expected) in [
+            (None, None, Ok(holder)),
+            (server(), None, Ok(holder)),
+            (None, transaction, Err(missing.clone().into())),
+            (server(), transaction, unproven(missing)),
+        ] {
+            (name.chain.server, name.chain.hidden) = (server, hidden);
+            assert_eq!(outpoint(&name, &consignment), expected);
+        }
+
+        // the consignment of a token that never moved has no transaction, so only the output shows the gap
+        let mut name = moved(0);
+        let (genesis, owner) = (name.consignment(), name.owner);
+        let held = check_name(&name.chain, &name.root, NAME, NOW).unwrap();
+        for (server, hidden, expected) in [
+            (None, None, Ok(owner)),
+            (server(), None, Ok(owner)),
+            (None, Some(owner.txid), Err(TokenFault::NoOutput(owner).into())),
+            (server(), Some(owner.txid), unproven(TokenFault::NoOutput(owner))),
+        ] {
+            (name.chain.server, name.chain.hidden) = (server, hidden);
+            assert_eq!(check_held(&name, &held, &genesis).map(|output| output.outpoint), expected);
+        }
+        name.chain.hidden = None;
+        // the server proves the transaction that spends the output
+        name.chain.add(&spend(owner, vec![]));
+        assert_eq!(outpoint(&name, &genesis), Err(TokenFault::Spent(owner).into()));
     }
 
     #[test]
@@ -351,6 +445,113 @@ mod tests {
         // a payment that destroys the token
         name.chain.add(&spend(name.output, vec![]));
         assert_eq!(outpoint(&name, &name.consignment()), Err(TokenFault::Spent(name.output).into()));
+    }
+
+    /// A name that the seller moved to the key 3 with more entries in the input map.
+    fn sold_with(more: impl Fn(OpId) -> Vec<(Opout, OpId)>) -> TestName {
+        let mut name = moved(0);
+        let tx = name.transfer_with(GraphSeal::with_blinded_vout(1u32, 0).into(), &Key::new(3), more);
+        name.chain.add(&tx);
+        name.chain.height += 1;
+        name
+    }
+
+    #[test]
+    fn an_input_map_of_a_seller_does_not_spend_the_token_of_the_buyer() {
+        let unknown = OpId::from([7; 32]);
+        let mut name = sold_with(|opid| vec![(Opout::new(opid, OS_ASSET, 0), unknown)]);
+        let entries: Vec<_> = name.bundles[0].bundle.input_map.values().copied().collect();
+        assert!(entries.len() == 2 && entries.contains(&unknown), "{entries:?}");
+        assert_eq!(outpoint(&name, &name.consignment()), Ok(name.output));
+        let next = name.transfer(&Key::new(4));
+        name.chain.add(&next);
+        name.chain.height += 1;
+        assert_eq!(outpoint(&name, &name.consignment()), Ok(name.output));
+        // a transition that the consignment hides spends the output in the chain
+        name.chain.add(&spend(name.output, vec![]));
+        assert_eq!(outpoint(&name, &name.consignment()), Err(TokenFault::Spent(name.output).into()));
+    }
+
+    #[test]
+    fn a_seller_cannot_make_the_consignment_too_large() {
+        // an input map has at most 65,535 entries, and one of them is the transfer
+        let entry = |n: u32| {
+            let mut id = [9; 32];
+            id[..4].copy_from_slice(&n.to_le_bytes());
+            (Opout::new(OpId::from(id), OS_ASSET, 0), OpId::from([8; 32]))
+        };
+        let mut name = sold_with(|_| (0..65_534).map(entry).collect());
+        assert!(name.consignment().len() > 65_534 * 64);
+        assert_eq!(outpoint(&name, &name.consignment()), Ok(name.output));
+        let next = name.transfer(&Key::new(4));
+        name.chain.add(&next);
+        name.chain.height += 1;
+        assert_eq!(outpoint(&name, &name.consignment()), Ok(name.output));
+    }
+
+    #[test]
+    fn the_limit_is_the_largest_file_of_rgb() {
+        let name = moved(1);
+        let mut history = name.history();
+        let mut fill = |bytes: usize| {
+            let mut bundles = history.bundles.to_unconfined();
+            bundles[0].tx.output[1].script_pubkey = ScriptBuf::from_bytes(vec![0; bytes]);
+            history.bundles = amplify::confinement::Confined::from_checked(bundles);
+            let mut file = Vec::new();
+            history.save(&mut file).map(|()| file)
+        };
+        let rest = fill(0).unwrap().len();
+        let full = fill(MAX_CONSIGNMENT - rest).unwrap();
+        assert_eq!(full.len(), MAX_CONSIGNMENT);
+        assert!(matches!(History::read(&full, &name.contract.genesis), Ok(History::Moved(Some(_)))));
+        assert!(fill(MAX_CONSIGNMENT - rest + 1).is_err());
+    }
+
+    #[test]
+    fn a_warning_of_the_rgb_validation_refuses_the_consignment() {
+        let name = moved(1);
+        let tip = name.chain.tip(NOW).unwrap();
+        let file = temporary(&tempfile::env::temp_dir(), &name.consignment()).unwrap();
+        let options = ValidationOptions {
+            bitcoin_network: BitcoinNetwork::Regtest,
+            offchain_txid: None,
+            expected_asset_id: None,
+            inspect: None,
+        };
+        let validate = |safe_height| {
+            let (network, depth) = (name.root.network(), name.root.numbers().confirmations);
+            let source = Witnesses { source: &name.chain, tip: &tip, network, depth, fault: RefCell::default() };
+            let path = file.path().to_str().unwrap();
+            let height = NonZeroU32::new(safe_height).unwrap();
+            validate_consignment_with_resolver(path, &source, None, None, Some(height), &options)
+        };
+        let height = u32::try_from(name.chain.place(&name.output.txid, &tip).unwrap().unwrap().height).unwrap();
+        assert_eq!(accepted(validate(height)), Ok(()));
+        // a transaction above the safe height gives a warning
+        let warning = ValidationWarning::UnsafeHistory { txids: vec![name.output.txid.to_string()] };
+        assert_eq!(accepted(validate(height - 1)), Err(TokenFault::Warning(format!("{warning:?}")).into()));
+    }
+
+    #[test]
+    fn a_local_failure_is_no_refusal() {
+        let folder = tempfile::tempdir().unwrap();
+        assert!(temporary(folder.path(), &[1]).is_ok());
+        let missing = temporary(&folder.path().join("missing"), &[1]).unwrap_err();
+        assert_eq!(missing, Reason::NoFile("no temporary file: entity not found".into()));
+        let failure = Reason::NoFile("rgb-lib gives no result for the temporary file".into());
+        for error in [
+            rgb_lib::Error::InvalidConsignment,
+            rgb_lib::Error::InvalidFilePath { file_path: "a".into() },
+            rgb_lib::Error::IO { details: "a".into() },
+            rgb_lib::Error::Network { details: "a".into() },
+            rgb_lib::Error::Internal { details: "a".into() },
+        ] {
+            assert_eq!(accepted(Err(error)), Err(failure.clone()));
+        }
+        let invalid = accepted(Err(rgb_lib::Error::ConsignmentValidationFailed { details: "a".into() })).unwrap_err();
+        assert_eq!(invalid, TokenFault::Invalid("a".into()).into());
+        let is_unknown = |reason: Reason| Refusal::new(check::TOKEN, reason).is_unknown();
+        assert_eq!([missing, failure, invalid].map(is_unknown), [true, true, false]);
     }
 
     fn reveal(transfer: &mut Transfer, seal: BuilderSeal<GraphSeal>) {
@@ -430,10 +631,10 @@ mod tests {
         }
         assert_eq!(read(&[&good[..], &[0]].concat()), Err(TokenFault::BytesAfter(1)));
         assert_eq!(read(&vec![0; MAX_CONSIGNMENT + 1]), Err(TokenFault::TooLarge(MAX_CONSIGNMENT + 1)));
-        // a file of the largest size that promises more of everything
+        // a file that promises more of everything
         for magic in [&good[..7], &b"RGB\0CON"[..], b"RGB\0SD2"] {
             for byte in [0, 1, 0x7f, 0xff] {
-                let mut full = vec![byte; MAX_CONSIGNMENT];
+                let mut full = vec![byte; 4 << 20];
                 full[..magic.len()].copy_from_slice(magic);
                 assert!(read(&full).is_err(), "{magic:?} {byte}");
             }

@@ -9,7 +9,9 @@ use bitcoin::key::{Keypair, Secp256k1, TapTweak};
 use bitcoin::opcodes::all::OP_RETURN;
 use bitcoin::secp256k1::SecretKey;
 use bitcoin::transaction::Version;
-use bitcoin::{Amount, BlockHash, FeeRate, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, absolute};
+use bitcoin::{
+    Amount, BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, absolute,
+};
 use rgb_names::address::NameAddresses;
 use rgb_names::commit;
 use rgb_names::numbers::Numbers;
@@ -17,13 +19,13 @@ use rgb_names::replay::{self, Payment};
 use rgb_names::root::{ChainNet, PaidRoot, Parameters};
 use rgb_names::text::{Body, RecordKey, Signed, Signer, Statement};
 use rgb_names::token::name_token;
-use rgb_names_chain::{Place, Source, SourceError, Tip, Unspent};
+use rgb_names_chain::{OutputState, Place, Source, SourceError, Tip, Unspent};
 use rgbstd::containers::{ConsignmentVer, Contract, FileContent, Transfer, WitnessBundle};
 use rgbstd::contract::{AllocatedState, IssuerWrapper, TransitionBuilder};
 use rgbstd::rgbcore::commit_verify::{CommitId, EmbedCommitVerify, TryCommitVerify, mpc};
 use rgbstd::validation::SchemaRules;
 use rgbstd::{
-    Allocation, Anchor, BuilderSeal, ContractId, GraphSeal, KnownTransition, Operation, Opout, OwnedFraction,
+    Allocation, Anchor, BuilderSeal, ContractId, GraphSeal, KnownTransition, OpId, Operation, Opout, OwnedFraction,
     TransitionBundle,
 };
 use schemata::{OS_ASSET, UniqueDigitalAsset};
@@ -44,7 +46,12 @@ const URI: &str =
 pub struct TestChain {
     pub blocks: BTreeMap<u64, Vec<Transaction>>,
     pub height: u64,
+    /// The name of a server that the user does not trust. None is an own node.
     pub server: Option<String>,
+    /// Regtest, if the test does not choose another network.
+    pub network: Option<Network>,
+    /// The source does not show this transaction.
+    pub hidden: Option<Txid>,
     pub fault: Option<(Call, SourceError)>,
     /// The readings of the tip, counted from 1, before which a new block arrives.
     pub arrivals: Vec<usize>,
@@ -58,7 +65,7 @@ pub enum Call {
     Payments,
     Transaction,
     Place,
-    Unspent,
+    Output,
 }
 
 impl TestChain {
@@ -68,6 +75,9 @@ impl TestChain {
     }
 
     fn find(&self, txid: &Txid) -> Option<(Place, &Transaction)> {
+        if self.hidden.as_ref() == Some(txid) {
+            return None;
+        }
         self.blocks.iter().find_map(|(&height, txs)| {
             let index = txs.iter().position(|tx| tx.compute_txid() == *txid)?;
             Some((Place { height, index: index as u32 }, &txs[index]))
@@ -84,6 +94,10 @@ impl TestChain {
 }
 
 impl Source for TestChain {
+    fn network(&self) -> Network {
+        self.network.unwrap_or(Network::Regtest)
+    }
+
     fn server(&self) -> Option<&str> {
         self.server.as_deref()
     }
@@ -123,15 +137,20 @@ impl Source for TestChain {
         unreachable!("a check does not ask for scripts")
     }
 
-    fn unspent_output(&self, outpoint: &OutPoint, _: &Tip) -> Result<Option<Unspent>, SourceError> {
-        self.ask(Call::Unspent, Some(&outpoint.txid))?;
-        let mut inputs = self.blocks.values().flatten().flat_map(|tx| &tx.input);
-        let spent = inputs.any(|input| input.previous_output == *outpoint);
-        let output = self.find(&outpoint.txid).and_then(|(place, tx)| {
-            let output = tx.output.get(outpoint.vout as usize)?.clone();
-            Some(Unspent { outpoint: *outpoint, output, height: place.height })
-        });
-        Ok(output.filter(|_| !spent))
+    fn output(&self, outpoint: &OutPoint, _: &Tip) -> Result<OutputState, SourceError> {
+        self.ask(Call::Output, Some(&outpoint.txid))?;
+        let Some((place, tx)) = self.find(&outpoint.txid) else {
+            return Ok(OutputState::NotConfirmed);
+        };
+        let Some(output) = tx.output.get(outpoint.vout as usize) else {
+            return Ok(OutputState::NoOutput);
+        };
+        let spends = |tx: &&Transaction| tx.input.iter().any(|input| input.previous_output == *outpoint);
+        Ok(match self.blocks.values().flatten().find(spends) {
+            // a node does not name the transaction
+            Some(by) => OutputState::Spent(self.server.as_ref().map(|_| by.compute_txid())),
+            None => OutputState::Unspent(Unspent { outpoint: *outpoint, output: output.clone(), height: place.height }),
+        })
     }
 
     fn spender(&self, _: &OutPoint) -> Result<Option<Txid>, SourceError> {
@@ -224,6 +243,16 @@ impl TestName {
 
     /// Moves the token to any seal. Only a seal with a revealed output can move on.
     pub fn transfer_to(&mut self, seal: BuilderSeal<GraphSeal>, to: &Key) -> Transaction {
+        self.transfer_with(seal, to, |_| vec![])
+    }
+
+    /// The seller also puts entries for other operations into the input map. They can depend on its own operation ID.
+    pub fn transfer_with(
+        &mut self,
+        seal: BuilderSeal<GraphSeal>,
+        to: &Key,
+        more: impl Fn(OpId) -> Vec<(Opout, OpId)>,
+    ) -> Transaction {
         let contract_id = self.contract_id();
         let whole = Allocation::with(self.root.token().token.index, OwnedFraction::from(1));
         let state = AllocatedState::Data(whole.to_strict_serialized::<65_535>().unwrap().into());
@@ -235,7 +264,7 @@ impl TestName {
                 .unwrap();
         let opid = transition.id();
         let bundle = TransitionBundle {
-            input_map: Confined::from_iter_checked([(self.last, opid)]),
+            input_map: Confined::from_iter_checked([(self.last, opid)].into_iter().chain(more(opid))),
             known_transitions: Confined::from_iter_checked([KnownTransition::new(opid, transition)]),
         };
         let protocol = mpc::ProtocolId::from(contract_id);

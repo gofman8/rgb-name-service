@@ -2,7 +2,7 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use bitcoin::{BlockHash, FeeRate, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
+use bitcoin::{BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 use rgb_names::address::NameAddresses;
 use rgb_names::replay::Payment;
 
@@ -93,6 +93,13 @@ pub enum SourceError {
     HistoryCut,
     #[error("the source does not give the transaction {0} of a history")]
     NoTransaction(Txid),
+    #[error("the server does not list the output {0} as unspent and shows no transaction that spends it")]
+    NoSpender(OutPoint),
+    #[error(
+        "the server does not tell if the output {output} is spent: {why}; each payment of a stranger to its script \
+         makes the history longer, and a server can refuse a long one"
+    )]
+    LongHistory { output: OutPoint, why: Box<SourceError> },
     #[error("the answer belongs to another chain tip")]
     OtherTip,
     #[error("new blocks arrived during each read")]
@@ -135,8 +142,24 @@ pub struct Unspent {
     pub height: u64,
 }
 
+/// What a source shows about one output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputState {
+    Unspent(Unspent),
+    /// A confirmed transaction spends it. A server has to name this transaction and to prove its place in the chain.
+    /// An own node names none.
+    Spent(Option<Txid>),
+    /// The transaction has no such output, or no transaction can spend it. The transaction ID proves this.
+    NoOutput,
+    /// The source shows no confirmed transaction with this ID. A server can leave it out, so this proves nothing.
+    NotConfirmed,
+}
+
 /// A source of Bitcoin data. Call a function that takes a tip inside `at_one_tip`.
 pub trait Source: Send + Sync {
+    /// The network that the user chose for the source.
+    fn network(&self) -> Network;
+
     /// The server that can hide a payment or a spend, and outside of regtest also invent one. None for an own node.
     fn server(&self) -> Option<&str>;
 
@@ -160,8 +183,16 @@ pub trait Source: Send + Sync {
     /// and an own node looks for every script.
     fn unspent(&self, scripts: &[ScriptBuf], gap: usize, tip: &Tip) -> Result<Vec<Unspent>, SourceError>;
 
+    /// What the source shows about one output. A server that leaves a known output out without a reason gives an error.
+    fn output(&self, outpoint: &OutPoint, tip: &Tip) -> Result<OutputState, SourceError>;
+
     /// One unspent output. None if it is spent or not confirmed.
-    fn unspent_output(&self, outpoint: &OutPoint, tip: &Tip) -> Result<Option<Unspent>, SourceError>;
+    fn unspent_output(&self, outpoint: &OutPoint, tip: &Tip) -> Result<Option<Unspent>, SourceError> {
+        match self.output(outpoint, tip)? {
+            OutputState::Unspent(output) => Ok(Some(output)),
+            _ => Ok(None),
+        }
+    }
 
     /// The transaction in the mempool that spends the output.
     fn spender(&self, outpoint: &OutPoint) -> Result<Option<Txid>, SourceError>;
@@ -218,6 +249,12 @@ pub fn at_one_tip<T, E: From<SourceError>>(
         tip = after;
     }
     Err(SourceError::NewBlocks.into())
+}
+
+/// An output of a transaction that a later transaction can spend.
+pub(crate) fn spendable(tx: &Transaction, vout: u32) -> Option<&TxOut> {
+    let output = usize::try_from(vout).ok().and_then(|vout| tx.output.get(vout));
+    output.filter(|output| !output.script_pubkey.is_op_return())
 }
 
 /// Checks the time of the tip against the clock on both sides. A tip far ahead of the clock would never get too old.

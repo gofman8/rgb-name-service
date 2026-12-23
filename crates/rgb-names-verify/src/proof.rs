@@ -1,12 +1,18 @@
 //! The proof of a name that travels between a wallet, a publisher and a verifier. It has one JSON form.
+use std::fmt;
+
 use bitcoin::base64::{Engine, engine::general_purpose::STANDARD};
 use bitcoin::hex::{DisplayHex, FromHex};
-use serde::{Deserialize, Serialize};
+use rgb_names::text::MAX_SIGNED;
+use serde::de::{Error, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::token::MAX_CONSIGNMENT;
 
-/// The most bytes of the JSON form: the largest consignment in Base64 and the texts.
-pub const MAX_PROOF: usize = 2 * MAX_CONSIGNMENT;
+/// The most texts of a proof. One record and one delegation are enough for a name.
+pub const MAX_TEXTS: usize = 1_000;
+/// The most bytes of the JSON form: the largest consignment in Base64, and the texts with two bytes for each character.
+pub const MAX_PROOF: usize = MAX_CONSIGNMENT.div_ceil(3) * 4 + 2 * MAX_TEXTS * MAX_SIGNED;
 
 /// Everything that a verifier needs beside its root file and a source. No field is trusted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +32,8 @@ pub struct Proof {
 pub enum ProofFormError {
     #[error("the proof has {0} bytes, and the limit is {max}", max = MAX_PROOF)]
     TooLarge(usize),
+    #[error("the proof has {0} texts, and the limit is {max}", max = MAX_TEXTS)]
+    TooManyTexts(usize),
     #[error("the proof has a wrong form: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -39,6 +47,9 @@ impl Proof {
     }
 
     pub fn to_json(&self) -> Result<String, ProofFormError> {
+        if self.texts.len() > MAX_TEXTS {
+            return Err(ProofFormError::TooManyTexts(self.texts.len()));
+        }
         let json = serde_json::to_string(self)?;
         if json.len() > MAX_PROOF { Err(ProofFormError::TooLarge(json.len())) } else { Ok(json) }
     }
@@ -51,7 +62,32 @@ struct Form {
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     consignment: Option<String>,
+    #[serde(deserialize_with = "read_texts")]
     texts: Vec<String>,
+}
+
+/// Stops at the limit, because an empty text takes much more memory than its bytes in JSON.
+fn read_texts<'de, D: Deserializer<'de>>(json: D) -> Result<Vec<String>, D::Error> {
+    struct Texts;
+    impl<'de> Visitor<'de> for Texts {
+        type Value = Vec<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "a list of at most {MAX_TEXTS} texts")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Vec<String>, A::Error> {
+            let mut texts = vec![];
+            while let Some(text) = list.next_element()? {
+                if texts.len() == MAX_TEXTS {
+                    return Err(A::Error::custom(format_args!("more than {MAX_TEXTS} texts")));
+                }
+                texts.push(text);
+            }
+            Ok(texts)
+        }
+    }
+    json.deserialize_seq(Texts)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -137,10 +173,24 @@ mod tests {
         let json = largest.to_json().unwrap();
         assert_eq!(Proof::from_json(json.as_bytes()).unwrap(), largest);
         let long = [json.as_bytes(), &vec![b' '; MAX_PROOF - json.len()]].concat();
-        assert!(Proof::from_json(&long).is_ok());
+        assert_eq!(Proof::from_json(&long).unwrap(), largest);
         let longer = [&long[..], b" "].concat();
         assert!(matches!(Proof::from_json(&longer), Err(ProofFormError::TooLarge(n)) if n == MAX_PROOF + 1));
         let texts = vec!["a".repeat(MAX_PROOF)];
         assert!(matches!(Proof { texts, ..proof() }.to_json(), Err(ProofFormError::TooLarge(_))));
+        // the largest consignment leaves room for every text, also with two bytes for each character
+        let texts = vec!["\n".repeat(MAX_SIGNED - 2); MAX_TEXTS];
+        assert!(Proof { texts, ..largest }.to_json().is_ok());
+    }
+
+    #[test]
+    fn the_number_of_texts_has_a_limit() {
+        let most = Proof { texts: vec![String::new(); MAX_TEXTS], ..proof() };
+        let json = most.to_json().unwrap();
+        assert_eq!(Proof::from_json(json.as_bytes()).unwrap(), most);
+        let refused = Proof::from_json(json.replace("[", r#"["","#).as_bytes()).unwrap_err().to_string();
+        assert!(refused.contains("more than 1000 texts"), "{refused}");
+        let more = Proof { texts: vec![String::new(); MAX_TEXTS + 1], ..proof() };
+        assert!(matches!(more.to_json(), Err(ProofFormError::TooManyTexts(n)) if n == MAX_TEXTS + 1));
     }
 }

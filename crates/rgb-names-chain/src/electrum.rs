@@ -11,7 +11,7 @@ use bitcoin::block::Header;
 use bitcoin::consensus::encode::{deserialize, serialize_hex};
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::hex::FromHex;
-use bitcoin::{BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxMerkleNode, Txid};
+use bitcoin::{BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxMerkleNode, TxOut, Txid};
 use rgb_names::address::NameAddresses;
 use rgb_names::replay::{Payment, payments};
 use serde::Deserialize;
@@ -21,7 +21,9 @@ use serde_json::{Value, json};
 use crate::answer::{Answer, Limited, Question, from_hex, io_error, json_error, known, read_line};
 use crate::headers::Headers;
 use crate::proof::{ProofError, check_branch, check_id, check_size};
-use crate::source::{Limits, Place, Source, SourceError, Tip, Unspent, check_age, fee_rate, read_start};
+use crate::source::{
+    Limits, OutputState, Place, Source, SourceError, Tip, Unspent, check_age, fee_rate, read_start, spendable,
+};
 
 const PROTOCOL: &str = "1.4";
 const HEADER_SIZE: usize = 80;
@@ -87,7 +89,6 @@ struct HeadersPart {
     hex: String,
 }
 
-/// The height is 0 or below for a transaction in the mempool.
 #[derive(Debug, Deserialize)]
 struct Entry {
     tx_hash: Txid,
@@ -226,10 +227,18 @@ fn status(history: &[Entry]) -> Option<sha256::Hash> {
     (!history.is_empty()).then(|| sha256::Hash::hash(text.as_bytes()))
 }
 
+/// The height of a confirmed transaction. The server gives 0 or less for one in the mempool.
+fn height_of(listed: i64) -> Option<u64> {
+    u64::try_from(listed).ok().filter(|height| *height > 0)
+}
+
 /// The heights of the confirmed transactions of a history.
 fn confirmed(history: &[Entry]) -> BTreeMap<Txid, u64> {
-    let height = |e: &Entry| u64::try_from(e.height).ok().filter(|height| *height > 0);
-    history.iter().filter_map(|e| Some((e.tx_hash, height(e)?))).collect()
+    history.iter().filter_map(|e| Some((e.tx_hash, height_of(e.height)?))).collect()
+}
+
+fn spends(tx: &Transaction, outpoint: &OutPoint) -> bool {
+    tx.input.iter().any(|input| input.previous_output == *outpoint)
 }
 
 impl State {
@@ -375,15 +384,14 @@ impl State {
         Ok(first.merkle.len())
     }
 
-    /// The outputs with the script that no confirmed transaction spends, or only the given one of them.
-    fn unspent_of(
-        &mut self,
-        script: &ScriptBuf,
-        history: &[Entry],
-        only: Option<&OutPoint>,
-    ) -> Result<Vec<Unspent>, SourceError> {
+    fn listed_unspent(&mut self, script: &ScriptBuf) -> Result<Vec<Listed>, SourceError> {
+        self.call("blockchain.scripthash.listunspent", json!([script_hash(script)]))
+    }
+
+    /// The outputs with the script that no confirmed transaction spends.
+    fn unspent_of(&mut self, script: &ScriptBuf, history: &[Entry]) -> Result<Vec<Unspent>, SourceError> {
         let heights = confirmed(history);
-        let listed: Vec<Listed> = self.call("blockchain.scripthash.listunspent", json!([script_hash(script)]))?;
+        let listed = self.listed_unspent(script)?;
         let mut outpoints: BTreeSet<_> =
             listed.iter().filter(|o| o.height > 0).map(|o| OutPoint { txid: o.tx_hash, vout: o.tx_pos }).collect();
         // the list leaves out an output that a transaction in the mempool spends
@@ -392,17 +400,68 @@ impl State {
             outpoints.extend(spent.iter().map(|i| i.previous_output).filter(|o| heights.contains_key(&o.txid)));
         }
         let mut found = vec![];
-        for outpoint in outpoints.into_iter().filter(|o| only.is_none_or(|only| only == o)) {
+        for outpoint in outpoints {
             let height = *heights.get(&outpoint.txid).ok_or(SourceError::HistoryCut)?;
             let tx = self.listed(&outpoint.txid)?;
-            let output = usize::try_from(outpoint.vout).ok().and_then(|vout| tx.output.get(vout));
-            let Some(output) = output.filter(|output| output.script_pubkey == *script).cloned() else {
+            let Some(output) = spendable(&tx, outpoint.vout).filter(|output| output.script_pubkey == *script) else {
                 continue;
             };
             self.prove(&tx, height)?;
-            found.push(Unspent { outpoint, output, height });
+            found.push(Unspent { outpoint, output: output.clone(), height });
         }
         Ok(found)
+    }
+
+    /// The state of one output. [`PROTOCOL`] can ask only for a script, so each payment to the script makes the answer
+    /// longer, and a server can refuse the long history that shows a spent output.
+    fn output(&mut self, outpoint: &OutPoint) -> Result<OutputState, SourceError> {
+        let Some(tx) = self.transaction(&outpoint.txid)? else {
+            return Ok(OutputState::NotConfirmed);
+        };
+        let Some(output) = spendable(&tx, outpoint.vout) else {
+            return Ok(OutputState::NoOutput);
+        };
+        self.output_of(&tx, outpoint, output).map_err(|e| match e {
+            SourceError::Refused { .. } | SourceError::TooLong | SourceError::TimeOut => {
+                SourceError::LongHistory { output: *outpoint, why: Box::new(e) }
+            }
+            e => e,
+        })
+    }
+
+    fn output_of(&mut self, tx: &Transaction, outpoint: &OutPoint, output: &TxOut) -> Result<OutputState, SourceError> {
+        let script = &output.script_pubkey;
+        let unspent = |state: &mut Self, height: u64| {
+            state.prove(tx, height)?;
+            Ok(OutputState::Unspent(Unspent { outpoint: *outpoint, output: output.clone(), height }))
+        };
+        // the list is enough for an unspent output, so a server that refuses the history does not matter
+        let listed = self.listed_unspent(script)?;
+        let listed = listed.iter().find(|o| (o.tx_hash, o.tx_pos) == (outpoint.txid, outpoint.vout));
+        if let Some(height) = listed.and_then(|o| height_of(o.height)) {
+            return unspent(self, height);
+        }
+        let history = self.history(script)?;
+        let own_height = confirmed(&history).get(&outpoint.txid).copied();
+        for entry in history.iter().filter(|e| e.tx_hash != outpoint.txid) {
+            match (height_of(entry.height), own_height) {
+                (Some(height), _) => {
+                    let by = self.listed(&entry.tx_hash)?;
+                    if spends(&by, outpoint) {
+                        self.prove(&by, height)?;
+                        return Ok(OutputState::Spent(Some(entry.tx_hash)));
+                    }
+                }
+                // the list leaves out an output that a transaction in the mempool spends
+                (None, Some(height)) => {
+                    if self.transaction(&entry.tx_hash)?.is_some_and(|by| spends(&by, outpoint)) {
+                        return unspent(self, height);
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        if own_height.is_some() { Err(SourceError::NoSpender(*outpoint)) } else { Ok(OutputState::NotConfirmed) }
     }
 
     /// The script of an output, if the server knows its transaction.
@@ -420,6 +479,10 @@ fn checked(text: &str, txid: &Txid) -> Result<Transaction, SourceError> {
 }
 
 impl Source for Electrum {
+    fn network(&self) -> Network {
+        self.network
+    }
+
     fn server(&self) -> Option<&str> {
         Some(&self.address)
     }
@@ -501,18 +564,13 @@ impl Source for Electrum {
                 continue;
             }
             unused = 0;
-            found.extend(state.unspent_of(script, &history, None)?);
+            found.extend(state.unspent_of(script, &history)?);
         }
         Ok(found)
     }
 
-    fn unspent_output(&self, outpoint: &OutPoint, _tip: &Tip) -> Result<Option<Unspent>, SourceError> {
-        let mut state = self.state();
-        let Some(script) = state.script_of(outpoint)? else {
-            return Ok(None);
-        };
-        let history = state.history(&script)?;
-        Ok(state.unspent_of(&script, &history, Some(outpoint))?.pop())
+    fn output(&self, outpoint: &OutPoint, _tip: &Tip) -> Result<OutputState, SourceError> {
+        self.state().output(outpoint)
     }
 
     fn spender(&self, outpoint: &OutPoint) -> Result<Option<Txid>, SourceError> {

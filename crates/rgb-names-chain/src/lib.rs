@@ -10,4 +10,4 @@ pub mod source;
 pub use electrum::Electrum;
 pub use name::{Reading, Unknown, read_name};
 pub use node::Core;
-pub use source::{Limits, Place, Source, SourceError, Tip, Unspent, at_one_tip};
+pub use source::{Limits, OutputState, Place, Source, SourceError, Tip, Unspent, at_one_tip};

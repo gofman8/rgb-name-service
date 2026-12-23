@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::answer::{Answer, Limited, Question, from_hex, io_error, json_error, known, printable};
 use crate::proof::{ProofError, check_block, check_id};
-use crate::source::{Limits, Place, Source, SourceError, Tip, Unspent, check_age, fee_rate};
+use crate::source::{Limits, OutputState, Place, Source, SourceError, Tip, Unspent, check_age, fee_rate, spendable};
 
 /// The error code of Bitcoin Core for a scan while another one runs.
 const SCAN_RUNS: i64 = -8;
@@ -183,6 +183,10 @@ fn raw<'a>(scripts: impl IntoIterator<Item = &'a ScriptBuf>) -> Vec<String> {
 }
 
 impl Source for Core {
+    fn network(&self) -> Network {
+        self.network
+    }
+
     fn server(&self) -> Option<&str> {
         None
     }
@@ -270,17 +274,24 @@ impl Source for Core {
         Ok(scan.unspents.into_iter().map(unspent).collect())
     }
 
-    fn unspent_output(&self, outpoint: &OutPoint, tip: &Tip) -> Result<Option<Unspent>, SourceError> {
+    fn output(&self, outpoint: &OutPoint, tip: &Tip) -> Result<OutputState, SourceError> {
         let found: Option<SingleOutput> = self.call("gettxout", json!([outpoint.txid, outpoint.vout, false]))?;
         let Some(found) = found else {
-            return Ok(None);
+            let Some(tx) = self.transaction(&outpoint.txid)? else {
+                return Ok(OutputState::NotConfirmed);
+            };
+            if spendable(&tx, outpoint.vout).is_none() {
+                return Ok(OutputState::NoOutput);
+            }
+            let place = self.place(&outpoint.txid, tip)?;
+            return Ok(place.map_or(OutputState::NotConfirmed, |_| OutputState::Spent(None)));
         };
         if found.bestblock != tip.hash {
             return Err(SourceError::OtherTip);
         }
         let height = tip.height_of(found.confirmations)?;
         let output = TxOut { value: found.value, script_pubkey: found.script_pub_key.hex };
-        Ok(Some(Unspent { outpoint: *outpoint, output, height }))
+        Ok(OutputState::Unspent(Unspent { outpoint: *outpoint, output, height }))
     }
 
     fn spender(&self, outpoint: &OutPoint) -> Result<Option<Txid>, SourceError> {

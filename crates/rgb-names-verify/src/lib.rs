@@ -14,7 +14,7 @@ use rgb_names::spec::free_root_id;
 use rgb_names_chain::{Source, SourceError, Unknown, Unspent};
 
 pub use name::{Held, check_name, read_state};
-pub use proof::{MAX_PROOF, Proof, ProofFormError};
+pub use proof::{MAX_PROOF, MAX_TEXTS, Proof, ProofFormError};
 pub use reason::{Reason, Refusal};
 pub use record::{NoRecord, TextFault, check_record};
 pub use token::{MAX_CONSIGNMENT, TokenFault, check_token};
@@ -63,13 +63,13 @@ pub fn verify_under(source: &dyn Source, root: &PaidRoot, proof: &Proof, now: u6
         return Err(Refusal::new(check::ROOT, other));
     }
     let (held, output) = held_token(source, root, proof, now)?;
-    let selected = check_record(root, &proof.name, &output, &proof.texts, now)?;
+    let selected = check_record(root, &proof.name, &output, &proof.texts, now).map_err(|e| e.by(source))?;
     Ok(Verified { held, output, selected, on_trust_of: source.server().map(str::to_owned) })
 }
 
 /// The checks 2 to 5 at one chain tip.
 fn held_token(source: &dyn Source, root: &PaidRoot, proof: &Proof, now: u64) -> Result<(Held, Unspent), Refusal> {
-    let mut last = Refusal::new(check::TOKEN, Unknown::from(SourceError::NewBlocks));
+    let mut last = Refusal::new(check::TOKEN, Unknown::from(SourceError::NewBlocks)).by(source);
     for _ in 0..READS {
         let held = check_name(source, root, &proof.name, now)?;
         let consignment = proof.consignment.as_deref().unwrap_or_default();
@@ -90,6 +90,7 @@ pub fn verify_free<T: AsRef<str>>(network: ChainNet, name: &str, texts: &[T], no
 
 #[cfg(test)]
 mod tests {
+    use bitcoin::Network;
     use bitcoin::key::Keypair;
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
     use rgb_names::alias::AliasError;
@@ -119,9 +120,19 @@ mod tests {
         verify_paid(&name.chain, &name.root_file, &name.root.contract_id(), NETWORK, proof, NOW)
     }
 
+    /// The refusal of a check that asks no server.
     #[track_caller]
     fn fails<T: std::fmt::Debug>(result: Result<T, Refusal>, check: u8, reason: impl Into<Reason>) {
         assert_eq!(result.unwrap_err(), Refusal::new(check, reason));
+    }
+
+    const SERVER: &str = "server:50002";
+
+    /// The refusal of a check that rests on the answers of the server.
+    #[track_caller]
+    fn fails_by_server<T: std::fmt::Debug>(result: Result<T, Refusal>, check: u8, reason: impl Into<Reason>) {
+        let expected = Refusal { on_trust_of: Some(SERVER.into()), ..Refusal::new(check, reason) };
+        assert_eq!(result.unwrap_err(), expected);
     }
 
     #[test]
@@ -136,8 +147,58 @@ mod tests {
         assert_eq!(verified.held.token, name.contract_id().to_byte_array());
         assert_eq!(verified.held.holder.expiry, name.chain.height + name.root.numbers().term_unit - 3);
         assert_eq!(verified.on_trust_of, None);
-        name.chain.server = Some("server:50002".into());
-        assert_eq!(verify(&name, &proof).unwrap().on_trust_of.as_deref(), Some("server:50002"));
+        name.chain.server = Some(SERVER.into());
+        assert_eq!(verify(&name, &proof).unwrap().on_trust_of.as_deref(), Some(SERVER));
+    }
+
+    #[test]
+    fn a_source_of_another_network_gives_no_state() {
+        let (mut name, _, buyer) = sold();
+        let good = name.proof(&[&name.record(&buyer, 1)]);
+        for network in [Network::Bitcoin, Network::Testnet, Network::Testnet4, Network::Signet] {
+            name.chain.network = Some(network);
+            let unknown = verify(&name, &good);
+            assert!(unknown.as_ref().unwrap_err().is_unknown());
+            fails(unknown, check::PAYMENTS, SourceError::Network);
+        }
+        assert!(name.chain.asked.lock().unwrap().is_empty(), "the source gets no question");
+        name.chain.network = Some(Network::Regtest);
+        assert!(verify(&name, &good).is_ok());
+    }
+
+    #[test]
+    fn each_refusal_names_the_server_that_it_rests_on() {
+        let (mut name, seller, buyer) = sold();
+        let good = name.proof(&[&name.record(&buyer, 1)]);
+        let by_seller = name.proof(&[&name.record(&seller, 2)]);
+        name.chain.server = Some(SERVER.into());
+        assert_eq!(verify(&name, &good).unwrap().on_trust_of.as_deref(), Some(SERVER));
+
+        fails(
+            verify(&name, &Proof { root: [1; 32], ..good.clone() }),
+            check::ROOT,
+            RootError::ContractId { found: [1; 32], expected: name.root.contract_id() },
+        );
+        fails(verify(&name, &Proof { name: "xn--a".into(), ..good.clone() }), check::LABEL, LabelError::Punycode);
+        name.chain.fault = Some((Call::Payments, SourceError::HistoryCut));
+        fails_by_server(verify(&name, &good), check::PAYMENTS, SourceError::HistoryCut);
+        name.chain.fault = None;
+        fails_by_server(
+            verify(&name, &Proof { name: "bobby".into(), ..good.clone() }),
+            check::REPLAY,
+            Unknown::Untrusted(SERVER.into()),
+        );
+        fails_by_server(verify(&name, &Proof { consignment: None, ..good.clone() }), check::TOKEN, TokenFault::None);
+        let genesis = Some(TestName::new(&seller).consignment());
+        let former = verify(&name, &Proof { consignment: genesis, ..good.clone() });
+        fails_by_server(former, check::TOKEN, TokenFault::Spent(name.owner));
+        let record = verify(&name, &by_seller).unwrap_err();
+        assert_eq!((record.check, record.on_trust_of.as_deref()), (check::RECORD, Some(SERVER)));
+        assert!(record.to_string().starts_with("check 6 (record, on trust of server:50002): no record verifies"));
+
+        // a server that hides a renewal gives the same answer
+        name.chain.height = verify(&name, &good).unwrap().held.holder.expiry + 1;
+        fails_by_server(verify(&name, &good), check::REPLAY, Reason::NotHeld(NameState::Grace));
     }
 
     #[test]
@@ -168,10 +229,10 @@ mod tests {
             check::REPLAY,
             Reason::NotHeld(NameState::Free),
         );
-        name.chain.server = Some("server:50002".into());
+        name.chain.server = Some(SERVER.into());
         let unknown = verify(&name, &Proof { name: "bobby".into(), ..good.clone() });
         assert!(unknown.as_ref().unwrap_err().is_unknown());
-        fails(unknown, check::REPLAY, Unknown::Untrusted("server:50002".into()));
+        fails_by_server(unknown, check::REPLAY, Unknown::Untrusted(SERVER.into()));
         name.chain.server = None;
 
         fails(verify(&name, &Proof { consignment: None, ..good.clone() }), check::TOKEN, TokenFault::None);
@@ -244,7 +305,20 @@ mod tests {
         let signed = under(&new);
         let proof = name.proof(&[&old, &new, &signed]);
         let selected = verify(&name, &proof).unwrap().selected;
-        assert_eq!((selected.record, selected.delegation), (signed, Some(new)));
+        assert_eq!((selected.record, selected.delegation), (signed, Some(new.clone())));
+        // after its end a delegation gives no record, also one that lives longer
+        let later = NOW + 1;
+        let mut ending = new.statement().clone();
+        ending.expires = later;
+        let ending = buyer.sign(ending);
+        let signed = under(&ending);
+        assert!(signed.statement().expires > later);
+        let proof_of_ending = name.proof(&[&ending, &signed]);
+        let at =
+            |now| verify_paid(&name.chain, &name.root_file, &name.root.contract_id(), NETWORK, &proof_of_ending, now);
+        assert_eq!(at(NOW).unwrap().selected.delegation, Some(ending));
+        let no = NoRecord { why: NoAnswer::NoRecord, texts: vec![(1, Refused::NotInForce.into())] };
+        fails(at(later), check::RECORD, no);
         // the texts of a stranger do not take the answer away
         let junk = (0..1_000).map(|n| n.to_string());
         let many = Proof { texts: junk.chain(proof.texts.iter().cloned()).collect(), ..proof.clone() };

@@ -1,4 +1,5 @@
-//! Holders of name tokens with wallets of rgb-lib. A buyer uses only calls of the released rgb-lib.
+//! Holders of name tokens with wallets of rgb-lib. A buyer pays and receives with calls of the released rgb-lib only.
+//! After a receive on a hidden output, the export of the proof needs `export_allocation_proof` of the patch.
 use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};

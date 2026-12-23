@@ -13,8 +13,9 @@ use rgb_names::commit::Missing;
 use rgb_names::numbers::Numbers;
 use rgb_names::replay::{NameState, NoEffect};
 use rgb_names_chain::electrum::script_hash;
+use rgb_names_chain::proof::ProofError;
 use rgb_names_chain::source::{MAX_TIP_AGE, MAX_TIP_LEAD};
-use rgb_names_chain::{Electrum, Limits, Reading, Source, SourceError, Unknown, at_one_tip};
+use rgb_names_chain::{Electrum, Limits, OutputState, Reading, Source, SourceError, Unknown, Unspent, at_one_tip};
 use rgb_names_check::{equal, holds};
 use rgb_names_e2e::proxy::ElectrumLine;
 use rgb_names_e2e::stack::{core_at, now};
@@ -169,6 +170,7 @@ fn main() {
     index_behind(&scenario);
     payments_without_a_commit(&scenario);
     repeated_reads(&scenario);
+    output_states(&scenario);
     fee_estimates(&scenario);
     changed_answers(&scenario);
     new_blocks(&scenario);
@@ -771,6 +773,77 @@ fn repeated_reads(s: &Scenario) {
     assert_eq!((asked > 2, again, first), (true, 0, second));
 }
 
+/// The state of one output from both sources, and what a server can hide about it.
+fn output_states(s: &Scenario) {
+    s.electrum.honest();
+    let node = s.stack.core();
+    let state = |source: &dyn Source, outpoint: &OutPoint| {
+        at_one_tip(source, now(), |tip| source.output(outpoint, tip)).map(|(_, state)| state)
+    };
+    let server = |outpoint: &OutPoint| {
+        let source = Electrum::connect(&s.electrum.address(), false, Network::Regtest, Limits::default());
+        state(&source.expect("a server"), outpoint)
+    };
+    let (claim, spent) = (s.claim.compute_txid(), s.claim.input[0].previous_output);
+    let [kept, no_output] = [1, 9].map(|vout| OutPoint { txid: claim, vout });
+    let unknown = OutPoint { txid: Txid::from_byte_array([7; 32]), vout: 0 };
+    // the coinbase transaction commits to the witnesses in an output that nobody can spend
+    let block = s.stack.rpc("getblock", json!([s.block_hash(s.claim_height)]));
+    let coinbase = block["tx"][0].as_str().expect("an ID").parse().expect("an ID");
+    let data = OutPoint { txid: coinbase, vout: 1 };
+    let unspent =
+        || OutputState::Unspent(Unspent { outpoint: kept, output: s.claim.output[1].clone(), height: s.claim_height });
+    let by_claim = || OutputState::Spent(Some(claim));
+    for (outpoint, from_node, from_server) in [
+        (kept, unspent(), unspent()),
+        (spent, OutputState::Spent(None), by_claim()),
+        (no_output, OutputState::NoOutput, OutputState::NoOutput),
+        (data, OutputState::NoOutput, OutputState::NoOutput),
+        (unknown, OutputState::NotConfirmed, OutputState::NotConfirmed),
+    ] {
+        assert_eq!([state(&node, &outpoint), server(&outpoint)], [Ok(from_node), Ok(from_server)], "{outpoint}");
+    }
+
+    let hash = |script: &ScriptBuf| json!(script_hash(script));
+    let [of_kept, of_spent] = [hash(&s.claim.output[1].script_pubkey), hash(&s.wallet_script)];
+    // the server does not list the output, and nothing in the history of its script spends it
+    let script = of_kept.clone();
+    s.electrum.change(edit("blockchain.scripthash.listunspent", move |params, result| {
+        if params[0] == script {
+            *result = json!([]);
+        }
+    }));
+    assert_eq!(server(&kept), Err(SourceError::NoSpender(kept)));
+    // the history without the transaction that spends the output, with a status that fits
+    let mut line = ElectrumLine::open(s.stack.electrs()).expect("a connection");
+    let mut history = line.call("blockchain.scripthash.get_history", &json!([of_spent])).expect("a history");
+    history.as_array_mut().expect("a history").retain(|entry| entry["tx_hash"] != json!(claim));
+    let script = of_spent.clone();
+    s.electrum.change(move |method, params, answer| match method {
+        "blockchain.scripthash.get_history" if params[0] == script => Reply::Result(history.clone()),
+        "blockchain.scripthash.subscribe" if params[0] == script => Reply::Result(status(&history)),
+        _ => answer.into(),
+    });
+    assert_eq!(server(&spent), Err(SourceError::NoSpender(spent)));
+
+    // the place of the transaction that spends the output needs a proof, and also the one of an unspent output
+    s.electrum.change(edit("blockchain.transaction.get_merkle", move |params, result| {
+        if params[0] == json!(claim) {
+            result["merkle"][0] = json!(Txid::from_byte_array([7; 32]));
+        }
+    }));
+    assert_eq!([server(&spent), server(&kept)], [(); 2].map(|()| Err(ProofError::Branch.into())));
+
+    // a history that is too long for the server matters only for a spent output
+    for method in ["blockchain.scripthash.get_history", "blockchain.scripthash.subscribe"] {
+        s.electrum.change(on(method, |_, _| refuse("history too large")));
+        let why = Box::new(SourceError::Refused { code: 1, message: "history too large".into() });
+        assert_eq!(server(&spent), Err(SourceError::LongHistory { output: spent, why }), "{method}");
+        assert_eq!(server(&kept), Ok(unspent()));
+    }
+    println!("both sources give the same states of five outputs, and what a server leaves out is unknown");
+}
+
 /// The estimates that a new node does not have.
 fn fee_estimates(s: &Scenario) {
     let source = core_at(&format!("http://{}", s.core.address()), Network::Regtest, Limits::default());
@@ -823,6 +896,20 @@ fn change(value: &mut Value, rng: &mut StdRng) {
     }
 }
 
+/// Changes one of the next answers at random.
+fn change_one(proxy: &Proxy, count: usize, rng: &mut StdRng) {
+    let (mut left, mut own) = (rng.random_range(0..count), StdRng::seed_from_u64(rng.random()));
+    proxy.change(move |_, _, mut answer| {
+        if left == 0
+            && let Ok(result) = &mut answer
+        {
+            change(result, &mut own);
+        }
+        left = left.wrapping_sub(1);
+        answer.into()
+    });
+}
+
 /// One wrong answer of an address server never gives a wrong state, and no wrong answer ends the program.
 fn changed_answers(s: &Scenario) {
     let truth = s.without_fault(HELD, NameState::Held);
@@ -833,16 +920,7 @@ fn changed_answers(s: &Scenario) {
     let mut refused = [0, 0];
     for _ in 0..CHANGES {
         for (n, proxy) in [&s.core, &s.electrum].into_iter().enumerate() {
-            let (mut left, mut own) = (rng.random_range(0..counts[n]), StdRng::seed_from_u64(rng.random()));
-            proxy.change(move |_, _, mut answer| {
-                if left == 0
-                    && let Ok(result) = &mut answer
-                {
-                    change(result, &mut own);
-                }
-                left = left.wrapping_sub(1);
-                answer.into()
-            });
+            change_one(proxy, counts[n], &mut rng);
             match if n == 0 { s.core(HELD) } else { s.electrum(HELD) } {
                 Err(_) => refused[n] += 1,
                 // the user trusts the own node
@@ -853,6 +931,27 @@ fn changed_answers(s: &Scenario) {
     }
     println!("{CHANGES} changed answers of each source, unknown after {refused:?} of them");
     assert!(refused.iter().all(|count| *count > CHANGES / 3));
+
+    // the state of an unspent and of a spent output
+    let mut refused = 0;
+    for outpoint in [OutPoint { txid: s.claim.compute_txid(), vout: 1 }, s.claim.input[0].previous_output] {
+        let state = || {
+            let source = Electrum::connect(&s.electrum.address(), true, Network::Regtest, Limits::default())?;
+            at_one_tip(&source, now(), |tip| source.output(&outpoint, tip)).map(|(_, state)| state)
+        };
+        s.electrum.honest();
+        let truth = state().expect("a state");
+        let count = s.electrum.calls().len();
+        for _ in 0..CHANGES / 3 {
+            change_one(&s.electrum, count, &mut rng);
+            match state() {
+                Err(_) | Ok(OutputState::NotConfirmed) => refused += 1,
+                Ok(state) => assert_eq!(state, truth),
+            }
+        }
+    }
+    println!("{} changed answers about two outputs, unknown after {refused} of them", CHANGES / 3 * 2);
+    assert!(refused > CHANGES / 6);
 }
 
 /// A block arrives between the history and the next question for the tip.
