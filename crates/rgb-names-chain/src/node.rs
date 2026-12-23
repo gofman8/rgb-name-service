@@ -13,7 +13,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
 
 use crate::answer::{Answer, Limited, Question, from_hex, io_error, json_error, known, printable};
-use crate::proof::{ProofError, check_block, check_transaction};
+use crate::proof::{ProofError, check_block, check_id};
 use crate::source::{Limits, Place, Source, SourceError, Tip, Unspent, check_age, fee_rate};
 
 /// The error code of Bitcoin Core for a scan while another one runs.
@@ -239,7 +239,7 @@ impl Source for Core {
             return Ok(None);
         };
         let tx = from_hex(&text)?;
-        check_transaction(&tx, txid)?;
+        check_id(&tx, txid)?;
         Ok(Some(tx))
     }
 
@@ -296,6 +296,6 @@ impl Source for Core {
 
     fn broadcast(&self, tx: &Transaction) -> Result<(), SourceError> {
         let txid: Txid = self.call("sendrawtransaction", json!([serialize_hex(tx)]))?;
-        Ok(check_transaction(tx, &txid)?)
+        Ok(check_id(tx, &txid)?)
     }
 }

@@ -194,6 +194,12 @@ def ed_sign(secret, msg):
     return start + ((r + ed_hash(start, public, msg) * a) % L).to_bytes(32, "little")
 
 
+def ed_not_strict(secret, msg):
+    """A signature whose R is the neutral point. It fulfils the equation, and only a strict verifier refuses it."""
+    start = ed_write((0, 1))
+    return start + (ed_hash(start, ed_public(secret), msg) * ed_key(secret)[0] % L).to_bytes(32, "little")
+
+
 def ed_strong(data):
     point = ed_read(data)
     return ed_write(point) == data and ed_mul(8, point) != (0, 1)
@@ -358,6 +364,7 @@ def need(condition, why):
 
 
 def read_uri(uri):
+    """The bytes of the value of rgb, which need not be an invoice."""
     need(uri.startswith("bitcoin:?") and len(uri) <= 2048, "scheme or length of the URI")
     pairs = [PARAMETER.fullmatch(p) for p in uri[9:].split("&")]
     need(all(pairs), "parameter of the URI")
@@ -367,7 +374,7 @@ def read_uri(uri):
     value = pairs[keys.index("rgb")].group(2)
     escaped = {chr(int(h, 16)) for h in re.findall("%(..)", value)}
     need(RGB.fullmatch(value) and not any(re.fullmatch(f"[{UNRESERVED}]", c) for c in escaped), "value of rgb")
-    return bytes.fromhex(re.sub("%(..)|(.)", lambda m: m.group(1) or f"{ord(m.group(2)):02x}", value)).decode()
+    return bytes.fromhex(re.sub("%(..)|(.)", lambda m: m.group(1) or f"{ord(m.group(2)):02x}", value))
 
 
 def parse(signed):
@@ -430,9 +437,12 @@ def select(holder, network, now, signed):
         by_holder(x[0]) or d and x[0]["signer"] == "delegation:" + d[0]["digest"].hex() and key_ok(d[0]["key"], x[0]))])
     if not r or now >= r[0]["expires"]:
         return None
-    invoice = re.fullmatch(r"rgb:[^/]+/[^/]+/[^/]+/([a-z0-9]+):[^?]+\?(.*)", read_uri(r[0]["uri"]))
+    value = read_uri(r[0]["uri"])
+    invoice = value.isascii() and re.fullmatch(r"rgb:[^/]+/[^/]+/[^/]+/([a-z0-9]+):[^?]+\??(.*)", value.decode())
+    if not invoice or invoice.group(1) != network:
+        return None
     ends = [int(v[7:]) for v in invoice.group(2).split("&") if v.startswith("expiry=")]
-    return r[1] if invoice.group(1) == network and all(now < e for e in ends) else None
+    return r[1] if all(now < e for e in ends) else None
 
 
 # The two files
@@ -441,12 +451,13 @@ def write_uri(invoice, more=""):
 
 
 def alias_vectors(mnemonic):
-    rows = []
-    for network, n in (("mainnet", 0), ("test networks", 1)):
-        for index in range(2):
-            path = f"m/827883'/{n}'/0'/{index}'"
-            key = xonly(derive(mnemonic, path))
-            rows.append({"network": network, "index": index, "path": path, "key": key.hex(), "alias": alias(key)})
+    def keys(kind):
+        for network, n in (("mainnet", 0), ("test networks", 1)):
+            for index in range(2):
+                path = f"m/827883'/{n}'/{kind}'/{index}'"
+                yield {"network": network, "index": index, "path": path, "key": xonly(derive(mnemonic, path)).hex()}
+
+    rows = [dict(row, alias=alias(bytes.fromhex(row["key"]))) for row in keys(0)]
     good, raw = rows[0]["alias"], bytes.fromhex(rows[0]["key"])
     fives = to_fives(raw)
     refused = {
@@ -466,7 +477,7 @@ def alias_vectors(mnemonic):
         except ValueError:
             continue
         sys.exit(f"the alias is accepted: {why}")
-    return {"mnemonic": mnemonic, "aliases": rows, "refused": refused}
+    return {"mnemonic": mnemonic, "aliases": rows, "commit_keys": list(keys(2)), "refused": refused}
 
 
 INVOICE = ("rgb:~/~/~/{}:wvout:BfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg?expiry={}"
@@ -546,6 +557,10 @@ def record_vectors(mnemonic):
         r3 = record("expired record 3", kind, 3, NOW, uri(4))
         net = record("record 4 with an invoice of mainnet", kind, 4, MONTH, uri(5, "bc"))
         old = record("record 5 with an expired invoice", kind, 5, MONTH, uri(6, expiry=NOW))
+        open_end = record("record 6 with an invoice without an expiry", kind, 6, MONTH,
+                          write_uri(INVOICE.partition("?")[0].format("bcrt")))
+        letter = record("record 7 without an invoice", kind, 7, MONTH, "bitcoin:?rgb=r")
+        byte = record("record 8 without an invoice in UTF-8", kind, 8, MONTH, "bitcoin:?rgb=%FF")
         d1 = delegation("delegation 1", kind, 1, YEAR, first)
         d2 = delegation("delegation 2", kind, 2, YEAR, second)
         d2b = delegation("other delegation 2", kind, 2, YEAR, "ed25519")
@@ -565,6 +580,9 @@ def record_vectors(mnemonic):
             ("equal records, the lower digest wins", [higher, r1, lower], lower),
             ("the winner has an invoice of another network", [r1, r2, net], None),
             ("the winner has an expired invoice", [r1, r2, old], None),
+            ("the winner has an invoice without an expiry", [r1, r2, open_end], open_end),
+            ("the winner has a letter in the place of an invoice", [r1, r2, letter], None),
+            ("the winner has a byte outside of UTF-8 in the place of an invoice", [r1, r2, byte], None),
             ("a record under a delegation", [u1, r1, d1], u1),
             ("a record without its delegation", [u1, r1], r1),
             ("a record under a replaced delegation", [d1, d2, last], None),
@@ -591,8 +609,12 @@ def record_vectors(mnemonic):
             script = bytes.fromhex(holders[t["holder"]]["script"])
             good = bip322_ok(secret[t["holder"]], script, read["text"].encode(), read["sig"])
         assert good, f"signature of {t['name']}"
+    signed = next(t for t in texts if t["signed_by"] == "ed25519")
+    not_strict = ed_not_strict(ed_seed, bytes.fromhex(signed["digest"])).hex()
+    assert not key_ok(keys["ed25519"]["public"], dict(parse(signed["signed"]), sig=not_strict))
+    not_strict = {"holder": signed["holder"], "text": signed["name"], "signature": not_strict}
     return {"now": NOW, "network": "bcrt", "holders": holders, "record_keys": keys, "texts": texts,
-            "selection": scenarios, "refused": refused_texts(texts)}
+            "selection": scenarios, "refused": refused_texts(texts), "not_strict": not_strict}
 
 
 def refused_texts(texts):

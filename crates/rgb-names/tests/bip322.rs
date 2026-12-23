@@ -7,8 +7,11 @@ use bitcoin::hex::DisplayHex;
 use bitcoin::key::TapTweak;
 use bitcoin::secp256k1::{Message, Secp256k1, SecretKey, ecdsa};
 use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
+use bitcoin::taproot::Signature;
 use bitcoin::transaction::Version;
-use bitcoin::{Address, Amount, CompressedPublicKey, PrivateKey, ScriptBuf, Sequence, Transaction, TxOut, Witness};
+use bitcoin::{
+    Address, Amount, CompressedPublicKey, PrivateKey, Psbt, ScriptBuf, Sequence, Transaction, TxOut, Witness,
+};
 use rgb_names::bip322::{Bip322Error, from_psbt, psbt, sign_full, sign_simple, to_sign, to_spend, verify};
 use rgb_names::hash::tagged;
 use rgb_names_check::{equal, refused};
@@ -30,14 +33,15 @@ fn script_of(address: &str) -> ScriptBuf {
     address.parse::<Address<_>>().unwrap().assume_checked().script_pubkey()
 }
 
-/// The answer of the interpreter of Bitcoin Core for the first input. It does not know the rules of BIP 322.
+/// The answer of the interpreter of Bitcoin Core: each input spends the script. It does not know the rules of BIP 322.
 fn core_accepts(script: &ScriptBuf, tx: &Transaction) -> bool {
-    let spent = bitcoinconsensus::Utxo {
+    let spent = || bitcoinconsensus::Utxo {
         script_pubkey: script.as_bytes().as_ptr(),
         script_pubkey_len: script.len().try_into().unwrap(),
         value: 0,
     };
-    bitcoinconsensus::verify(script.as_bytes(), 0, &serialize(tx), Some(&[spent]), 0).is_ok()
+    let (raw, all) = (serialize(tx), tx.input.iter().map(|_| spent()).collect::<Vec<_>>());
+    (0..all.len()).all(|index| bitcoinconsensus::verify(script.as_bytes(), 0, &raw, Some(&all), index).is_ok())
 }
 
 /// The signed transaction that a signature text stands for.
@@ -71,17 +75,21 @@ fn p2wpkh() -> ScriptBuf {
     ScriptBuf::new_p2wpkh(&CompressedPublicKey(key().public_key(&Secp256k1::new())).wpubkey_hash())
 }
 
-/// A correct Taproot signature over a changed transaction, made without the code under test.
-fn signed_after(change: impl Fn(&mut Transaction)) -> Transaction {
+/// The changed transaction with a correct Taproot signature of each input, made without the code under test.
+fn signed_after(sighash_type: TapSighashType, change: impl Fn(&mut Transaction)) -> Transaction {
     let secp = Secp256k1::new();
     let mut tx = to_sign(&taproot(), MESSAGE);
     change(&mut tx);
-    let spent = [TxOut { value: Amount::ZERO, script_pubkey: taproot() }];
-    let mut cache = SighashCache::new(&tx);
-    let digest = cache.taproot_key_spend_signature_hash(0, &Prevouts::All(&spent), TapSighashType::Default).unwrap();
+    let unsigned = tx.clone();
+    let spent = vec![TxOut { value: Amount::ZERO, script_pubkey: taproot() }; tx.input.len()];
+    let mut cache = SighashCache::new(&unsigned);
     let pair = key().keypair(&secp).tap_tweak(&secp, None).to_keypair();
-    let signature = secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest.to_byte_array()), &pair);
-    with_witness(tx, Witness::from_slice(&[signature.serialize()]))
+    for (index, input) in tx.input.iter_mut().enumerate() {
+        let digest = cache.taproot_key_spend_signature_hash(index, &Prevouts::All(&spent), sighash_type).unwrap();
+        let signature = secp.sign_schnorr_no_aux_rand(&Message::from_digest(digest.to_byte_array()), &pair);
+        input.witness = Witness::p2tr_key_spend(&Signature { signature, sighash_type });
+    }
+    tx
 }
 
 #[test]
@@ -101,7 +109,7 @@ fn hashes_of_the_bip() {
 #[test]
 fn signatures_of_the_bip() {
     let mut accepted = std::collections::BTreeMap::new();
-    let (mut refusals, mut funds) = (0, vec![]);
+    let mut refusals = 0;
     for file in vectors() {
         for format in ["simple", "full", "proof_of_funds"] {
             for vector in file[format].as_array().into_iter().flatten() {
@@ -110,8 +118,7 @@ fn signatures_of_the_bip() {
                 for signature in vector["bip322_signatures"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()) {
                     let answer = verify(&script, message, signature);
                     if format == "proof_of_funds" {
-                        funds.push(answer);
-                        continue;
+                        assert_eq!(answer, Err(Bip322Error::ProofOfFunds));
                     }
                     // the BIP has no full signature with the lock time 0 and the sequence 0
                     let form = format == "simple" && signature.starts_with("smp") && matches!(kind, "p2tr" | "p2wpkh");
@@ -131,9 +138,33 @@ fn signatures_of_the_bip() {
             refusals += 1;
         }
     }
-    assert_eq!((accepted["p2tr"], accepted["p2wpkh"], refusals), (1, 5, 50));
-    let fact = format!("{} vectors of the BIP: {}", funds.len(), Bip322Error::ProofOfFunds);
-    equal("REQ-45", "proof-of-funds-refused", funds, vec![Err(Bip322Error::ProofOfFunds); 3], fact);
+    assert_eq!((accepted["p2tr"], accepted["p2wpkh"], refusals), (1, 5, 53));
+}
+
+#[test]
+fn a_proof_of_funds_is_refused() {
+    let script = taproot();
+    let one = signed_after(TapSighashType::Default, |_| ());
+    // one more output of the same script
+    let add = |tx: &mut Transaction| {
+        let mut input = tx.input[0].clone();
+        input.previous_output.vout = 1;
+        tx.input.push(input);
+    };
+    let two = signed_after(TapSighashType::Default, add);
+    assert!(core_accepts(&script, &two));
+    // the BIP writes it as a PSBT
+    let mut unsigned = to_sign(&script, MESSAGE);
+    add(&mut unsigned);
+    let mut psbt = Psbt::from_unsigned_tx(unsigned).unwrap();
+    for (input, signed) in psbt.inputs.iter_mut().zip(&two.input) {
+        input.final_script_witness = Some(signed.witness.clone());
+    }
+    let funds = format!("pof{}", STANDARD.encode(psbt.serialize()));
+    let answers = [encoded("ful", &one), encoded("ful", &two), funds].map(|text| verify(&script, MESSAGE, &text));
+    let (other, funds) = (Bip322Error::OtherTransaction, Bip322Error::ProofOfFunds);
+    let fact = format!("a signature with {} inputs, as ful: {other}; as pof: {funds}", two.input.len());
+    equal("REQ-45", "proof-of-funds-refused", answers, [Ok(()), Err(other), Err(funds)], fact);
 }
 
 #[test]
@@ -153,22 +184,14 @@ fn signatures_in_both_formats_for_both_scripts() {
         full += usize::from(core_accepts(&script, &transaction(&script, MESSAGE, &text)));
     }
     // version 2 and the hash type 0x01 are allowed
-    let second = signed_after(|tx| tx.version = Version(2));
+    let second = signed_after(TapSighashType::Default, |tx| tx.version = Version(2));
     assert_eq!(verify(&taproot(), MESSAGE, &encoded("ful", &second)), Ok(()));
     full += usize::from(core_accepts(&taproot(), &second));
     equal("REQ-45", "full-ok", full, 3, format!("{full} full signatures: Taproot, P2WPKH and Taproot with version 2"));
 
-    let secp = Secp256k1::new();
-    let tx = to_sign(&taproot(), MESSAGE);
-    let spent = [TxOut { value: Amount::ZERO, script_pubkey: taproot() }];
-    let mut cache = SighashCache::new(&tx);
-    let digest = cache.taproot_key_spend_signature_hash(0, &Prevouts::All(&spent), TapSighashType::All).unwrap();
-    let pair = key().keypair(&secp).tap_tweak(&secp, None).to_keypair();
-    let mut item = secp.sign_schnorr(&Message::from_digest(digest.to_byte_array()), &pair).serialize().to_vec();
-    item.push(1);
-    let witness = Witness::from_slice(&[item]);
-    assert_eq!(verify(&taproot(), MESSAGE, &encoded("smp", &witness)), Ok(()));
-    assert!(core_accepts(&taproot(), &with_witness(tx, witness)));
+    let all = signed_after(TapSighashType::All, |_| ());
+    assert_eq!(verify(&taproot(), MESSAGE, &encoded("smp", &all.input[0].witness)), Ok(()));
+    assert!(core_accepts(&taproot(), &all));
 }
 
 #[test]
@@ -176,12 +199,12 @@ fn every_other_form_is_refused() {
     let script = taproot();
     let check = |signature: &str| verify(&script, MESSAGE, signature);
     let good = sign_simple(&script, MESSAGE, &key()).unwrap();
-    let unchanged = signed_after(|_| ());
+    let unchanged = signed_after(TapSighashType::Default, |_| ());
     assert_eq!((check(&good), check(&encoded("ful", &unchanged))), (Ok(()), Ok(())));
 
     // each changed transaction carries a correct signature
     let changed = |change: fn(&mut Transaction)| {
-        let tx = signed_after(change);
+        let tx = signed_after(TapSighashType::Default, change);
         assert!(core_accepts(&script, &tx));
         check(&encoded("ful", &tx))
     };
@@ -204,7 +227,11 @@ fn every_other_form_is_refused() {
     let zero = Witness::from_slice(&[with(0)]);
     assert!(!core_accepts(&script, &with_witness(unchanged.clone(), zero.clone())));
     refused("REQ-45", "hash-type-00-refused", check(&encoded("smp", &zero)), "the hash type of the signature");
-    assert_eq!(check(&encoded("smp", &Witness::from_slice(&[with(3)]))), Err(Bip322Error::HashType));
+    for byte in [0x02, 0x03, 0x81, 0x82, 0x83] {
+        let tx = signed_after(TapSighashType::from_consensus_u8(byte).unwrap(), |_| ());
+        assert!(core_accepts(&script, &tx));
+        assert_eq!(check(&encoded("ful", &tx)), Err(Bip322Error::HashType), "{byte:#x}");
+    }
     let annex = Witness::from_slice(&[&signature[..], &[0x50]]);
     assert_eq!(check(&encoded("smp", &annex)), Err(Bip322Error::Witness));
 
@@ -243,9 +270,17 @@ fn other_scripts_and_other_forms_of_p2wpkh_are_refused() {
     assert_eq!(sign_simple(&taproot(), MESSAGE, &other_key), Err(Bip322Error::Signature));
 
     let tx = transaction(&p2wpkh(), MESSAGE, &good);
-    let (item, public) = (tx.input[0].witness[0].to_vec(), tx.input[0].witness[1].to_vec());
+    let item = tx.input[0].witness[0].to_vec();
     let check = |items: &[&[u8]]| verify(&p2wpkh(), MESSAGE, &encoded("smp", &Witness::from_slice(items)));
-    assert_eq!(check(&[&item, &public]), Ok(()));
+    let core = |key: &[u8]| core_accepts(&p2wpkh(), &with_witness(tx.clone(), Witness::from_slice(&[&item[..], key])));
+    let uncompressed = public.serialize_uncompressed();
+    let mut hybrid = uncompressed;
+    hybrid[0] = 6 + uncompressed[64] % 2;
+    let public = public.serialize();
+    assert_eq!((check(&[&item, &public]), core(&public)), (Ok(()), true));
+    for key in [uncompressed, hybrid] {
+        assert_eq!((check(&[&item, &key]), core(&key)), (Err(Bip322Error::PublicKey), false));
+    }
     assert_eq!(check(&[&item]), Err(Bip322Error::Witness));
     assert_eq!(check(&[&[], &public]), Err(Bip322Error::HashType));
     let der = &item[..item.len() - 1];

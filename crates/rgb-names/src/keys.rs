@@ -35,7 +35,7 @@ impl NameKeys {
         self.key(NAME, index)
     }
 
-    /// A BIP 340 record key. Take the index from [`random_index`].
+    /// A BIP 340 record key; the index comes with [`crate::select::Text::Delegation`].
     pub fn record(&self, index: u32) -> Result<Keypair, KeyError> {
         self.key(RECORD, index)
     }
@@ -56,7 +56,7 @@ fn derive(from: &Xpriv, steps: &[u32]) -> Result<Xpriv, KeyError> {
 }
 
 /// The index of a new record key. A counter would start again after a restore and return to a stolen key.
-pub fn random_index() -> u32 {
+pub(crate) fn random_index() -> u32 {
     OsRng.next_u32() >> 1
 }
 

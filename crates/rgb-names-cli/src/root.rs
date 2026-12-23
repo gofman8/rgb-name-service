@@ -1,15 +1,18 @@
 //! `rgb-names root`: issue a paid root and show the content of a contract file.
+use std::error::Error;
 use std::fmt::Display;
-use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use bitcoin::ScriptBuf;
 use bitcoin::hex::{DisplayHex, FromHex};
 use clap::{Args, Subcommand};
 use rgb_names::address::TreeLeaf;
 use rgb_names::numbers::Numbers;
-use rgb_names::root::{ChainNet, FreeRoot, Header, Kind, NETWORKS, PaidRoot, Parameters, TokenTemplate, network_name};
+use rgb_names::root::{
+    ChainNet, FreeRoot, Header, Kind, MAX_FILE, NETWORKS, PaidRoot, Parameters, RootError, TokenTemplate, network_name,
+};
 use rgb_names::spec::{FREE_ROOT_TIMESTAMP, RULE_SET};
 use serde::Deserialize;
 
@@ -56,6 +59,15 @@ fn leaf(text: &str) -> Result<TreeLeaf, String> {
     })
 }
 
+/// The bytes of a contract file. It reads no more than `MAX_FILE` and one byte, also from an endless device.
+fn contract_file(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut file = Vec::new();
+    if File::open(path)?.take(MAX_FILE + 1).read_to_end(&mut file)? as u64 > MAX_FILE {
+        return Err(format!("the contract file has more than {MAX_FILE} bytes").into());
+    }
+    Ok(file)
+}
+
 /// A paid root in a local file.
 #[derive(Args)]
 pub struct RootFile {
@@ -67,8 +79,8 @@ pub struct RootFile {
 }
 
 impl RootFile {
-    pub fn read(&self) -> Result<PaidRoot, Box<dyn std::error::Error>> {
-        let file = fs::read(&self.file)?;
+    pub fn read(&self) -> Result<PaidRoot, Box<dyn Error>> {
+        let file = contract_file(&self.file)?;
         let (contract_id, network) = self.expected.or(&Header::read(&file)?);
         Ok(PaidRoot::read(&file, &contract_id, network)?)
     }
@@ -197,12 +209,15 @@ pub struct Show {
 
 impl Show {
     fn run(self) -> Outcome {
-        let file = fs::read(&self.file)?;
+        let file = contract_file(&self.file)?;
         let header = Header::read(&file)?;
         let (contract_id, network) = self.expected.or(&header);
         let mut out = std::io::stdout().lock();
         for (field, value) in match header.kind {
             Kind::Paid => paid_fields(&PaidRoot::read(&file, &contract_id, network)?)?,
+            Kind::Free if contract_id != header.contract_id => {
+                return Err(RootError::ContractId { found: header.contract_id, expected: contract_id }.into());
+            }
             Kind::Free => free_fields(&FreeRoot::read(&file, network)?),
         } {
             writeln!(out, "{field}: {value}")?;
@@ -238,6 +253,7 @@ fn paid_fields(root: &PaidRoot) -> Result<Fields, serde_json::Error> {
         field("contract ID", root.contract_id().as_hex()),
         network_field(root.network()),
         field("timestamp", root.timestamp()),
+        field("issuer", root.issuer()),
         field("rule-set hash", root.rule_set().as_hex()),
         field("root key", root.key().key()),
         field("leaves of the script tree", root.key().tree().len()),

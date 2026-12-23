@@ -216,6 +216,8 @@ The digest of a text is `tagged(first line, whole text)`. The signed form is the
 
 A BIP 322 signature has the prefix `smp` for the simple or `ful` for the full format, and canonical Base64 behind it. The version is 0 or 2, the lock time is 0, the only input has the sequence 0, and the only output is the one that BIP 322 defines. A P2TR output signs through the key path only, with the hash type `SIGHASH_DEFAULT` or `SIGHASH_ALL`. A P2WPKH output signs with `SIGHASH_ALL`, and the key in its witness has 33 bytes. Every other form, script and prefix is refused, and no answer is inconclusive.
 
+Strict verification of Ed25519 also refuses a signature whose point `R` has a small order.
+
 ### 9.4 Selection
 
 The selection has a root, a name, its holder and the present time. The holder is the output that holds the token, or the name key of an alias. It has a set of signed texts.
@@ -223,7 +225,9 @@ The selection has a root, a name, its holder and the present time. The holder is
 1. Of the delegations for this root and name that the holder signed, the one with the highest `seq` wins. If the winner has expired, no delegation is in force, and no older one takes its place.
 2. Of the records for this root and name, those count that the holder signed, and those that name the digest of the delegation in force and carry the signature of its record key. The one with the highest `seq` wins. If the winner has expired, there is no record, and no older one takes its place.
 3. If two texts have one `seq`, the one with the lower digest wins, compared from the first byte.
-4. The invoice of the winner must be for the network of the root and must not have expired. If it fails, there is no record, and no older one takes its place.
+4. The value of `rgb` of the winner must be an RGB invoice for the network of the root that has not expired. An invoice without an expiry does not expire. If it fails, there is no record, and no older one takes its place. A parser of a record does not read the invoice.
+
+The number of texts does not change the answer, and equal texts count once.
 
 After a move of the token the holder is another output, so the earlier texts do not count.
 

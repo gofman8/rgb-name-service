@@ -2,14 +2,17 @@
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
 use bitcoin::{Network, NetworkKind, OutPoint, ScriptBuf, Txid, hashes::Hash};
-use ed25519_dalek::SigningKey;
-use rgb_names::keys::{NameKeys, random_index};
-use rgb_names::select::{Context, Known, MAX_STEP, MAX_TEXTS, NoAnswer, NoNumber, Refused, Selected, Text, parse_all};
-use rgb_names::text::{Body, MAX_NUMBER, RecordKey, Signed, Signer, Statement, TextError};
+use ed25519_dalek::{SigningKey, Verifier, VerifyingKey};
+use rgb_names::alias::AliasError;
+use rgb_names::keys::NameKeys;
+use rgb_names::label::LabelError;
+use rgb_names::select::{Context, Known, MAX_STEP, NoAnswer, NoNumber, Refused, Selected, Text, parse_all};
+use rgb_names::text::{Body, MAX_NUMBER, RecordKey, SignatureError, Signed, Signer, Statement, TextError};
 use rgb_names::uri::{self, UriError};
 use rgb_names_check::{equal, holds, refused};
 use rgbcore::ChainNet;
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 const RECORDS: &str = include_str!("../../../spec/v1/records.json");
 const ALIASES: &str = include_str!("../../../spec/v1/aliases.json");
@@ -142,16 +145,17 @@ fn golden_secret(path: &str) -> SecretKey {
 #[test]
 fn texts_of_the_rule_set() {
     let golden = golden();
-    let secp = Secp256k1::new();
-    let mut written = 0;
+    let (mut written, mut different) = (0, vec![]);
     for entry in golden["texts"].as_array().unwrap() {
         let context = golden_context(&golden, text(entry, "holder"));
         let read = Signed::parse(text(entry, "signed")).unwrap();
         // the same statement from its values, written and signed by this crate
         let s = read.statement();
         if let Body::Record { uri } = &s.body {
-            let invoice = uri::from_invoice(&uri::invoice(uri).unwrap().text).unwrap();
-            assert!(uri.ends_with(invoice.strip_prefix(uri::SCHEME).unwrap()));
+            match uri::invoice(uri).and_then(|invoice| uri::from_invoice(&invoice.text)) {
+                Ok(again) => assert!(uri.ends_with(again.strip_prefix(uri::SCHEME).unwrap())),
+                Err(e) => assert!(e == UriError::Invoice && text(entry, "name").contains("without an invoice")),
+            }
         }
         let signer = if matches!(s.signer, Signer::Delegation(_)) { s.signer } else { context.signer() };
         let name = context.name().to_owned();
@@ -168,26 +172,94 @@ fn texts_of_the_rule_set() {
                 let script = ScriptBuf::from_hex(text(holder, "script")).unwrap();
                 built.sign_bip322(&script, &golden_secret(text(holder, "path"))).unwrap()
             }
-            ("holder", _) => {
-                let path = text(&golden["holders"][text(entry, "holder")], "path");
-                built.sign_bip340(&golden_secret(path).keypair(&secp)).unwrap()
-            }
+            ("holder", _) => built.sign_bip340(&keys().name(0).unwrap()).unwrap(),
             (key, _) => {
-                let path = text(&golden["record_keys"][key], "path");
-                built.sign_bip340(&golden_secret(path).keypair(&secp)).unwrap()
+                let index = key.strip_prefix("bip340 ").unwrap().parse().unwrap();
+                built.sign_bip340(&keys().record(index).unwrap()).unwrap()
             }
         };
-        assert_eq!((signed.encode().as_str(), digest.as_str()), (text(entry, "signed"), text(entry, "digest")));
+        if (signed.encode().as_str(), digest.as_str()) != (text(entry, "signed"), text(entry, "digest")) {
+            different.push(text(entry, "name"));
+        }
         written += 1;
     }
     equal(
         "REQ-44",
         "golden-texts-equal",
-        (written, golden["now"].as_u64()),
-        (golden["texts"].as_array().unwrap().len(), Some(NOW)),
+        (written, different, golden["now"].as_u64()),
+        (40, vec![], Some(NOW)),
         format!("{written} texts of records.json written and signed again with the same bytes"),
     );
 }
+
+/// The reason for each text that the parser refuses. Each one differs from a golden text in one place.
+const REFUSALS: &[(TextError, &[&str])] = &[
+    (TextError::NoSignature, &["no signature line"]),
+    (TextError::SignatureForm, &["empty signature", "signature of more than 512 characters", "line feed at the end"]),
+    (TextError::Byte, &["CR LF line ends", "tab", "NUL", "letter outside of ASCII"]),
+    (TextError::Lines, &["empty first line", "field missing", "field twice", "unknown field"]),
+    (TextError::Tag, &["unknown type tag", "type tag in upper case"]),
+    (TextError::Field("record-key"), &["type tag of the other kind"]),
+    (TextError::Field("seq"), &["fields in another order"]),
+    (TextError::Hex, &["root in upper case", "root with the prefix rgb:", "transaction ID in upper case"]),
+    (
+        TextError::Number,
+        &[
+            "space after the colon",
+            "space at the end of a line",
+            "plus sign",
+            "minus sign",
+            "exponent",
+            "leading zero",
+            "empty number",
+            "sequence number 2^53",
+            "sequence number 2^64 + 1",
+            "expiry 2^53",
+            "output index 2^32",
+            "output index with a leading zero",
+            "no output index",
+        ],
+    ),
+    (TextError::SequenceZero, &["sequence number 0"]),
+    (TextError::Label(LabelError::Empty), &["empty label"]),
+    (TextError::Label(LabelError::TooLong), &["label of 64 bytes"]),
+    (TextError::Label(LabelError::Character), &["label in upper case", "label with the domain"]),
+    (TextError::Label(LabelError::Punycode), &["label that starts with xn--"]),
+    (TextError::Alias(AliasError::Checksum), &["label with the form of an alias"]),
+    (TextError::SignerKind, &["unknown kind of signer"]),
+    (TextError::KeyOfLabel, &["name key as the signer of a label"]),
+    (TextError::OutputOfAlias, &["output as the signer of an alias"]),
+    (TextError::KeyOfOtherAlias, &["key of another alias"]),
+    (TextError::DelegationOfDelegation, &["delegation by a delegation"]),
+    (
+        TextError::RecordKey,
+        &[
+            "unknown type of record key",
+            "record key without a type",
+            "BIP 340 record key that is no point",
+            "Ed25519 record key of small order",
+            "Ed25519 record key that is not canonical",
+        ],
+    ),
+    (TextError::Uri(UriError::TooLong), &["URI of more than 2048 bytes"]),
+    (TextError::Uri(UriError::Scheme), &["scheme in upper case", "address in the path"]),
+    (TextError::Uri(UriError::Parameter), &["empty rgb parameter", "empty parameter", "parameter without a value"]),
+    (TextError::Uri(UriError::Key), &["key in upper case"]),
+    (
+        TextError::Uri(UriError::Address),
+        &[
+            "address of mainnet as a parameter",
+            "address of a test network as a parameter",
+            "address of regtest as a parameter",
+        ],
+    ),
+    (TextError::Uri(UriError::Required), &["required parameter"]),
+    (TextError::Uri(UriError::Character), &["space in the URI", "fragment"]),
+    (TextError::Uri(UriError::Escape), &["escape in lower case", "escape that is cut off"]),
+    (TextError::Uri(UriError::RgbValue), &["escape of an unreserved byte", "colon that is not escaped"]),
+    (TextError::Uri(UriError::NoRgb), &["no rgb parameter"]),
+    (TextError::Uri(UriError::SecondRgb), &["two rgb parameters"]),
+];
 
 #[test]
 fn one_text_for_one_content() {
@@ -220,22 +292,21 @@ fn one_text_for_one_content() {
     }
     let fact =
         format!("{equal_texts} texts; of all changes of one byte {taken} are written the same, {left} are refused");
-    holds("REQ-44", "parse-and-write-equal", equal_texts == 34 && taken > 0 && left > taken, fact);
+    holds("REQ-44", "parse-and-write-equal", equal_texts == 40 && taken > 0 && left > taken, fact);
 
     let refusals = golden["refused"].as_object().unwrap();
-    let mut reasons = std::collections::BTreeSet::new();
-    for (why, signed) in refusals {
-        let error = Signed::parse(signed.as_str().unwrap()).expect_err(why);
-        assert_ne!(error, TextError::Canonical, "{why}");
-        reasons.insert(error.to_string());
-    }
+    let answer = |(why, signed): (&String, &Value)| (why.clone(), Signed::parse(signed.as_str().unwrap()).err());
+    let found: BTreeSet<_> = refusals.iter().map(answer).map(|answer| format!("{answer:?}")).collect();
+    let reasons = REFUSALS.iter().flat_map(|(error, texts)| texts.iter().map(move |why| (why, Some(error))));
+    let expected: BTreeSet<_> = reasons.map(|answer| format!("{answer:?}")).collect();
+    let differences: Vec<_> = found.symmetric_difference(&expected).collect();
     let long = format!("{}{}", text(&golden["texts"][0], "signed"), "A".repeat(4096));
     assert_eq!(Signed::parse(&long), Err(TextError::TooLong));
     let zero = refusals["leading zero"].as_str().unwrap();
     assert_eq!(Signed::parse(zero), Err(TextError::Number));
     assert!(Signed::parse(&zero.replace("seq:01", "seq:1")).is_ok());
-    let fact = format!("{} other forms refused for {} reasons", refusals.len(), reasons.len());
-    holds("REQ-44", "non-canonical-refused", refusals.len() == 68 && reasons.len() > 20, fact);
+    let fact = format!("{} other forms, each refused for its own reason of {}", found.len(), REFUSALS.len());
+    equal("REQ-44", "non-canonical-refused", (found.len(), differences), (68, vec![]), fact);
 }
 
 #[test]
@@ -257,14 +328,14 @@ fn selections_of_the_rule_set() {
             texts.reverse();
         }
     }
-    assert_eq!(selections.len(), 28);
+    assert_eq!(selections.len(), 34);
 }
 
 // Record keys
 
 #[test]
 fn record_keys_sign_records() {
-    let (first, second) = (keys().record(random_index()).unwrap(), SigningKey::from_bytes(&[5; 32]));
+    let (first, second) = (keys().record(7).unwrap(), SigningKey::from_bytes(&[5; 32]));
     let digest = |text: &Signed| short(text.statement().digest());
     for party in [paid(), free()] {
         let delegation = party.delegation(1, LATER, &first);
@@ -304,6 +375,27 @@ fn record_keys_sign_records() {
         );
         equal("REQ-46", "rotation-without-transaction", steps, [true; 3], fact);
     }
+}
+
+#[test]
+fn an_ed25519_signature_that_is_not_strict_is_refused() {
+    let golden = golden();
+    let entry = &golden["not_strict"];
+    let read = |name: &str| {
+        let texts = golden["texts"].as_array().unwrap();
+        let found = texts.iter().find(|t| t["holder"] == entry["holder"] && t["name"] == *name).unwrap();
+        Signed::parse(text(found, "signed")).unwrap()
+    };
+    let (delegation, good) = (read("other delegation 2"), read(text(entry, "text")));
+    let signature = text(entry, "signature");
+    let same = Signed::new(good.statement().clone(), signature.into()).unwrap();
+    let context = golden_context(&golden, text(entry, "holder"));
+    assert_eq!(context.check_record(Some(&delegation), &good), Ok(()));
+    assert_eq!(context.check_record(Some(&delegation), &same), Err(Refused::Signature(SignatureError::Key)));
+    // the equation of the signature holds
+    let Body::Delegation { record_key: RecordKey::Ed25519(key) } = delegation.statement().body else { panic!() };
+    let signature = <[u8; 64]>::from_hex(signature).unwrap().into();
+    VerifyingKey::from_bytes(&key).unwrap().verify(&same.statement().digest(), &signature).unwrap();
 }
 
 // The selection
@@ -526,9 +618,9 @@ impl Wallet {
     fn next(&self) -> Result<rgb_names::select::Next, NoNumber> {
         let key = |i: &u32| RecordKey::Bip340(keys().record(*i).unwrap().x_only_public_key().0);
         let record_keys: Vec<RecordKey> = self.indices.iter().map(key).collect();
-        let published = parse_all(&self.published).unwrap();
+        let published = parse_all(&self.published);
         let known = Known { own: &self.own, published: &published, record_keys: &record_keys };
-        self.party.context.next(&known, NOW, random_index())
+        self.party.context.next(&known, NOW)
     }
 
     fn keep(&mut self, text: Signed) {
@@ -563,7 +655,7 @@ impl Wallet {
     }
 
     fn in_force(&self) -> Signed {
-        let texts = parse_all(&self.published).unwrap();
+        let texts = parse_all(&self.published);
         self.party.context.delegation_in_force(&texts, NOW).unwrap().clone()
     }
 
@@ -574,15 +666,17 @@ impl Wallet {
 
 #[test]
 fn a_thief_of_a_record_key_is_shut_out() {
+    let digest = |text: &Signed| short(text.statement().digest());
     for party in [paid(), free()] {
         let mut wallet = Wallet::new(party.clone());
         assert_eq!(wallet.publish("first").0, [1, 1]);
         assert_eq!(wallet.publish("second").0, [2]);
         let mut stolen: Vec<Keypair> = vec![];
-        for round in 0..4 {
+        // the last theft has the next number of the wallet, so the number alone does not end the delegation
+        for (round, number) in [MAX_NUMBER, MAX_NUMBER, MAX_NUMBER, MAX_NUMBER, 2].into_iter().enumerate() {
             let old = wallet.in_force();
             stolen.push(keys().record(*wallet.indices.last().unwrap()).unwrap());
-            let theft = party.delegated(&old, MAX_NUMBER, "thief", stolen.last().unwrap());
+            let theft = party.delegated(&old, number, "thief", stolen.last().unwrap());
             wallet.published.push(theft.encode());
             assert_eq!(wallet.selected(), theft);
             if round % 2 == 1 {
@@ -590,19 +684,23 @@ fn a_thief_of_a_record_key_is_shut_out() {
                 (wallet.own, wallet.indices) = (vec![], vec![]);
             }
             let (numbers, record) = wallet.publish("user");
-            assert_eq!((numbers, wallet.selected()), (vec![round + 2, 1], record.clone()));
             let new = wallet.in_force();
-            for key in &stolen {
-                let Body::Delegation { record_key } = new.statement().body else { panic!("no delegation") };
-                assert_ne!(record_key, RecordKey::Bip340(key.x_only_public_key().0));
-                for delegation in [&old, &new] {
-                    let again = party.delegated(delegation, MAX_NUMBER, "thief-again", key);
-                    wallet.published.push(again.encode());
-                }
+            let Body::Delegation { record_key } = new.statement().body else { panic!("no delegation") };
+            let is_stolen = stolen.iter().any(|key| record_key == RecordKey::Bip340(key.x_only_public_key().0));
+            let (theft, delegation) = (round + 1, round as u64 + 2);
+            equal(
+                "REQ-47",
+                "stolen-key-shut-out",
+                (numbers, is_stolen, digest(&wallet.selected())),
+                (vec![delegation, 1], false, digest(&record)),
+                format!("theft {theft} with {number}: delegation {delegation} to a new record key, record 1 counts"),
+            );
+            for (key, delegation) in stolen.iter().flat_map(|key| [(key, &old), (key, &new)]) {
+                wallet.published.push(party.delegated(delegation, MAX_NUMBER, "thief-again", key).encode());
             }
             assert_eq!(wallet.next().unwrap().seq, 2);
-            let fact = format!("theft {} with {MAX_NUMBER}, delegation {}, record 1 counts", round + 1, round + 2);
-            equal("REQ-47", "stolen-key-shut-out", wallet.selected(), record, fact);
+            let fact = format!("record 1 also counts after {} later thefts with {MAX_NUMBER}", 2 * theft);
+            equal("REQ-47", "stolen-key-shut-out", digest(&wallet.selected()), digest(&record), fact);
         }
         // with the same record key the thief wins again
         let same = party.delegation(9, LATER, &stolen[0]);
@@ -670,16 +768,51 @@ fn a_new_delegation_comes_first_without_a_usable_one() {
     assert_eq!((is_delegation(&ended), ended.next().unwrap().seq), (true, 5));
 }
 
-// Hostile texts
+// Many texts and hostile texts
+
+#[test]
+fn no_number_of_texts_takes_the_answer_away() {
+    let party = free();
+    let (old_key, new_key) = (keys().record(1).unwrap(), keys().record(2).unwrap());
+    // a publisher keeps the last record under each earlier delegation
+    let mut own: Vec<Signed> = (1..=400)
+        .flat_map(|seq| {
+            let delegation = party.delegation(seq, LATER, &old_key);
+            let record = party.delegated(&delegation, MAX_NUMBER, "old", &old_key);
+            [delegation, record]
+        })
+        .collect();
+    let delegation = party.delegation(401, LATER, &new_key);
+    let record = party.delegated(&delegation, 1, "new", &new_key);
+    own.extend([delegation.clone(), record.clone()]);
+    // a stranger adds texts of the holder and of the record key with wrong signatures and the last number
+    let mut texts: Vec<String> = own.iter().map(Signed::encode).collect();
+    for number in 0..400 {
+        let uri = invoice_uri(&format!("stranger/{number}"));
+        for signer in [party.context.signer(), Signer::Delegation(delegation.statement().digest())] {
+            let statement = party.statement(signer, MAX_NUMBER, LATER, Body::Record { uri: uri.clone() });
+            texts.push(statement.sign_bip340(&old_key).unwrap().encode());
+        }
+        texts.push(format!("no text {number}"));
+    }
+    // three publishers give the same texts
+    let texts = [&texts[..], &texts[..], &texts[..]].concat();
+    assert_eq!(party.context.select(&texts, NOW).unwrap().record, record);
+    let published = parse_all(&texts);
+    assert_eq!(published.len(), own.len() + 800);
+    let record_keys = [RecordKey::Bip340(new_key.x_only_public_key().0)];
+    let next = party.context.next(&Known { own: &own, published: &published, record_keys: &record_keys }, NOW).unwrap();
+    assert_eq!((next.seq, next.confirm, matches!(next.text, Text::Record { .. })), (2, false, true));
+
+    // a record under a replaced delegation is dropped before its signature is read
+    let replaced = party.delegated(&own[0], 1, "old", &party.holder);
+    assert_eq!(party.context.check_record(Some(&delegation), &replaced), Err(Refused::NotInForce));
+}
 
 #[test]
 fn hostile_texts_give_an_answer_or_a_reason() {
     let party = paid();
     let record = party.record(1, LATER, "a");
-    let mut texts = vec![record.encode(); MAX_TEXTS];
-    assert_eq!(party.context.select(&texts, NOW).unwrap().record, record);
-    texts.push(record.encode());
-    assert_eq!(party.context.select(&texts, NOW), Err(NoAnswer::TooManyTexts));
 
     // changes at random places, with a fixed generator
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;

@@ -1,5 +1,6 @@
 //! What the programs ask a source of Bitcoin data, and why an answer does not count.
-use std::time::Duration;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use bitcoin::{BlockHash, FeeRate, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 use rgb_names::address::NameAddresses;
@@ -10,6 +11,8 @@ use crate::proof::ProofError;
 
 /// A tip with a time further behind the clock is too old, in seconds.
 pub const MAX_TIP_AGE: u64 = 3 * 60 * 60;
+/// A tip with a time further ahead of the clock does not count, in seconds. Bitcoin Core has the same limit.
+pub const MAX_TIP_LEAD: u64 = 2 * 60 * 60;
 /// How often a read starts again before the new blocks count as a failure.
 const READS: usize = 10;
 /// The highest fee rate that counts as an estimate. Bitcoin Core refuses to send above it by default.
@@ -22,8 +25,12 @@ pub struct Limits {
     pub answer: usize,
     /// Headers of the chain.
     pub headers: u64,
+    /// Bytes of the transactions of an Electrum server that the program keeps.
+    pub kept: usize,
     /// Time for one complete answer.
     pub call: Duration,
+    /// Time for the complete read of one state from an Electrum server.
+    pub read: Duration,
     /// Time for one scan of Bitcoin Core.
     pub scan: Duration,
     /// Time to wait while Bitcoin Core runs the scan of another program.
@@ -35,7 +42,9 @@ impl Default for Limits {
         Limits {
             answer: 32 << 20,
             headers: 2_000_000,
+            kept: 16 << 20,
             call: Duration::from_secs(30),
+            read: Duration::from_secs(15 * 60),
             scan: Duration::from_secs(15 * 60),
             busy: Duration::from_secs(60),
         }
@@ -58,6 +67,10 @@ pub enum SourceError {
     Refused { code: i64, message: String },
     #[error("the source serves another network")]
     Network,
+    #[error(
+        "the program cannot check every rule for the blocks of this network, and the user does not trust the server"
+    )]
+    NeedsTrust,
     #[error("the headers of this network cannot be checked")]
     NoHeaderRules,
     #[error("the server does not give a transaction with its block hash and its confirmations")]
@@ -68,6 +81,8 @@ pub enum SourceError {
     MissingBlocks { blocks: u64, headers: u64 },
     #[error("the chain tip is too old: its time is {0} s behind the clock")]
     OldTip(u64),
+    #[error("the time of the chain tip is {0} s ahead of the clock")]
+    FutureTip(u64),
     #[error("the block filter index has not reached the chain tip: {0}")]
     FilterIndex(String),
     #[error("the node runs the scan of another program")]
@@ -122,19 +137,20 @@ pub struct Unspent {
 
 /// A source of Bitcoin data. Call a function that takes a tip inside `at_one_tip`.
 pub trait Source: Send + Sync {
-    /// The server that can hide a payment or a spend. None for an own node.
+    /// The server that can hide a payment or a spend, and outside of regtest also invent one. None for an own node.
     fn server(&self) -> Option<&str>;
 
     /// True if the user trusts the source to show that a name is free.
     fn is_trusted(&self) -> bool;
 
-    /// The chain tip. `now` is the clock in Unix seconds; regtest has no age limit.
+    /// The chain tip. `now` is the clock in Unix seconds; on regtest the time of the tip does not matter.
     fn tip(&self, now: u64) -> Result<Tip, SourceError>;
 
     /// Every confirmed payment to the two addresses from the height on, without the commit ages.
     fn payments(&self, addresses: &NameAddresses, from: u64, tip: &Tip) -> Result<Vec<Payment>, SourceError>;
 
-    /// A transaction of the chain or the mempool. None if the source does not know it.
+    /// A transaction by its ID. None if the source does not know it. A server is not asked twice for one transaction:
+    /// `place` and `spender` tell if it is still in the chain or the mempool.
     fn transaction(&self, txid: &Txid) -> Result<Option<Transaction>, SourceError>;
 
     /// The proven place of a transaction. None if it is not confirmed.
@@ -156,12 +172,42 @@ pub trait Source: Send + Sync {
     fn broadcast(&self, tx: &Transaction) -> Result<(), SourceError>;
 }
 
+thread_local! {
+    /// The start of the complete read that runs in this thread.
+    static START: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// The time limit of a read counts from here. A call outside of a complete read is a read of its own.
+pub(crate) fn read_start() -> Instant {
+    START.get().unwrap_or_else(Instant::now)
+}
+
+/// A complete read until it is dropped. A read inside another one belongs to the outer one.
+struct Running {
+    outer: Option<Instant>,
+}
+
+impl Running {
+    fn start() -> Self {
+        let outer = START.get();
+        START.set(Some(read_start()));
+        Running { outer }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        START.set(self.outer);
+    }
+}
+
 /// Runs `read` again until the chain tip is the same before and after it. An error counts only with an unchanged tip.
 pub fn at_one_tip<T, E: From<SourceError>>(
     source: &dyn Source,
     now: u64,
     mut read: impl FnMut(&Tip) -> Result<T, E>,
 ) -> Result<(Tip, T), E> {
+    let _running = Running::start();
     let mut tip = source.tip(now)?;
     for _ in 0..READS {
         let result = read(&tip);
@@ -174,9 +220,11 @@ pub fn at_one_tip<T, E: From<SourceError>>(
     Err(SourceError::NewBlocks.into())
 }
 
+/// Checks the time of the tip against the clock on both sides. A tip far ahead of the clock would never get too old.
 pub(crate) fn check_age(tip: &Tip, now: u64) -> Result<(), SourceError> {
-    match now.saturating_sub(tip.time) {
-        age if age > MAX_TIP_AGE => Err(SourceError::OldTip(age)),
+    match (now.saturating_sub(tip.time), tip.time.saturating_sub(now)) {
+        (age, _) if age > MAX_TIP_AGE => Err(SourceError::OldTip(age)),
+        (_, lead) if lead > MAX_TIP_LEAD => Err(SourceError::FutureTip(lead)),
         _ => Ok(()),
     }
 }
@@ -195,6 +243,7 @@ pub(crate) fn fee_rate(estimate: f64) -> Result<FeeRate, SourceError> {
 mod tests {
     use super::*;
     use bitcoin::hashes::Hash;
+    use std::thread;
 
     #[test]
     fn fee_rates() {
@@ -217,10 +266,26 @@ mod tests {
 
     #[test]
     fn the_age_of_the_tip() {
-        let tip = Tip { hash: BlockHash::all_zeros(), height: 1, time: 1_000 };
-        assert_eq!(check_age(&tip, 1_000 + MAX_TIP_AGE), Ok(()));
-        assert_eq!(check_age(&tip, 1_001 + MAX_TIP_AGE), Err(SourceError::OldTip(MAX_TIP_AGE + 1)));
-        // a clock behind the tip
-        assert_eq!(check_age(&tip, 0), Ok(()));
+        let time = 1_800_000_000;
+        let check = |now| check_age(&Tip { hash: BlockHash::all_zeros(), height: 1, time }, now);
+        assert_eq!((check(time), check(time + MAX_TIP_AGE), check(time - MAX_TIP_LEAD)), (Ok(()), Ok(()), Ok(())));
+        assert_eq!(check(time + MAX_TIP_AGE + 1), Err(SourceError::OldTip(MAX_TIP_AGE + 1)));
+        assert_eq!(check(time - MAX_TIP_LEAD - 1), Err(SourceError::FutureTip(MAX_TIP_LEAD + 1)));
+        assert_eq!(check(0), Err(SourceError::FutureTip(time)));
+    }
+
+    #[test]
+    fn one_start_for_a_complete_read() {
+        let start = {
+            let _outer = Running::start();
+            let start = read_start();
+            drop(Running::start());
+            thread::sleep(Duration::from_millis(2));
+            assert_eq!(read_start(), start);
+            // a read of another thread has its own start
+            assert!(thread::spawn(read_start).join().expect("a start") > start);
+            start
+        };
+        assert!(read_start() > start);
     }
 }

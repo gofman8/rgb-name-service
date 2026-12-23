@@ -58,7 +58,7 @@ impl Numbers {
         }
     }
 
-    /// Numbers that reach a halving of 64 steps inside the window.
+    /// Numbers with more halvings inside the premium window than an amount has bits.
     pub fn unit_tests() -> Self {
         Numbers {
             min_label: 1,

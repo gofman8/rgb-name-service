@@ -1,22 +1,25 @@
 //! Failing and hostile sources: proxies change true answers of Bitcoin Core and of the Electrum server.
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use bitcoin::block::Header;
 use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::hashes::{Hash, sha256};
-use bitcoin::{Block, CompactTarget, FeeRate, Network, ScriptBuf, Transaction, Txid};
+use bitcoin::{Block, CompactTarget, FeeRate, Network, OutPoint, ScriptBuf, Transaction, Txid};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use rgb_names::commit::Missing;
 use rgb_names::numbers::Numbers;
-use rgb_names::replay::NameState;
+use rgb_names::replay::{NameState, NoEffect};
 use rgb_names_chain::electrum::script_hash;
-use rgb_names_chain::source::MAX_TIP_AGE;
-use rgb_names_chain::{Electrum, Limits, Reading, Source, SourceError, Unknown};
+use rgb_names_chain::source::{MAX_TIP_AGE, MAX_TIP_LEAD};
+use rgb_names_chain::{Electrum, Limits, Reading, Source, SourceError, Unknown, at_one_tip};
 use rgb_names_check::{equal, holds};
 use rgb_names_e2e::proxy::ElectrumLine;
-use rgb_names_e2e::stack::core_at;
-use rgb_names_e2e::{Proxy, Reply, Stack, TestChain, TestRoot, TestWallet};
+use rgb_names_e2e::stack::{core_at, now};
+use rgb_names_e2e::test_wallet::{coins, output, pay_to_anchor};
+use rgb_names_e2e::{Coin, Proxy, Reply, Stack, TestChain, TestRoot, TestWallet};
 use serde_json::{Value, json};
 
 const PRICE: u64 = 1_000;
@@ -30,9 +33,11 @@ const LAPSED: &str = "lapsed-name";
 const NEVER: &str = "never-claimed";
 const JUNK: &str = "junk-payment";
 const UNIT: &str = "full-unit";
+const NODE_PARENT: &str = "parent-of-64-bytes";
 const MINED: &str = "mined-claim";
 const TWO_INPUTS: &str = "two-inputs";
 const DURING: [&str; 2] = ["during-core", "during-electrum"];
+const INVENTED: &str = "invented-name";
 
 struct Scenario {
     stack: Arc<Stack>,
@@ -106,6 +111,12 @@ impl Faults {
         self.found.push(format!("{source}: {text}"));
     }
 
+    /// One more fact that the case needs.
+    fn also(&mut self, what: &str, good: bool) {
+        self.good &= good;
+        self.found.push(format!("{what}: {good}"));
+    }
+
     fn report(self) {
         holds(self.id, self.case, self.good && !self.found.is_empty(), self.found.join("; "));
     }
@@ -157,6 +168,7 @@ fn main() {
     untrusted_servers(&scenario);
     index_behind(&scenario);
     payments_without_a_commit(&scenario);
+    repeated_reads(&scenario);
     fee_estimates(&scenario);
     changed_answers(&scenario);
     new_blocks(&scenario);
@@ -167,7 +179,7 @@ fn prepare() -> Scenario {
     let stack = Arc::new(Stack::from_env());
     let root = TestRoot::new(0x61, Numbers { start_height: 90, ..Numbers::regtest() });
     let (wallet, owner) = (TestWallet::new(0x34), TestWallet::new(0x35).script());
-    let funds = wallet.fund(&stack, 11, 100_000);
+    let funds = wallet.fund(&stack, 12, 100_000);
     let funding = funds[0].outpoint.txid;
     let commit = |coin, label: &str| wallet.commit(coin, &root.commit_value(label, &owner));
     let claim = |coin, label: &str, paid| wallet.claim(coin, &root.addresses(label), paid, &owner);
@@ -197,10 +209,18 @@ fn prepare() -> Scenario {
     let second = claim(&funds[8], HELD, 9 * PRICE);
     stack.block(&[&commits[0].0, &commits[1].0, &second, &commit_of_two]);
     stack.mine(root.numbers.commit_min - 1);
-    stack.block(&[&two_inputs]);
+    // a parent with the size of an inner node of a Merkle tree
+    let inputs = [(&funds[11], bitcoin::Sequence::MAX)];
+    let small = wallet.sign(2, &inputs, vec![output(90_000, pay_to_anchor())]);
+    assert_eq!(small.base_size(), 64);
+    let anchor = coins(&small, &pay_to_anchor()).remove(0);
+    let of_small = claim(&anchor, NODE_PARENT, PRICE);
+    stack.block(&[&two_inputs, &small, &of_small]);
     stack.mine(1);
     let during = commits.iter().zip(DURING).map(|((_, coin), label)| claim(coin, label, PRICE)).collect();
     stack.wait_electrs();
+    // the call waits until the filter index of the node has the tip
+    stack.rpc("getblockfilter", json!([stack.best_hash()]));
 
     let core = Proxy::core(stack.port(), stack.core_url().trim_start_matches("http://"));
     let electrum = Proxy::electrum(stack.port(), stack.electrs());
@@ -243,6 +263,20 @@ impl Scenario {
     /// Changes the block of the claim.
     fn forge_block(&self, change: impl Fn(&mut Block) + Send + 'static) {
         self.core.change(edit_block(self.block_hash(self.claim_height), change));
+    }
+
+    /// The server shows a signet chain of its own, in which a name has a holder. Gives the root and the time of the tip.
+    fn invented_chain(&self) -> (TestRoot, u64) {
+        let numbers = Numbers { start_height: 1, commit_min: 1, premium: 0, confirmations: 1, ..Numbers::regtest() };
+        let (root, thief) = (TestRoot::new(0x62, numbers), TestWallet::new(0x36));
+        let outpoint = OutPoint { txid: Txid::from_byte_array([7; 32]), vout: 0 };
+        let coin = Coin { outpoint, output: output(100_000, thief.script()) };
+        let (commit, coin) = thief.commit(&coin, &root.commit_value(INVENTED, &thief.script()));
+        let claim = thief.claim(&coin, &root.addresses(INVENTED), PRICE, &thief.script());
+        let chain = TestChain::signet(&commit, &claim, &script_hash(&root.addresses(INVENTED).claim));
+        let time = chain.time();
+        self.electrum.change(move |method, params, answer| chain.answer(method, params, answer));
+        (root, time)
     }
 }
 
@@ -478,7 +512,30 @@ fn time_outs(s: &Scenario) {
     faults.expect("server", s.electrum_with(short(), true, HELD), "within the time limit");
     let seconds = start.elapsed().as_secs();
     assert!((4..60).contains(&seconds), "{seconds} s for four time-outs");
+
+    // each answer comes in time, but the complete read takes too long
+    let (pause, limit) = (Duration::from_millis(150), Duration::from_secs(1));
+    let slow = || {
+        s.electrum.change(move |_, _, answer| {
+            thread::sleep(pause);
+            answer.into()
+        });
+    };
+    let whole = || Limits { read: limit, ..Limits::default() };
+    s.electrum.honest();
+    let source = Electrum::connect(&s.electrum.address(), true, Network::Regtest, whole()).expect("a server");
+    slow();
+    let start = Instant::now();
+    faults.expect("slow server", s.electrum_with(whole(), true, HELD), "within the time limit");
+    let (took, calls) = (start.elapsed(), s.electrum.calls().len());
+    faults.also(&format!("{calls} answers in {} ms", took.as_millis()), took < 3 * limit);
+    // the limit counts for the questions of one read together, and outside of a read for each question
+    let ask = || (0..10).try_for_each(|_| source.fee_rate().map(drop));
+    let together = at_one_tip(&source, now(), |_| ask()).map(drop);
+    faults.also(&format!("ten questions in one read: {together:?}"), together == Err(SourceError::TimeOut));
+    assert_eq!(ask(), Ok(()));
     faults.report();
+    assert_eq!(s.electrum(HELD).map(|reading| reading.standing.state), Ok(NameState::Held));
 }
 
 fn cut_histories(s: &Scenario) {
@@ -526,22 +583,24 @@ fn old_tips(s: &Scenario) {
     s.core.change(as_signet(|_| ()));
     assert_eq!(s.root.read_at(&source, HELD, limit).map(|r| r.standing), Ok(reading.standing));
     faults.expect("node", s.root.read_at(&source, HELD, limit + 1), "tip is too old");
+    let early = reading.tip.time - MAX_TIP_LEAD;
+    assert!(s.root.read_at(&source, HELD, early).is_ok());
+    faults.expect("node", s.root.read_at(&source, HELD, early - 1), "ahead of the clock");
     s.core.change(as_signet(|info| info["initialblockdownload"] = json!(true)));
     faults.expect("node", s.root.read_at(&source, HELD, limit), "still loads the block chain");
     s.core.change(as_signet(|info| info["headers"] = json!(info["headers"].as_u64().expect("a count") + 1)));
     faults.expect("node", s.root.read_at(&source, HELD, limit), "headers");
 
     // an Electrum server with a chain that has the proof of work of signet
-    let signet = TestChain::signet();
-    let limit = signet.time() + MAX_TIP_AGE;
-    let numbers = Numbers { start_height: 1, ..Numbers::regtest() };
-    let root = TestRoot::new(0x62, numbers);
-    s.electrum.change(move |method, params, answer| signet.answer(method, params, answer));
+    let (root, time) = s.invented_chain();
     let source = Electrum::connect(&s.electrum.address(), true, Network::Signet, Limits::default());
     let source = source.expect("a signet server");
-    let fresh = root.read_at(&source, NEVER, limit).expect("a known state");
-    assert_eq!((fresh.standing.state, fresh.tip.height), (NameState::Free, 2));
-    faults.expect("server", root.read_at(&source, NEVER, limit + 1), "tip is too old");
+    for now in [time + MAX_TIP_AGE, time - MAX_TIP_LEAD] {
+        let known = root.read_at(&source, NEVER, now).expect("a known state");
+        assert_eq!((known.standing.state, known.tip.height), (NameState::Free, 2));
+    }
+    faults.expect("server", root.read_at(&source, NEVER, time + MAX_TIP_AGE + 1), "tip is too old");
+    faults.expect("server", root.read_at(&source, NEVER, time - MAX_TIP_LEAD - 1), "ahead of the clock");
     faults.report();
 }
 
@@ -551,7 +610,9 @@ fn missing_commits(s: &Scenario) {
     let commit = json!(s.commit);
     let is_verbose = |params: &Value| params[1] == json!(true) || params[1] == json!(1);
     // no answer for the transaction, then only no proof of its height
-    for (only_height, reason) in [(false, "transaction"), (true, "prove the height of the commit")] {
+    let no_parent = format!("does not give the transaction {} that a claim needs", s.commit);
+    let no_height = format!("does not prove the height of the commit {}", s.commit);
+    for (only_height, reason) in [(false, &no_parent), (true, &no_height)] {
         let hide = |commit: Value| {
             move |params: &Value, answer: Answer| {
                 let hidden = params[0] == commit && (is_verbose(params) || !only_height);
@@ -567,11 +628,11 @@ fn missing_commits(s: &Scenario) {
     s.electrum.change(on("blockchain.transaction.get", move |params, answer| {
         if params == &json!([one]) { refuse("server busy") } else { answer.into() }
     }));
-    faults.expect("server", s.electrum(HELD), "does not give the transaction");
+    faults.expect("server", s.electrum(HELD), &no_parent);
     s.electrum.change(on("blockchain.transaction.get_merkle", move |params, answer| {
         if params[0] == other { refuse("no such block") } else { answer.into() }
     }));
-    faults.expect("server", s.electrum(HELD), "prove the height of the commit");
+    faults.expect("server", s.electrum(HELD), &no_height);
     faults.report();
 }
 
@@ -587,16 +648,27 @@ fn untrusted_servers(s: &Scenario) {
         faults.expect(&format!("{} payments", reading.payments.len()), outcome, "does not trust the server");
         faults.report();
     }
-    let held = s.electrum_with(Limits::default(), false, HELD).expect("a known state");
-    assert_eq!((held.standing.state, held.on_trust_of), (NameState::Held, Some(s.electrum.address())));
+    let on_trust = |reading: Reading| (reading.standing.state, reading.on_trust_of);
+    let held = s.electrum_with(Limits::default(), false, HELD).map(on_trust);
+    assert_eq!(held, Ok((NameState::Held, Some(s.electrum.address()))));
+
+    // outside of regtest a server can also invent a holder
+    let (root, time) = s.invented_chain();
+    let read = |trusted| {
+        let source = Electrum::connect(&s.electrum.address(), trusted, Network::Signet, Limits::default())?;
+        root.read_at(&source, INVENTED, time).map(on_trust)
+    };
+    assert_eq!(read(true), Ok((NameState::Held, Some(s.electrum.address()))));
+    assert_eq!(read(false), Err(SourceError::NeedsTrust.into()));
 }
 
 fn index_behind(s: &Scenario) {
     let reading = s.without_fault(HELD, NameState::Held);
     let calls = s.core.calls();
-    let place = |method: &str| calls.iter().position(|(found, _)| found == method).expect("a call");
-    let (filter, scan) = (place("getblockfilter"), place("scanblocks"));
-    assert!(filter < scan && calls[filter].1 == json!([reading.tip.hash]));
+    let filter = calls.iter().position(|call| *call == ("getblockfilter".into(), json!([reading.tip.hash])));
+    let scan = calls.iter().position(|(method, _)| method == "scanblocks");
+    let mut faults = Faults::new("REQ-34", "index-behind-is-unknown");
+    faults.also("the filter of the tip comes before the scan", filter.is_some() && filter < scan);
 
     // the node without the last filters: its scan leaves out blocks and still says that it is complete
     let growing = "Filter not found. Block filters are still in the process of being indexed.";
@@ -608,7 +680,6 @@ fn index_behind(s: &Scenario) {
         }
         (_, answer) => answer.into(),
     });
-    let mut faults = Faults::new("REQ-34", "index-behind-is-unknown");
     faults.expect("node", s.core(HELD), "index has not reached the chain tip");
     faults.report();
 }
@@ -648,14 +719,20 @@ fn payments_without_a_commit(s: &Scenario) {
     assert!(asks_for(&s.core, &parent) <= 1 && asks_for(&s.electrum, &parent) <= 1);
     // the same refusal counts for a claim of a full unit
     refuse_parent();
-    assert!(states(UNIT).iter().all(|state| matches!(state, Err(Unknown::NoParent(txid)) if *txid == s.funding)));
+    let missing = || Err(Missing::Transaction(s.funding).into());
+    assert_eq!(states(UNIT), [missing(), missing()]);
 
-    let reading = s.without_fault(MINED, NameState::Free);
-    let effect = reading.standing.confirmed.effects[0].1;
-    let first = &reading.payments[0];
-    let fact = format!("coinbase payment of {} sat at {}: {effect:?}", first.value, first.at.height);
-    let found = (first.at.index, first.value > PRICE, effect.map_err(|why| why.to_string()).is_err());
-    equal("REQ-34", "coinbase-claim-ignored", found, (0, true, true), fact);
+    s.core.honest();
+    s.electrum.honest();
+    let of_coinbase = |outcome: Outcome| {
+        let Reading { payments, standing, .. } = outcome?;
+        let first: Vec<_> = payments.iter().map(|p| (p.at.index, p.value > PRICE)).collect();
+        Ok::<_, Unknown>((standing.state, first, standing.confirmed.effects.into_iter().map(|(_, e)| e).collect()))
+    };
+    let found = [s.core(MINED), s.electrum(MINED)].map(of_coinbase);
+    let ignored = || Ok((NameState::Free, vec![(0, true)], vec![Err(NoEffect::NoCommit)]));
+    let fact = format!("position, value above the price and effect of the coinbase payment: {found:?}");
+    equal("REQ-34", "coinbase-claim-ignored", found, [ignored(), ignored()], fact);
 
     // the server refuses the history of the script that the payment spent
     let reading = s.without_fault(UNIT, NameState::Free);
@@ -668,10 +745,30 @@ fn payments_without_a_commit(s: &Scenario) {
         }
         answer.into()
     });
-    let found = states(UNIT);
+    let found = [states(UNIT), states(NODE_PARENT)];
     assert_eq!((reading.payments[0].value, asks_for(&s.electrum, &hash)), (PRICE, 0));
-    let fact = format!("payment of {PRICE} sat, {effect:?}, states {found:?}");
-    equal("REQ-34", "unit-without-commit-stays-free", found, [Ok(NameState::Free), Ok(NameState::Free)], fact);
+    let fact = format!("payment of {PRICE} sat, {effect:?}, states of it and with a parent of 64 bytes {found:?}");
+    let free = || [Ok(NameState::Free), Ok(NameState::Free)];
+    equal("REQ-34", "unit-without-commit-stays-free", found, [free(), free()], fact);
+}
+
+/// A server gives each transaction once, and the second read of a name has the same result.
+fn repeated_reads(s: &Scenario) {
+    s.electrum.honest();
+    let source = Electrum::connect(&s.electrum.address(), true, Network::Regtest, Limits::default()).expect("a server");
+    let read = || {
+        let reading = s.root.read(&source, TWO_INPUTS).expect("a known state");
+        let calls = s.electrum.calls();
+        s.electrum.honest();
+        // the verbose form also tells the height
+        let is_plain = |(method, params): &&(String, Value)| {
+            method == "blockchain.transaction.get" && params.as_array().is_some_and(|params| params.len() == 1)
+        };
+        (reading, calls.iter().filter(is_plain).count())
+    };
+    let ((first, asked), (second, again)) = (read(), read());
+    println!("{asked} transactions in the first read of a name, {again} in the second one");
+    assert_eq!((asked > 2, again, first), (true, 0, second));
 }
 
 /// The estimates that a new node does not have.

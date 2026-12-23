@@ -3,18 +3,18 @@
 use rgbstd::ChainNet;
 
 /// SHA-256 of `spec/v1/MANIFEST`.
-pub const RULE_SET: [u8; 32] = hex32("8620b77be980244793417b7819cad3e0769d26de5041f733e04573b922841ac0");
+pub const RULE_SET: [u8; 32] = hex32("0949bf37cefff68430ff700496b24882bae6d06b28733d369c928509cf99faac");
 
 /// The timestamp of the genesis of every free root.
 pub const FREE_ROOT_TIMESTAMP: i64 = 1_798_000_000;
 
 /// The contract ID of the free root of each network.
 pub const FREE_ROOT_IDS: [(ChainNet, [u8; 32]); 5] = [
-    (ChainNet::BitcoinMainnet, hex32("49e7527fac94975c0d379b2dc0fa86173e15809d78ccca3194a9e1cedb36cf74")),
-    (ChainNet::BitcoinTestnet3, hex32("0b7eb82b972d4204f05ec0dd4d3b7b19ef81b406e66de37226137beae8cdf10a")),
-    (ChainNet::BitcoinTestnet4, hex32("f03861dc3ab7aef9da1476dbff1dbd68d80a801a7abc6d308429cbf90439a00b")),
-    (ChainNet::BitcoinSignet, hex32("a8bd0ff590a0253f60c039e5e924e41bb105bf0faa6b445eaf21ae881cc2dcf7")),
-    (ChainNet::BitcoinRegtest, hex32("c263fde0723368fa2ca33288080c443f5c797b22525cca61657cf9c2baf635eb")),
+    (ChainNet::BitcoinMainnet, hex32("a2d001d620f549750cefd2b1a87ffc97045074419519adf120cdd9a06d4ff5df")),
+    (ChainNet::BitcoinTestnet3, hex32("45fa2ab327d83dab5b0acbcd7b1dd6ced45dcdcc35509ba0a8b7e726df53af9f")),
+    (ChainNet::BitcoinTestnet4, hex32("0613a1f0e701c27a731fd036a1ae02e29312f559ddea46d03b97385126e43f15")),
+    (ChainNet::BitcoinSignet, hex32("ae92a00fc273b1d91a23ef249b1bae336a6ba77b3298025b9cc0269178fbc5a3")),
+    (ChainNet::BitcoinRegtest, hex32("5f949bac75579964d7fd3375e053ca0ae88ec4a0dc9cc0fd49d4cd75af172512")),
 ];
 
 /// The contract ID of the free root of a network, if the rule set has one for it.

@@ -81,7 +81,8 @@ mod tests {
     fn root() -> PaidRoot {
         let key = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
         let key = FromHex::from_hex(key).unwrap();
-        let parameters = Parameters::new(ChainNet::BitcoinSignet, 1_799_999_999, key, Numbers::signet(200_000));
+        let numbers = Numbers { min_label: 3, max_label: 8, ..Numbers::signet(200_000) };
+        let parameters = Parameters::new(ChainNet::BitcoinSignet, 1_799_999_999, key, numbers);
         PaidRoot::issue(&parameters, ChainNet::BitcoinSignet).unwrap().0
     }
 
@@ -155,8 +156,15 @@ mod tests {
     #[test]
     fn a_label_that_the_root_does_not_sell_has_no_token() {
         let root = root();
-        assert!(name_token_id(&root, "alice", owner(0)).is_ok());
-        assert_eq!(name_token_id(&root, "xn--a", owner(0)), Err(TokenError::Label(LabelError::Punycode)));
-        assert_eq!(name_token_id(&root, "", owner(0)), Err(TokenError::Label(LabelError::Empty)));
+        let refusal = |label| name_token_id(&root, label, owner(0)).err();
+        assert_eq!(["abc", "abcdefgh"].map(refusal), [None, None]);
+        for (label, reason) in [
+            ("", LabelError::Empty),
+            ("xn--a", LabelError::Punycode),
+            ("ab", LabelError::BelowMinimum),
+            ("abcdefghi", LabelError::AboveMaximum),
+        ] {
+            assert_eq!(refusal(label), Some(TokenError::Label(reason)));
+        }
     }
 }

@@ -26,6 +26,8 @@ pub const MAX_AMOUNT: u64 = 2_100_000_000_000_000;
 pub const MAX_COMMIT_AGE: u64 = 65_535;
 /// The largest confirmation depth.
 pub const MAX_DEPTH: u64 = 255;
+/// The bytes of the longest contract file: the first bytes of its format and the most that the RGB reader takes.
+pub const MAX_FILE: u64 = 7 + (64 << 20);
 /// The bytes of one global state item.
 const PAGE_BYTES: usize = 65_535;
 
@@ -411,6 +413,7 @@ impl From<RootNumbers> for Numbers {
 pub struct PaidRoot {
     contract_id: [u8; 32],
     key: RootKey,
+    issuer: Identity,
     content: Parameters,
 }
 
@@ -419,7 +422,7 @@ impl PaidRoot {
     pub fn read(file: &[u8], contract_id: &[u8; 32], network: ChainNet) -> Result<Self, RootError> {
         let genesis = validated(file, Kind::Paid, contract_id, network)?;
         let content = Parameters::from_genesis(&genesis)?;
-        Ok(PaidRoot { contract_id: *contract_id, key: content.check()?, content })
+        Ok(PaidRoot { contract_id: *contract_id, key: content.check()?, issuer: genesis.issuer, content })
     }
 
     /// Issues a root for `network` and gives it with the bytes of its contract file.
@@ -443,6 +446,11 @@ impl PaidRoot {
     /// The timestamp of the genesis in Unix seconds.
     pub fn timestamp(&self) -> i64 {
         self.content.timestamp
+    }
+
+    /// The issuer that the genesis names. No rule reads it.
+    pub fn issuer(&self) -> &Identity {
+        &self.issuer
     }
 
     /// The hash of the rule set, which is always `RULE_SET`.

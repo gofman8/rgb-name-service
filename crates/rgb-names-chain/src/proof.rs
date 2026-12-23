@@ -31,15 +31,13 @@ pub enum ProofError {
     Height,
 }
 
-/// Checks the ID and the size of a transaction.
-pub fn check_transaction(tx: &Transaction, txid: &Txid) -> Result<(), ProofError> {
-    if tx.compute_txid() != *txid {
-        return Err(ProofError::TransactionId);
-    }
-    if tx.base_size() == NODE_SIZE {
-        return Err(ProofError::NodeSize);
-    }
-    Ok(())
+pub fn check_id(tx: &Transaction, txid: &Txid) -> Result<(), ProofError> {
+    if tx.compute_txid() == *txid { Ok(()) } else { Err(ProofError::TransactionId) }
+}
+
+/// Checks the size of a transaction that a Merkle branch proves.
+pub fn check_size(tx: &Transaction) -> Result<(), ProofError> {
+    if tx.base_size() == NODE_SIZE { Err(ProofError::NodeSize) } else { Ok(()) }
 }
 
 /// Checks that the branch leads from the transaction at `index` to the Merkle root.
@@ -141,9 +139,11 @@ mod tests {
             input: vec![TxIn { previous_output: OutPoint::new(txid(1), 0), ..Default::default() }],
             output: vec![TxOut { value: Amount::ZERO, script_pubkey: ScriptBuf::from(vec![0x51; script]) }],
         };
-        let check = |script| check_transaction(&tx(script), &tx(script).compute_txid());
+        let check = |script| check_size(&tx(script));
         assert_eq!(tx(4).base_size(), NODE_SIZE);
         assert_eq!((check(3), check(4), check(5)), (Ok(()), Err(ProofError::NodeSize), Ok(())));
-        assert_eq!(check_transaction(&tx(5), &txid(1)), Err(ProofError::TransactionId));
+        // the size does not matter for the ID
+        assert_eq!(check_id(&tx(4), &tx(4).compute_txid()), Ok(()));
+        assert_eq!(check_id(&tx(4), &txid(1)), Err(ProofError::TransactionId));
     }
 }

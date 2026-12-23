@@ -39,6 +39,14 @@ pub struct Payment {
     pub kind: Kind,
 }
 
+impl Payment {
+    /// The place in the order of the chain. Only the same output gives the same key.
+    /// A block has one transaction at each place. If a source gives two, the transaction ID decides, not their order.
+    fn key(&self) -> (Position, Txid) {
+        (self.at, self.txid)
+    }
+}
+
 /// The payments of one transaction. The commit ages of its claims stay empty.
 pub fn payments(tx: &Transaction, height: u64, index: u32, addresses: &NameAddresses) -> Vec<Payment> {
     let txid = tx.compute_txid();
@@ -208,8 +216,8 @@ pub fn replay(numbers: &Numbers, label: &str, payments: &[Payment]) -> Replay {
 
 fn replay_until(numbers: &Numbers, label: &str, payments: &[Payment], last: u64) -> Replay {
     let mut sorted: Vec<_> = payments.iter().filter(|p| p.at.height <= last).collect();
-    sorted.sort_by_key(|p| p.at);
-    sorted.dedup_by_key(|p| p.at);
+    sorted.sort_by_key(|p| p.key());
+    sorted.dedup_by_key(|p| p.key());
     let mut state = State::start(numbers);
     let effects = sorted.into_iter().map(|p| (p.at, state.apply(numbers, label, p))).collect();
     Replay { state, effects }
@@ -223,8 +231,8 @@ pub fn fill_commit_ages<E>(
     payments: &mut Vec<Payment>,
     mut read: impl FnMut(&Payment) -> Result<Vec<u64>, E>,
 ) -> Result<(), E> {
-    payments.sort_by_key(|p| p.at);
-    payments.dedup_by_key(|p| p.at);
+    payments.sort_by_key(|p| p.key());
+    payments.dedup_by_key(|p| p.key());
     let mut state = State::start(numbers);
     for payment in payments.iter_mut() {
         if state.needs_commit(numbers, label, payment) {
@@ -244,7 +252,7 @@ pub fn fill_commit_ages<E>(
 pub enum NameState {
     /// The name resolves.
     Held,
-    /// Only a renewal takes effect.
+    /// The tip is in the grace period. A renewal takes effect only below the height `State::free_since`.
     Grace,
     /// The name looks free, but a payment waits for the confirmation depth, or the root has not started.
     Pending,
@@ -326,7 +334,7 @@ mod tests {
     fn a_renewal_in_the_last_grace_block_waits_for_the_depth() {
         use NameState::{Free, Grace, Held, Pending};
         let payments = [claim(176, 1_000, &[3]), renewal(204, 1_000)];
-        // with the depth 6 the grace period ends before the renewal counts
+        // with the greater depth the grace period ends before the renewal counts
         assert_eq!(states(6, &payments, 203..=209), [Grace, Grace, Pending, Pending, Pending, Pending, Held]);
         assert_eq!(states(2, &payments, 203..=209), [Grace, Grace, Held, Held, Held, Held, Held]);
         assert_eq!(states(6, &payments[..1], 203..=209), [Grace, Grace, Free, Free, Free, Free, Free]);
@@ -345,7 +353,7 @@ mod tests {
     #[test]
     fn a_root_that_has_not_started_sells_nothing() {
         use NameState::{Free, Pending};
-        // a claim at the start height 150 confirms after the tip 149
+        // a claim at the start height confirms after the tip before it
         for confirmations in [2, 6] {
             assert_eq!(states(confirmations, &[], [0, 4, 148, 149, 150]), [Pending, Pending, Pending, Free, Free]);
         }
@@ -374,12 +382,28 @@ mod tests {
             Ok::<_, ()>(if p.at.height == 178 { vec![2] } else { vec![3] })
         };
         assert_eq!(fill_commit_ages(&numbers, LABEL, &mut payments, read), Ok(()));
-        // the second renewal at 181 is the same output, so the grace period ends at 227
+        // the second renewal is the same output, so it adds no term unit
         assert_eq!((asked, payments.len()), (vec![178, 179, 228], 9));
         assert_eq!(replay(&numbers, LABEL, &payments).state.holder.map(|h| h.expiry), Some(248));
 
         let failing = fill_commit_ages(&numbers, LABEL, &mut payments, |_| Err("no answer"));
         assert_eq!(failing, Err("no answer"));
+    }
+
+    #[test]
+    fn two_payments_at_one_place_do_not_depend_on_the_order_of_the_source() {
+        let numbers = Numbers::regtest();
+        let by = |n: u8, value| Payment { txid: Txid::from_byte_array([n; 32]), ..claim(176, value, &[]) };
+        let result = |mut payments: Vec<Payment>| {
+            fill_commit_ages(&numbers, LABEL, &mut payments, |_| Ok::<_, ()>(vec![3])).unwrap();
+            let sorted = replay(&numbers, LABEL, &payments);
+            payments.reverse();
+            assert_eq!(replay(&numbers, LABEL, &payments), sorted);
+            (sorted.state.holder.map(|h| h.expiry), sorted.effects.into_iter().map(|(_, e)| e).collect::<Vec<_>>())
+        };
+        let expected = (Some(196), vec![Ok(Effect::Claim { expiry: 196 }), Err(NoEffect::NotFree)]);
+        assert_eq!(result(vec![by(1, 1_000), by(2, 2_000)]), expected);
+        assert_eq!(result(vec![by(2, 2_000), by(1, 1_000), by(2, 2_000)]), expected);
     }
 
     #[test]

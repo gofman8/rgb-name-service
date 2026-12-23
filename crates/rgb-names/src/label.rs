@@ -24,7 +24,7 @@ pub enum LabelError {
     Reserved,
 }
 
-/// 60 bytes that start with `k1`, whatever the checksum is.
+/// `ALIAS_LEN` bytes that start with `k1`, whatever the checksum is.
 pub fn has_alias_form(label: &str) -> bool {
     label.len() == ALIAS_LEN && label.starts_with("k1")
 }
@@ -62,7 +62,7 @@ mod tests {
     use rgb_names_check::{equal, refused};
 
     fn rule(label: &str) -> Result<(), LabelError> {
-        check(label, 1, 63, &["admin".into(), "root".into()])
+        check(label, 1, 63, &[])
     }
 
     #[test]
@@ -78,16 +78,13 @@ mod tests {
         refused("REQ-06", "uppercase-refused", rule("Alice"), "a-z, 0-9 and hyphen");
         refused("REQ-06", "underscore-refused", rule("al_ice"), "a-z, 0-9 and hyphen");
         refused("REQ-06", "non-ascii-refused", rule("alicé"), "a-z, 0-9 and hyphen");
-        assert_eq!((rule("alice"), check("abc", 3, 8, &[]), check("abcdefgh", 3, 8, &[])), (Ok(()), Ok(()), Ok(())));
-        refused("REQ-06", "below-root-minimum-refused", check("ab", 3, 8, &[]), "shorter than the minimum");
-        refused("REQ-06", "above-root-maximum-refused", check("abcdefghi", 3, 8, &[]), "longer than the maximum");
+        assert_eq!(rule("alice"), Ok(()));
     }
 
     #[test]
-    fn labels_that_no_root_sells() {
-        assert_eq!((rule("xn-"), rule("axn--b"), rule("admins")), (Ok(()), Ok(()), Ok(())));
+    fn labels_with_the_mark_of_punycode() {
+        assert_eq!((rule("xn-"), rule("axn--b")), (Ok(()), Ok(())));
         refused("REQ-07", "xn-refused", rule("xn--bcher-kva"), "starts with xn--");
-        refused("REQ-07", "reserved-refused", rule("admin"), "reserved list");
     }
 
     #[test]

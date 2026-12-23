@@ -82,6 +82,27 @@
    "signed": "rgb-names/1/record\nroot:9a267fa70cc5505e9f987c73d9f1553b5efab0186f28230bfc4ef958728b43ad\nname:alice\nsigner:utxo:d2736a1853cb34a2f4d1dc6dc850b61d090aae4d07e97f3b2c436c393dad159f:1\nseq:5\nexpires:1802592000\nuri:bitcoin:?rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D1800000000%26pk%3D3776db34bebb2f17b4fee15c140b1c926eadb5efe2f9fea501d9f80fca281292%26endpoints%3Drpcs%3A%2F%2Fproxy.example%2F6\nsig:smpAUDKSUduVGcnEm7TBOGBAzFhPmLZjzC9x+BmHa3KBSqaxyMT4kGbPsJewCMy6C3iBemhxc5iO2AtdufdJoy8rO1v"
   },
   {
+   "name": "record 6 with an invoice without an expiry",
+   "holder": "paid",
+   "signed_by": "holder",
+   "digest": "855ee2e37b9b63c156a4f06d5261e381b532f0bde25dd8a1bb77aa1df1973bb4",
+   "signed": "rgb-names/1/record\nroot:9a267fa70cc5505e9f987c73d9f1553b5efab0186f28230bfc4ef958728b43ad\nname:alice\nsigner:utxo:d2736a1853cb34a2f4d1dc6dc850b61d090aae4d07e97f3b2c436c393dad159f:1\nseq:6\nexpires:1802592000\nuri:bitcoin:?rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg\nsig:smpAUCducOL8vrLTLvZkbG3meU9D3NDDSMNTsBzmfdVuagQG3M6YMBpfO9HFrB8ss03QC3ODJWcmbdswe0uvks/6l4k"
+  },
+  {
+   "name": "record 7 without an invoice",
+   "holder": "paid",
+   "signed_by": "holder",
+   "digest": "c1bc279e9dcc07dad0352fa8bd353aff34038ca37b72dcf815689e6cf47eb750",
+   "signed": "rgb-names/1/record\nroot:9a267fa70cc5505e9f987c73d9f1553b5efab0186f28230bfc4ef958728b43ad\nname:alice\nsigner:utxo:d2736a1853cb34a2f4d1dc6dc850b61d090aae4d07e97f3b2c436c393dad159f:1\nseq:7\nexpires:1802592000\nuri:bitcoin:?rgb=r\nsig:smpAUD8fFIB73+llYvE9EjG9gpI5lWNJDNXP64w794WRIcW2TWryVcSRop0e3lKAgAuTUFBHllFohMGp5XnZLTUrf/c"
+  },
+  {
+   "name": "record 8 without an invoice in UTF-8",
+   "holder": "paid",
+   "signed_by": "holder",
+   "digest": "835c8f231decc3f61f698060e435f4a1e20fafeef58a63587217cc59fd4c2a77",
+   "signed": "rgb-names/1/record\nroot:9a267fa70cc5505e9f987c73d9f1553b5efab0186f28230bfc4ef958728b43ad\nname:alice\nsigner:utxo:d2736a1853cb34a2f4d1dc6dc850b61d090aae4d07e97f3b2c436c393dad159f:1\nseq:8\nexpires:1802592000\nuri:bitcoin:?rgb=%FF\nsig:smpAUCM+HayWSQectT4/kBuTn38rOrA0e+qhmaZUqYatQfF4m+n+HdRWUntlTQtNj51OvScT24S2UyRHsiM+4XJ1bBa"
+  },
+  {
    "name": "delegation 1",
    "holder": "paid",
    "signed_by": "holder",
@@ -192,6 +213,27 @@
    "signed_by": "holder",
    "digest": "51af0769dacc5e23da41f4cdbade508fdb3bcdcacfa21dd3782eb8fed26979a1",
    "signed": "rgb-names/1/record\nroot:89597730b44ad6a83a083264d66289a6ff0bb0cae028b6148b93c08943ab68e6\nname:k1xeef9p5j0ft7wt9npvq2a5v7ayp8nxh2escwhdtkzfszpq0pthqqz0lwq8\nsigner:key:36729286927a57e72cb30b00aed19ee902799aeacc30ebb57612602081e15dc0\nseq:5\nexpires:1802592000\nuri:bitcoin:?rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D1800000000%26pk%3D3776db34bebb2f17b4fee15c140b1c926eadb5efe2f9fea501d9f80fca281292%26endpoints%3Drpcs%3A%2F%2Fproxy.example%2F6\nsig:516e2621917305d94c124c67d45236a93e4f26b1c4b1197d20f5728e75166fbd89c3470f69e3a10f8fceefa87ca9dd529216267d8aad561bdefb5715b293116d"
+  },
+  {
+   "name": "record 6 with an invoice without an expiry",
+   "holder": "free",
+   "signed_by": "holder",
+   "digest": "93d5a51b03f56b1df7abe0a7bda1b6498bb16cfc0c0b59bf86246dc7b5ec852f",
+   "signed": "rgb-names/1/record\nroot:89597730b44ad6a83a083264d66289a6ff0bb0cae028b6148b93c08943ab68e6\nname:k1xeef9p5j0ft7wt9npvq2a5v7ayp8nxh2escwhdtkzfszpq0pthqqz0lwq8\nsigner:key:36729286927a57e72cb30b00aed19ee902799aeacc30ebb57612602081e15dc0\nseq:6\nexpires:1802592000\nuri:bitcoin:?rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg\nsig:187d16e56776f146e22b4be2aac273425d75824f881bc7a1b744d8c448d9070ad41fd1383af9ce4b434c75d2588206dcd4ba4b257fd4a8d5bb81d49c97e4d1a7"
+  },
+  {
+   "name": "record 7 without an invoice",
+   "holder": "free",
+   "signed_by": "holder",
+   "digest": "b8b47c6eda0e258e024445249c13eb5b4bb7c332d673c34d74b9a3b7aed32f9b",
+   "signed": "rgb-names/1/record\nroot:89597730b44ad6a83a083264d66289a6ff0bb0cae028b6148b93c08943ab68e6\nname:k1xeef9p5j0ft7wt9npvq2a5v7ayp8nxh2escwhdtkzfszpq0pthqqz0lwq8\nsigner:key:36729286927a57e72cb30b00aed19ee902799aeacc30ebb57612602081e15dc0\nseq:7\nexpires:1802592000\nuri:bitcoin:?rgb=r\nsig:89568916a40134fb5fa913785a8d9fedf8ae88b6e882057216e873df3f97a6c04aa28f1890fc34dbad2aab6efbb89a80c1f7cf3c910203310cdac5399756c015"
+  },
+  {
+   "name": "record 8 without an invoice in UTF-8",
+   "holder": "free",
+   "signed_by": "holder",
+   "digest": "7f7c100b098b2391fba594a7f01521b117beb2d089f42dbd51c084255b826cf4",
+   "signed": "rgb-names/1/record\nroot:89597730b44ad6a83a083264d66289a6ff0bb0cae028b6148b93c08943ab68e6\nname:k1xeef9p5j0ft7wt9npvq2a5v7ayp8nxh2escwhdtkzfszpq0pthqqz0lwq8\nsigner:key:36729286927a57e72cb30b00aed19ee902799aeacc30ebb57612602081e15dc0\nseq:8\nexpires:1802592000\nuri:bitcoin:?rgb=%FF\nsig:802642a4d79ddfd08022516490860e028320dc8cef37e4ce5f2314e04e9f8f5626f3632a93f875c375c9b3210e8093e584d2abeb53d28255af849b646c643d59"
   },
   {
    "name": "delegation 1",
@@ -337,6 +379,36 @@
    "answer": null
   },
   {
+   "case": "the winner has an invoice without an expiry",
+   "holder": "paid",
+   "texts": [
+    "record 1",
+    "record 2",
+    "record 6 with an invoice without an expiry"
+   ],
+   "answer": "record 6 with an invoice without an expiry"
+  },
+  {
+   "case": "the winner has a letter in the place of an invoice",
+   "holder": "paid",
+   "texts": [
+    "record 1",
+    "record 2",
+    "record 7 without an invoice"
+   ],
+   "answer": null
+  },
+  {
+   "case": "the winner has a byte outside of UTF-8 in the place of an invoice",
+   "holder": "paid",
+   "texts": [
+    "record 1",
+    "record 2",
+    "record 8 without an invoice in UTF-8"
+   ],
+   "answer": null
+  },
+  {
    "case": "a record under a delegation",
    "holder": "paid",
    "texts": [
@@ -476,6 +548,36 @@
     "record 1",
     "record 2",
     "record 5 with an expired invoice"
+   ],
+   "answer": null
+  },
+  {
+   "case": "the winner has an invoice without an expiry",
+   "holder": "free",
+   "texts": [
+    "record 1",
+    "record 2",
+    "record 6 with an invoice without an expiry"
+   ],
+   "answer": "record 6 with an invoice without an expiry"
+  },
+  {
+   "case": "the winner has a letter in the place of an invoice",
+   "holder": "free",
+   "texts": [
+    "record 1",
+    "record 2",
+    "record 7 without an invoice"
+   ],
+   "answer": null
+  },
+  {
+   "case": "the winner has a byte outside of UTF-8 in the place of an invoice",
+   "holder": "free",
+   "texts": [
+    "record 1",
+    "record 2",
+    "record 8 without an invoice in UTF-8"
    ],
    "answer": null
   },
@@ -635,5 +737,10 @@
   "space in the URI": "rgb-names/1/record\nroot:9a267fa70cc5505e9f987c73d9f1553b5efab0186f28230bfc4ef958728b43ad\nname:alice\nsigner:utxo:d2736a1853cb34a2f4d1dc6dc850b61d090aae4d07e97f3b2c436c393dad159f:1\nseq:1\nexpires:1802592000\nuri:bitcoin:?x=a b&rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D1802592000%26pk%3D3776db34bebb2f17b4fee15c140b1c926eadb5efe2f9fea501d9f80fca281292%26endpoints%3Drpcs%3A%2F%2Fproxy.example%2F1\nsig:smpAUDnYXHzAwEdH1p6XtUOvN0ZceQBo6as2kaIk3gdiJA+X6WzoE7m/guWkTzscVPqlewnGcOWg0F8nc0r7ATgOgrI",
   "fragment": "rgb-names/1/record\nroot:9a267fa70cc5505e9f987c73d9f1553b5efab0186f28230bfc4ef958728b43ad\nname:alice\nsigner:utxo:d2736a1853cb34a2f4d1dc6dc850b61d090aae4d07e97f3b2c436c393dad159f:1\nseq:1\nexpires:1802592000\nuri:bitcoin:?x=a#b&rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D1802592000%26pk%3D3776db34bebb2f17b4fee15c140b1c926eadb5efe2f9fea501d9f80fca281292%26endpoints%3Drpcs%3A%2F%2Fproxy.example%2F1\nsig:smpAUDnYXHzAwEdH1p6XtUOvN0ZceQBo6as2kaIk3gdiJA+X6WzoE7m/guWkTzscVPqlewnGcOWg0F8nc0r7ATgOgrI",
   "URI of more than 2048 bytes": "rgb-names/1/record\nroot:9a267fa70cc5505e9f987c73d9f1553b5efab0186f28230bfc4ef958728b43ad\nname:alice\nsigner:utxo:d2736a1853cb34a2f4d1dc6dc850b61d090aae4d07e97f3b2c436c393dad159f:1\nseq:1\nexpires:1802592000\nuri:bitcoin:?x=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D1802592000%26pk%3D3776db34bebb2f17b4fee15c140b1c926eadb5efe2f9fea501d9f80fca281292%26endpoints%3Drpcs%3A%2F%2Fproxy.example%2F1\nsig:smpAUDnYXHzAwEdH1p6XtUOvN0ZceQBo6as2kaIk3gdiJA+X6WzoE7m/guWkTzscVPqlewnGcOWg0F8nc0r7ATgOgrI"
+ },
+ "not_strict": {
+  "holder": "paid",
+  "text": "record 1 under other delegation 2",
+  "signature": "0100000000000000000000000000000000000000000000000000000000000000bc7ff25205fff968ba63ff04ff39e4aee01dd11e1f2d76e39712c29511685b03"
  }
 }

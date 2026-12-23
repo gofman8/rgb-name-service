@@ -202,9 +202,10 @@ fn check_witness(script: &Script, tx: &Transaction, witness: &Witness) -> Result
         let key = XOnlyPublicKey::from_slice(key).map_err(|_| Bip322Error::PublicKey)?;
         secp.verify_schnorr(&signature, &taproot_digest(script, tx, hash_type)?, &key)
     } else if script.is_p2wpkh() {
-        let [signature, key] = items[..] else { return Err(Bip322Error::Witness) };
-        let key = CompressedPublicKey::from_slice(key).map_err(|_| Bip322Error::PublicKey)?;
-        if ScriptBuf::new_p2wpkh(&key.wpubkey_hash()).as_script() != script {
+        let [signature, public] = items[..] else { return Err(Bip322Error::Witness) };
+        let key = CompressedPublicKey::from_slice(public).map_err(|_| Bip322Error::PublicKey)?;
+        // the library also reads the longer forms of a key, which Bitcoin Core refuses here
+        if key.to_bytes() != public || ScriptBuf::new_p2wpkh(&key.wpubkey_hash()).as_script() != script {
             return Err(Bip322Error::PublicKey);
         }
         let Some((1, der)) = signature.split_last() else { return Err(Bip322Error::HashType) };

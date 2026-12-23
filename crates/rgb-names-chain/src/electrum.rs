@@ -1,4 +1,5 @@
-//! An Electrum server as the source. The program checks headers, IDs and Merkle branches; the server can hide.
+//! An Electrum server as the source. The program checks headers, IDs and Merkle branches. The server can hide a payment,
+//! and outside of regtest it can also invent one.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{self, ErrorKind, Read, Write as _};
@@ -19,8 +20,8 @@ use serde_json::{Value, json};
 
 use crate::answer::{Answer, Limited, Question, from_hex, io_error, json_error, known, read_line};
 use crate::headers::Headers;
-use crate::proof::{ProofError, check_branch, check_transaction};
-use crate::source::{Limits, Place, Source, SourceError, Tip, Unspent, check_age, fee_rate};
+use crate::proof::{ProofError, check_branch, check_id, check_size};
+use crate::source::{Limits, Place, Source, SourceError, Tip, Unspent, check_age, fee_rate, read_start};
 
 const PROTOCOL: &str = "1.4";
 const HEADER_SIZE: usize = 80;
@@ -41,10 +42,31 @@ pub struct Electrum {
 struct State {
     address: String,
     limits: Limits,
+    /// The end of the read that asks now.
+    end: Instant,
     line: Option<Line>,
     headers: Headers,
     /// The number of levels of the Merkle tree of each block that the program looked at.
     levels: HashMap<BlockHash, usize>,
+    kept: Kept,
+}
+
+/// Transactions with a checked ID. The ID fixes what the program uses of them, so it does not ask again.
+#[derive(Default)]
+struct Kept {
+    transactions: HashMap<Txid, Transaction>,
+    size: usize,
+}
+
+impl Kept {
+    /// Forgets the earlier transactions at the limit.
+    fn add(&mut self, txid: Txid, tx: &Transaction, limit: usize) {
+        if self.size.saturating_add(tx.total_size()) > limit {
+            *self = Self::default();
+        }
+        self.size = self.size.saturating_add(tx.total_size());
+        self.transactions.insert(txid, tx.clone());
+    }
 }
 
 /// One connection.
@@ -102,14 +124,28 @@ impl Electrum {
     /// `address` is `host:port`. Refuses a server that cannot prove the height of a transaction by its ID.
     pub fn connect(address: &str, trusted: bool, network: Network, limits: Limits) -> Result<Self, SourceError> {
         let headers = Headers::new(network).ok_or(SourceError::NoHeaderRules)?;
+        // a header does not show the signature of a signet block, and the program has no checkpoint for mainnet
+        if network != Network::Regtest && !trusted {
+            return Err(SourceError::NeedsTrust);
+        }
         let address = address.strip_prefix("tcp://").unwrap_or(address).to_owned();
-        let mut state = State { address: address.clone(), limits, line: None, headers, levels: HashMap::new() };
+        let mut state = State {
+            address: address.clone(),
+            end: read_start() + limits.read,
+            limits,
+            line: None,
+            headers,
+            levels: HashMap::new(),
+            kept: Kept::default(),
+        };
         state.check_verbose_form()?;
         Ok(Electrum { address, trusted, network, state: Mutex::new(state) })
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.end = read_start() + state.limits.read;
+        state
     }
 }
 
@@ -199,11 +235,16 @@ fn confirmed(history: &[Entry]) -> BTreeMap<Txid, u64> {
 impl State {
     fn call<T: DeserializeOwned>(&mut self, method: &str, params: Value) -> Result<T, SourceError> {
         loop {
+            let left = self.end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(SourceError::TimeOut);
+            }
+            let limits = Limits { call: self.limits.call.min(left), ..self.limits };
             let (mut line, is_new) = match self.line.take() {
                 Some(line) => (line, false),
-                None => (Line::open(&self.address, &self.limits)?, true),
+                None => (Line::open(&self.address, &limits)?, true),
             };
-            match line.ask(method, &params, &self.limits) {
+            match line.ask(method, &params, &limits) {
                 Ok(answer) => {
                     self.line = Some(line);
                     return answer.result();
@@ -230,8 +271,15 @@ impl State {
     }
 
     fn transaction(&mut self, txid: &Txid) -> Result<Option<Transaction>, SourceError> {
-        let text: Option<String> = known(self.call("blockchain.transaction.get", json!([txid])))?;
-        text.map(|text| checked(&text, txid)).transpose()
+        if let Some(tx) = self.kept.transactions.get(txid) {
+            return Ok(Some(tx.clone()));
+        }
+        let Some(text) = known(self.call::<String>("blockchain.transaction.get", json!([txid])))? else {
+            return Ok(None);
+        };
+        let tx = checked(&text, txid)?;
+        self.kept.add(*txid, &tx, self.limits.kept);
+        Ok(Some(tx))
     }
 
     /// A transaction that a history names.
@@ -299,10 +347,12 @@ impl State {
     }
 
     /// Proves that the block at the height holds the transaction, and gives its position.
-    fn prove(&mut self, txid: &Txid, height: u64) -> Result<u32, SourceError> {
+    fn prove(&mut self, tx: &Transaction, height: u64) -> Result<u32, SourceError> {
+        check_size(tx)?;
+        let txid = tx.compute_txid();
         let header = *self.headers.at(height).ok_or(SourceError::OtherTip)?;
         let Branch { merkle, pos } = self.call("blockchain.transaction.get_merkle", json!([txid, height]))?;
-        check_branch(txid, pos, &merkle, &header.merkle_root)?;
+        check_branch(&txid, pos, &merkle, &header.merkle_root)?;
         // an inner node that a server sells as a transaction has a shorter branch, and its child a longer one
         if merkle.len() != self.levels(height, &header)? {
             return Err(ProofError::Length.into());
@@ -310,7 +360,7 @@ impl State {
         Ok(pos)
     }
 
-    /// The length of the branch of the coinbase transaction.
+    /// The length of the branch of the coinbase transaction. No inner node has the form of such a transaction.
     fn levels(&mut self, height: u64, header: &Header) -> Result<usize, SourceError> {
         let hash = header.block_hash();
         if let Some(levels) = self.levels.get(&hash) {
@@ -344,12 +394,12 @@ impl State {
         let mut found = vec![];
         for outpoint in outpoints.into_iter().filter(|o| only.is_none_or(|only| only == o)) {
             let height = *heights.get(&outpoint.txid).ok_or(SourceError::HistoryCut)?;
-            let outputs = self.listed(&outpoint.txid)?.output;
-            let output = usize::try_from(outpoint.vout).ok().and_then(|vout| outputs.into_iter().nth(vout));
-            let Some(output) = output.filter(|output| output.script_pubkey == *script) else {
+            let tx = self.listed(&outpoint.txid)?;
+            let output = usize::try_from(outpoint.vout).ok().and_then(|vout| tx.output.get(vout));
+            let Some(output) = output.filter(|output| output.script_pubkey == *script).cloned() else {
                 continue;
             };
-            self.prove(&outpoint.txid, height)?;
+            self.prove(&tx, height)?;
             found.push(Unspent { outpoint, output, height });
         }
         Ok(found)
@@ -365,7 +415,7 @@ impl State {
 
 fn checked(text: &str, txid: &Txid) -> Result<Transaction, SourceError> {
     let tx = from_hex(text)?;
-    check_transaction(&tx, txid)?;
+    check_id(&tx, txid)?;
     Ok(tx)
 }
 
@@ -415,7 +465,7 @@ impl Source for Electrum {
             if payments(&tx, height, 0, addresses).is_empty() {
                 continue;
             }
-            found.extend(payments(&tx, height, state.prove(&txid, height)?, addresses));
+            found.extend(payments(&tx, height, state.prove(&tx, height)?, addresses));
         }
         Ok(found)
     }
@@ -430,12 +480,12 @@ impl Source for Electrum {
         else {
             return Ok(None);
         };
-        checked(&hex, txid)?;
+        let tx = checked(&hex, txid)?;
         // the node behind the server can already count blocks that the server does not know
         let from = tip.height_of(count)?;
         let height = (from..=tip.height).take(READS).find(|height| state.headers.hash_at(*height) == Some(hash));
         let height = height.ok_or(ProofError::Height)?;
-        Ok(Some(Place { height, index: state.prove(txid, height)? }))
+        Ok(Some(Place { height, index: state.prove(&tx, height)? }))
     }
 
     fn unspent(&self, scripts: &[ScriptBuf], gap: usize, _tip: &Tip) -> Result<Vec<Unspent>, SourceError> {
@@ -487,7 +537,7 @@ impl Source for Electrum {
 
     fn broadcast(&self, tx: &Transaction) -> Result<(), SourceError> {
         let txid: Txid = self.state().call("blockchain.transaction.broadcast", json!([serialize_hex(tx)]))?;
-        Ok(check_transaction(tx, &txid)?)
+        Ok(check_id(tx, &txid)?)
     }
 }
 
@@ -505,5 +555,34 @@ mod tests {
         let text = format!("{}:7:{}:-1:", "01".repeat(32), "02".repeat(32));
         assert_eq!(status(&[entry(1, 7), entry(2, -1)]), Some(sha256::Hash::hash(text.as_bytes())));
         assert_eq!(confirmed(&[entry(1, 7), entry(2, -1), entry(3, 0)]), [(entry(1, 0).tx_hash, 7)].into());
+    }
+
+    #[test]
+    fn a_server_without_trust_only_on_regtest() {
+        // no server listens here
+        let connect = |trusted, network| Electrum::connect("127.0.0.1:1", trusted, network, Limits::default()).err();
+        for network in [Network::Bitcoin, Network::Signet] {
+            assert_eq!(connect(false, network), Some(SourceError::NeedsTrust));
+            assert!(matches!(connect(true, network), Some(SourceError::Connection(_))));
+        }
+        assert!(matches!(connect(false, Network::Regtest), Some(SourceError::Connection(_))));
+    }
+
+    #[test]
+    fn kept_transactions_have_a_limit() {
+        let tx = |n: u32| Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::from_consensus(n),
+            input: vec![],
+            output: vec![],
+        };
+        let (mut kept, size) = (Kept::default(), tx(0).total_size());
+        let mut held = vec![];
+        for n in 0..5 {
+            kept.add(tx(n).compute_txid(), &tx(n), 2 * size);
+            assert_eq!(kept.transactions.get(&tx(n).compute_txid()), Some(&tx(n)));
+            held.push((kept.transactions.len(), kept.size / size));
+        }
+        assert_eq!(held, [(1, 1), (2, 2), (1, 1), (2, 2), (1, 1)]);
     }
 }

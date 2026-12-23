@@ -1,15 +1,14 @@
 //! The record that counts for one root, name and holder, and the numbers of the texts that a wallet signs next.
 use crate::alias;
 use crate::bip322;
+use crate::keys;
 use crate::text::{Body, MAX_NUMBER, RecordKey, SignatureError, Signed, Signer, Statement, verify_bip340};
 use crate::uri::{self, Invoice, UriError};
 use bitcoin::{OutPoint, ScriptBuf, XOnlyPublicKey};
 use rgbcore::ChainNet;
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
-/// The most texts that one selection reads. A publisher stores a few for each holder.
-pub const MAX_TEXTS: usize = 256;
 /// A larger step from the last number of the wallet needs a confirmation of the user.
 pub const MAX_STEP: u64 = 1_000;
 
@@ -51,8 +50,6 @@ pub enum Refused {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NoAnswer {
-    #[error("there are more than {} texts", MAX_TEXTS)]
-    TooManyTexts,
     #[error("no record verifies for this root, name and holder")]
     NoRecord,
     #[error("the record that counts has expired")]
@@ -80,12 +77,13 @@ pub fn rank(statement: &Statement) -> (u64, Reverse<[u8; 32]>) {
     (statement.seq, Reverse(statement.digest()))
 }
 
-/// The texts that parse. The selection ignores every other text.
-pub fn parse_all<T: AsRef<str>>(texts: &[T]) -> Result<Vec<Signed>, NoAnswer> {
-    if texts.len() > MAX_TEXTS {
-        return Err(NoAnswer::TooManyTexts);
-    }
-    Ok(texts.iter().filter_map(|text| Signed::parse(text.as_ref()).ok()).collect())
+/// The different texts that parse. The selection ignores every other text.
+///
+/// Their number has no limit, else the texts of a stranger could take the answer away. The program that reads them
+/// from a server limits the bytes, and so the work: a selection checks at most one signature for each text.
+pub fn parse_all<T: AsRef<str>>(texts: &[T]) -> Vec<Signed> {
+    let different: BTreeSet<&str> = texts.iter().map(AsRef::as_ref).collect();
+    different.into_iter().filter_map(|text| Signed::parse(text).ok()).collect()
 }
 
 /// The text with the highest rank among those that pass the check, which runs only as often as needed.
@@ -185,7 +183,7 @@ impl Context {
 
     /// The answer for the name at the time `now`, or the reason why there is none.
     pub fn select<T: AsRef<str>>(&self, texts: &[T], now: u64) -> Result<Selected, NoAnswer> {
-        let texts = parse_all(texts)?;
+        let texts = parse_all(texts);
         let in_force = self.delegation_in_force(&texts, now);
         let records = texts.iter().filter(|text| text.statement().is_record());
         let record = highest(records, |text| self.check_record(in_force, text)).ok_or(NoAnswer::NoRecord)?;
@@ -220,7 +218,7 @@ pub struct Known<'a> {
 /// The text that the wallet signs next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Text {
-    /// The holder signs a delegation to the new record key at this index, and the wallet asks again.
+    /// The holder signs a delegation to the new record key at this random index, and the wallet asks again.
     Delegation { index: u32 },
     /// This record key signs a record under the delegation with this digest.
     Record { delegation: [u8; 32], record_key: RecordKey },
@@ -246,8 +244,7 @@ impl Context {
     /// The number of the next text and its signer. Only a text whose signature verifies gives a number.
     ///
     /// A delegation that has ended at `now` is not used: a wallet that needs a longer life passes a later time.
-    /// `index` comes from [`crate::keys::random_index`]; a new delegation never names a key that was in use.
-    pub fn next(&self, known: &Known, now: u64, index: u32) -> Result<Next, NoNumber> {
+    pub fn next(&self, known: &Known, now: u64) -> Result<Next, NoNumber> {
         let own: HashSet<[u8; 32]> = known.own.iter().map(|text| text.statement().digest()).collect();
         let is_own = |text: &Signed| own.contains(&text.statement().digest());
         let texts = || known.own.iter().chain(known.published);
@@ -277,7 +274,7 @@ impl Context {
             return Err(NoNumber::Delegation);
         }
         let own = last(delegations.iter().copied().filter(|text| is_own(text)));
-        Ok(step(Text::Delegation { index }, highest, own))
+        Ok(step(Text::Delegation { index: keys::random_index() }, highest, own))
     }
 }
 

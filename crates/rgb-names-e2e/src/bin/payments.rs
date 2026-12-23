@@ -3,9 +3,10 @@ use bitcoin::{Script, ScriptBuf, Transaction, Txid};
 use rgb_names::address::{NameAddresses, Use};
 use rgb_names::numbers::Numbers;
 use rgb_names::replay::{NameState, Payment};
-use rgb_names_chain::{Core, Electrum, Place, Reading, Source, SourceError, at_one_tip};
+use rgb_names_chain::proof::ProofError;
+use rgb_names_chain::{Core, Electrum, Place, Reading, Source, SourceError, Unknown, at_one_tip};
 use rgb_names_check::{equal, holds};
-use rgb_names_e2e::test_wallet::{FEE, OWNER_VALUE, coins, output};
+use rgb_names_e2e::test_wallet::{FEE, OWNER_VALUE, coins, output, pay_to_anchor};
 use rgb_names_e2e::{Coin, Stack, TestRoot, TestWallet, stack};
 
 /// The premium of the first claims, which confirm less than one interval after the start height.
@@ -45,10 +46,15 @@ impl Scenario {
         [&self.core, &self.electrum]
     }
 
+    /// What each source says about the name.
+    fn outcomes(&self, root: &TestRoot, label: &str) -> [Result<Reading, Unknown>; 2] {
+        self.stack.wait_electrs();
+        self.sources().map(|source| root.read(source, label))
+    }
+
     /// Reads the name from both sources, which agree on each payment.
     fn read(&self, root: &TestRoot, label: &str) -> Reading {
-        self.stack.wait_electrs();
-        let [from_node, from_server] = self.sources().map(|source| root.read(source, label).expect("a known state"));
+        let [from_node, from_server] = self.outcomes(root, label).map(|outcome| outcome.expect("a known state"));
         assert_eq!(from_node.standing, from_server.standing, "{label}");
         assert_eq!((from_node.tip, &from_node.payments), (from_server.tip, &from_server.payments), "{label}");
         assert_eq!((from_node.on_trust_of, from_server.on_trust_of), (None, Some(self.stack.electrs().to_owned())));
@@ -121,33 +127,31 @@ fn start_height(s: &mut Scenario, root: &TestRoot) {
     let foreign = s.stack.pay(&renewal, bitcoin::Amount::from_sat(700));
     s.stack.mine(2);
 
-    let reading = s.read(root, label);
     let foreign_out = coins(&foreign, &renewal)[0].outpoint.vout;
-    let expected: Vec<Paid> = vec![
+    let payments: Vec<Paid> = vec![
         (start, 1, 0, FIRST_PREMIUM + PRICE, good.compute_txid()),
         (start + 1, 1, 0, PRICE, several.compute_txid()),
         (start + 1, 1, 1, 9 * PRICE, several.compute_txid()),
         (start + 1, 1, 2, PRICE + 1, several.compute_txid()),
         (start + 2, 1, foreign_out, 700, foreign.compute_txid()),
     ];
+    let found = s.outcomes(root, label).map(|outcome| {
+        let reading = outcome?;
+        let holder = reading.standing.settled.state.holder.as_ref().map(|h| (h.owner.outpoint.txid, h.expiry));
+        Ok::<_, Unknown>((paid(&reading.payments), holder))
+    });
     // both sources know the payment below the start height
-    for source in s.sources() {
-        let all = at_one_tip(source, stack::now(), |tip| source.payments(&addresses, start - 1, tip));
-        assert_eq!(all.expect("a history").1.len(), expected.len() + 1);
-    }
-    assert_eq!(holder(&reading), Some(good.compute_txid()));
-    let complete = paid(&reading.payments) == expected;
-    let holder = reading.standing.settled.state.holder.expect("a holder");
-    let fact = format!(
-        "{} payments from the height {start} on, holder of {}, expiry {}, claim at {} not among them",
-        reading.payments.len(),
-        holder.claimed_at.height,
-        holder.expiry,
-        start - 1
-    );
+    let all = s.sources().map(|source| {
+        at_one_tip(source, stack::now(), |tip| source.payments(&addresses, start - 1, tip)).map(|(_, all)| all.len())
+    });
+    let counts = found.each_ref().map(|found| found.as_ref().map(|(payments, holder)| (payments.len(), *holder)));
+    let fact =
+        format!("payments from {start} on, holder and expiry: {counts:?}; payments from {} on: {all:?}", start - 1);
     // the second renewal meets the maximum term ahead
-    let expiry = start + 1 + root.numbers.max_ahead;
-    holds("REQ-33", "history-from-start-height", complete && holder.expiry == expiry, fact);
+    let holder = Some((good.compute_txid(), start + 1 + root.numbers.max_ahead));
+    let expected = [(); 2].map(|()| Ok((payments.clone(), holder)));
+    let one_more = [(); 2].map(|()| Ok(payments.len() + 1));
+    equal("REQ-33", "history-from-start-height", (found, all), (expected, one_more), fact);
 }
 
 /// REQ-30: a claim counts from the depth on.
@@ -219,13 +223,14 @@ fn payments_without_effect(s: &mut Scenario, root: &TestRoot) {
 
 /// REQ-10 and REQ-29: the root authority spends payments, and the states stay the same.
 fn sweep(s: &mut Scenario, root: &TestRoot) {
-    let (by_key, by_script, script, to) = ("bykey", "byscript", owner(0x46), owner(0x47));
-    let (height, claims) = s.claims(root, &[(by_key, &script), (by_script, &script)]);
+    let labels = ["bykey", "byscript", "bysmall"];
+    let ([by_key, by_script, by_small], script, to) = (labels, owner(0x46), owner(0x47));
+    let (height, claims) = s.claims(root, &labels.map(|label| (label, script.as_script())));
     let coin = s.fund();
     let renewal = s.wallet.renewal(&coin, &root.addresses(by_key), PRICE);
     s.stack.block(&[&renewal]);
     s.stack.mine(1);
-    let before = [by_key, by_script].map(|label| s.read(root, label));
+    let before = labels.map(|label| s.read(root, label));
     assert!(before.iter().all(|reading| reading.standing.state == NameState::Held));
 
     let paid_to = |tx: &Transaction, address: fn(NameAddresses) -> ScriptBuf, label: &str| {
@@ -259,18 +264,23 @@ fn sweep(s: &mut Scenario, root: &TestRoot) {
         holds("REQ-10", case, spent && confirmed && items == if case.ends_with("script") { 5 } else { 1 }, fact);
     }
 
-    let after = [by_key, by_script].map(|label| s.read(root, label));
-    let same = |n: usize| {
-        let (old, new) = (&before[n], &after[n]);
-        old.payments == new.payments
-            && old.standing.settled.state == new.standing.settled.state
-            && old.standing.state == new.standing.state
-    };
-    let expiry = after[0].standing.settled.state.holder.as_ref().map(|holder| holder.expiry);
-    assert_eq!(expiry, Some(height + 40));
+    // a spend with the size of an inner node of a Merkle tree
+    let claimed = paid_to(&claims[2], |a| a.claim, by_small);
+    let small = root.spend_by_key(by_small, Use::Claim, &claimed, &pay_to_anchor());
+    s.stack.block(&[&small]);
+    // a Merkle branch does not prove the place of this spend
+    s.stack.wait_electrs();
+    let place = at_one_tip(&s.electrum, stack::now(), |tip| s.electrum.place(&small.compute_txid(), tip));
+    assert_eq!(place, Err(ProofError::NodeSize.into()));
+    let expiry = before[0].standing.settled.state.holder.as_ref().map(|holder| holder.expiry);
+    assert_eq!((expiry, small.base_size()), (Some(height + 40), 64));
+    let state = |reading: Reading| (reading.payments, reading.standing.state, reading.standing.settled.state);
+    let after = labels.map(|label| s.outcomes(root, label).map(|outcome| outcome.map(state)));
+    let expected = before.map(state).map(|state| [Ok(state.clone()), Ok(state)]);
+    let short = after.each_ref().map(|[node, _]| node.as_ref().ok().map(|(all, state, _)| (all.len(), *state)));
     let fact =
-        format!("two names held with {} payments after 3 spends, expiry {expiry:?}", after[0].payments.len() + 1);
-    holds("REQ-29", "same-state-after-sweep", same(0) && same(1), fact);
+        format!("payments and states of three names after 4 spends, one of {} bytes: {short:?}", small.base_size());
+    equal("REQ-29", "same-state-after-sweep", after, expected, fact);
 }
 
 /// REQ-35: the claim of one party leaves the chain, and the claim of a rival confirms.

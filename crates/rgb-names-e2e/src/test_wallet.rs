@@ -89,6 +89,11 @@ pub fn output(sat: u64, script_pubkey: ScriptBuf) -> TxOut {
     TxOut { value: Amount::from_sat(sat), script_pubkey }
 }
 
+/// A script of four bytes that anybody can spend.
+pub fn pay_to_anchor() -> ScriptBuf {
+    ScriptBuf::from(vec![0x51, 0x02, 0x4e, 0x73])
+}
+
 /// The outputs of a transaction with the script.
 pub fn coins(tx: &Transaction, script: &Script) -> Vec<Coin> {
     let txid = tx.compute_txid();

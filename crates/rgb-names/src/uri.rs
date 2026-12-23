@@ -206,6 +206,10 @@ mod tests {
             ("bitcoin:?x=%2f&rgb=r", UriError::Escape),
             ("bitcoin:?rgb=a:b", UriError::RgbValue),
             ("bitcoin:?rgb=%41", UriError::RgbValue),
+            ("bitcoin:?rgb=%2D", UriError::RgbValue),
+            ("bitcoin:?rgb=%2E", UriError::RgbValue),
+            ("bitcoin:?rgb=%5F", UriError::RgbValue),
+            ("bitcoin:?rgb=%7E", UriError::RgbValue),
             ("bitcoin:?lno=x", UriError::NoRgb),
             ("bitcoin:?rgb=a&rgb=b", UriError::SecondRgb),
         ] {

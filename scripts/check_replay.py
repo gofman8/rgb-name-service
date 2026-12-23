@@ -8,6 +8,7 @@ Each run takes a new seed and prints it. A chain is one label under one root wit
 values and commit ages are often a bound of a rule. The library gets the payments of each chain in random order.
 """
 import argparse
+import concurrent.futures
 import json
 import multiprocessing
 import os
@@ -75,7 +76,7 @@ def load_model(old="", new=""):
     path = TOP / "model/name_address_model.py"
     source = path.read_text("utf-8")
     if old not in source:
-        sys.exit("the model does not have the text: " + old)
+        cases.holds("REQ-36", "planted-errors-found", False, "the model does not have the text: " + old)
     model = ModuleType("name_address_model")
     exec(compile(source.replace(old, new) if old else source, str(path), "exec"), model.__dict__)
     return model
@@ -268,8 +269,9 @@ def main():
     start, seen, found = time.time(), Counter(), []
     sizes = [min(BATCH, args.chains - done) for done in range(0, args.chains, BATCH)]
     jobs = [(args.seed, batch, size, program, batch == 0) for batch, size in enumerate(sizes)]
-    with multiprocessing.get_context("spawn").Pool(PROCESSES) as pool:
-        for counts, difference, planted in pool.imap(run_batch, jobs):
+    # a worker that ends also ends the check
+    with concurrent.futures.ProcessPoolExecutor(PROCESSES, multiprocessing.get_context("spawn")) as pool:
+        for counts, difference, planted in pool.map(run_batch, jobs):
             if difference:
                 cases.holds("REQ-36", "random-chains-no-difference", False, f"seed {args.seed}: {difference}")
             seen.update(counts)

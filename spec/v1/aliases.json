@@ -30,6 +30,32 @@
    "alias": "k1qn9ad6chy90ux7nyzz5xwqw52cw53z7aae6sk7gl2gv006aerzssd8pve7"
   }
  ],
+ "commit_keys": [
+  {
+   "network": "mainnet",
+   "index": 0,
+   "path": "m/827883'/0'/2'/0'",
+   "key": "76b11d66b67fe8319ace9c2ab451c67c8e5f5b392685205f3168f43e6372472b"
+  },
+  {
+   "network": "mainnet",
+   "index": 1,
+   "path": "m/827883'/0'/2'/1'",
+   "key": "fa9f3b5b9581c892ad4a3f2c389358ea375891d12e2a79129ddd77a9ccb269db"
+  },
+  {
+   "network": "test networks",
+   "index": 0,
+   "path": "m/827883'/1'/2'/0'",
+   "key": "02eb93389601ef3410c57b7a49685cfea7cff4f5b144e366a6d7e8bf3aa42f3b"
+  },
+  {
+   "network": "test networks",
+   "index": 1,
+   "path": "m/827883'/1'/2'/1'",
+   "key": "adbb9036d4b46ef1b8c28351981f69750a2a45b05c0d887847ca324d98b2459d"
+  }
+ ],
  "refused": {
   "bad checksum": "k1k9jf2xmkdvrs9fm6v77ha4t0qzf8k0zsjdmwpck45fqf4q6rx2msrk7teq",
   "checksum of Bech32": "k1k9jf2xmkdvrs9fm6v77ha4t0qzf8k0zsjdmwpck45fqf4q6rx2msk2w8u7",

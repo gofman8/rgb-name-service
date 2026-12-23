@@ -1,9 +1,7 @@
 //! The rules for claims and renewals on real transactions, with the regtest numbers and a label of 5 bytes.
 use std::collections::HashMap;
-use std::convert::Infallible;
 
-use bitcoin::hashes::{Hash, sha256d};
-use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness, absolute, transaction};
+use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid, absolute, transaction};
 use rgb_names::address::{NameAddresses, RootKey};
 use rgb_names::commit;
 use rgb_names::numbers::Numbers;
@@ -31,10 +29,22 @@ fn op_return(data: &[u8]) -> ScriptBuf {
     ScriptBuf::from([&[0x6a, push][..], data].concat())
 }
 
+fn transaction(spent: &[OutPoint], outputs: &[(u64, ScriptBuf)]) -> Transaction {
+    let input = |o: &OutPoint| TxIn { previous_output: *o, ..Default::default() };
+    let output = |o: &(u64, ScriptBuf)| TxOut { value: Amount::from_sat(o.0), script_pubkey: o.1.clone() };
+    Transaction {
+        version: transaction::Version(3),
+        lock_time: absolute::LockTime::ZERO,
+        input: spent.iter().map(input).collect(),
+        output: outputs.iter().map(output).collect(),
+    }
+}
+
 /// Confirmed transactions, and the reader of the payments to one label.
 struct Chain {
     numbers: Numbers,
     addresses: NameAddresses,
+    /// The first one gives every other one an input without a commit.
     mined: Vec<(u64, u32, Transaction)>,
 }
 
@@ -42,26 +52,15 @@ impl Chain {
     fn new() -> Self {
         let root = RootKey::new(ROOT_KEY.parse().expect("a key"), vec![]).expect("a tree without a leaf");
         let addresses = NameAddresses::new(&root, &CONTRACT_ID, LABEL).expect("two addresses");
-        Chain { numbers: Numbers::regtest(), addresses, mined: vec![] }
+        let funds = transaction(&[], &[(1_000, owner(0xee))]);
+        Chain { numbers: Numbers::regtest(), addresses, mined: vec![(0, 0, funds)] }
     }
 
     fn mine(&mut self, height: u64, index: u32, spent: &[OutPoint], outputs: &[(u64, ScriptBuf)]) -> Txid {
         // an input of its own makes each transaction ID unique
         let number = u32::try_from(self.mined.len()).expect("a small chain");
-        let own = OutPoint { txid: Txid::from_raw_hash(sha256d::Hash::hash(b"funds")), vout: number };
-        let input = |o: &OutPoint| TxIn {
-            previous_output: *o,
-            script_sig: ScriptBuf::new(),
-            sequence: Sequence::MAX,
-            witness: Witness::new(),
-        };
-        let output = |o: &(u64, ScriptBuf)| TxOut { value: Amount::from_sat(o.0), script_pubkey: o.1.clone() };
-        let tx = Transaction {
-            version: transaction::Version(3),
-            lock_time: absolute::LockTime::ZERO,
-            input: spent.iter().chain([&own]).map(input).collect(),
-            output: outputs.iter().map(output).collect(),
-        };
+        let own = OutPoint { txid: self.mined[0].2.compute_txid(), vout: number };
+        let tx = transaction(&[spent, &[own]].concat(), outputs);
         let txid = tx.compute_txid();
         self.mined.push((height, index, tx));
         txid
@@ -102,13 +101,12 @@ impl Chain {
             self.mined.iter().map(|(height, _, tx)| (tx.compute_txid(), (*height, tx))).collect();
         let read = |(height, index, tx): &(u64, u32, Transaction)| payments(tx, *height, *index, &self.addresses);
         let mut found: Vec<_> = self.mined.iter().flat_map(read).collect();
-        let ages = |payment: &Payment| -> Result<Vec<u64>, Infallible> {
-            let (height, claim) = by_txid[&payment.txid];
-            let owner = &claim.output[payment.at.vout as usize + 1].script_pubkey;
-            let parents = claim.input.iter().filter_map(|input| by_txid.get(&input.previous_output.txid));
-            Ok(parents.filter(|(_, tx)| commit::carries(tx, &value(owner))).map(|(h, _)| height - h).collect())
+        let ages = |claim: &Payment| {
+            let transaction = |txid: &Txid| Ok(by_txid.get(txid).map(|(_, tx)| (*tx).clone()));
+            let height = |txid: &Txid| Ok(by_txid.get(txid).map(|(height, _)| *height));
+            commit::ages::<commit::Missing>(&CONTRACT_ID, &self.numbers, LABEL, claim, transaction, height)
         };
-        fill_commit_ages(&self.numbers, LABEL, &mut found, ages).expect("no error");
+        fill_commit_ages(&self.numbers, LABEL, &mut found, ages).expect("every transaction is in the chain");
         found
     }
 
@@ -134,7 +132,7 @@ impl Chain {
     }
 }
 
-/// The effect of a claim at height 176 that spends the outputs of these commits: their heights and scripts.
+/// The effect of a claim that spends the outputs of these commits: their heights and scripts.
 fn claim_after(commits: &[(u64, &[ScriptBuf])]) -> Result<Effect, NoEffect> {
     let mut chain = Chain::new();
     let spent: Vec<_> = commits.iter().map(|(height, scripts)| chain.commit(*height, scripts)).collect();
@@ -248,7 +246,7 @@ fn a_claim_needs_an_output_after_the_payment() {
 
 #[test]
 fn a_claim_pays_the_premium_and_one_unit() {
-    // 5 blocks after the start height the premium is 2,000
+    // one halving interval after the start height the premium is half
     let claim = |paid: &[u64]| {
         let mut chain = Chain::new();
         let spent = chain.good_commit(152, &owner(1));
@@ -287,7 +285,7 @@ fn a_claim_buys_whole_units_up_to_the_maximum() {
     equal("REQ-20", "remainder-ignored", remainder, (196, 216), format!("1999 and 2999 sat: {remainder:?}"));
 }
 
-/// The expiry height after a claim at 176, which ends at 196, and one renewal.
+/// The effect of one renewal after a claim of one unit, and the expiry height.
 fn renewed(height: u64, paid: u64) -> (Result<Effect, NoEffect>, u64) {
     let mut chain = Chain::new();
     chain.register(176, 1, UNIT, &owner(1));

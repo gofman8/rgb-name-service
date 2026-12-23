@@ -2,7 +2,6 @@
 use rgb_names::alias::{self, AliasError};
 use rgb_names::input::{Input, InputError, Name, read};
 use rgb_names::label::LabelError;
-use rgb_names_check::{holds, refused};
 use serde_json::Value;
 
 fn golden() -> Value {
@@ -52,23 +51,21 @@ fn names_of_a_user() {
 }
 
 #[test]
-fn wrong_aliases_are_refused_before_a_query() {
+fn wrong_aliases_are_refused() {
     let golden = golden();
     let good = golden["aliases"][0]["alias"].as_str().unwrap();
     assert!(at_domain(good).is_ok());
-    let read = |name: &str| at_domain(name).map_err(|e| format!("by the reader of the input: {e}: {name}"));
-    for (case, why, reason) in [
-        ("bad-checksum-refused", "bad checksum", AliasError::Checksum),
-        ("bech32-checksum-refused", "checksum of Bech32", AliasError::Checksum),
-        ("not-a-key-refused", "no BIP 340 key: 5 is no x coordinate", AliasError::Key),
-        ("mixed-case-refused", "mixed case", AliasError::MixedCase),
+    for (why, reason) in [
+        ("bad checksum", AliasError::Checksum),
+        ("checksum of Bech32", AliasError::Checksum),
+        ("no BIP 340 key: 5 is no x coordinate", AliasError::Key),
+        ("padding bits that are not zero", AliasError::Canonical),
+        ("mixed case", AliasError::MixedCase),
     ] {
         let name = golden["refused"][why].as_str().unwrap();
         assert!(name.len() == 60 && name.starts_with("k1"));
-        refused("REQ-66", case, read(name), &reason.to_string());
+        assert_eq!(at_domain(name), Err(reason.into()), "{why}");
     }
-    let padding = golden["refused"]["padding bits that are not zero"].as_str().unwrap();
-    assert_eq!(at_domain(padding), Err(AliasError::Canonical.into()));
     assert_eq!(at_domain(&format!("K{}", &good[1..])), Err(AliasError::MixedCase.into()));
 }
 
@@ -84,7 +81,7 @@ fn a_name_that_is_nearly_an_alias_asks_first() {
 
     // an alias that lost, gained or changed one character is refused or asks, at each place
     let golden = golden();
-    let (mut asked, mut stopped, mut silent) = (0, 0, vec![]);
+    let (mut asked, mut stopped) = (0, 0);
     for entry in golden["aliases"].as_array().unwrap() {
         let alias = entry["alias"].as_str().unwrap();
         assert_eq!(asks(alias), Ok(false));
@@ -101,14 +98,10 @@ fn a_name_that_is_nearly_an_alias_asks_first() {
         for edit in edits {
             match asks(&edit) {
                 Ok(true) => asked += 1,
-                Ok(false) => silent.push(edit),
-                Err(_) => stopped += 1,
+                Err(InputError::Alias(_)) => stopped += 1,
+                other => panic!("{edit}: {other:?}"),
             }
         }
     }
-    let fact = format!(
-        "the reader of the input: {asked} edits of one character ask, {stopped} are refused, {} neither",
-        silent.len()
-    );
-    holds("REQ-66", "near-alias-asks-first", silent.is_empty() && asked > 4 * 60 && stopped > 0, fact);
+    assert!(asked > 4 * 60 && stopped > 0, "{asked} ask, {stopped} are refused");
 }

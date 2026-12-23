@@ -10,7 +10,7 @@ use bitcoin::hex::{DisplayHex, FromHex};
 use rgb_names::address::TreeLeaf;
 use rgb_names::numbers::Numbers;
 use rgb_names::root::layout::{self, LabelPage, RootNumbers, RuleSet};
-use rgb_names::root::{ChainNet, FreeRoot, PaidRoot, Parameters, RootError, network_name};
+use rgb_names::root::{ChainNet, FreeRoot, MAX_FILE, PaidRoot, Parameters, RootError, network_name};
 use rgb_names::spec::RULE_SET;
 use rgb_names_check::{equal, holds, refused};
 use rgbstd::containers::{ConsignmentExt, Contract, FileContent};
@@ -382,6 +382,7 @@ fn the_program_prints_every_field_from_the_file() {
         format!("contract ID: {}", id_of(&file)),
         "network: regtest".into(),
         "timestamp: 1799123456".into(),
+        "issuer: ssi:anonymous".into(),
         format!("rule-set hash: {}", RULE_SET.as_hex()),
         format!("root key: {KEY}"),
         "leaves of the script tree: 2".into(),
@@ -421,6 +422,9 @@ fn the_program_prints_every_field_from_the_file() {
     let printed: Vec<_> = printed.lines().map(str::to_owned).collect();
     let fact = format!("{} lines for the root {}", printed.len(), id_of(&file));
     equal("REQ-02", "fields-printed", printed, expected.to_vec(), fact);
+
+    let other = show(&folder, &unchecked(&file, |genesis| genesis.issuer = "ssi:other".into()), &[]).unwrap();
+    assert!(other.contains("\nissuer: ssi:other\n"), "{other}");
 }
 
 #[test]
@@ -487,5 +491,31 @@ fn the_program_shows_the_free_root() {
     let rules = RULE_SET.as_hex();
     let expected =
         format!("root: free\ncontract ID: {id}\nnetwork: regtest\ntimestamp: 1798000000\nrule-set hash: {rules}\n");
-    assert_eq!(show(&folder, &file, &[]).unwrap(), expected);
+    for args in [&[][..], &["--root-id", &id]] {
+        assert_eq!(show(&folder, &file, args).unwrap(), expected);
+    }
+    let other = FreeRoot::issue(ChainNet::BitcoinSignet).unwrap().0.contract_id().to_lower_hex_string();
+    let reason = format!("the contract ID of the genesis is {id}, not the expected {other}");
+    refused("REQ-03", "changed-genesis-refused", show(&folder, &file, &["--root-id", &other]), &reason);
+}
+
+#[test]
+fn a_file_above_the_limit_of_the_rgb_reader_is_refused() {
+    let folder = TempDir::new().unwrap();
+    let path = folder.path().join("padded.rgb");
+    fs::write(&path, issue(&folder, &parameters()).unwrap()).unwrap();
+    let owner = format!("{}:1", "4b".repeat(32));
+    let refusals = || {
+        let file = path.to_str().unwrap();
+        let token = ["token", "id", "--root", file, "--label", "alice", "--owner", &owner];
+        [&["root", "show", file][..], &token].map(|args| answer(rgb_names(args)).err())
+    };
+    assert_eq!(refusals(), [None, None]);
+    let too_long = format!("the contract file has more than {MAX_FILE} bytes");
+    for (length, reason) in [(MAX_FILE, "bytes after the contract"), (MAX_FILE + 1, &too_long)] {
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(length).unwrap();
+        for refusal in refusals() {
+            assert!(refusal.as_ref().is_some_and(|e| e.contains(reason)), "{length} bytes: {refusal:?}");
+        }
+    }
 }

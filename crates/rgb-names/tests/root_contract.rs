@@ -2,6 +2,7 @@
 use bitcoin::ScriptBuf;
 use bitcoin::hex::{DisplayHex, FromHex};
 use rgb_names::address::TreeLeaf;
+use rgb_names::label::LabelError;
 use rgb_names::numbers::Numbers;
 use rgb_names::root::layout::{self, LabelPage};
 use rgb_names::root::{
@@ -117,6 +118,30 @@ fn a_paid_root_reads_back_what_it_was_issued_with() {
         assert_eq!((root.numbers(), root.reserved()), (&parameters.numbers, &parameters.reserved[..]));
         assert_eq!(root.token(), &parameters.token);
         assert!(root.check_label("alice").is_ok() && root.check_label("admin").is_err());
+    }
+}
+
+#[test]
+fn a_root_sells_the_labels_of_its_range_that_are_not_reserved() {
+    let root = |(min_label, max_label), reserved: [&str; 2]| {
+        let mut parameters = parameters();
+        parameters.numbers = Numbers { min_label, max_label, ..parameters.numbers };
+        parameters.reserved = reserved.map(str::to_owned).to_vec();
+        PaidRoot::issue(&parameters, NETWORK).unwrap().0
+    };
+    let (narrow, wide) = (root((3, 8), ["admin", "root"]), root((1, 63), ["bank", "www"]));
+    for label in ["abc", "abcdefgh", "admins", "roo", "bank"] {
+        assert_eq!(narrow.check_label(label), Ok(()), "{label}");
+    }
+    // the wide root sells each label that the narrow one refuses
+    for (id, case, label, reason) in [
+        ("REQ-06", "below-root-minimum-refused", "ab", LabelError::BelowMinimum),
+        ("REQ-06", "above-root-maximum-refused", "abcdefghi", LabelError::AboveMaximum),
+        ("REQ-07", "reserved-refused", "admin", LabelError::Reserved),
+        ("REQ-07", "reserved-refused", "root", LabelError::Reserved),
+    ] {
+        let found = (narrow.check_label(label), wide.check_label(label));
+        equal(id, case, found, (Err(reason), Ok(())), format!("{label} under two roots: {found:?}"));
     }
 }
 
