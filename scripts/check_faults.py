@@ -44,8 +44,9 @@ def read_faults():
 def copy_code(target):
     """A clone of the last commit, with the changes of the checkout on top."""
     subprocess.run(["git", "clone", "-q", "--no-hardlinks", str(TOP), str(target)], check=True)
-    git = ["git", "-C", str(TOP), "ls-files", "-z"]
-    changed = subprocess.run(git + ["-mo", "--exclude-standard"], stdout=subprocess.PIPE, check=True).stdout
+    changed = b""
+    for words in ("diff --name-only --no-renames -z HEAD", "ls-files -z -o --exclude-standard"):
+        changed += subprocess.run(["git", "-C", str(TOP)] + words.split(), stdout=subprocess.PIPE, check=True).stdout
     for name in filter(None, changed.decode().split("\0")):
         if (TOP / name).is_file():
             (target / name).parent.mkdir(parents=True, exist_ok=True)
