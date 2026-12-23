@@ -17,6 +17,7 @@ use axum::routing::{get, post, put};
 use axum::serve::IncomingStream;
 use bitcoin::hex::{DisplayHex, FromHex};
 use rgb_names::root::network_name;
+use rgb_names_resolver::http::more_time;
 use rgb_names_verify::Proof;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,7 +27,7 @@ use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 use crate::log::note;
-use crate::net::Gate;
+use crate::net::{Gate, Times};
 use crate::publisher::{Accepted, Progress, Published, Publisher, Refused};
 use crate::rate::{Place, Places, Rate, client};
 use crate::store::{Entry, StoreError};
@@ -42,6 +43,7 @@ const LAST_REQUESTS: Duration = Duration::from_secs(5);
 const THROWN_AWAY: usize = 1 << 20;
 /// The most characters of a reason.
 const MAX_REASON: usize = 1_000;
+const QUEUE: &str = "too many proofs wait for their check";
 
 /// The state that the requests share.
 struct Interface {
@@ -52,6 +54,9 @@ struct Interface {
     uploads: Places,
     queue: Arc<Semaphore>,
     checks: Arc<Semaphore>,
+    /// The proofs that the clients still read, of each client and together.
+    reading: Places,
+    proofs: Arc<Semaphore>,
 }
 
 type App = State<Arc<Interface>>;
@@ -66,13 +71,15 @@ pub async fn serve(publisher: Arc<Publisher>, listener: TcpListener) -> io::Resu
     };
     // a connection is silent while its upload waits and while the check runs
     let idle = limits.check_time().saturating_mul(4);
-    let gate = Gate::new(listener, limits.connections, for_each, idle);
+    let gate = Gate::new(listener, limits.connections, for_each, Times::new(idle));
     let interface = Interface {
         reads: Rate::new(MINUTE, limits.reads_per_minute),
         writes: Rate::new(MINUTE, limits.writes_per_minute),
         uploads: Places::default(),
         queue: Arc::new(Semaphore::new(limits.queue.saturating_add(limits.parallel_checks))),
         checks: Arc::new(Semaphore::new(limits.parallel_checks)),
+        reading: Places::default(),
+        proofs: Arc::new(Semaphore::new(limits.proofs)),
         publisher: publisher.clone(),
     };
     let service = router(interface).into_make_service_with_connect_info::<Peer>();
@@ -174,7 +181,7 @@ impl From<Refused> for Problem {
                 problem.body["check"] = check.into();
                 problem
             }
-            Refused::TooLarge => Problem::new(StatusCode::PAYLOAD_TOO_LARGE, "too-large", text),
+            Refused::TooLarge { .. } => Problem::new(StatusCode::PAYLOAD_TOO_LARGE, "too-large", text),
             Refused::Aliases => Problem::new(StatusCode::FORBIDDEN, "alias-limit", text),
             Refused::NewAliases { wait } => {
                 Problem::later(StatusCode::TOO_MANY_REQUESTS, "new-alias-limit", text, wait)
@@ -200,8 +207,8 @@ impl Interface {
         rate.count(client).map(|()| client).map_err(many)
     }
 
-    fn read(&self, peer: Peer, headers: &HeaderMap) -> Result<(), Problem> {
-        self.count(&self.reads, peer, headers).map(|_| ())
+    fn read(&self, peer: Peer, headers: &HeaderMap) -> Result<IpAddr, Problem> {
+        self.count(&self.reads, peer, headers)
     }
 
     /// Runs work on the database outside of the tasks of the connections.
@@ -219,7 +226,7 @@ impl Interface {
         let many = "too many uploads at one time";
         let many = || Problem::later(StatusCode::TOO_MANY_REQUESTS, "too-many-uploads", many, 1);
         let place = self.uploads.take(client, self.publisher.config.limits.parallel_uploads).ok_or_else(many)?;
-        Ok((client, place, self.queue.clone().try_acquire_owned().map_err(|_| busy())?))
+        Ok((client, place, self.queue.clone().try_acquire_owned().map_err(|_| busy(QUEUE))?))
     }
 
     /// Throws the body of a refused upload away. The connection closes at the answer if a part of the body is left, and
@@ -240,12 +247,19 @@ impl Interface {
 
     /// Reads a body within the limits of time and size.
     async fn body(&self, headers: &HeaderMap, body: Body, limit: usize) -> Result<Bytes, Problem> {
-        let long = || Problem::new(StatusCode::PAYLOAD_TOO_LARGE, "too-large", format!("the limit is {limit} bytes"));
+        let long = || {
+            Problem::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too-large",
+                format!("the limit of this publisher is {limit} bytes"),
+            )
+        };
         let length = headers.get(header::CONTENT_LENGTH).and_then(|value| value.to_str().ok()?.parse::<usize>().ok());
         if length.is_some_and(|length| length > limit) {
             return Err(self.refuse(body, long()).await);
         }
-        match timeout(self.publisher.config.limits.check_time(), to_bytes(body, limit)).await {
+        let time = self.publisher.config.limits.check_time().saturating_add(more_time(limit as u64));
+        match timeout(time, to_bytes(body, limit)).await {
             Ok(Ok(bytes)) => Ok(bytes),
             Ok(Err(_)) if length.is_some() => {
                 Err(Problem::new(StatusCode::BAD_REQUEST, "bad-request", "the body ends too early"))
@@ -256,8 +270,7 @@ impl Interface {
     }
 }
 
-fn busy() -> Problem {
-    let reason = "too many proofs wait for their check";
+fn busy(reason: &str) -> Problem {
     Problem::later(StatusCode::SERVICE_UNAVAILABLE, "busy", reason, MINUTE)
 }
 
@@ -298,9 +311,9 @@ async fn status(
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
     app.read(peer, &headers)?;
-    let Progress { block, known, waiting } = app.run(Publisher::progress).await?;
-    let chain = if known { "known" } else { "unknown" };
-    Ok(axum::Json(json!({ "block": block, "chain": chain, "waiting": waiting })).into_response())
+    let Progress { block, known, waiting, plans } = app.run(Publisher::progress).await?;
+    let (chain, plans) = (if known { "known" } else { "unknown" }, if plans { "good" } else { "failed" });
+    Ok(axum::Json(json!({ "block": block, "chain": chain, "waiting": waiting, "plans": plans })).into_response())
 }
 
 async fn add_proof(
@@ -314,7 +327,7 @@ async fn add_proof(
         Ok(places) => places,
         Err(refused) => return Err(app.refuse(body, refused).await),
     };
-    let body = app.body(&headers, body, limits.proof_bytes()).await?;
+    let body = app.body(&headers, body, limits.proof_bytes(false)).await?;
     let proof = spawn_blocking(move || Proof::from_json(&body)).await.map_err(|_| Problem::internal())?;
     let proof = proof.map_err(bad_request)?;
     // a free name needs no reading of the chain, so it does not wait behind those that do
@@ -322,7 +335,7 @@ async fn add_proof(
         true => None,
         false => {
             let wait = timeout(limits.check_time(), app.checks.clone().acquire_owned()).await;
-            Some(wait.map_err(|_| busy())?.map_err(|_| busy())?)
+            Some(wait.map_err(|_| busy(QUEUE))?.map_err(|_| busy(QUEUE))?)
         }
     };
     let publisher = app.publisher.clone();
@@ -432,6 +445,18 @@ async fn name_status(
     Ok(axum::Json(name_json(&name)).into_response())
 }
 
+/// An answer that keeps its places until the client has read it.
+struct Kept {
+    json: String,
+    _places: (Place, OwnedSemaphorePermit),
+}
+
+impl AsRef<[u8]> for Kept {
+    fn as_ref(&self) -> &[u8] {
+        self.json.as_bytes()
+    }
+}
+
 /// The complete proof of a name, which a wallet and a mirror check themselves.
 async fn proof(
     State(app): App,
@@ -439,7 +464,10 @@ async fn proof(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
-    app.read(peer, &headers)?;
+    let client = app.read(peer, &headers)?;
+    let many = || Problem::later(StatusCode::TOO_MANY_REQUESTS, "too-many-proofs", "too many proofs at one time", 1);
+    let place = app.reading.take(client, app.publisher.config.limits.proofs_per_address).ok_or_else(many)?;
+    let places = (place, app.proofs.clone().try_acquire_owned().map_err(|_| busy("too many clients read a proof"))?);
     let known: Vec<String> = headers.get_all(header::IF_NONE_MATCH).iter().filter_map(tags).flatten().collect();
     let found = app.run(move |publisher| {
         let Some(tag) = publisher.proof_tag(&name)? else { return Ok(None) };
@@ -454,8 +482,8 @@ async fn proof(
     match json {
         None => Ok((StatusCode::NOT_MODIFIED, tag).into_response()),
         Some(json) => {
-            let json = json.map_err(|_| Problem::internal())?;
-            Ok((tag, [(header::CONTENT_TYPE, "application/json")], json).into_response())
+            let json = Kept { json: json.map_err(|_| Problem::internal())?, _places: places };
+            Ok((tag, [(header::CONTENT_TYPE, "application/json")], Bytes::from_owner(json)).into_response())
         }
     }
 }
@@ -519,14 +547,22 @@ fn line(entry: &Entry) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::io::{Read, Write};
     use std::net::TcpStream;
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, mpsc};
+    use std::thread;
+    use std::time::Instant;
 
-    use rgb_names_verify::verify_free;
+    use rgb_names::text::MAX_SIGNED;
+    use rgb_names_verify::{MAX_TEXTS, verify_free};
 
     use super::*;
     use crate::chain::NotProved;
+    use crate::clock::Clock;
+    use crate::config::{Config, Limits};
+    use crate::dns::{MIN_TTL, REMOVAL_TIME};
     use crate::test_parts::{FIRST, Holder, NETWORK, Running, answered, digest, outpoint, read, roots, spend, uri};
 
     #[test]
@@ -721,27 +757,210 @@ mod tests {
 
     #[test]
     fn a_slow_check_holds_nobody_else() {
-        let running = Running::new(|config| {
-            config.limits.parallel_uploads = 1;
-            config.limits.parallel_checks = 1;
-            config.limits.check_seconds = 1;
-        });
-        let holder = Holder::paid("alice", 2);
-        let proof = holder.proof(&[&running.record(&holder, 1)]);
-        running.chain.prove("alice", Ok(holder.proved(FIRST + 100, running.chain.last())));
-        let (release, wait) = mpsc::channel::<()>();
-        running.chain.made().wait = Some(wait);
-        let (status, answer) = running.post(&proof);
-        assert_eq!((status, &answer["error"]), (503, &json!("unknown")));
-        // the check still runs and keeps the place of its client
-        let (status, answer) = running.post(&proof);
-        assert_eq!((status, &answer["error"]), (429, &json!("too-many-uploads")));
+        let running = clients(|config| config.limits.check_seconds = 1);
+        let limits = running.publisher.config.limits.clone();
+        let proof = |name: &str, byte: u8| {
+            let holder = Holder::paid(name, byte);
+            running.chain.prove(name, Ok(holder.proved(FIRST + 100, running.chain.last())));
+            holder.proof(&[&running.record(&holder, 1)])
+        };
+        let (alice, bob) = (proof("alice", 2), proof("bob", 3));
+        let post = |client: &str, proof: &Proof| {
+            let (status, answer) = post_as(&running, client, &proof.to_json().unwrap());
+            (status, answer["error"].as_str().unwrap_or_default().to_owned())
+        };
+        let mut checks = vec![];
+        for _ in 0..limits.parallel_uploads {
+            let (release, wait) = mpsc::channel::<()>();
+            checks.push(release);
+            running.chain.made().waits.push(wait);
+            assert_eq!(post("192.0.2.1", &alice), (503, "unknown".into()));
+        }
+        // the checks still run and keep the places of their client
+        assert_eq!(post("192.0.2.1", &alice), (429, "too-many-uploads".into()));
+        assert_eq!(post("192.0.2.2", &bob), (200, String::new()));
         let free = Holder::free(7);
         assert_eq!(running.put(&free, &[&running.record(&free, 1)]).0, 200);
-        drop(release);
+        assert!(running.zone.uri("alice").is_none());
+        drop(checks);
         // the late result counts
         running.until("the record is in the zone", |running| running.zone.uri("alice").is_some());
-        running.until("the place is free", |running| running.post(&proof).0 == 200);
+        running.until("the places are free", |_| post("192.0.2.1", &alice).0 == 200);
+    }
+
+    /// A publisher that takes the client from a header.
+    fn clients(change: impl FnOnce(&mut Config)) -> Running {
+        Running::new(|config| {
+            config.client_header = Some("x-client".into());
+            change(config);
+        })
+    }
+
+    fn post_as(running: &Running, client: &str, proof: &str) -> (u16, Value) {
+        read(running.ask("POST", "/v1/proofs").set("x-client", client).send_string(proof))
+    }
+
+    #[test]
+    fn the_queue_has_an_end() {
+        let running = clients(|config| {
+            (config.limits.parallel_checks, config.limits.parallel_uploads, config.limits.queue) = (2, 1, 0);
+            config.limits.check_seconds = 1;
+        });
+        let (alice, free) = (Holder::paid("alice", 2), Holder::free(7));
+        let alice = alice.proof(&[&running.record(&alice, 1)]).to_json().unwrap();
+        let free = free.proof(&[&running.record(&free, 1)]).to_json().unwrap();
+        let mut checks = vec![];
+        for client in ["192.0.2.1", "192.0.2.2"] {
+            let (release, wait) = mpsc::channel::<()>();
+            checks.push(release);
+            running.chain.made().waits.push(wait);
+            assert_eq!(post_as(&running, client, &alice).1["error"], "unknown");
+        }
+        let (status, answer) = post_as(&running, "192.0.2.3", &free);
+        assert_eq!((status, &answer["error"]), (503, &json!("busy")));
+        drop(checks);
+        running.until("a place is free", |running| post_as(running, "192.0.2.3", &free).0 == 200);
+    }
+
+    #[test]
+    fn each_client_has_its_reads() {
+        let running = clients(|_| {});
+        let get = |client: &str| read(running.ask("GET", "/v1/status").set("x-client", client).call());
+        for _ in 0..running.publisher.config.limits.reads_per_minute {
+            assert_eq!(get("192.0.2.1").0, 200);
+        }
+        let (status, answer) = get("192.0.2.1");
+        assert_eq!((status, &answer["error"]), (429, &json!("too-many-requests")));
+        assert_eq!(get("192.0.2.2").0, 200);
+    }
+
+    #[test]
+    fn a_proof_keeps_its_place_until_the_client_has_read_it() {
+        let running = clients(|config| (config.limits.proofs, config.limits.proofs_per_address) = (2, 1));
+        let holder = Holder::paid("alice", 2);
+        // more than the buffers between the two ends take
+        let consignment = Some(vec![7; running.publisher.config.limits.consignment_bytes]);
+        let proof = Proof { consignment, ..holder.proof(&[&running.record(&holder, 1)]) };
+        running.chain.prove("alice", Ok(holder.proved(FIRST + 100, running.chain.last())));
+        assert_eq!(running.post(&proof).0, 200);
+        let get = |client: &str| {
+            let request = running.ask("GET", "/v1/names/alice").set("x-client", client);
+            answered(request.call())
+        };
+        let error = |client: &str| read(Ok(get(client))).1["error"].as_str().unwrap_or_default().to_owned();
+        let first = get("192.0.2.1");
+        assert_eq!((first.status(), error("192.0.2.1")), (200, "too-many-proofs".into()));
+        let second = get("192.0.2.2");
+        assert_eq!((second.status(), error("192.0.2.3")), (200, "busy".into()));
+        // a client that goes away gives its place back, as one that reads to the end
+        drop(second);
+        let mut json = String::new();
+        first.into_reader().read_to_string(&mut json).unwrap();
+        assert_eq!(Proof::from_json(json.as_bytes()).unwrap(), proof);
+        running.until("the places are free", |_| {
+            ["192.0.2.1", "192.0.2.3"].map(|client| get(client).status()) == [200; 2]
+        });
+    }
+
+    #[test]
+    fn the_limits_of_texts_hold_for_each_way_in() {
+        let running = Running::new(|config| config.limits.writes_per_minute = 1_000);
+        let (alice, free) = (Holder::paid("alice", 2), Holder::free(7));
+        running.chain.prove("alice", Ok(alice.proved(FIRST + 100, running.chain.last())));
+        let limits = running.publisher.config.limits.clone();
+        for holder in [&alice, &free] {
+            let good = running.record(holder, 1);
+            // each of these texts would cost the check of a signature
+            let wrong = good.replace("seq:1", "seq:2");
+            let long = format!("{good}{}", " ".repeat(limits.text_bytes / 2));
+            for (texts, what) in [
+                (vec![&wrong; limits.texts + 1], format!("{} texts", limits.texts)),
+                (vec![&long; 2], format!("{} bytes of texts", limits.text_bytes)),
+            ] {
+                let (status, answer) = running.post(&holder.proof(&texts));
+                assert_eq!((status, &answer["error"]), (413, &json!("too-large")), "{what}");
+                assert_eq!(answer["reason"], format!("the limit of this publisher is {what}"));
+                let texts: Vec<String> = texts.into_iter().cloned().collect();
+                let refused = running.publisher.add_texts(&holder.name, &texts, None);
+                assert!(matches!(refused, Err(Refused::TooLarge { .. })), "{what} {refused:?}");
+            }
+            assert!(running.chain.reads().is_empty());
+            assert_eq!(running.get(&format!("/v1/names/{}/status", holder.name)).0, 404);
+            let most = vec![&good; limits.texts];
+            assert_eq!(running.post(&holder.proof(&most)).0, 200);
+            assert_eq!(running.put(holder, &most).0, 200);
+            running.chain.reads();
+        }
+        let texts = [running.record(&free, 2)];
+        let more = vec![&texts[0]; limits.texts + 1];
+        assert_eq!(running.put(&free, &more).0, 413);
+    }
+
+    #[test]
+    fn an_answer_is_good_only_if_every_text_is_kept() {
+        let running = Running::new(|config| config.limits.text_seconds = 60);
+        let holder = Holder::free(7);
+        let [low, first, next] = [1, 2, 3].map(|seq| running.record(&holder, seq));
+        let delegation = holder.delegation(1, running.now + 10_000, 20);
+        let put = |texts: &[&String]| {
+            let (status, answer) = running.put(&holder, texts);
+            let kept: Vec<_> = answer["texts"].as_array().unwrap().iter().map(|text| text["kept"] == true).collect();
+            (status, kept)
+        };
+        assert_eq!(put(&[&first]), (200, vec![true]));
+        assert_eq!(put(&[&first, &low]), (409, vec![true, false]));
+        assert_eq!(put(&[&first, &next]), (429, vec![true, false]));
+        assert_eq!(put(&[&first, &"no text".into()]), (422, vec![true, false]));
+        assert_eq!(put(&[&first, &delegation]), (200, vec![true; 2]));
+    }
+
+    #[test]
+    fn a_removal_is_in_time_during_the_largest_uploads() {
+        let most = Limits { texts: MAX_TEXTS, text_bytes: MAX_TEXTS * MAX_SIGNED, ..Limits::default() };
+        let running = clients(|config| config.limits = most);
+        let limits = &running.publisher.config.limits;
+        let (victim, holder) = (Holder::free(8), Holder::free(7));
+        // the record leaves after a few seconds
+        let end = running.now + u64::from(MIN_TTL) + REMOVAL_TIME + 6;
+        assert_eq!(running.put(&victim, &[&victim.record(1, end, &uri("a", None))]).0, 200);
+        let good = running.record(&holder, 1);
+        assert_eq!(running.put(&holder, &[&good]).0, 200);
+        // every text after the first one costs the check of a signature
+        let texts: Vec<_> = (1..=MAX_TEXTS).map(|seq| good.replace("seq:1", &format!("seq:{seq}"))).collect();
+        let body = holder.proof(&texts.iter().collect::<Vec<_>>()).to_json().unwrap();
+        let until = running.get(&format!("/v1/names/{}/status", victim.name)).1["zone"]["until"].as_u64().unwrap();
+        let (ends, statuses) = (AtomicBool::new(false), Mutex::new(BTreeSet::new()));
+        thread::scope(|scope| {
+            for thread in 0..40 {
+                let (body, ends, statuses) = (&body, &ends, &statuses);
+                let (agent, url) = (ureq::Agent::new(), format!("http://{}/v1/proofs", running.address));
+                scope.spawn(move || {
+                    for number in 0.. {
+                        // a new address when the uploads of the last one are used up
+                        let client = format!("10.{thread}.{}.1", number / limits.writes_per_minute % 256);
+                        let answer = agent.post(&url).set("x-client", &client).send_string(body);
+                        statuses.lock().unwrap().insert(answered(answer).status());
+                        if ends.load(Ordering::Relaxed) {
+                            return;
+                        }
+                    }
+                });
+            }
+            let left = || running.zone.uri(&victim.name).is_none();
+            let (clock, mut longest) = (Clock::default(), Duration::ZERO);
+            while !left() && clock.now() < until + REMOVAL_TIME {
+                let start = Instant::now();
+                drop(running.publisher.shared.lock());
+                longest = longest.max(start.elapsed());
+                thread::sleep(Duration::from_millis(20));
+            }
+            let late = clock.now().saturating_sub(until);
+            ends.store(true, Ordering::Relaxed);
+            assert!(left() && late < REMOVAL_TIME / 3, "{late} s late");
+            // the task of the zone waits for the store like this thread
+            assert!(longest < Duration::from_millis(500), "the store is locked for {longest:?}");
+        });
+        assert_eq!(statuses.into_inner().unwrap(), BTreeSet::from([422]));
     }
 
     #[test]
@@ -757,6 +976,23 @@ mod tests {
             let mut stream = TcpStream::connect(running.address).unwrap();
             let head = format!("{method} {path} HTTP/1.1\r\nhost: a\r\ncontent-length: {}\r\n\r\n", body.len());
             stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body)).unwrap();
+            let mut answer = [0; 12];
+            stream.read_exact(&mut answer).unwrap();
+            assert_eq!(answer, format!("HTTP/1.1 {status}").as_bytes()[..], "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn an_upload_has_a_time_limit() {
+        let running = Running::new(|config| config.limits.check_seconds = 1);
+        // the largest proof needs more time than the texts of a name
+        for (method, path, status) in [("PUT", "/v1/names/alice/record", 408), ("POST", "/v1/proofs", 400)] {
+            let mut stream = TcpStream::connect(running.address).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let start = format!("{method} {path} HTTP/1.1\r\nhost: a\r\ncontent-length: 2\r\n\r\n{{");
+            stream.write_all(start.as_bytes()).unwrap();
+            thread::sleep(Duration::from_secs(2));
+            stream.write_all(b"}").ok();
             let mut answer = [0; 12];
             stream.read_exact(&mut answer).unwrap();
             assert_eq!(answer, format!("HTTP/1.1 {status}").as_bytes()[..], "{method} {path}");

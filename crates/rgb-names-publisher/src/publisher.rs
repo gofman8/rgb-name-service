@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use bitcoin::{Amount, TxOut};
 use rgb_names::alias;
 use rgb_names::label::has_alias_form;
+use rgb_names::select::Context;
 use rgb_names_chain::Unspent;
 use rgb_names_verify::{Proof, check, check_record, verify_free};
 use tokio::sync::Notify;
@@ -20,8 +21,8 @@ use crate::copy::{self, Other};
 use crate::log::{Log, note};
 use crate::plan::Planned;
 use crate::rate::Rate;
-use crate::store::{ChainState, Entry, NotStored, Rules, Store, StoreError};
-use crate::texts::Report;
+use crate::store::{ChainState, Entry, NotStored, Rules, Store, StoreError, free_context, hash_of};
+use crate::texts::{Checked, Report};
 use crate::watch::{WatchError, follow};
 use crate::zone::{self, Server};
 
@@ -32,6 +33,8 @@ const READS: usize = 3;
 const TICK: Duration = Duration::from_secs(1);
 /// The wait after a failed comparison of the zone.
 const COMPARE_AGAIN: Duration = Duration::from_secs(10);
+/// The time for the tasks to end. A task that still waits for a server ends with the program.
+const LAST_TASKS: Duration = Duration::from_secs(1);
 
 /// The store and the signals between the tasks.
 pub(crate) struct Shared {
@@ -52,7 +55,7 @@ impl Shared {
         }
     }
 
-    /// Nobody waits for the network or for a client while the store is locked.
+    /// While the store is locked nobody waits for the network or for a client, and nobody checks a signature of a client.
     pub fn lock(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -107,8 +110,9 @@ pub enum Refused {
     /// A later try can pass. `check` is the check of the proof that has no result.
     #[error("the state of the name is unknown now: {why}")]
     Unknown { check: Option<u8>, why: String },
-    #[error("the consignment is larger than the limit of this publisher")]
-    TooLarge,
+    /// The proof can be good, and another publisher can take it.
+    #[error("the limit of this publisher is {limit} {what}")]
+    TooLarge { limit: usize, what: &'static str },
     #[error("the publisher takes no more free names")]
     Aliases,
     #[error("too many new free names from this address")]
@@ -156,7 +160,8 @@ pub struct Published {
     pub name: String,
     /// The signer line of the holder.
     pub holder: String,
-    /// False if the proof was no longer good at the last reading. None if it was good and the state is unknown now.
+    /// False if the proof was no longer good at the last reading, or if the publisher cannot plan the record. None if
+    /// the proof was good and the state is unknown now.
     pub good: Option<bool>,
     pub why: Option<String>,
     /// The expiry height of a paid name.
@@ -178,6 +183,8 @@ pub struct Progress {
     pub known: bool,
     /// The names whose state was not read since a block that can change it.
     pub waiting: u64,
+    /// False if the records for the zone cannot be planned, so that the zone keeps old ones.
+    pub plans: bool,
 }
 
 pub struct Publisher {
@@ -236,6 +243,7 @@ impl Publisher {
 
     /// Checks a proof and keeps it with its texts. `client` counts for the limit of new free names.
     pub fn add_proof(&self, proof: &Proof, client: Option<IpAddr>) -> Result<Accepted, Refused> {
+        self.check_limits(&proof.texts)?;
         if Some(proof.root) == self.roots.free {
             return self.add_free(&proof.name, &proof.texts, client, true);
         }
@@ -243,14 +251,16 @@ impl Publisher {
             return Err(Refused::check(check::ROOT, "the publisher does not serve this root"));
         };
         let consignment = proof.consignment.as_deref().unwrap_or_default();
-        if consignment.len() > self.config.limits.consignment_bytes {
-            return Err(Refused::TooLarge);
+        let limit = self.config.limits.consignment_bytes;
+        if consignment.len() > limit {
+            return Err(Refused::TooLarge { limit, what: "bytes for a consignment" });
         }
+        let hash = hash_of(consignment);
         for _ in 0..READS {
             let now = self.clock.now();
             let known = {
                 let store = self.shared.lock();
-                let has = proof.root == root.contract_id() && store.has_proof(&proof.name, consignment)?;
+                let has = proof.root == root.contract_id() && store.has_proof(&proof.name, &hash)?;
                 if has { store.name(&proof.name)? } else { None }
             };
             // the same consignment needs no second reading of the chain
@@ -268,7 +278,10 @@ impl Publisher {
                     Refused::Unknown { check: Some(check), why }
                 }
             })?;
-            let added = self.shared.lock().add_proof(&proof.name, &proved, consignment, &proof.texts, now);
+            let (network, script) = (self.roots.network, proved.script.clone());
+            let holder = Context::paid(proof.root, network, &proof.name, proved.output, script);
+            let texts = self.check(&holder, &proof.texts)?;
+            let added = self.shared.lock().add_proof(&proof.name, &proved, consignment, &hash, &texts, now);
             match added {
                 Err(NotStored::Moved) => {}
                 result => return self.accepted(&proof.name, result?),
@@ -279,6 +292,7 @@ impl Publisher {
 
     /// Keeps texts of a name whose proof the publisher has, or of a free name.
     pub fn add_texts(&self, name: &str, texts: &[String], client: Option<IpAddr>) -> Result<Accepted, Refused> {
+        self.check_limits(texts)?;
         if has_alias_form(name) {
             return self.add_free(name, texts, client, false);
         }
@@ -286,8 +300,29 @@ impl Publisher {
             return Err(Refused::check(check::ROOT, "the publisher serves no readable names"));
         };
         root.check_label(name).map_err(|e| Refused::check(check::LABEL, e))?;
-        let reports = self.shared.lock().add_texts(name, texts, self.clock.now())?;
+        let holder = self.shared.lock().holder(name)?.ok_or(Refused::NoName)?;
+        let texts = self.check(&holder, texts)?;
+        let reports = self.shared.lock().add_texts(name, &texts, self.clock.now())?;
         self.accepted(name, reports)
+    }
+
+    /// The limits of all texts of one upload or copy, before the first check of a signature.
+    fn check_limits(&self, texts: &[String]) -> Result<(), Refused> {
+        let limits = &self.config.limits;
+        let bytes = texts.iter().map(String::len).sum();
+        for (count, limit, what) in [(texts.len(), limits.texts, "texts"), (bytes, limits.text_bytes, "bytes of texts")]
+        {
+            if count > limit {
+                return Err(Refused::TooLarge { limit, what });
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the signatures of the texts, while the store is not locked.
+    fn check(&self, holder: &Context, texts: &[String]) -> Result<Checked, Refused> {
+        let delegation = self.shared.lock().delegation(holder)?;
+        Ok(Checked::new(holder, delegation, self.roots.network, self.config.limits.uri_bytes, texts))
     }
 
     /// `whole` asks for a record that counts, as a proof does. A new alias always needs one.
@@ -296,6 +331,7 @@ impl Publisher {
             return Err(Refused::check(check::ROOT, "the publisher serves no free names"));
         }
         alias::decode(name).map_err(|e| Refused::check(check::LABEL, e))?;
+        let holder = free_context(&self.roots, name).ok_or(Refused::NoName)?;
         let now = self.clock.now();
         let new = self.shared.lock().is_new_alias(name, now)?;
         if new || whole {
@@ -305,7 +341,8 @@ impl Publisher {
         if new && let Some(client) = client {
             self.new_aliases.count(client).map_err(|wait| Refused::NewAliases { wait })?;
         }
-        let reports = self.shared.lock().add_texts(name, texts, now)?;
+        let texts = self.check(&holder, texts)?;
+        let reports = self.shared.lock().add_texts(name, &texts, now)?;
         self.accepted(name, reports)
     }
 
@@ -320,13 +357,15 @@ impl Publisher {
         let (plan, sent) = store.zone(name)?.unzip();
         let shown = plan.filter(|plan: &Planned| plan.shown && self.server.is_some());
         let shown = shown.and_then(|plan| Some((plan.wanted?.uri, plan.ttl, plan.until)));
-        let good = (!row.held || store.is_known(&row)).then_some(row.held);
+        let fault = store.fault(&row).map(|e| e.to_string());
+        let held = row.held && fault.is_none();
+        let good = (!held || store.is_known(&row)).then_some(held);
         let (sent, expiry) = (sent.unwrap_or(false), row.expiry);
         Ok(Some(Published {
             name: row.name,
             holder: row.holder,
             good,
-            why: row.why,
+            why: fault.or(row.why),
             expiry,
             record: row.record,
             shown,
@@ -367,7 +406,8 @@ impl Publisher {
     pub fn progress(&self) -> Result<Progress, StoreError> {
         let store = self.shared.lock();
         let block = store.blocks()?.first().map(|(height, _)| *height);
-        Ok(Progress { block, known: store.chain == ChainState::Known, waiting: store.waiting()? })
+        let known = store.chain == ChainState::Known;
+        Ok(Progress { block, known, waiting: store.waiting()?, plans: store.plans })
     }
 
     // the tasks
@@ -461,7 +501,8 @@ impl Publisher {
                 continue;
             }
             let wait = match copy::round(self, other) {
-                Ok(()) => {
+                Ok(true) => TICK,
+                Ok(false) => {
                     log.say("the names of the other publisher are read");
                     poll
                 }
@@ -478,9 +519,7 @@ impl Publisher {
         let Some(server) = &self.server else { return };
         let (mut log, mut next, mut seen) = (Log::default(), Instant::now(), 0);
         while !self.shared.stops() {
-            // the first comparison waits until every later block is read
-            let ready = self.chain.is_none() || self.shared.lock().chain == ChainState::Known;
-            if ready && Instant::now() >= next {
+            if Instant::now() >= next {
                 let time = match zone::compare(server.as_ref(), &self.shared) {
                     Ok(differences) => {
                         log.say("the zone is compared with the database");
@@ -520,10 +559,16 @@ pub struct Tasks {
 }
 
 impl Tasks {
-    /// Ends the tasks and waits for them. False if one of them had failed.
+    /// Ends the tasks and waits a short time for them. False if one of them had failed.
     pub fn end(mut self) -> bool {
         self.publisher.stop();
-        self.threads.drain(..).map(JoinHandle::join).filter(Result::is_err).count() == 0
+        let start = Instant::now();
+        while start.elapsed() < LAST_TASKS && !self.threads.iter().all(JoinHandle::is_finished) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // the database takes each change as a whole, so its file is good without the end of the others
+        let ended = self.threads.drain(..).filter(JoinHandle::is_finished);
+        ended.map(JoinHandle::join).filter(Result::is_err).count() == 0
     }
 }
 

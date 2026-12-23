@@ -1,4 +1,10 @@
 //! Two publishers with two domains and two zones for one root, and a mirror without a zone.
+use std::net::{Ipv4Addr, TcpListener};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
 use rgb_names::numbers::Numbers;
 use rgb_names::spec;
 use rgb_names::text::Signed;
@@ -19,6 +25,8 @@ const ALICE: &str = "alice";
 const BOB: &str = "bob";
 /// This name moves while the mirror runs alone.
 const CAROL: &str = "carol";
+/// The longest time for the end of a program whose node does not answer.
+const STOP: Duration = Duration::from_secs(15);
 
 struct Scenario {
     stack: Stack,
@@ -55,6 +63,7 @@ fn main() {
     mirror.start();
     served_by_mirror(&mut s, &mirror, &paid);
     mirror.stop();
+    stop_without_answers(&s, &mut mirror, &proofs[0]);
     s.publishers[1].stop();
 }
 
@@ -81,12 +90,8 @@ impl Scenario {
 
 /// The bytes of the directories of the paid and of the free root.
 fn directories(s: &Scenario, publisher: &TestPublisher) -> [String; 2] {
-    [s.names.root.contract_id(), spec::free_root_id(NETWORK).expect("the free root")].map(|root| {
-        match publisher.get(&format!("/v1/directory/{}", hex(&root))) {
-            (200, Value::String(lines)) => lines,
-            other => panic!("no directory: {other:?}"),
-        }
-    })
+    let roots = [s.names.root.contract_id(), spec::free_root_id(NETWORK).expect("the free root")];
+    roots.map(|root| publisher.directory(&root))
 }
 
 /// The publishers get the same proofs in different orders. One of them also gets an older record before.
@@ -223,4 +228,29 @@ fn served_by_mirror(s: &mut Scenario, mirror: &TestPublisher, paid: &[Name]) {
     wait("the mirror sees the spend", || mirror.state(CAROL).0 == "not-good");
     assert_eq!(mirror.get(&format!("/v1/names/{CAROL}")).0, 404);
     assert_eq!(status(ALICE)["state"], "good");
+}
+
+/// A stop waits neither for a node that never answers nor for a check that asks it.
+fn stop_without_answers(s: &Scenario, mirror: &mut TestPublisher, proof: &Proof) {
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, s.stack.port())).expect("a free port");
+    let address = silent.local_addr().expect("the address of a listener").to_string();
+    mirror.configure(&json!({ "source": core_source(&address) }));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counted = connections.clone();
+    thread::spawn(move || {
+        let mut open = vec![];
+        for stream in silent.incoming().flatten() {
+            open.push(stream);
+            counted.store(open.len(), Ordering::SeqCst);
+        }
+    });
+    mirror.start();
+    let upload = ureq::post(&mirror.url("/v1/proofs"));
+    let json = proof.to_json().expect("the JSON form");
+    let upload = thread::spawn(move || upload.send_string(&json).is_ok());
+    wait("the watch and the check ask", || connections.load(Ordering::SeqCst) == 2);
+    let start = Instant::now();
+    mirror.stop();
+    assert!(start.elapsed() < STOP, "the stop takes {:?}", start.elapsed());
+    assert!(!upload.join().expect("the thread of the upload"));
 }

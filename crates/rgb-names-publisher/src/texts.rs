@@ -2,7 +2,8 @@
 //!
 //! For each holder of a name it keeps the delegation that counts most, and for each signer of records the record that
 //! counts most. A signer is the holder or one delegation. These texts stay for ever, so an old text never comes back.
-use rgb_names::select::{Context, Refused, rank};
+use rgb_names::root::ChainNet;
+use rgb_names::select::{Context, Refused, Selected, rank};
 use rgb_names::text::{Body, Signed, Signer, TextError};
 use rgb_names::uri::{self, UriError};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -11,6 +12,8 @@ use crate::plan;
 use crate::store::{ChainState, NotStored, Rules, StoreError, Tx, changed, int, name, number};
 
 const DAY: u64 = 24 * 60 * 60;
+/// The most texts of a proof that a publisher gives; see [`current`].
+pub const KEPT_TEXTS: usize = 3;
 
 /// Why a text cannot count for the name, whatever the time is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -47,31 +50,95 @@ pub struct Report {
     pub outcome: Outcome,
 }
 
+/// The texts of an upload after every check that does not change with the time. The checks of the signatures take long,
+/// so nobody makes this value while the store is locked.
+pub struct Checked {
+    /// The signer line of the holder that the signatures were checked for.
+    holder: String,
+    texts: Vec<CheckedText>,
+}
+
+struct CheckedText {
+    /// None if the text has a wrong form.
+    digest: Option<[u8; 32]>,
+    text: Result<Signed, Fault>,
+}
+
+impl Checked {
+    /// A record of a record key names the delegation that the publisher has, or one of the same upload.
+    pub fn new(
+        context: &Context,
+        delegation: Option<Signed>,
+        network: ChainNet,
+        uri_bytes: usize,
+        texts: &[String],
+    ) -> Self {
+        let read = |text: &String| match Signed::parse(text) {
+            Ok(text) => CheckedText { digest: Some(text.statement().digest()), text: Ok(text) },
+            Err(e) => CheckedText { digest: None, text: Err(e.into()) },
+        };
+        let mut texts: Vec<_> = texts.iter().map(read).collect();
+        let mut delegations: Vec<Signed> = delegation.into_iter().collect();
+        for records in [false, true] {
+            for CheckedText { text, .. } in &mut texts {
+                let Ok(signed) = text else { continue };
+                if signed.statement().is_record() != records {
+                    continue;
+                }
+                match check(context, &delegations, network, uri_bytes, signed) {
+                    Err(fault) => *text = Err(fault),
+                    Ok(()) if !records => delegations.push(signed.clone()),
+                    Ok(()) => {}
+                }
+            }
+        }
+        Checked { holder: context.signer().to_string(), texts }
+    }
+}
+
+fn check(
+    context: &Context,
+    delegations: &[Signed],
+    network: ChainNet,
+    uri_bytes: usize,
+    text: &Signed,
+) -> Result<(), Fault> {
+    let statement = text.statement();
+    let Body::Record { uri } = &statement.body else { return Ok(context.check_delegation(text)?) };
+    let named = delegations.iter().find(|d| statement.signer == Signer::Delegation(d.statement().digest()));
+    context.check_record(named, text)?;
+    if uri.len() > uri_bytes {
+        return Err(Fault::LongUri);
+    }
+    // an invoice that has expired counts: else an older record would come back
+    if uri::invoice(uri)?.network != network { Err(Fault::OtherNetwork) } else { Ok(()) }
+}
+
 /// Stores the texts of the present holder. The delegations come first, so the order in the upload does not matter.
 pub fn add(
     tx: &Tx,
     rules: &Rules,
     chain: ChainState,
     label: &str,
-    texts: &[String],
+    upload: &Checked,
     now: u64,
 ) -> Result<Vec<Report>, NotStored> {
     let row = name(tx, label)?.ok_or(NotStored::NoName)?;
-    let context = row.context(&rules.roots)?;
-    let parsed: Vec<_> = texts.iter().map(|text| Signed::parse(text)).collect();
-    let mut reports: Vec<_> = parsed
-        .iter()
-        .map(|text| match text {
-            Ok(text) => Report { digest: Some(text.statement().digest()), outcome: Outcome::Lower },
-            Err(e) => Report { digest: None, outcome: Outcome::Refused((*e).into()) },
-        })
-        .collect();
+    // the name got a new holder during the check
+    if row.holder != upload.holder {
+        return Err(NotStored::Moved);
+    }
+    let report = |CheckedText { digest, text }: &CheckedText| Report {
+        digest: *digest,
+        outcome: text.as_ref().map_or_else(|fault| Outcome::Refused(*fault), |_| Outcome::Lower),
+    };
+    let mut reports: Vec<_> = upload.texts.iter().map(report).collect();
     for records in [false, true] {
-        for (text, report) in parsed.iter().zip(&mut reports) {
+        for (CheckedText { text, .. }, report) in upload.texts.iter().zip(&mut reports) {
             if let Ok(text) = text
                 && text.statement().is_record() == records
             {
-                report.outcome = add_one(tx, rules, &context, text, now)?;
+                report.outcome = add_one(tx, rules, label, &row.holder, text, now)?;
             }
         }
     }
@@ -84,16 +151,19 @@ pub fn add(
     Ok(reports)
 }
 
-fn add_one(tx: &Tx, rules: &Rules, context: &Context, text: &Signed, now: u64) -> Result<Outcome, StoreError> {
-    let holder = context.signer().to_string();
-    if let Err(fault) = check(tx, rules, context, &holder, text, now)? {
-        return Ok(Outcome::Refused(fault));
-    }
+fn add_one(tx: &Tx, rules: &Rules, label: &str, holder: &str, text: &Signed, now: u64) -> Result<Outcome, StoreError> {
     let statement = text.statement();
+    if let Signer::Delegation(digest) = statement.signer {
+        let delegation = delegation(tx, label, holder)?;
+        let in_force = delegation.as_ref().map(Signed::statement).filter(|delegation| now < delegation.expires);
+        if in_force.is_none_or(|delegation| delegation.digest() != digest) {
+            return Ok(Outcome::Refused(Refused::NotInForce.into()));
+        }
+    }
     let (record, signer) = (statement.is_record(), statement.signer.to_string());
     let sql = "SELECT * FROM texts WHERE name = ?1 AND holder = ?2 AND record = ?3 AND signer = ?4";
     let mut query = tx.prepare_cached(sql)?;
-    let stored = query.query_row(params![context.name(), holder, record, signer], |row| {
+    let stored = query.query_row(params![label, holder, record, signer], |row| {
         let text: String = row.get("text")?;
         Ok((text, number(row, "accepted")?, number(row, "day")?, number(row, "count")?))
     });
@@ -120,7 +190,7 @@ fn add_one(tx: &Tx, rules: &Rules, context: &Context, text: &Signed, now: u64) -
         }
     }
     tx.prepare_cached("INSERT OR REPLACE INTO texts VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?.execute(params![
-        context.name(),
+        label,
         holder,
         record,
         signer,
@@ -129,34 +199,8 @@ fn add_one(tx: &Tx, rules: &Rules, context: &Context, text: &Signed, now: u64) -
         int(today),
         int(count.saturating_add(1)),
     ])?;
-    changed(tx, context.name())?;
+    changed(tx, label)?;
     Ok(Outcome::Kept)
-}
-
-/// Checks the signature and everything else that does not change with the time, except a delegation that has ended.
-fn check(
-    tx: &Tx,
-    rules: &Rules,
-    context: &Context,
-    holder: &str,
-    text: &Signed,
-    now: u64,
-) -> Result<Result<(), Fault>, StoreError> {
-    let Body::Record { uri } = &text.statement().body else {
-        return Ok(context.check_delegation(text).map_err(Fault::from));
-    };
-    let delegation = stored(tx, context.name(), holder, false, holder)?;
-    let in_force = context.delegation_in_force(&delegation, now);
-    Ok(context.check_record(in_force, text).map_err(Fault::from).and_then(|()| {
-        if uri.len() > rules.limits.uri_bytes {
-            return Err(Fault::LongUri);
-        }
-        // an invoice that has expired counts: else an older record would come back
-        if uri::invoice(uri)?.network != rules.roots.network {
-            return Err(Fault::OtherNetwork);
-        }
-        Ok(())
-    }))
 }
 
 fn stored(db: &Connection, name: &str, holder: &str, record: bool, signer: &str) -> Result<Option<Signed>, StoreError> {
@@ -166,15 +210,39 @@ fn stored(db: &Connection, name: &str, holder: &str, record: bool, signer: &str)
     text.map(|text| Signed::parse(&text).map_err(|_| StoreError::Broken("a text"))).transpose()
 }
 
+/// The delegation of this holder that counts most.
+pub fn delegation(db: &Connection, name: &str, holder: &str) -> Result<Option<Signed>, StoreError> {
+    stored(db, name, holder, false, holder)
+}
+
 /// The texts of the present holder that can count: the delegation, the record of the holder and the record under this
 /// delegation.
 pub fn current(db: &Connection, name: &str, holder: &str) -> Result<Vec<Signed>, StoreError> {
-    let delegation = stored(db, name, holder, false, holder)?;
+    let delegation = delegation(db, name, holder)?;
     let under = match &delegation {
         Some(text) => stored(db, name, holder, true, &Signer::Delegation(text.statement().digest()).to_string())?,
         None => None,
     };
     Ok([delegation, stored(db, name, holder, true, holder)?, under].into_iter().flatten().collect())
+}
+
+/// The answer of [`Context::select`] for the texts of [`current`], and the end of the delegation in force.
+///
+/// It checks no signature again, because the store is locked and holds only texts that passed [`Checked::new`].
+pub fn select(texts: &[Signed], network: ChainNet, now: u64) -> (Option<Selected>, Option<u64>) {
+    let is_record = |text: &&Signed| text.statement().is_record();
+    let in_force = texts.iter().find(|text| !is_record(text) && now < text.statement().expires);
+    let by_key = |text: &Signed| matches!(text.statement().signer, Signer::Delegation(_));
+    let records = texts.iter().filter(is_record).filter(|text| in_force.is_some() || !by_key(text));
+    let selected = || {
+        let record = records.max_by_key(|text| rank(text.statement())).filter(|text| now < text.statement().expires)?;
+        let Body::Record { uri } = &record.statement().body else { return None };
+        let invoice =
+            uri::invoice(uri).ok().filter(|invoice| invoice.network == network && !invoice.is_expired(now))?;
+        let delegation = in_force.filter(|_| by_key(record)).cloned();
+        Some(Selected { record: record.clone(), delegation, uri: uri.clone(), invoice })
+    };
+    (selected(), in_force.map(|text| text.statement().expires))
 }
 
 #[cfg(test)]
@@ -186,7 +254,7 @@ mod tests {
     use super::*;
     use crate::chain::Fate;
     use crate::store::Store;
-    use crate::test_parts::{DAY, FIRST, Holder, NOW, digest, limits, store, uri};
+    use crate::test_parts::{DAY, FIRST, Holder, NETWORK, NOW, digest, limits, store, uri};
 
     const LATER: u64 = NOW + 10 * DAY;
 
@@ -199,7 +267,7 @@ mod tests {
     }
 
     fn put_at(store: &mut Store, holder: &Holder, text: &str, now: u64) -> Outcome {
-        outcomes(store.add_texts(&holder.name, &[text.to_owned()], now))[0]
+        outcomes(store.put_texts(&holder.name, &[text.to_owned()], now))[0]
     }
 
     /// The digest of the record that counts.
@@ -212,7 +280,7 @@ mod tests {
         store.set_chain(ChainState::Known, NOW).unwrap();
         let proof = holder.proof(texts);
         let proved = holder.proved(FIRST + 100, (FIRST, BlockHash::all_zeros()));
-        outcomes(store.add_proof(&holder.name, &proved, &proof.consignment.unwrap(), &proof.texts, NOW))
+        outcomes(store.put_proof(&proof, &proved, NOW))
     }
 
     #[test]
@@ -242,7 +310,7 @@ mod tests {
         assert_eq!(put(&mut store, &holder, &texts[1]), Outcome::Lower);
         let upload = [holder.delegation(4, LATER, 23), texts[0].clone(), "no text".into()];
         assert_eq!(
-            outcomes(store.add_texts(&holder.name, &upload, NOW)),
+            outcomes(store.put_texts(&holder.name, &upload, NOW)),
             [Outcome::Lower, Outcome::Kept, Outcome::Refused(TextError::NoSignature.into())]
         );
     }
@@ -293,12 +361,77 @@ mod tests {
         // one upload brings both, in the wrong order
         let new = holder.delegation(2, LATER, 21);
         let upload = [holder.delegated(&new, 21, 6, LATER, &uri("new", None)), new];
-        assert_eq!(outcomes(store.add_texts(&holder.name, &upload, NOW)), [Outcome::Kept; 2]);
+        assert_eq!(outcomes(store.put_texts(&holder.name, &upload, NOW)), [Outcome::Kept; 2]);
         // the highest delegation has expired, and no older one takes its place
         let ended = holder.delegation(3, NOW, 22);
         assert_eq!(put(&mut store, &holder, &ended), Outcome::Kept);
         assert_eq!(put(&mut store, &holder, &upload[0]), not_in_force);
         assert_eq!(counts(&store, &holder), Some(digest(&own)));
+    }
+
+    #[test]
+    fn a_new_holder_during_the_check() {
+        let (seller, buyer) = (Holder::paid("alice", 2), Holder::paid("alice", 3));
+        let mut store = store();
+        let [first, second] = [1, 2].map(|seq| seller.record(seq, LATER, &uri("seller", None)));
+        assert_eq!(sell(&mut store, &seller, &[&first]), [Outcome::Kept]);
+        let old = store.holder("alice").unwrap().unwrap();
+        let checked = store.check(&old, &[second]);
+        let bought = buyer.record(1, LATER, &uri("buyer", None));
+        assert_eq!(sell(&mut store, &buyer, &[&bought]), [Outcome::Kept]);
+        assert!(matches!(store.add_texts("alice", &checked, NOW), Err(NotStored::Moved)));
+        assert_eq!(store.proof("alice").unwrap().unwrap().texts, [bought]);
+    }
+
+    #[test]
+    fn the_plan_and_a_wallet_select_the_same() {
+        let holder = Holder::free(7);
+        let context = store().holder(&holder.name).unwrap().unwrap();
+        let delegations = [NOW + 1, NOW + 100].map(|expires| holder.delegation(1, expires, 20));
+        // the number, the end and the URI of a record
+        let records = [
+            (2, LATER, uri("a", None)),
+            (3, LATER, uri("b", Some(LATER))),
+            (4, NOW + 1, uri("c", None)),
+            (4, LATER, uri("d", Some(NOW + 1))),
+            (4, LATER, uri("e", None).replace("bcrt", "bc")),
+        ];
+        let some = |texts: Vec<String>| texts.into_iter().map(Some).chain([None]).collect::<Vec<_>>();
+        let own = some(records.iter().map(|(seq, end, uri)| holder.record(*seq, *end, uri)).collect());
+        let mut found = 0;
+        for delegation in some(delegations.to_vec()) {
+            let by_key = |delegation: &String| {
+                records.iter().map(|(seq, end, uri)| holder.delegated(delegation, 20, *seq, *end, uri)).collect()
+            };
+            for by_key in some(delegation.as_ref().map(by_key).unwrap_or_default()) {
+                for own in &own {
+                    let texts: Vec<String> = [&delegation, own, &by_key].into_iter().flatten().cloned().collect();
+                    let signed: Vec<_> = texts.iter().map(|text| Signed::parse(text).unwrap()).collect();
+                    for now in [NOW, NOW + 1, NOW + 100] {
+                        let end = context.delegation_in_force(&signed, now).map(|text| text.statement().expires);
+                        let wallet = context.select(&texts, now).ok();
+                        found += usize::from(wallet.is_some());
+                        assert_eq!(select(&signed, NETWORK, now), (wallet, end), "{now} {texts:?}");
+                    }
+                }
+            }
+        }
+        assert!(found > 50, "{found}");
+    }
+
+    #[test]
+    fn a_withdrawn_alias_leaves_the_count() {
+        let mut store = store();
+        store.rules.limits.aliases = 1;
+        let days = store.rules.limits.alias_days * DAY;
+        let (first, second) = (Holder::free(7), Holder::free(8));
+        let end = NOW + 20 * DAY;
+        assert_eq!(put(&mut store, &first, &first.record(1, end, &uri("a", None))), Outcome::Kept);
+        assert_eq!(put(&mut store, &first, &first.record(2, 0, &uri("a", None))), Outcome::Kept);
+        let record = second.record(1, NOW + 100 * DAY, &uri("b", None));
+        let mut add = |now| store.put_texts(&second.name, std::slice::from_ref(&record), now);
+        assert!(matches!(add(NOW + days - 1), Err(NotStored::Aliases)));
+        assert_eq!(outcomes(add(NOW + days)), [Outcome::Kept]);
     }
 
     #[test]
@@ -310,7 +443,7 @@ mod tests {
         let known = store.due(u64::MAX).unwrap().remove(0);
         store.set_fate(&known, &Fate::Gone { why: "spent".into(), tip: FIRST + 1 }, NOW).unwrap();
         assert_eq!(counts(&store, &holder), None);
-        assert!(matches!(store.add_texts("alice", std::slice::from_ref(&new), NOW), Err(NotStored::NoName)));
+        assert!(matches!(store.put_texts("alice", std::slice::from_ref(&new), NOW), Err(NotStored::NoName)));
         store.set_fate(&known, &Fate::Held { expiry: FIRST + 100, tip: FIRST + 2 }, NOW).unwrap();
         assert_eq!(put(&mut store, &holder, &old), Outcome::Lower);
         assert_eq!(counts(&store, &holder), Some(digest(&new)));
@@ -356,6 +489,8 @@ mod tests {
         assert_eq!(put_at(&mut store, &holder, &by_key(1), start + 11), Outcome::Lower);
         assert_eq!(put_at(&mut store, &holder, &by_key(3), start + 20), Outcome::Kept);
         assert_eq!(put_at(&mut store, &holder, &by_key(4), start + 40), Outcome::TooOften(DAY - 40));
+        // a clock that was ahead locks nobody out
+        assert_eq!(put_at(&mut store, &holder, &by_key(4), start - DAY), Outcome::Kept);
         // the record key cannot use up the limit of the holder
         let own = holder.record(9, LATER, &uri("own", None));
         assert_eq!(put_at(&mut store, &holder, &own, start + 40), Outcome::Kept);
@@ -371,7 +506,7 @@ mod tests {
         sell(&mut store, &holder, &[&first]);
         store.set_chain(ChainState::Unknown, NOW).unwrap();
         let second = holder.record(2, LATER, &uri("second", None));
-        let refused = store.add_texts("alice", std::slice::from_ref(&second), NOW);
+        let refused = store.put_texts("alice", std::slice::from_ref(&second), NOW);
         assert!(matches!(refused, Err(NotStored::Unknown)));
         assert_eq!(put(&mut store, &holder, &first), Outcome::Kept);
         assert_eq!(counts(&store, &holder), Some(digest(&first)));

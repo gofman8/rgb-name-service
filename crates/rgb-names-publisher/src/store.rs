@@ -9,6 +9,7 @@ use rgb_names::address::NameAddresses;
 use rgb_names::alias;
 use rgb_names::label::has_alias_form;
 use rgb_names::select::Context;
+use rgb_names::text::Signed;
 use rgb_names_verify::Proof;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -16,12 +17,14 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use crate::chain::{Fate, Known, Proved};
 use crate::config::{Limits, Roots};
 use crate::plan::{self, Planned};
-use crate::texts::{self, Outcome, Report};
+use crate::texts::{self, Checked, Outcome, Report};
 
 const VERSION: i64 = 1;
 /// So many hashes of blocks stay. After a deeper reorganization every name is read again.
 const BLOCKS: u64 = 1_000;
 const DAY: u64 = 24 * 60 * 60;
+/// The names whose state has to be read at the height `?1`. A spent output needs no reading.
+const DUE: &str = "free = 0 AND spent IS NULL AND (due = 1 OR next <= ?1)";
 
 const SCHEMA: &str = "
 CREATE TABLE facts (key TEXT PRIMARY KEY, value ANY NOT NULL) STRICT;
@@ -34,6 +37,7 @@ CREATE TABLE names (
     expiry INTEGER,
     held INTEGER NOT NULL,
     why TEXT,
+    spent INTEGER,
     checked INTEGER NOT NULL DEFAULT 0,
     touched INTEGER NOT NULL DEFAULT 0,
     next INTEGER,
@@ -64,8 +68,12 @@ CREATE TABLE zone (
 ) STRICT;
 CREATE INDEX zone_sent ON zone (sent);
 CREATE TABLE changes (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE) STRICT;
-CREATE TABLE copies (name TEXT PRIMARY KEY, due INTEGER NOT NULL, tries INTEGER NOT NULL) STRICT;
-CREATE INDEX copies_due ON copies (due);
+CREATE TABLE copies (
+    name TEXT PRIMARY KEY, free INTEGER NOT NULL, due INTEGER NOT NULL, tries INTEGER NOT NULL
+) STRICT;
+CREATE INDEX copies_due ON copies (free, due, name);
+CREATE INDEX copies_tries ON copies (free, tries);
+CREATE TABLE copied (free INTEGER PRIMARY KEY, feed TEXT NOT NULL, place INTEGER NOT NULL) STRICT;
 ";
 
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +86,8 @@ pub enum StoreError {
     Version(i64),
     #[error("the database holds a wrong value: {0}")]
     Broken(&'static str),
+    #[error("the publisher does not serve the root of this name")]
+    NotServed,
 }
 
 /// What the last reading of the chain gave.
@@ -101,6 +111,8 @@ pub struct Store {
     pub(crate) db: Connection,
     pub(crate) rules: Rules,
     pub(crate) chain: ChainState,
+    /// False after a round of plans that failed as a whole.
+    pub(crate) plans: bool,
 }
 
 /// Numbers of the database are signed.
@@ -127,9 +139,11 @@ pub struct Name {
     output: Option<Vec<u8>>,
     script: Option<Vec<u8>>,
     pub expiry: Option<u64>,
-    /// The proof was good at the last check.
+    /// The proof was good at the last check, and no later block spends the output that holds the token.
     pub held: bool,
     pub why: Option<String>,
+    /// The height of the tip at the last check.
+    checked: u64,
     pub due: bool,
     pub unknown_since: Option<u64>,
     pub record: Option<[u8; 32]>,
@@ -138,6 +152,8 @@ pub struct Name {
 
 impl Name {
     fn of(row: &Row) -> rusqlite::Result<Self> {
+        let spent = optional(row, "spent")?;
+        let spent = spent.map(|height| format!("the block {height} spends the output that holds the token"));
         Ok(Name {
             name: row.get("name")?,
             free: row.get("free")?,
@@ -146,8 +162,9 @@ impl Name {
             output: row.get("output")?,
             script: row.get("script")?,
             expiry: optional(row, "expiry")?,
-            held: row.get("held")?,
-            why: row.get("why")?,
+            held: spent.is_none() && row.get("held")?,
+            why: spent.map_or_else(|| row.get("why"), |spent| Ok(Some(spent)))?,
+            checked: number(row, "checked")?,
             due: row.get("due")?,
             unknown_since: optional(row, "unknown_since")?,
             record: row.get("record")?,
@@ -172,12 +189,22 @@ impl Name {
 
     pub fn context(&self, roots: &Roots) -> Result<Context, StoreError> {
         if self.free {
+            roots.free.ok_or(StoreError::NotServed)?;
             return free_context(roots, &self.name).ok_or(StoreError::Broken("an alias"));
         }
-        let root = roots.paid.as_ref().ok_or(StoreError::OtherRoot)?.contract_id();
+        let root = roots.paid.as_ref().ok_or(StoreError::NotServed)?.contract_id();
         let script = self.script.clone().ok_or(StoreError::Broken("a paid name without a script"))?;
-        let output = Self::outpoint(&self.output)?;
+        // a name that the watch cannot read again must not stay in the zone
+        let Known { output, .. } = self.known()?;
         Ok(Context::paid(root, roots.network, &self.name, output, ScriptBuf::from_bytes(script)))
+    }
+
+    /// None if the publisher does not serve the root of the name.
+    fn served(&self, roots: &Roots) -> Result<Option<Context>, StoreError> {
+        match self.context(roots) {
+            Err(StoreError::NotServed) => Ok(None),
+            context => context.map(Some),
+        }
     }
 }
 
@@ -256,11 +283,17 @@ impl Store {
         // the texts can have other ends for a new version of the program
         tx.execute("UPDATE names SET plan_at = 0", [])?;
         tx.commit()?;
-        Ok(Store { db, rules, chain: ChainState::NotRead })
+        Ok(Store { db, rules, chain: ChainState::NotRead, plans: true })
     }
 
     pub fn name(&self, name: &str) -> Result<Option<Name>, StoreError> {
         self::name(&self.db, name)
+    }
+
+    /// Why this name has no plan, whatever its state is.
+    pub fn fault(&self, name: &Name) -> Option<StoreError> {
+        let context = name.context(&self.rules.roots);
+        context.and_then(|_| texts::current(&self.db, &name.name, &name.holder)).err()
     }
 
     /// The state of the name is the one at the tip that the watch knows.
@@ -278,11 +311,12 @@ impl Store {
             .collect()
     }
 
-    /// Forgets the blocks above `fork`. Every name that was checked above it is due.
+    /// Forgets the blocks above `fork` and what they spent. Every name that was checked above it is due.
     pub fn rewind(&mut self, fork: u64) -> Result<(), StoreError> {
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM blocks WHERE height > ?1", [int(fork)])?;
-        tx.execute("UPDATE names SET due = 1, checked = ?1 WHERE free = 0 AND checked > ?1", [int(fork)])?;
+        let sql = "UPDATE names SET due = 1, checked = ?1, spent = NULL WHERE free = 0 AND checked > ?1";
+        tx.execute(sql, [int(fork)])?;
         Ok(tx.commit()?)
     }
 
@@ -291,23 +325,32 @@ impl Store {
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM blocks", [])?;
         tx.execute("INSERT INTO blocks VALUES (?1, ?2)", params![int(height), hash.to_byte_array()])?;
-        tx.execute("UPDATE names SET due = 1, checked = 0, touched = ?1 WHERE free = 0", [int(height)])?;
+        let sql = "UPDATE names SET due = 1, checked = 0, touched = ?1, spent = NULL WHERE free = 0";
+        tx.execute(sql, [int(height)])?;
         Ok(tx.commit()?)
     }
 
-    /// Stores the hash of the next block. Every name with a payment or a spend of its token in the block is due.
-    pub fn add_block(&mut self, height: u64, hash: &BlockHash, block: &Block) -> Result<(), StoreError> {
+    /// Stores the hash of the next block. Every name with a payment in the block is due. The record of a name whose
+    /// output the block spends ends here: a later reading can fail, and only a reorganization undoes the spend.
+    pub fn add_block(&mut self, height: u64, hash: &BlockHash, block: &Block, now: u64) -> Result<(), StoreError> {
+        let (chain, rules) = (self.chain, &self.rules);
         let tx = self.db.transaction()?;
         {
             let sql = "UPDATE names SET due = 1, touched = ?2 WHERE claim = ?1 OR renewal = ?1";
             let mut paid = tx.prepare_cached(sql)?;
-            let mut spent = tx.prepare_cached("UPDATE names SET due = 1, touched = ?2 WHERE output = ?1")?;
+            let sql = "UPDATE names SET spent = ?2, checked = ?2 WHERE output = ?1 RETURNING name";
+            let mut spent = tx.prepare_cached(sql)?;
             for transaction in &block.txdata {
                 for output in &transaction.output {
                     paid.execute(params![output.script_pubkey.as_bytes(), int(height)])?;
                 }
                 for input in &transaction.input {
-                    spent.execute(params![serialize(&input.previous_output), int(height)])?;
+                    let names = spent.query_map(params![serialize(&input.previous_output), int(height)], |row| {
+                        row.get::<_, String>(0)
+                    })?;
+                    for name in names {
+                        plan::renew(&tx, rules, chain, &name?, now)?;
+                    }
                 }
             }
         }
@@ -318,17 +361,17 @@ impl Store {
 
     /// The names whose state has to be read at the tip with this height.
     pub fn due(&self, tip: u64) -> Result<Vec<Known>, StoreError> {
-        let mut query =
-            self.db.prepare_cached("SELECT * FROM names WHERE free = 0 AND (due = 1 OR next <= ?1) ORDER BY name")?;
-        query.query_map([int(tip)], Name::of)?.map(|name| name?.known()).collect()
+        let mut query = self.db.prepare_cached(&format!("SELECT * FROM names WHERE {DUE} ORDER BY name"))?;
+        let names = query.query_map([int(tip)], Name::of)?.collect::<Result<Vec<_>, _>>()?;
+        // a name with a wrong value has no plan, and it does not stop the others
+        Ok(names.iter().filter_map(|name| name.known().ok()).collect())
     }
 
     /// So many names wait for a reading at the last block.
     pub fn waiting(&self) -> Result<u64, StoreError> {
         let last = "SELECT max(height) FROM blocks";
         let last: i64 = self.db.query_row(last, [], |row| row.get::<_, Option<i64>>(0))?.unwrap_or(0);
-        let mut query =
-            self.db.prepare_cached("SELECT count(*) AS n FROM names WHERE free = 0 AND (due = 1 OR next <= ?1)")?;
+        let mut query = self.db.prepare_cached(&format!("SELECT count(*) AS n FROM names WHERE {DUE}"))?;
         Ok(query.query_row([last], |row| number(row, "n"))?)
     }
 
@@ -348,18 +391,19 @@ impl Store {
                  WHERE name = ?1 AND output = ?2",
                 params![known.label, output, int(now)],
             )?,
-            Fate::Held { tip, .. } | Fate::Gone { tip, .. } => {
+            Fate::Held { tip, .. } | Fate::Gone { tip, .. } | Fate::Waits { tip, .. } => {
                 let (expiry, why) = match fate {
                     Fate::Held { expiry, .. } => (Some(int(*expiry)), None),
-                    Fate::Gone { why, .. } => (None, Some(why.as_str())),
+                    Fate::Gone { why, .. } | Fate::Waits { why, .. } => (None, Some(why.as_str())),
                     Fate::Unknown(_) => (None, None),
                 };
+                let waits = matches!(fate, Fate::Waits { .. });
                 tx.execute(
                     "UPDATE names SET due = 0, unknown_since = NULL, plan_at = 0, held = ?4 IS NOT NULL,
                      expiry = coalesce(?4, expiry), why = ?5, checked = ?3,
-                     next = CASE WHEN ?3 < touched + ?6 THEN ?3 + 1 WHEN ?4 IS NOT NULL THEN ?4 + 1 END
+                     next = CASE WHEN ?7 OR ?3 < touched + ?6 THEN ?3 + 1 WHEN ?4 IS NOT NULL THEN ?4 + 1 END
                      WHERE name = ?1 AND output = ?2 AND checked <= ?3",
-                    params![known.label, output, int(*tip), expiry, why, int(waiting(rules))],
+                    params![known.label, output, int(*tip), expiry, why, int(waiting(rules)), waits],
                 )?
             }
         };
@@ -385,12 +429,26 @@ impl Store {
 
     // the uploads
 
-    /// True if the publisher has this consignment of the name and knows that it is still good.
-    pub fn has_proof(&self, name: &str, consignment: &[u8]) -> Result<bool, StoreError> {
+    /// The holder whose texts count now. None if the publisher has no good proof of the name. A free name needs none.
+    pub fn holder(&self, name: &str) -> Result<Option<Context>, StoreError> {
+        if has_alias_form(name) {
+            return Ok(free_context(&self.rules.roots, name));
+        }
+        let row = self.name(name)?.filter(|row| row.held);
+        row.map_or(Ok(None), |row| row.served(&self.rules.roots))
+    }
+
+    /// The delegation of this holder that the publisher has.
+    pub fn delegation(&self, holder: &Context) -> Result<Option<Signed>, StoreError> {
+        texts::delegation(&self.db, holder.name(), &holder.signer().to_string())
+    }
+
+    /// True if the publisher has the consignment of the name with this hash and knows that it is still good.
+    pub fn has_proof(&self, name: &str, consignment: &[u8; 32]) -> Result<bool, StoreError> {
         let Some(row) = self.name(name)?.filter(|row| row.held && self.is_known(row)) else { return Ok(false) };
         let mut query = self.db.prepare_cached("SELECT hash FROM consignments WHERE name = ?1")?;
         let stored: Option<Vec<u8>> = query.query_row([&row.name], |row| row.get(0)).optional()?;
-        Ok(stored.is_some_and(|hash| hash == hash_of(consignment)))
+        Ok(stored.is_some_and(|hash| hash == consignment))
     }
 
     /// Stores a proof that passed the checks, and its texts by the rules for each signer.
@@ -399,11 +457,12 @@ impl Store {
         label: &str,
         proved: &Proved,
         consignment: &[u8],
-        texts: &[String],
+        hash: &[u8; 32],
+        texts: &Checked,
         now: u64,
     ) -> Result<Vec<Report>, NotStored> {
         let (chain, rules) = (self.chain, &self.rules);
-        let root = rules.roots.paid.as_ref().ok_or(StoreError::OtherRoot)?;
+        let root = rules.roots.paid.as_ref().ok_or(StoreError::NotServed)?;
         let addresses = NameAddresses::new(root.key(), &root.contract_id(), label);
         let addresses = addresses.map_err(|_| StoreError::Broken("the addresses of a name"))?;
         let tx = self.db.transaction()?;
@@ -416,11 +475,14 @@ impl Store {
         {
             return Err(NotStored::Moved);
         }
-        let (holder, output) = (format!("utxo:{}", proved.output), serialize(&proved.output));
         let before = self::name(&tx, label)?;
+        // a slow check must not replace the result of a later one
+        if before.as_ref().is_some_and(|before| before.checked > proved.tip.0) {
+            return Err(NotStored::Moved);
+        }
+        let (holder, output) = (format!("utxo:{}", proved.output), serialize(&proved.output));
         let same = before.as_ref().is_some_and(|before| before.output.as_ref() == Some(&output));
         if !same {
-            let hash = hash_of(consignment);
             tx.execute("INSERT OR REPLACE INTO consignments VALUES (?1, ?2, ?3)", params![label, hash, consignment])?;
         }
         let tip = int(proved.tip.0);
@@ -429,7 +491,7 @@ impl Store {
             "INSERT INTO names (name, free, holder, owner, output, script, claim, renewal, expiry, held, checked, touched, next)
              VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9, ?10)
              ON CONFLICT (name) DO UPDATE SET holder = ?2, owner = ?3, output = ?4, script = ?5, expiry = ?8, held = 1,
-             why = NULL, checked = ?9, touched = ?9, next = ?10, due = 0, unknown_since = NULL",
+             why = NULL, spent = NULL, checked = ?9, touched = ?9, next = ?10, due = 0, unknown_since = NULL",
             params![
                 label,
                 holder,
@@ -445,7 +507,7 @@ impl Store {
         )?;
         let reports = texts::add(&tx, rules, chain, label, texts, now)?;
         // two mirrors of each other would else never come to an end
-        if !same || before.is_some_and(|before| !before.held) {
+        if !same {
             changed(&tx, label)?;
         }
         tx.commit()?;
@@ -453,7 +515,7 @@ impl Store {
     }
 
     /// Stores texts of a name that the publisher has, or of a free name.
-    pub fn add_texts(&mut self, name: &str, texts: &[String], now: u64) -> Result<Vec<Report>, NotStored> {
+    pub fn add_texts(&mut self, name: &str, texts: &Checked, now: u64) -> Result<Vec<Report>, NotStored> {
         let (chain, rules) = (self.chain, &self.rules);
         let tx = self.db.transaction()?;
         let before = self::name(&tx, name)?;
@@ -497,7 +559,8 @@ impl Store {
     /// The proof of a name without its consignment. None if the name has no good proof.
     fn good_name(&self, name: &str) -> Result<Option<Proof>, StoreError> {
         let Some(row) = self.name(name)?.filter(|row| row.held) else { return Ok(None) };
-        let root = *row.context(&self.rules.roots)?.root();
+        let Some(context) = row.served(&self.rules.roots)? else { return Ok(None) };
+        let root = *context.root();
         let texts = texts::current(&self.db, name, &row.holder)?.iter().map(|text| text.encode()).collect();
         Ok(Some(Proof { root, name: name.into(), consignment: None, texts }))
     }
@@ -532,10 +595,11 @@ impl Store {
     }
 
     /// The names with a record that counts, behind the name `after`, in the order of their bytes: the name, the holder,
-    /// the expiry height of a paid name, the digest of the delegation and the digest of the record.
+    /// the expiry height of a paid name, the digest of the delegation and the digest of the record. The plan gives no
+    /// record to a name that is not held.
     pub fn directory(&self, free: bool, after: &str, count: u64, now: u64) -> Result<Vec<Entry>, StoreError> {
         let mut query = self.db.prepare_cached(
-            "SELECT * FROM names WHERE free = ?1 AND name > ?2 AND held = 1 AND record IS NOT NULL AND live_until > ?3
+            "SELECT * FROM names WHERE free = ?1 AND name > ?2 AND record IS NOT NULL AND live_until > ?3
              ORDER BY name LIMIT ?4",
         )?;
         let rows = query.query_map(params![free, after, int(now), int(count)], |row| {

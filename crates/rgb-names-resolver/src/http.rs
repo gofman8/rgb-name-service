@@ -11,6 +11,8 @@ use ureq::{Agent, AgentBuilder, Response, Transport};
 
 /// The time for one complete answer.
 pub const TIME_LIMIT: Duration = Duration::from_secs(60);
+/// The slowest transfer of a large proof that a time limit allows.
+const BYTES_IN_SECOND: u64 = 256 * 1024;
 /// The document that leads from a domain to its interface and its roots.
 pub const DOCUMENT: &str = "/.well-known/rgb-names.json";
 /// The most bytes of this document and of an answer with an error.
@@ -134,10 +136,16 @@ fn root<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<[u8; 32]>, 
     root.map_err(|_| serde::de::Error::custom("the root has no 64 hexadecimal digits"))
 }
 
+/// The time that an upload or an answer with at most `limit` bytes gets beside its fixed time.
+pub fn more_time(limit: u64) -> Duration {
+    Duration::from_secs(limit / BYTES_IN_SECOND)
+}
+
 /// Asks publishers and mirrors.
 #[derive(Clone, Debug)]
 pub struct Client {
     agent: Agent,
+    limit: Duration,
 }
 
 impl Default for Client {
@@ -147,10 +155,10 @@ impl Default for Client {
 }
 
 impl Client {
-    /// Ends each question after this time.
+    /// Ends each question after this time. A question that allows a large answer gets [`more_time`].
     pub fn new(limit: Duration) -> Self {
         // a redirect could lead to a server of this computer
-        Client { agent: AgentBuilder::new().timeout(limit).redirects(0).build() }
+        Client { agent: AgentBuilder::new().redirects(0).build(), limit }
     }
 
     /// Reads at most `limit` bytes.
@@ -174,7 +182,8 @@ impl Client {
 
     fn ask(&self, address: &Address, path: &str, tag: Option<&[u8; 32]>, limit: u64) -> Result<Found, HttpError> {
         use bitcoin::hex::DisplayHex;
-        let mut request = self.agent.get(&format!("{address}{path}"));
+        let time = self.limit.saturating_add(more_time(limit));
+        let mut request = self.agent.get(&format!("{address}{path}")).timeout(time);
         if let Some(tag) = tag {
             request = request.set("If-None-Match", &format!("\"{}\"", tag.as_hex()));
         }
@@ -291,6 +300,18 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let closed = format!("http://{closed}").parse().unwrap();
         assert!(matches!(client.get(&closed, "/a", 100), Err(HttpError::Connection(_))));
+    }
+
+    #[test]
+    fn a_large_answer_gets_more_time() {
+        let server = TestServer::new(|_| {
+            std::thread::sleep(Duration::from_millis(900));
+            answer(200, "", b"a")
+        });
+        let client = Client::new(Duration::from_millis(300));
+        let get = |limit: u64| client.get(&server.address(), "/a", limit);
+        assert_eq!(get(BYTES_IN_SECOND - 1), Err(HttpError::TimeLimit));
+        assert_eq!(get(BYTES_IN_SECOND * 5), Ok(b"a".to_vec()));
     }
 
     #[test]

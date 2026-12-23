@@ -10,14 +10,17 @@ use rgb_names::root::{ChainNet, MAX_FILE, PaidRoot, RootError, network};
 use rgb_names::spec::free_root_id;
 use rgb_names::uri::MAX_PUBLISHED_URI;
 use rgb_names_resolver::http::{Address, HttpError};
-use rgb_names_verify::{MAX_CONSIGNMENT, MAX_PROOF};
+use rgb_names_verify::{MAX_CONSIGNMENT, MAX_PROOF, MAX_TEXTS};
 use serde::{Deserialize, Serialize};
 
 use crate::dns::{DnsError, Key, KeyError, Zone};
+use crate::texts::KEPT_TEXTS;
 
 /// The most bytes of the configuration and of a file with a secret.
 const MAX_TEXT: u64 = 1 << 20;
 const PORT: u16 = 8353;
+/// More bytes than a proof has beside its consignment and its texts.
+const FRAME: usize = 256;
 
 /// The configuration file. A relative path counts from the folder of this file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -116,8 +119,12 @@ impl MirrorConfig {
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Limits {
     pub uri_bytes: usize,
-    /// The body with the texts of one name.
+    /// The texts of one name in one upload or in one copy.
+    pub texts: usize,
+    /// Their bytes, and the bytes of an upload without a consignment.
     pub text_bytes: usize,
+    /// An upload needs up to four times these bytes of memory while it is read and once while it waits, which is 256 MiB
+    /// and 64 MiB at [`MAX_CONSIGNMENT`], and `queue` and `parallel_checks` together bound the uploads at one time.
     pub consignment_bytes: usize,
     pub writes_per_minute: u32,
     pub reads_per_minute: u32,
@@ -127,9 +134,11 @@ pub struct Limits {
     pub parallel_checks: usize,
     /// Uploads that wait for a check.
     pub queue: usize,
-    /// Uploads of one address at one time.
+    /// Uploads of one address at one time, also after an answer without a result while the check still runs. It is lower
+    /// than `parallel_checks`, so that one address never holds every check.
     pub parallel_uploads: u32,
-    /// Seconds for the upload of a body, for the wait in the queue and for one check.
+    /// Seconds for the upload of a body, for the wait in the queue and for one check. The upload of a proof gets more by
+    /// [`more_time`](rgb_names_resolver::http::more_time).
     pub check_seconds: u64,
     pub new_aliases_per_day: u32,
     pub aliases: u64,
@@ -137,12 +146,16 @@ pub struct Limits {
     pub alias_days: u64,
     pub connections: usize,
     pub connections_per_address: u32,
+    /// Proofs that clients read at one time. Each stays in memory until its client has read it.
+    pub proofs: usize,
+    pub proofs_per_address: u32,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Limits {
             uri_bytes: MAX_PUBLISHED_URI,
+            texts: 8,
             text_bytes: 8 << 10,
             consignment_bytes: 5 << 20,
             writes_per_minute: 30,
@@ -151,23 +164,25 @@ impl Default for Limits {
             texts_per_day: 200,
             parallel_checks: 4,
             queue: 100,
-            parallel_uploads: 4,
+            parallel_uploads: 2,
             check_seconds: 60,
             new_aliases_per_day: 20,
             aliases: 100_000,
             alias_days: 30,
             connections: 1_000,
             connections_per_address: 100,
+            proofs: 100,
+            proofs_per_address: 10,
         }
     }
 }
 
 impl Limits {
-    /// The most bytes of the JSON form of a proof.
-    pub fn proof_bytes(&self) -> usize {
+    /// The most bytes of the JSON form of a proof. A free name has no consignment.
+    pub fn proof_bytes(&self, free: bool) -> usize {
         // Base64 has 4 characters for 3 bytes
-        let consignment = (self.consignment_bytes / 3).saturating_add(1).saturating_mul(4);
-        consignment.saturating_add(self.text_bytes).min(MAX_PROOF)
+        let consignment = if free { 0 } else { (self.consignment_bytes / 3).saturating_add(1).saturating_mul(4) };
+        consignment.saturating_add(self.text_bytes).saturating_add(FRAME).min(MAX_PROOF)
     }
 
     pub fn check_time(&self) -> Duration {
@@ -223,7 +238,7 @@ pub enum ConfigError {
     HalfZone,
     #[error("the publisher that this one copies: {0}")]
     Mirror(#[from] HttpError),
-    #[error("the limit {0} is 0 or too large")]
+    #[error("the limit {0} is too low or too high")]
     Limit(&'static str),
     #[error("the TSIG key: {0}")]
     Key(#[from] KeyError),
@@ -294,14 +309,17 @@ impl Config {
         let most = usize::MAX >> 4;
         for (name, good) in [
             ("uriBytes", (1..=MAX_PUBLISHED_URI).contains(&limits.uri_bytes)),
+            ("texts", (KEPT_TEXTS..=MAX_TEXTS).contains(&limits.texts)),
             ("textBytes", (1..=MAX_PROOF).contains(&limits.text_bytes)),
             ("consignmentBytes", (1..=MAX_CONSIGNMENT).contains(&limits.consignment_bytes)),
             ("parallelChecks", (1..=most).contains(&limits.parallel_checks)),
             ("queue", limits.queue <= most),
-            ("parallelUploads", limits.parallel_uploads > 0),
+            ("parallelUploads", (1..limits.parallel_checks).contains(&(limits.parallel_uploads as usize))),
             ("checkSeconds", limits.check_seconds > 0),
             ("connections", (1..=most).contains(&limits.connections)),
             ("connectionsPerAddress", limits.connections_per_address > 0),
+            ("proofs", (1..=most).contains(&limits.proofs)),
+            ("proofsPerAddress", limits.proofs_per_address > 0),
             ("pollSeconds", self.poll_seconds > 0),
             ("compareSeconds", self.compare_seconds > 0),
             ("mirrorOf.pollSeconds", self.mirror_of.as_ref().is_none_or(|mirror| mirror.poll_seconds > 0)),
@@ -383,6 +401,12 @@ mod tests {
         let config = read(|json| json["limits"] = json!({ "aliases": 7 })).unwrap();
         assert_eq!(config.limits, Limits { aliases: 7, ..Limits::default() });
 
+        // the proof of a free name has no consignment, which has the form of Base64
+        let limits = Limits { consignment_bytes: 300, text_bytes: 1_000, ..Limits::default() };
+        assert_eq!([true, false].map(|free| limits.proof_bytes(free)), [1_000 + FRAME, 1_404 + FRAME]);
+        let most = Limits { consignment_bytes: MAX_CONSIGNMENT, text_bytes: MAX_PROOF, ..Limits::default() };
+        assert_eq!(most.proof_bytes(false), MAX_PROOF);
+
         // a mirror without a zone
         let mirror = read(|json| {
             (json["domain"], json["dns"]) = (Value::Null, Value::Null);
@@ -410,11 +434,24 @@ mod tests {
             (|json| json["mirrorOf"] = json!({ "url": "http://other.example" }), "starts with https://"),
             (
                 |json| json["mirrorOf"] = json!({ "url": "https://other.example", "pollSeconds": 0 }),
-                "the limit mirrorOf.pollSeconds is 0",
+                "the limit mirrorOf.pollSeconds is too low",
             ),
-            (|json| json["limits"] = json!({ "parallelChecks": 0 }), "the limit parallelChecks is 0"),
-            (|json| json["limits"] = json!({ "uriBytes": 901 }), "the limit uriBytes is 0 or too large"),
-            (|json| json["pollSeconds"] = 0.into(), "the limit pollSeconds is 0"),
+            (|json| json["limits"] = json!({ "parallelChecks": 0 }), "the limit parallelChecks is too low"),
+            (|json| json["limits"] = json!({ "uriBytes": 901 }), "the limit uriBytes is too low or too high"),
+            (|json| json["limits"] = json!({ "texts": KEPT_TEXTS - 1 }), "the limit texts is too low"),
+            (|json| json["limits"] = json!({ "texts": MAX_TEXTS + 1 }), "the limit texts is too low or too high"),
+            (
+                |json| json["limits"] = json!({ "consignmentBytes": MAX_CONSIGNMENT + 1 }),
+                "the limit consignmentBytes is too low or too high",
+            ),
+            // one address must not hold every place for checks
+            (
+                |json| json["limits"] = json!({ "parallelChecks": 4, "parallelUploads": 4 }),
+                "the limit parallelUploads is too low or too high",
+            ),
+            (|json| json["limits"] = json!({ "proofs": 0 }), "the limit proofs is too low"),
+            (|json| json["limits"] = json!({ "proofsPerAddress": 0 }), "the limit proofsPerAddress is too low"),
+            (|json| json["pollSeconds"] = 0.into(), "the limit pollSeconds is too low"),
             (
                 |json| (json["paidRoot"], json["freeRoot"]) = (Value::Null, false.into()),
                 "neither a paid root nor the free root",

@@ -73,6 +73,7 @@ impl TestPublisher {
             "listen": address,
             "database": "publisher.sqlite",
             "paidRoot": { "file": "root.rgb", "id": hex(&root.contract_id) },
+            "freeRoot": true,
             "source": source,
             "dns": { "server": dns.server, "keyFile": "zone-key" },
             "pollSeconds": 1,
@@ -135,6 +136,16 @@ impl TestPublisher {
         fs::write(&new, seconds.to_string()).and_then(|()| fs::rename(new, file)).expect("the clock of the program");
     }
 
+    /// Replaces fields of the configuration for the next start. Gives the whole configuration before.
+    pub fn configure(&self, more: &Value) -> Value {
+        let file = self.folder.path().join("publisher.json");
+        let before: Value = serde_json::from_slice(&fs::read(&file).expect("the configuration")).expect("a JSON value");
+        let mut config = before.clone();
+        config.as_object_mut().expect("an object").extend(more.as_object().expect("an object").clone());
+        fs::write(file, config.to_string()).expect("the configuration");
+        before
+    }
+
     pub fn url(&self, path: &str) -> String {
         format!("http://{}{path}", self.address)
     }
@@ -166,7 +177,7 @@ impl TestPublisher {
 
     /// Waits until the program has read the state of every name at the tip of the node.
     pub fn follow(&self, stack: &Stack) {
-        let expected = json!({ "block": stack.height(), "chain": "known", "waiting": 0 });
+        let expected = json!({ "block": stack.height(), "chain": "known", "waiting": 0, "plans": "good" });
         wait("the publisher reaches the node", || self.get("/v1/status").1 == expected);
     }
 
@@ -206,6 +217,14 @@ impl TestPublisher {
     /// Waits until the zone has no record of the name. False if it has one after the time limit.
     pub fn loses(&self, name: &str) -> bool {
         reaches(|| self.uri(name).is_none())
+    }
+
+    /// The lines of the directory of a root.
+    pub fn directory(&self, root: &[u8; 32]) -> String {
+        match self.get(&format!("/v1/directory/{}", hex(root))) {
+            (200, Value::String(lines)) => lines,
+            other => panic!("no directory: {other:?}"),
+        }
     }
 
     /// The state of the name and the reason, as the publisher gives them.

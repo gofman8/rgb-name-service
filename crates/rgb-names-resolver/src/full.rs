@@ -11,7 +11,9 @@ use rgb_names::root::{ChainNet, MAX_FILE, PaidRoot, RootError};
 use rgb_names::select::Selected;
 use rgb_names::spec::free_root_id;
 use rgb_names_chain::{Source, SourceError};
-use rgb_names_verify::{MAX_PROOF, Proof, ProofFormError, Refusal, Verified, verify_free, verify_under};
+use rgb_names_verify::{
+    MAX_CONSIGNMENT, MAX_PROOF, Proof, ProofFormError, Refusal, Verified, verify_free, verify_under,
+};
 use serde::Deserialize;
 
 use crate::http::{Address, Client, Document, HttpError};
@@ -19,6 +21,8 @@ use crate::light::{self, Answer, ResolveError, Resolver};
 
 /// The most bytes of the local file about the domains.
 const MAX_DOMAINS: u64 = 1 << 20;
+/// The most bytes of the proof of a free name, which has no consignment.
+const MAX_FREE_PROOF: usize = MAX_PROOF - MAX_CONSIGNMENT.div_ceil(3) * 4;
 
 /// Opens the source of Bitcoin data that the user chose. Only a readable name needs it.
 pub type Open<'a> = &'a dyn Fn() -> Result<Box<dyn Source>, SourceError>;
@@ -73,9 +77,13 @@ pub enum FullError {
     Refused(#[from] Refusal),
     #[error("the record or its invoice ended during the check")]
     Ended,
-    /// The zone is wrong, or it still shows an older record.
-    #[error("the DNS gives {dns} and the record that the holder signed gives {signed}")]
-    OtherUri { dns: String, signed: String },
+    /// The zone is wrong, or a cache of the DNS still has an older record. `ask_again` is the end of the answer of the
+    /// DNS in Unix seconds.
+    #[error(
+        "the DNS gives {dns} and the record that the holder signed gives {signed}; pay to neither: the DNS can be up to \
+         one TTL behind, so ask again at the Unix time {ask_again}"
+    )]
+    OtherUri { dns: String, signed: String, ask_again: u64 },
 }
 
 /// The local file of the user: which root a domain serves and where a publisher or a mirror gives the proofs.
@@ -242,10 +250,7 @@ impl Full {
         if matches!(root, Root::Paid(_)) && source.is_none() {
             return Err(FullError::NoSource);
         }
-        let mut answer = self.resolver.answer(input, network, &clock)?;
-        let checked = self.check(&answer.input, &answer.uri, &root, network, source, &clock)?;
-        answer.cache_until = answer.cache_until.min(live_until(checked.selected()));
-        Ok(FullAnswer { answer, root: root.id(), checked })
+        self.check(self.resolver.answer(input, network, &clock)?, &root, network, source, &clock)
     }
 
     fn root(&self, input: &Input, network: ChainNet) -> Result<Root, FullError> {
@@ -259,20 +264,21 @@ impl Full {
         }
     }
 
-    /// Fetches the proof, checks it and compares its record with the URI from the DNS.
+    /// Fetches the proof, checks it and compares its record with the answer of the DNS.
     fn check(
         &self,
-        input: &Input,
-        dns: &str,
+        mut answer: Answer,
         root: &Root,
         network: ChainNet,
         source: Option<Open>,
         clock: &dyn Fn() -> u64,
-    ) -> Result<Checked, FullError> {
+    ) -> Result<FullAnswer, FullError> {
+        let input = &answer.input;
         let interface = self.interface(input, root)?;
         let name = input.name.text();
-        let json = self.client.get(&interface, &format!("/v1/names/{name}"), MAX_PROOF as u64)?;
-        let proof = Proof::from_json(&json)?;
+        let limit = if matches!(root, Root::Free(_)) { MAX_FREE_PROOF } else { MAX_PROOF };
+        // the JSON form of a large proof does not stay in memory during the check
+        let proof = Proof::from_json(&self.client.get(&interface, &format!("/v1/names/{name}"), limit as u64)?)?;
         if proof.name != name {
             return Err(FullError::OtherName);
         }
@@ -287,14 +293,17 @@ impl Full {
             Root::Free(_) => Checked::Free(Box::new(verify_free(network, &name, &proof.texts, clock())?)),
         };
         // the checks can take longer than the rest of the time of an invoice
-        if clock() >= live_until(checked.selected()) {
+        let end = live_until(checked.selected());
+        if clock() >= end {
             return Err(FullError::Ended);
         }
         let signed = &checked.selected().uri;
-        if signed != dns {
-            return Err(FullError::OtherUri { dns: dns.into(), signed: signed.clone() });
+        if *signed != answer.uri {
+            let (dns, signed) = (answer.uri, signed.clone());
+            return Err(FullError::OtherUri { dns, signed, ask_again: answer.cache_until });
         }
-        Ok(checked)
+        answer.cache_until = answer.cache_until.min(end);
+        Ok(FullAnswer { answer, root: root.id(), checked })
     }
 
     /// The interface that gives the proof. It has to serve the root that counts for the name.
@@ -371,13 +380,26 @@ mod tests {
         json!({ "interface": "https://elsewhere.example", "paidRoot": null, "freeRoot": id }).to_string()
     }
 
-    /// The check of a free name against the URI from the DNS. A question for Bitcoin data ends the test.
-    fn check_free(name: &FreeName, dns: &str, document: String, proof: String, now: u64) -> Result<Checked, FullError> {
-        let server = publisher(document, proof);
+    /// The answer of the DNS for a free name with this URI.
+    fn from_dns(name: &FreeName, uri: &str) -> Answer {
         let input = input::read(&format!("{}@names.example", name.alias)).unwrap();
-        let root = full(Domains::default()).root(&input, NETWORK).unwrap();
+        let invoice = rgb_names::uri::invoice(uri).unwrap();
+        Answer { input, uri: uri.into(), invoice, cache_until: NOW + 300, proof: vec![] }
+    }
+
+    /// The check of a free name against the URI from the DNS. A question for Bitcoin data ends the test.
+    fn check_free(
+        name: &FreeName,
+        dns: &str,
+        document: String,
+        proof: String,
+        now: u64,
+    ) -> Result<FullAnswer, FullError> {
+        let server = publisher(document, proof);
+        let answer = from_dns(name, dns);
+        let root = full(Domains::default()).root(&answer.input, NETWORK).unwrap();
         let no_source: Open = &|| panic!("a free name asks a source of Bitcoin data");
-        with_publisher(&server).check(&input, dns, &root, NETWORK, Some(no_source), &|| now)
+        with_publisher(&server).check(answer, &root, NETWORK, Some(no_source), &|| now)
     }
 
     #[test]
@@ -387,15 +409,22 @@ mod tests {
         let run = |dns: &str, document: String, proof: &Proof, now| {
             check_free(&name, dns, document, proof.to_json().unwrap(), now)
         };
-        let checked = run(&dns, document(Some(root)), &good, NOW).unwrap();
+        let FullAnswer { answer, root: found, checked } = run(&dns, document(Some(root)), &good, NOW).unwrap();
         assert!(matches!(checked, Checked::Free(_)) && checked.selected().uri == dns);
+        assert_eq!((answer.cache_until, found), (NOW + 300, root));
 
         let other = run(&uri("b", None), document(Some(root)), &good, NOW).unwrap_err();
-        assert!(matches!(&other, FullError::OtherUri { dns, signed }
-            if *dns == uri("b", None) && *signed == uri("a", None)));
+        assert!(matches!(&other, FullError::OtherUri { dns, signed, ask_again }
+            if *dns == uri("b", None) && *signed == uri("a", None) && *ask_again == NOW + 300));
         assert_eq!(
             other.to_string(),
-            format!("the DNS gives {} and the record that the holder signed gives {}", uri("b", None), uri("a", None))
+            format!(
+                "the DNS gives {} and the record that the holder signed gives {}; pay to neither: the DNS can be up to \
+                 one TTL behind, so ask again at the Unix time {}",
+                uri("b", None),
+                uri("a", None),
+                NOW + 300
+            )
         );
 
         // the document or the proof names another root
@@ -415,7 +444,7 @@ mod tests {
         let renamed = Proof { name: name.alias.clone(), ..foreign };
         let refused = run(&dns, document(Some(root)), &renamed, NOW);
         assert!(matches!(refused, Err(FullError::Refused(refusal)) if refusal.check == check::RECORD));
-        assert!(matches!(run(&dns, document(Some(root)), &good, NOW + 999), Ok(Checked::Free(_))));
+        assert!(run(&dns, document(Some(root)), &good, NOW + 999).is_ok());
         let refused = run(&dns, document(Some(root)), &good, NOW + 1_000).unwrap_err();
         let FullError::Refused(Refusal { check: 6, reason: Reason::Record(no), .. }) = &refused else {
             panic!("{refused}")
@@ -425,6 +454,8 @@ mod tests {
         // no proof at all
         let refused = |document: String, proof: &str| check_free(&name, &dns, document, proof.into(), NOW).unwrap_err();
         assert!(matches!(refused(document(Some(root)), "{}"), FullError::Form(_)));
+        let long = " ".repeat(MAX_FREE_PROOF + 1);
+        assert!(matches!(refused(document(Some(root)), &long), FullError::Http(HttpError::TooLong(_))));
         assert!(matches!(refused("{}".into(), "{}"), FullError::Http(HttpError::Document)));
     }
 
@@ -434,14 +465,15 @@ mod tests {
         let dns = uri("a", Some(NOW + 10));
         let proof = name.proof(&[name.record(1, NOW + 1_000, &dns)]).to_json().unwrap();
         let server = publisher(document(free_root_id(NETWORK)), proof);
-        let input = input::read(&format!("{}@names.example", name.alias)).unwrap();
+        let answer = from_dns(&name, &dns);
         let run = |later: u64| {
             let (full, asked) = (with_publisher(&server), std::cell::Cell::new(0));
             let clock = || if asked.replace(asked.get() + 1) == 0 { NOW + 9 } else { later };
-            let root = full.root(&input, NETWORK).unwrap();
-            full.check(&input, &dns, &root, NETWORK, None, &clock)
+            let root = full.root(&answer.input, NETWORK).unwrap();
+            full.check(answer.clone(), &root, NETWORK, None, &clock)
         };
-        assert!(run(NOW + 9).is_ok());
+        // nobody uses the answer after the end of the record
+        assert_eq!(run(NOW + 9).unwrap().answer.cache_until, NOW + 10);
         assert!(matches!(run(NOW + 10), Err(FullError::Ended)));
     }
 

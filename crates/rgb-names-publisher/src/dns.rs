@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bitcoin::base64::Engine;
 use bitcoin::base64::prelude::BASE64_STANDARD;
 use hickory_proto::op::update_message::UpdateMessage;
-use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::TXT;
 use hickory_proto::rr::rdata::tsig::{TsigAlgorithm, TsigError};
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType, TSigVerifier, TSigner};
@@ -316,8 +316,7 @@ impl Exchange {
             return Err(refusal.into());
         }
         self.verifier.verify(&bytes).map_err(|_| DnsError::NotSigned)?;
-        let head = &answer.metadata;
-        if (head.id, head.message_type, head.op_code) != (self.id, MessageType::Response, self.op_code) {
+        if (answer.metadata.id, answer.metadata.op_code) != (self.id, self.op_code) {
             return Err(DnsError::Answer);
         }
         Ok(answer)
@@ -345,8 +344,13 @@ fn refusal(answer: &Message) -> Option<Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hickory_proto::op::MessageType;
+    use hickory_proto::rr::TSigResponseContext;
     use hickory_proto::rr::rdata::TSIG;
     use hickory_proto::rr::rdata::tsig::make_tsig_record;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
 
     fn secret() -> String {
         BASE64_STANDARD.encode([7; MIN_SECRET])
@@ -475,6 +479,52 @@ mod tests {
         assert_eq!(answer(ResponseCode::NotAuth, Some(TsigError::BadSig)), Some(Refusal::Signature));
         assert_eq!(answer(ResponseCode::NotAuth, Some(TsigError::BadTime)), Some(Refusal::Clock));
         assert_eq!(answer(ResponseCode::NotAuth, Some(TsigError::Unknown(420))), Some(Refusal::Code(420)));
+    }
+
+    /// The result of an update whose answer gets this change before the server signs it with this secret.
+    fn answered(change: fn(&mut Message), secret: Option<[u8; MIN_SECRET]>) -> Result<(), DnsError> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let zone = Zone::new(listener.local_addr().unwrap(), "names.example", &key()).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut length = [0; 2];
+            stream.read_exact(&mut length).unwrap();
+            let mut bytes = vec![0; u16::from_be_bytes(length).into()];
+            stream.read_exact(&mut bytes).unwrap();
+            let update = Message::from_vec(&bytes).unwrap();
+            let mut answer = Message::query();
+            answer.metadata.id = update.metadata.id;
+            (answer.metadata.message_type, answer.metadata.op_code) = (MessageType::Response, OpCode::Update);
+            change(&mut answer);
+            if let Some(secret) = secret {
+                let signer = TSigner::new(secret.to_vec(), TsigAlgorithm::HmacSha256, key().name, FUDGE).unwrap();
+                let request = &update.signature().unwrap().data;
+                let context =
+                    TSigResponseContext::new(answer.metadata.id, request.time, signer, request.mac.clone(), None);
+                answer.set_signature(context.sign(&answer.to_vec().unwrap()).unwrap());
+            }
+            let answer = answer.to_vec().unwrap();
+            stream.write_all(&[&(answer.len() as u16).to_be_bytes(), &answer[..]].concat()).unwrap();
+        });
+        let result = zone.remove("alice");
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn only_a_signed_answer_to_the_message_counts() {
+        let good = Some([7; MIN_SECRET]);
+        assert_eq!(answered(|_| {}, good), Ok(()));
+        assert_eq!(answered(|_| {}, Some([8; MIN_SECRET])), Err(DnsError::NotSigned));
+        assert_eq!(answered(|_| {}, None), Err(DnsError::NotSigned));
+        // the library takes a message that is no answer as not signed
+        assert_eq!(
+            answered(|answer| answer.metadata.message_type = MessageType::Query, good),
+            Err(DnsError::NotSigned)
+        );
+        // each of these answers has a good signature
+        assert_eq!(answered(|answer| answer.metadata.id ^= 1, good), Err(DnsError::Answer));
+        assert_eq!(answered(|answer| answer.metadata.op_code = OpCode::Query, good), Err(DnsError::Answer));
     }
 
     #[test]

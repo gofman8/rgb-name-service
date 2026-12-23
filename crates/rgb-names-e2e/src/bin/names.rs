@@ -132,6 +132,25 @@ fn fields(shown: &Shown, names: &[&str]) -> Result<Vec<String>, String> {
     shown.as_ref().map(|output| names.iter().map(|name| value(output, name)).collect()).map_err(String::clone)
 }
 
+/// The error for two different URIs without its last part, the time to ask again. That time must be at most one TTL from
+/// now.
+fn without_time(shown: Shown) -> Shown {
+    shown.map_err(|error| match error.rsplit_once(" at the Unix time ") {
+        Some((start, time)) if time.parse().is_ok_and(|time| (now()..=now() + u64::from(MAX_TTL)).contains(&time)) => {
+            start.to_owned()
+        }
+        _ => error,
+    })
+}
+
+/// That error, as `without_time` gives it.
+fn differ(dns: &str, signed: &str) -> Shown {
+    Err(format!(
+        "the DNS gives {dns} and the record that the holder signed gives {signed}; pay to neither: the DNS can be up to \
+         one TTL behind, so ask again"
+    ))
+}
+
 fn uri_of(shown: Shown) -> Shown {
     fields(&shown, &["URI"]).map(|mut values| values.remove(0))
 }
@@ -242,16 +261,16 @@ fn wrong_record(s: &Scenario, source: &[String]) {
     s.user.domains(json!({ FIRST: s.entry(0, &s.publishers[0].url("")) }));
     let (name, right, wrong) = (format!("{ALICE}@{FIRST}"), s.uri(20), s.uri(33));
     let zone = &s.publishers[0].zone;
-    let ask = || [uri_of(s.user.light(&name)), uri_of(s.user.full(&name, source))];
+    let ask = || [uri_of(s.user.light(&name)), without_time(uri_of(s.user.full(&name, source)))];
     let before = ask();
     zone.set(ALICE, &wrong, MAX_TTL).expect("a change of the zone");
     let changed = ask();
     zone.set(ALICE, &right, MAX_TTL).expect("a change of the zone");
     let after = ask();
-    let error = format!("the DNS gives {wrong} and the record that the holder signed gives {right}");
+    let error = differ(&wrong, &right);
     let good = [Ok(right.clone()), Ok(right)];
-    let fact = format!("the light mode takes the wrong record, the full mode says: {error}");
-    let expected = (good.clone(), [Ok(wrong), Err(error)], good);
+    let fact = format!("the light mode takes the wrong record, the full mode says: {}", why(&changed[1]));
+    let expected = (good.clone(), [Ok(wrong), error], good);
     equal("REQ-57", "wrong-dns-record-detected", (before, changed, after), expected, fact);
 }
 
@@ -302,13 +321,12 @@ fn other_root(s: &Scenario, source: &[String], first: &Proof, second: &Proof) {
     let claimed = ask(0, &s.liar.url());
     // the proof of the first root is good, and the zone has the record of the other holder
     s.lie(0, ALICE, first);
-    let mixed = ask(0, &s.liar.url());
+    let mixed = without_time(ask(0, &s.liar.url()));
     let refused = format!("the domain {SECOND} serves the root {}, and the root that counts is {}", s.id(1), s.id(0));
     let [expected, other] = [0, 1].map(|root| s.roots[root].root.contract_id());
     let claimed_reason = refusal(check::ROOT, RootError::ContractId { found: other, expected });
-    let differ = format!("the DNS gives {} and the record that the holder signed gives {}", s.uri(21), s.uri(20));
     let fact = format!("{refused}; with the root of the domain in the local file the same name passes");
-    let expected = ([Err(refused), Ok(s.uri(21))], claimed_reason, Err(differ));
+    let expected = ([Err(refused), Ok(s.uri(21))], claimed_reason, differ(&s.uri(21), &s.uri(20)));
     equal("REQ-57", "other-root-of-domain-refused", (found, claimed, mixed), expected, fact);
 }
 

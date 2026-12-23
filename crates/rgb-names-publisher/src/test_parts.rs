@@ -18,6 +18,7 @@ use rgb_names::address::NameAddresses;
 use rgb_names::alias;
 use rgb_names::numbers::Numbers;
 use rgb_names::root::{ChainNet, PaidRoot, Parameters};
+use rgb_names::select::Context;
 use rgb_names::spec::free_root_id;
 use rgb_names::text::{Body, RecordKey, Signed, Signer, Statement};
 use rgb_names::uri;
@@ -34,7 +35,8 @@ use crate::copy::Other;
 use crate::dns::{Change, DnsError, Served};
 use crate::http::serve;
 use crate::publisher::{Publisher, Remotes, Shared, Tasks};
-use crate::store::{ChainState, Rules, Store};
+use crate::store::{ChainState, NotStored, Rules, Store, hash_of};
+use crate::texts::{Checked, Report};
 use crate::watch::follow;
 use crate::zone::{Server, update};
 
@@ -65,6 +67,26 @@ pub fn rules() -> Rules {
 
 pub fn store() -> Store {
     Store::with(rusqlite::Connection::open_in_memory().unwrap(), rules(), NOW).unwrap()
+}
+
+/// Uploads with the checks that the publisher makes before it locks the store.
+impl Store {
+    pub fn check(&self, holder: &Context, texts: &[String]) -> Checked {
+        let delegation = self.delegation(holder).unwrap();
+        Checked::new(holder, delegation, NETWORK, self.rules.limits.uri_bytes, texts)
+    }
+
+    pub fn put_texts(&mut self, name: &str, texts: &[String], now: u64) -> Result<Vec<Report>, NotStored> {
+        let holder = self.holder(name)?.ok_or(NotStored::NoName)?;
+        let texts = self.check(&holder, texts);
+        self.add_texts(name, &texts, now)
+    }
+
+    pub fn put_proof(&mut self, proof: &Proof, proved: &Proved, now: u64) -> Result<Vec<Report>, NotStored> {
+        let holder = Context::paid(proof.root, NETWORK, &proof.name, proved.output, proved.script.clone());
+        let (texts, consignment) = (self.check(&holder, &proof.texts), proof.consignment.as_ref().unwrap());
+        self.add_proof(&proof.name, proved, consignment, &hash_of(consignment), &texts, now)
+    }
 }
 
 pub fn config() -> Config {
@@ -125,7 +147,11 @@ impl Holder {
     }
 
     pub fn free(byte: u8) -> Self {
-        let key = pair(byte);
+        Self::of_key(pair(byte))
+    }
+
+    /// The free name of this key.
+    pub fn of_key(key: Keypair) -> Self {
         let name_key = key.x_only_public_key().0;
         let (name, root) = (alias::encode(&name_key), roots().free.unwrap());
         Holder { name, signer: Signer::NameKey(name_key), root, script: ScriptBuf::new(), key }
@@ -204,12 +230,16 @@ pub struct Made {
     pub fates: BTreeMap<String, Fate>,
     pub proofs: BTreeMap<String, Result<Proved, NotProved>>,
     pub fault: Option<SourceError>,
+    /// The source fails from the next reading of a name on.
+    pub fails: bool,
     /// An address server gives no blocks.
     pub no_blocks: bool,
+    /// From this height on the source gives the blocks of another chain, as if the chain changed during a reading.
+    pub later: Option<(u64, MadeChain)>,
     /// The names in the order in which they were read.
     pub reads: Vec<String>,
-    /// A check waits until the test drops the other end.
-    pub wait: Option<Receiver<()>>,
+    /// So many checks wait until the test drops the other ends.
+    pub waits: Vec<Receiver<()>>,
 }
 
 /// A chain that a test makes.
@@ -237,10 +267,11 @@ impl MadeChain {
             merkle_root: TxMerkleNode::all_zeros(),
             time: count,
             bits: CompactTarget::from_consensus(0),
-            // two chains have different blocks at one height
-            nonce: transactions.len() as u32,
+            nonce: 0,
         };
-        made.blocks.push(Block { header, txdata: transactions });
+        let mut block = Block { header, txdata: transactions };
+        block.header.merkle_root = block.compute_merkle_root().unwrap_or(header.merkle_root);
+        made.blocks.push(block);
     }
 
     pub fn cut(&self, count: usize) {
@@ -280,28 +311,38 @@ impl Chain for MadeChain {
         if made.no_blocks {
             return Ok(None);
         }
+        if let Some((_, other)) = made.later.as_ref().filter(|(from, _)| height >= *from) {
+            return other.block_hash(height);
+        }
         let block = height.checked_sub(FIRST).and_then(|place| made.blocks.get(place as usize));
         block.map(|block| Some(block.block_hash())).ok_or(SourceError::Cut)
     }
 
     fn block(&self, hash: &BlockHash) -> Result<Block, SourceError> {
-        self.made().blocks.iter().find(|block| block.block_hash() == *hash).cloned().ok_or(SourceError::Cut)
+        let made = self.made();
+        let block = made.blocks.iter().find(|block| block.block_hash() == *hash).cloned();
+        block.map_or_else(|| made.later.as_ref().ok_or(SourceError::Cut)?.1.block(hash), Ok)
     }
 
     fn read(&self, _: &PaidRoot, known: &Known, consignment: &dyn Fn() -> Option<Vec<u8>>, _: u64) -> Fate {
-        assert_eq!(consignment(), Some(known.label.clone().into_bytes()));
+        assert!(consignment().is_some());
         let tip = self.last().0;
         let mut made = self.made();
         made.reads.push(known.label.clone());
+        if made.fails {
+            made.fault = Some(SourceError::TimeOut);
+            return Fate::Unknown(SourceError::TimeOut.to_string());
+        }
         match made.fates.get(&known.label).cloned().unwrap_or(Fate::Held { expiry: FIRST + 100, tip }) {
             Fate::Held { expiry, .. } => Fate::Held { expiry, tip },
             Fate::Gone { why, .. } => Fate::Gone { why, tip },
+            Fate::Waits { why, .. } => Fate::Waits { why, tip },
             unknown => unknown,
         }
     }
 
     fn verify(&self, _: &PaidRoot, proof: &Proof, _: u64) -> Result<Proved, NotProved> {
-        let wait = self.made().wait.take();
+        let wait = self.made().waits.pop();
         if let Some(wait) = wait {
             wait.recv().ok();
         }
@@ -380,6 +421,22 @@ impl Bench {
         Bench { chain: MadeChain::new(), zone: MadeZone::default(), shared: Shared::new(store) }
     }
 
+    /// The same chain and zone after a new start of the publisher.
+    pub fn restart(self, store: Store) -> Self {
+        Bench { shared: Shared::new(store), ..self }
+    }
+
+    /// The names in the zone.
+    pub fn shown(&self) -> Vec<String> {
+        self.zone.shown().records.keys().cloned().collect()
+    }
+
+    /// The names in the directory of the paid or of the free root.
+    pub fn directory(&self, free: bool, now: u64) -> Vec<String> {
+        let entries = self.shared.lock().directory(free, "", 10, now).unwrap();
+        entries.into_iter().map(|entry| entry.name).collect()
+    }
+
     /// Reads the chain as the task of the publisher does.
     pub fn follow(&self, now: u64) -> ChainState {
         let root = roots().paid.unwrap();
@@ -402,8 +459,7 @@ impl Bench {
     pub fn add(&self, holder: &Holder, texts: &[&String]) {
         let proof = holder.proof(texts);
         let proved = holder.proved(FIRST + 100, self.chain.last());
-        let consignment = proof.consignment.unwrap();
-        self.shared.lock().add_proof(&holder.name, &proved, &consignment, &proof.texts, NOW).unwrap();
+        self.shared.lock().put_proof(&proof, &proved, NOW).unwrap();
     }
 }
 
@@ -414,7 +470,7 @@ pub struct Running {
     pub chain: MadeChain,
     pub zone: MadeZone,
     pub now: u64,
-    _tasks: Tasks,
+    tasks: Tasks,
     _runtime: Runtime,
 }
 
@@ -442,7 +498,7 @@ impl Running {
         let address = listener.local_addr().unwrap();
         let tasks = publisher.start().unwrap();
         runtime.spawn(serve(publisher.clone(), listener));
-        let running = Running { address, publisher, chain, zone, now, _tasks: tasks, _runtime: runtime };
+        let running = Running { address, publisher, chain, zone, now, tasks, _runtime: runtime };
         running.until("the chain is read", |running| running.get("/v1/status").1["chain"] == "known");
         running
     }
@@ -454,6 +510,12 @@ impl Running {
             assert!(start.elapsed() < Duration::from_secs(30), "{what}");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Ends the tasks as the program does.
+    pub fn end(self) -> bool {
+        let Running { tasks, _runtime, .. } = self;
+        tasks.end()
     }
 
     pub fn ask(&self, method: &str, path: &str) -> ureq::Request {
@@ -506,7 +568,9 @@ impl Fake {
         let (seen, answer) = (requests.clone(), Arc::new(answer));
         let app = axum::Router::new().fallback(async move |uri: axum::http::Uri| {
             seen.lock().unwrap().push(uri.to_string());
-            let (status, body) = answer(&uri.to_string());
+            // an answer can take its time
+            let answer = answer.clone();
+            let (status, body) = tokio::task::spawn_blocking(move || answer(&uri.to_string())).await.unwrap();
             (axum::http::StatusCode::from_u16(status).unwrap(), body)
         });
         runtime.spawn(async move { axum::serve(listener, app).await });

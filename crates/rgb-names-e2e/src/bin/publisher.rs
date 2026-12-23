@@ -1,16 +1,18 @@
 //! Two publishers as programs: one with the node and one with the Electrum server, each with its zone in Knot DNS.
+use bitcoin::Transaction;
 use rgb_names::bip322::Bip322Error;
 use rgb_names::label::LabelError;
 use rgb_names::numbers::Numbers;
 use rgb_names::replay::NameState;
 use rgb_names::root::RootError;
 use rgb_names::select::{NoAnswer, Refused};
+use rgb_names::spec;
 use rgb_names::text::{Body, Signed, Signer, Statement};
-use rgb_names_chain::{SourceError, Unknown};
+use rgb_names_chain::{Source, SourceError, Unknown};
 use rgb_names_check::{equal, holds};
 use rgb_names_e2e::stack::{now, reaches, wait};
 use rgb_names_e2e::test_dns::invoice_uri;
-use rgb_names_e2e::test_names::{FreeName, NETWORK, Name, TestNames, delegation_to, key_pair, record_by};
+use rgb_names_e2e::test_names::{Claimed, FreeName, NETWORK, Name, TestNames, delegation_to, key_pair, record_by};
 use rgb_names_e2e::test_publisher::{TestPublisher, Text, core_source, distance, electrum_source, hex};
 use rgb_names_e2e::test_rgb::{RgbWallet, mine};
 use rgb_names_e2e::{Coin, DnsProxy, Proxy, Reply, Stack, TestDns};
@@ -31,11 +33,14 @@ const RECORD: &str = "record-ends";
 const DELEGATION: &str = "delegation-ends";
 const WHILE_STOPPED: &str = "ends-while-stopped";
 const SPENT: &str = "spent";
+const SPENT_WITHOUT_SCAN: &str = "spent-without-scan";
 const SPENT_WHILE_STOPPED: &str = "spent-while-stopped";
 const NOT_RENEWED: &str = "not-renewed";
 const UNDONE: &str = "undone";
 const SOLD: &str = "sold";
-const NAMES: [&str; 8] = [ALICE, INVOICE, RECORD, DELEGATION, WHILE_STOPPED, SPENT, SPENT_WHILE_STOPPED, NOT_RENEWED];
+const SOLD_TWICE: &str = "sold-twice";
+const NAMES: [&str; 9] =
+    [ALICE, INVOICE, RECORD, DELEGATION, WHILE_STOPPED, SPENT, SPENT_WITHOUT_SCAN, SPENT_WHILE_STOPPED, NOT_RENEWED];
 
 struct Scenario {
     stack: Stack,
@@ -45,6 +50,14 @@ struct Scenario {
     sources: [Proxy; 2],
     /// A time soon after the start, for the ends of the records.
     start: u64,
+}
+
+/// The transfers of two tokens. The second token moves on to an output that is older than its transfer.
+struct Sales {
+    first: [Transaction; 2],
+    second: Transaction,
+    /// The height of the first transfer.
+    height: u64,
 }
 
 /// An invoice that ends long after the scenario.
@@ -73,23 +86,27 @@ fn main() {
     let free = free_name(&s, &publishers);
     let stays = [(ALICE, alice.as_str()), (free.0.as_str(), free.1.as_str())];
     let uri = lasting_uri(&s);
-    for label in [SPENT, SPENT_WHILE_STOPPED, NOT_RENEWED] {
+    for label in [SPENT, SPENT_WITHOUT_SCAN, SPENT_WHILE_STOPPED, NOT_RENEWED] {
         publish(&publishers, name(label), &[&name(label).record(1, s.start + 30 * DAY, &uri)], &uri);
     }
     ends(&s, &publishers, [INVOICE, RECORD, DELEGATION].map(name));
     unknown_state(&s, &publishers, name(SPENT), name(ALICE));
+    failed_scan(&s, &publishers, name(SPENT_WITHOUT_SCAN));
     while_stopped(&s, &mut publishers, name(WHILE_STOPPED), name(SPENT_WHILE_STOPPED), &stays);
+    fewer_roots(&s, &mut publishers, name(ALICE), &stays);
     s.names.renew(&s.stack, ALICE);
     reorganization(&mut s, &publishers);
     end_of_term(&s, &publishers, name(NOT_RENEWED), &stays);
-    sale(&mut s, &publishers);
+    let sales = sales(&mut s, &publishers);
+    transfers_undone(&s, &mut publishers, &sales);
+    later_claims(&mut s, &mut publishers, name(NOT_RENEWED));
     publishers.iter_mut().for_each(TestPublisher::stop);
 }
 
 impl Scenario {
     fn new() -> Self {
         let (stack, dns) = (Stack::from_env(), TestDns::from_env());
-        let names = TestNames::new(&stack, Numbers::regtest(), 0x41, NAMES.len() + 3);
+        let names = TestNames::new(&stack, Numbers::regtest(), 0x41, NAMES.len() + 7);
         let node = stack.core_url().strip_prefix("http://").expect("the address of the node");
         let sources = [Proxy::core(stack.port(), node), Proxy::electrum(stack.port(), stack.electrs())];
         Scenario { stack, dns, names, sources, start: now() }
@@ -356,6 +373,12 @@ fn has(publishers: &[TestPublisher; 2], label: &str) -> [bool; 2] {
     publishers.each_ref().map(|publisher| publisher.uri(label).is_some())
 }
 
+/// Waits until both zones have a record of the name.
+fn back(publishers: &[TestPublisher; 2], label: &str) -> [bool; 2] {
+    reaches(|| has(publishers, label) == [true; 2]);
+    has(publishers, label)
+}
+
 /// Reports a record that was in both zones before an event and in none after it.
 fn left(case: &str, publishers: &[TestPublisher; 2], label: &str, before: [bool; 2], gone: [bool; 2]) {
     let states = publishers.each_ref().map(|publisher| publisher.state(label));
@@ -395,55 +418,202 @@ fn while_stopped(s: &Scenario, publishers: &mut [TestPublisher; 2], ends: &Name,
     }
 }
 
-/// The token goes to a buyer, who starts with a lower number than the last one of the seller.
-fn sale(s: &mut Scenario, publishers: &[TestPublisher; 2]) {
-    let [mut seller, mut buyer] = [(); 2].map(|()| RgbWallet::new(&s.stack));
-    let owner = seller.owner();
-    let claimed = s.names.claim(&s.stack, &[(SOLD, owner.script.clone())]).remove(0);
-    seller.take(&owner);
-    let asset = seller.import(&claimed.token);
-    let root = s.names.root.contract_id();
-    let sign = |wallet: &RgbWallet, holder: &Coin, seq: u64, uri: &str| {
+/// One publisher starts without the free root and the other one without the paid root. Later both have both again.
+fn fewer_roots(s: &Scenario, publishers: &mut [TestPublisher; 2], alice: &Name, stays: &[(&str, &str); 2]) {
+    let less = [json!({ "freeRoot": false }), json!({ "paidRoot": null, "source": null })];
+    let (free, late, uri) = (FreeName::new(0x61), s.start + 30 * DAY, invoice_uri(s.start + 30 * DAY, 30));
+    let [alice_stays, free_stays] = *stays;
+    let record = |paid, seq, uri: &str| {
+        if paid { alice.record(seq, late, uri).encode() } else { free.record(seq, late, uri).encode() }
+    };
+    for (publisher, (less, paid)) in publishers.iter_mut().zip(less.iter().zip([true, false])) {
+        let (kept, lost) = if paid { (alice_stays, free_stays) } else { (free_stays, alice_stays) };
+        publisher.stop();
+        let whole = publisher.configure(less);
+        publisher.start();
+        let gone = publisher.loses(lost.0);
+        let expected = (true, ("not-good".into(), "the publisher does not serve the root of this name".into()));
+        assert_eq!((gone, publisher.state(lost.0)), expected, "{} without {less}", publisher.domain);
+        // the plan of the other names goes on
+        if paid {
+            publisher.follow(&s.stack);
+        }
+        for (seq, uri) in [(4, uri.as_str()), (5, kept.1)] {
+            assert_eq!(publisher.add_texts(kept.0, &[record(paid, seq, uri)]).0, 200);
+            publisher.wait_uri(kept.0, uri);
+        }
+        publisher.stop();
+        publisher.configure(&whole);
+        publisher.start();
+        stays.iter().for_each(|(name, uri)| publisher.wait_uri(name, uri));
+    }
+    // both have the same texts again
+    for publisher in publishers {
+        publisher.follow(&s.stack);
+        for (paid, (name, uri)) in [true, false].into_iter().zip(stays) {
+            assert_eq!(publisher.add_texts(name, &[record(paid, 5, uri)]).0, 200);
+        }
+    }
+}
+
+/// The node answers everything but its scan while a token moves. The block with the spend ends the record, and a
+/// reorganization without this block brings it back.
+fn failed_scan(s: &Scenario, publishers: &[TestPublisher; 2], spent: &Name) {
+    publishers.iter().for_each(|publisher| publisher.follow(&s.stack));
+    let before = has(publishers, SPENT_WITHOUT_SCAN);
+    s.sources[0].change(|method, _, answer| match method {
+        "scanblocks" => Reply::Error(-1, "no scan".into()),
+        _ => answer.into(),
+    });
+    s.names.spend(&s.stack, spent);
+    let gone = publishers.each_ref().map(|publisher| publisher.loses(SPENT_WITHOUT_SCAN));
+    left("gone-after-spend", publishers, SPENT_WITHOUT_SCAN, before, gone);
+    // no name waits for the scan
+    publishers.iter().for_each(|publisher| publisher.follow(&s.stack));
+    s.sources[0].honest();
+
+    s.stack.remove_blocks(s.stack.height());
+    (0..2).for_each(|_| _ = s.stack.block(&[]));
+    s.stack.wait_electrs();
+    let before = back(publishers, SPENT_WITHOUT_SCAN);
+    // the block takes the spend from the mempool
+    mine(&s.stack, 1);
+    let gone = publishers.each_ref().map(|publisher| publisher.loses(SPENT_WITHOUT_SCAN));
+    left("gone-after-spend", publishers, SPENT_WITHOUT_SCAN, before, gone);
+}
+
+/// Two tokens go to a buyer, who starts with a lower number than the last one of the seller. The second token goes on
+/// to an older output of another buyer, which the transaction does not show.
+fn sales(s: &mut Scenario, publishers: &[TestPublisher; 2]) -> Sales {
+    let [mut seller, mut buyer, mut last] = [(); 3].map(|()| RgbWallet::new(&s.stack));
+    let labels = [SOLD, SOLD_TWICE];
+    let owners = labels.map(|_| seller.owner());
+    let scripts = [(SOLD, owners[0].script.clone()), (SOLD_TWICE, owners[1].script.clone())];
+    let claimed = s.names.claim(&s.stack, &scripts);
+    owners.iter().for_each(|owner| seller.take(owner));
+    let assets = [&claimed[0], &claimed[1]].map(|claimed| seller.import(&claimed.token));
+    let (root, expires) = (s.names.root.contract_id(), s.start + 30 * DAY);
+    let sign = |wallet: &RgbWallet, name: &str, holder: &Coin, seq: u64, uri: &str| {
         let (signer, body) = (Signer::Output(holder.outpoint), Body::Record { uri: uri.into() });
-        let statement = Statement { root, name: SOLD.into(), signer, seq, expires: s.start + 30 * DAY, body };
+        let statement = Statement { root, name: name.into(), signer, seq, expires, body };
         wallet.sign(&holder.output.script_pubkey, statement).encode()
     };
-    let proof = |consignment: &[u8], text: String| Proof {
+    let proof = |name: &str, consignment: Vec<u8>, text: String| Proof {
         root,
-        name: SOLD.into(),
-        consignment: Some(consignment.to_vec()),
+        name: name.into(),
+        consignment: Some(consignment),
         texts: vec![text],
     };
-    let uris = [seller.uri(), buyer.uri()];
-    let first = proof(&claimed.token, sign(&seller, &claimed.owner, 9, &uris[0]));
+    let uris = [seller.uri(), buyer.uri(), last.uri()];
+    let first = proof(SOLD, claimed[0].token.clone(), sign(&seller, SOLD, &claimed[0].owner, 9, &uris[0]));
     for publisher in publishers {
         assert_eq!(publisher.add_proof(&first).0, 200);
         publisher.wait_uri(SOLD, &uris[0]);
     }
 
-    let invoice = buyer.buy(&claimed.token, &asset, false);
-    let (tx, consignment) = seller.sell(&s.stack, &asset, &invoice, &mut buyer);
-    mine(&s.stack, 1);
+    let height = s.stack.height() + 1;
+    let mut sell = |stack: &Stack, place: usize| {
+        let invoice = buyer.buy(&claimed[place].token, &assets[place], false);
+        let sold = seller.sell(stack, &assets[place], &invoice, &mut buyer);
+        mine(stack, 1);
+        sold
+    };
+    let (tx, consignment) = sell(&s.stack, 0);
     assert!(publishers.iter().all(|publisher| publisher.loses(SOLD)));
+    let (other_tx, _) = sell(&s.stack, 1);
     mine(&s.stack, s.names.test.numbers.confirmations - 1);
     buyer.refresh();
-    let outpoint = buyer.holding(&asset).expect("the buyer has the token");
+    let outpoint = buyer.holding(&assets[0]).expect("the buyer has the token");
     let holder = Coin { outpoint, output: tx.output[outpoint.vout as usize].clone() };
-    let second = proof(&consignment, sign(&buyer, &holder, 1, &uris[1]));
+    let second = proof(SOLD, consignment, sign(&buyer, SOLD, &holder, 1, &uris[1]));
     for publisher in publishers {
         assert_eq!(answer(publisher.add_proof(&first)).1, json!(check::TOKEN));
         assert_eq!(publisher.add_proof(&second).0, 200);
         publisher.wait_uri(SOLD, &uris[1]);
-        let old = publisher.add_texts(SOLD, &[sign(&seller, &claimed.owner, 10, &uris[0])]);
+        let old = publisher.add_texts(SOLD, &[sign(&seller, SOLD, &claimed[0].owner, 10, &uris[0])]);
         let reason = Refused::OtherHolder.to_string();
         assert_eq!(answer(old), (422, json!(check::RECORD), reason));
     }
-    // the name is read again while the depth of the last blocks grows
+
+    let invoice = last.buy(&claimed[1].token, &assets[1], true);
+    let (last_tx, _) = buyer.sell(&s.stack, &assets[1], &invoice, &mut last);
+    mine(&s.stack, s.names.test.numbers.confirmations);
+    last.refresh();
+    let outpoint = last.holding(&assets[1]).expect("the last buyer has the token");
+    assert_ne!(outpoint.txid, last_tx.compute_txid());
+    let (core, now) = (s.stack.core(), now());
+    let output =
+        core.tip(now).and_then(|tip| core.unspent_output(&outpoint, &tip)).expect("the node").expect("unspent");
+    let holder = Coin { outpoint, output: output.output };
+    let proof = proof(SOLD_TWICE, last.allocation_proof(&assets[1]), sign(&last, SOLD_TWICE, &holder, 1, &uris[2]));
+    for publisher in publishers {
+        assert_eq!(publisher.add_proof(&proof).0, 200);
+        publisher.wait_uri(SOLD_TWICE, &uris[2]);
+    }
+    // the names are read again while the depth of the last blocks grows
     mine(&s.stack, s.names.test.numbers.confirmations);
     for publisher in publishers {
         publisher.follow(&s.stack);
-        assert_eq!(publisher.uri(SOLD).as_ref(), Some(&uris[1]));
+        let uris = [(SOLD, &uris[1]), (SOLD_TWICE, &uris[2])];
+        uris.iter().for_each(|(name, uri)| assert_eq!(publisher.uri(name).as_ref(), Some(*uri)));
     }
+    Sales { first: [tx, other_tx], second: last_tx, height }
+}
+
+/// The transfers leave the chain and confirm again: the first ones while the publishers run, the last one while they
+/// are stopped.
+fn transfers_undone(s: &Scenario, publishers: &mut [TestPublisher; 2], sales: &Sales) {
+    let case = "gone-after-reorganization";
+    let labels = [SOLD, SOLD_TWICE];
+    let (tip, before) = (s.stack.height(), labels.map(|label| has(publishers, label)));
+    s.stack.remove_blocks(sales.height);
+    (sales.height..=tip + 1).for_each(|_| _ = s.stack.block(&[]));
+    s.stack.wait_electrs();
+    for (label, before) in labels.into_iter().zip(before) {
+        let gone = publishers.each_ref().map(|publisher| publisher.loses(label));
+        left(case, publishers, label, before, gone);
+    }
+
+    let depth = s.names.test.numbers.confirmations;
+    let mut early = vec![];
+    for confirmations in 1..=depth {
+        let transactions: Vec<_> = sales.first.iter().filter(|_| confirmations == 1).collect();
+        s.stack.block(&transactions);
+        s.stack.wait_electrs();
+        publishers.iter().for_each(|publisher| publisher.follow(&s.stack));
+        if confirmations < depth {
+            early.extend(publishers.each_ref().map(|publisher| publisher.state(SOLD).0));
+        }
+    }
+    let first = back(publishers, SOLD);
+    // the last transfer of the second token is still missing
+    let missing = publishers.each_ref().map(|publisher| publisher.state(SOLD_TWICE));
+    let id = sales.second.compute_txid().to_string();
+    let waits = missing.iter().all(|(state, why)| state == "not-good" && why.contains(&id));
+    let good = early.iter().all(|state| state == "not-good") && first == [true; 2] && waits;
+    let fact = format!("the transfer has less than {depth} confirmations: {early:?}, then served again {first:?}");
+    holds("REQ-53", case, good, fact);
+
+    publishers.iter_mut().for_each(TestPublisher::stop);
+    let served = has(publishers, SOLD_TWICE);
+    s.stack.block(&[&sales.second]);
+    (0..2 * depth).for_each(|_| _ = s.stack.block(&[]));
+    s.stack.wait_electrs();
+    publishers.iter_mut().for_each(TestPublisher::start);
+    let second = back(publishers, SOLD_TWICE);
+    let fact = format!("a transfer confirms again without a publisher: served before {served:?}, after {second:?}");
+    holds("REQ-53", case, (served, second) == ([false; 2], [true; 2]), fact);
+
+    let roots = [s.names.root.contract_id(), spec::free_root_id(NETWORK).expect("the free root")];
+    let directories = || publishers.each_ref().map(|publisher| roots.map(|root| publisher.directory(&root)));
+    let equal = reaches(|| {
+        let [one, other] = directories();
+        one == other
+    });
+    let [[paid, _], _] = directories();
+    let listed = labels.iter().filter(|label| paid.contains(&format!("{label} "))).count();
+    let fact = format!("equal directories of both publishers: {equal}, {listed} sold names in them");
+    holds("REQ-53", case, equal && listed == labels.len(), fact);
 }
 
 /// The block with the claim leaves the chain. Later the claim gets into another block.
@@ -481,4 +651,36 @@ fn end_of_term(s: &Scenario, publishers: &[TestPublisher; 2], name: &Name, stays
         assert_eq!(refused, (422, json!(check::REPLAY), Reason::NotHeld(NameState::Grace).to_string()));
         stays.iter().for_each(|(name, uri)| assert_eq!(publisher.uri(name).as_deref(), Some(*uri)));
     }
+}
+
+/// Another key claims the name after the grace time: first while the publishers run, then while they are stopped and
+/// their zones still have the record.
+fn later_claims(s: &mut Scenario, publishers: &mut [TestPublisher; 2], name: &Name) {
+    let numbers = s.names.test.numbers.clone();
+    let open = |claimed: &Claimed| claimed.height + numbers.term_unit + numbers.grace + numbers.premium_window + 1;
+    let gone = [(); 2].map(|()| ("not-good".to_owned(), "a later claim holds the name".to_owned()));
+    s.stack.mine_until(open(&name.claimed).max(s.stack.height()));
+    let later = s.names.register(&s.stack, &[NOT_RENEWED]).remove(0);
+    s.stack.wait_electrs();
+    publishers.iter().for_each(|publisher| publisher.follow(&s.stack));
+    assert_ne!(later.key, name.key);
+    let states = publishers.each_ref().map(|publisher| publisher.state(NOT_RENEWED));
+    let served = has(publishers, NOT_RENEWED);
+    let fact = format!("another key claims the name: served {served:?}, {states:?}");
+    holds("REQ-53", "gone-after-name-expiry", served == [false; 2] && states == gone, fact);
+
+    let uri = lasting_uri(s);
+    publish(publishers, &later, &[&later.record(1, s.start + 30 * DAY, &uri)], &uri);
+    publishers.iter_mut().for_each(TestPublisher::stop);
+    s.stack.mine_until(open(&later.claimed));
+    let last = s.names.register(&s.stack, &["other", NOT_RENEWED]).remove(1);
+    s.stack.wait_electrs();
+    assert_ne!(last.key, later.key);
+    let before = has(publishers, NOT_RENEWED);
+    publishers.iter_mut().for_each(TestPublisher::start);
+    let lost = publishers.each_ref().map(|publisher| publisher.loses(NOT_RENEWED));
+    left("gone-after-name-expiry", publishers, NOT_RENEWED, before, lost);
+    let states = publishers.each_ref().map(|publisher| publisher.state(NOT_RENEWED));
+    let fact = format!("another key claims the name without a publisher: {states:?}");
+    holds("REQ-53", "gone-after-name-expiry", states == gone, fact);
 }

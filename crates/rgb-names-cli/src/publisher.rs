@@ -48,7 +48,11 @@ impl Command {
             Command::Run(settings) => {
                 let clock = settings.test_clock.clone().map_or_else(Clock::default, Clock::with_test_offset);
                 let publisher = Publisher::open(settings.config()?, clock)?;
-                tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(serve(publisher))
+                let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+                let outcome = runtime.block_on(serve(publisher));
+                // a check that still runs ends with the program
+                runtime.shutdown_background();
+                outcome
             }
         }
     }

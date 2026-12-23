@@ -4,11 +4,9 @@ use rgb_names_resolver::full::live_until;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::dns::{self, stay};
+use crate::log::note;
 use crate::store::{ChainState, Name, Rules, StoreError, Tx, changed, int, name, number, optional, read_at};
 use crate::texts;
-
-/// Seconds until a name with an unknown state is planned again.
-const AGAIN: u64 = 10;
 
 /// The record that the zone has to show, and its end in Unix seconds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,25 +86,33 @@ fn deadline(db: &Connection, rules: &Rules, chain: ChainState, name: &Name) -> R
     let since = match chain {
         _ if name.free => None,
         ChainState::NotRead => None,
-        ChainState::Unknown => Some(read_at(db)?),
+        // the state can be unknown for a longer time than the chain
+        ChainState::Unknown => [Some(read_at(db)?), name.unknown_since].into_iter().flatten().min(),
         ChainState::Known => name.unknown_since,
     };
     Ok(since.map(|since| since.saturating_add(rules.unknown_seconds)))
 }
 
 fn selected(db: &Tx, rules: &Rules, row: &Name, now: u64) -> Result<(Option<Selected>, Option<u64>), StoreError> {
+    row.context(&rules.roots)?;
     let texts = texts::current(db, &row.name, &row.holder)?;
-    let context = row.context(&rules.roots)?;
-    let delegation = context.delegation_in_force(&texts, now).map(|text| text.statement().expires);
-    let texts: Vec<String> = texts.iter().map(|text| text.encode()).collect();
-    Ok((context.select(&texts, now).ok().filter(|_| row.held), delegation))
+    let (selected, delegation) = texts::select(&texts, rules.roots.network, now);
+    Ok((selected.filter(|_| row.held), delegation))
 }
 
 /// Plans the name again and notes when the plan has to change without another event.
 pub fn renew(tx: &Tx, rules: &Rules, chain: ChainState, label: &str, now: u64) -> Result<(), StoreError> {
     let Some(row) = name(tx, label)? else { return Ok(()) };
     let before = planned(tx, label)?;
-    let (selected, delegation) = selected(tx, rules, &row, now)?;
+    let (selected, delegation) = match selected(tx, rules, &row, now) {
+        // a name without a plan leaves the zone, and the others go on
+        Err(StoreError::NotServed) => (None, None),
+        Err(e @ StoreError::Broken(_)) => {
+            note(format_args!("{label}: {e}"));
+            (None, None)
+        }
+        selected => selected?,
+    };
     let known = is_known(&row, chain);
     let deadline = deadline(tx, rules, chain, &row)?;
     let wanted = match &selected {
@@ -126,8 +132,7 @@ pub fn renew(tx: &Tx, rules: &Rules, chain: ChainState, label: &str, now: u64) -
     let live = selected.as_ref().map_or(row.live_until.min(now), live_until);
     // after the end of the delegation a record of the holder can count
     let times = [next.shown.then_some(next.until), delegation, deadline.filter(|time| *time > now)];
-    let again = (!known).then(|| now.saturating_add(AGAIN));
-    let plan_at = times.into_iter().chain([again]).flatten().min();
+    let plan_at = times.into_iter().flatten().min();
     tx.prepare_cached("UPDATE names SET record = ?2, delegation = ?3, live_until = ?4, plan_at = ?5 WHERE name = ?1")?
         .execute(params![label, record, digest, int(live), plan_at.map(int)])?;
     if record != row.record {
@@ -179,10 +184,15 @@ pub struct Unsent {
     pub change: u64,
 }
 
-/// The removals come first, because they have a time limit.
-pub fn unsent(db: &Connection, count: usize) -> Result<Vec<Unsent>, StoreError> {
-    let mut query = db.prepare_cached("SELECT * FROM zone WHERE sent = 0 ORDER BY shown, name LIMIT ?1")?;
-    let rows = query.query_map([int(count as u64)], |row| {
+/// The removals come first, because they have a time limit. A record waits while the state of its name is unknown, as
+/// [`is_known`] says it.
+pub fn unsent(db: &Connection, chain: ChainState, count: usize) -> Result<Vec<Unsent>, StoreError> {
+    let mut query = db.prepare_cached(
+        "SELECT * FROM zone WHERE sent = 0 AND (shown = 0 OR EXISTS (SELECT 1 FROM names
+           WHERE names.name = zone.name AND (free = 1 OR (?1 AND due = 0 AND unknown_since IS NULL))))
+         ORDER BY shown, name LIMIT ?2",
+    )?;
+    let rows = query.query_map(params![chain == ChainState::Known, int(count as u64)], |row| {
         let record: (Option<String>, u32) = (row.get("uri")?, row.get("ttl")?);
         let record = record.0.map(|uri| (uri, record.1)).filter(|_| row.get("shown").unwrap_or(false));
         Ok(Unsent { name: row.get("name")?, record, change: number(row, "change")? })
