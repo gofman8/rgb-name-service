@@ -126,14 +126,8 @@ impl WalletOffline for Wallet {}
 #[cfg(feature = "_online")]
 impl WalletOnline for Wallet {
     fn wallet_specific_consistency_checks(&mut self, txn: &DbTxn) -> Result<(), Error> {
-        self.sync_wallet(
-            txn,
-            SyncOptions {
-                keychain: SyncKeychain::Colored,
-                strategy: SyncStrategy::FullScan,
-            },
-            false,
-        )?;
+        // the colored sync comes last, as it drops the TXOs of replaced TXs from the DB, and only the
+        // vanilla sync knows a replacement that pays no colored output
         self.sync_wallet(
             txn,
             SyncOptions {
@@ -144,19 +138,20 @@ impl WalletOnline for Wallet {
             },
             false,
         )?;
+        self.sync_wallet(
+            txn,
+            SyncOptions {
+                keychain: SyncKeychain::Colored,
+                strategy: SyncStrategy::FullScan,
+            },
+            false,
+        )?;
         let bdk_utxos: Vec<String> = self
             .bdk_wallet()
             .list_unspent()
             .map(|u| u.outpoint.to_string())
             .collect();
         let bdk_utxos: HashSet<String> = HashSet::from_iter(bdk_utxos);
-        let db_utxos: Vec<String> = txn
-            .iter_txos()?
-            .into_iter()
-            .filter(|t| !t.spent && t.exists)
-            .map(|u| u.outpoint().to_string())
-            .collect();
-        let db_utxos: HashSet<String> = HashSet::from_iter(db_utxos);
         // the TX of an outgoing transfer waiting for the counterparty, or failed, may have been
         // broadcast by a recipient, which leaves its inputs unspent in the DB until the next
         // refresh
@@ -166,6 +161,22 @@ impl WalletOnline for Wallet {
             .filter(|bt| !bt.incoming)
             .filter_map(|bt| bt.txid)
             .collect();
+        // the change of such a TX, if it was spent before the DB marks it as existing
+        let spent_changes: HashSet<String> = self
+            .bdk_wallet()
+            .list_output()
+            .filter(|o| o.is_spent && o.keychain == KeychainKind::External)
+            .filter(|o| outgoing_txids.contains(&o.outpoint.txid.to_string()))
+            .map(|o| o.outpoint.to_string())
+            .collect();
+        let db_utxos: Vec<String> = txn
+            .iter_txos()?
+            .into_iter()
+            .filter(|t| !t.spent)
+            .filter(|t| t.exists || spent_changes.contains(&t.outpoint().to_string()))
+            .map(|u| u.outpoint().to_string())
+            .collect();
+        let db_utxos: HashSet<String> = HashSet::from_iter(db_utxos);
         let spent_by_own_transfers: HashSet<String> = self
             .bdk_wallet()
             .transactions()

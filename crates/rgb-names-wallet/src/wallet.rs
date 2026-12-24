@@ -211,10 +211,20 @@ impl Wallet {
     /// Takes every open work one step further by the present state of the chain, and tells what it did and what it
     /// waits for. After an error the wallet must be opened again.
     pub fn advance(&mut self, now: u64) -> Result<Vec<Report>, WalletError> {
-        let mut reports = self.advance_restore(now)?;
+        match self.check() {
+            // nothing can start before the scan of a restored wallet, so the next call tries again
+            Err(e @ (WalletError::ServerLate { .. } | WalletError::Source(_))) => {
+                return Ok(vec![Report { label: None, news: News::Failed(e) }]);
+            }
+            checked => checked?,
+        }
+        let found = self.advance_restore(now)?;
+        let mut reports = found.clone();
         let mut add = |label: Option<&str>, news: Result<Vec<News>, WalletError>| {
             let news = news.or_else(|e| if e.stops_all() { Err(e) } else { Ok(vec![News::Failed(e)]) })?;
-            reports.extend(news.into_iter().map(|news| Report { label: label.map(str::to_owned), news }));
+            let news = news.into_iter().map(|news| Report { label: label.map(str::to_owned), news });
+            // a restore and a registration can wait for the same height
+            reports.extend(news.filter(|report| !found.contains(report)));
             Ok::<_, WalletError>(())
         };
         for news in self.advance_payments(now)? {
@@ -403,6 +413,7 @@ impl Wallet {
 
     /// The unspent output of this wallet that holds a token. After a transfer it is not the output of the claim.
     pub fn token_output(&mut self, asset_id: &str) -> Result<Option<OutPoint>, WalletError> {
+        self.check()?;
         Ok(self.rgb.token_output(asset_id)?)
     }
 
@@ -468,7 +479,8 @@ fn open_work(name: &Name) -> Vec<String> {
         None if name.wanted => work.push("the registration has no commit yet".into()),
         None => (),
     }
-    if name.purchase.is_some() {
+    let claimed = name.attempt.as_ref().is_some_and(|attempt| attempt.claim.is_some() && attempt.cancel.is_none());
+    if claimed || name.purchase.is_some() {
         work.push("the wallet waits for the token of the name".into());
     }
     if let Some(renewal) = &name.renewal {

@@ -32,6 +32,9 @@ const RECEIVE_GRACE: u32 = 3_600;
 const RECEIVE_TIME: u64 = 365 * 24 * 60 * 60;
 /// How long a receive of a revealed script stays open after a stop, in seconds.
 const REVEAL_TIME: u64 = 600;
+/// A deep scan ends after this number of scripts in a row without a history, behind the last script that rgb-lib gave
+/// out.
+const DEEP_GAP: usize = 1_000;
 /// The scripts of the coloured account that can have the owner output of an own claim.
 const SCRIPTS: u32 = 10_000;
 /// The branch of the account whose scripts take tokens.
@@ -184,16 +187,30 @@ impl Rgb {
         if let Some(online) = self.online {
             return Ok(online);
         }
-        let online = self.wallet.go_online(OnlineOptions {
+        let online = self.connect(false)?;
+        self.online = Some(online);
+        Ok(online)
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.online.is_some()
+    }
+
+    /// Looks for outputs behind many unused scripts. The consistency check follows with [`Rgb::online`].
+    pub fn deep_scan(&mut self) -> Result<(), Error> {
+        let online = self.connect(true)?;
+        self.wallet.deep_scan(online, DEEP_GAP)
+    }
+
+    fn connect(&mut self, skip_consistency_check: bool) -> Result<Online, Error> {
+        self.wallet.go_online(OnlineOptions {
             indexer_config: IndexerConfig::Electrum { url: self.electrum.clone() },
-            skip_consistency_check: false,
+            skip_consistency_check,
             vanilla_sync_lookback: LOOKBACK,
             failed_witness_receive_grace_secs: RECEIVE_GRACE,
             proxy_auth_keys: HashMap::new(),
             evm_chains: HashMap::new(),
-        })?;
-        self.online = Some(online);
-        Ok(online)
+        })
     }
 
     /// A new address for bitcoin. It sends no request.

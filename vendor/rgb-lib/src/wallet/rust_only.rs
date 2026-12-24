@@ -642,6 +642,32 @@ impl Wallet {
         Some(tx.as_ref().clone())
     }
 
+    /// Scan both keychains with the provided stop gap behind their last revealed SPK, and save new
+    /// colored UTXOs to the DB. It is one update, because BDK indexes the outputs of a TX only
+    /// once, with the SPKs revealed until then.
+    #[cfg(any(feature = "electrum", feature = "esplora"))]
+    pub fn deep_scan(&mut self, online: Online, stop_gap: usize) -> Result<(), Error> {
+        info!(self.logger(), "Scanning with stop gap {stop_gap}...");
+        self.check_online(online)?;
+        let txn = self.database().begin_transaction()?;
+        let pending_witness_scripts = self.reconcile_pending_witness(&txn)?;
+        let request = self.bdk_wallet().start_full_scan();
+        let update: Update = self.indexer().full_scan(request, stop_gap)?.into();
+        self.bdk_wallet_mut()
+            .apply_update(update)
+            .map_err(|e| Error::FailedBdkSync {
+                details: e.to_string(),
+            })?;
+        let options = SyncOptions {
+            keychain: SyncKeychain::Colored,
+            strategy: SyncStrategy::FullScan,
+        };
+        self.finish_sync(&txn, options, false, &pending_witness_scripts)?;
+        self.persist_and_commit(txn)?;
+        info!(self.logger(), "Scan completed");
+        Ok(())
+    }
+
     /// Forget an unconfirmed transaction that can never confirm, so that its other inputs are
     /// unspent again. It counts again if the indexer reports it later.
     pub fn evict_transaction(&mut self, txid: Txid) -> Result<(), Error> {

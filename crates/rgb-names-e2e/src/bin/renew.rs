@@ -2,7 +2,7 @@
 use bitcoin::{OutPoint, Script, Txid};
 use rgb_names::numbers::Numbers;
 use rgb_names::replay::{Kind, State};
-use rgb_names_check::{equal, holds, refused};
+use rgb_names_check::equal;
 use rgb_names_e2e::home::rgb_proxy;
 use rgb_names_e2e::stack::now;
 use rgb_names_e2e::{Coin, Home, IssuedRoot, Servers, Stack, TestWallet, WriteStop};
@@ -110,15 +110,18 @@ fn main() {
     let nameless = RenewalRequest { holder: None, ..request(1, before.0) };
     assert_eq!(s.renew(&awake, "alice", nameless), Err(WalletError::NameHolder(before.0)));
     let quote = s.renew(&awake, "alice", request(1, before.0));
-    assert_eq!(quote, Ok(RenewalQuote { units: 1, value: PRICE, expiry: before.1 + unit, cut: 0 }));
-    assert_eq!(paid(&awake.advance(&s.stack)), [(1, PRICE)]);
-    s.stack.mine(1);
-    assert!(matches!(awake.advance(&s.stack)[..], [News::Waits(Wait::Depth { .. })]));
-    s.stack.mine(1);
-    assert_eq!(awake.advance(&s.stack), [News::Did(Deed::Renewed { expiry: before.1 + unit })]);
+    let mut news = vec![awake.advance(&s.stack)];
+    for _ in 0..2 {
+        s.stack.mine(1);
+        news.push(awake.advance(&s.stack));
+    }
     let after = s.holder("alice");
     let fact = format!("holder {} before and after, expiry height {} then {}", after.0, before.1, after.1);
     equal("REQ-22", "renewed-by-another-wallet", after, (before.0, before.1 + unit), fact);
+    assert_eq!(quote, Ok(RenewalQuote { units: 1, value: PRICE, expiry: after.1, cut: 0 }));
+    assert_eq!(paid(&news[0]), [(1, PRICE)]);
+    assert!(matches!(news[1][..], [News::Waits(Wait::Depth { .. })]));
+    assert_eq!(news[2], [News::Did(Deed::Renewed { expiry: after.1 })]);
 
     println!("more units than useful");
     let (holder, expiry) = s.holder("units");
@@ -160,24 +163,25 @@ fn main() {
     assert_eq!((s.stack.height(), s.holder("later")), (last, (holder, expiry + unit)));
 
     println!("after the grace period");
+    let refusal = RenewalRefusal::AfterGrace(last);
     let late = RenewalRequest { accept_late: true, ..request(1, old[0]) };
     let result = s.renew(&awake, "grace", late);
-    assert_eq!(result, Err(RenewalRefusal::AfterGrace(last).into()));
-    assert_eq!(asleep[0].advance(&s.stack), [News::Ended(End::Renewal(RenewalRefusal::AfterGrace(last)))]);
-    let sent = s.state("grace").1;
-    let nothing = sent == 0 && s.stack.mempool().is_empty();
-    let fact = format!("signed {signed} before height {last}, {sent} renewals sent at height {}", s.stack.height());
-    holds("REQ-22", "no-renewal-after-grace", nothing && result.is_err(), fact);
+    let found = (result, asleep[0].advance(&s.stack), s.stack.mempool(), s.state("grace").1);
+    let (height, waiting) = (s.stack.height(), found.2.len());
+    let fact = format!("{signed} is signed, {waiting} payments wait at height {height}, {} are confirmed", found.3);
+    let expected = (Err(refusal.into()), vec![News::Ended(End::Renewal(refusal))], vec![], 0);
+    equal("REQ-22", "no-renewal-after-grace", found, expected, fact);
 
     println!("another holder");
     let claims = s.claims(&rival, &mut rival_coins, &["rival"], PRICE + PREMIUM);
     let taken = OutPoint { txid: claims[0], vout: 1 };
     let refusal = RenewalRefusal::OtherHolder { found: taken, named: old[1] };
-    assert_eq!(asleep[1].advance(&s.stack), [News::Ended(End::Renewal(refusal))]);
+    let news = asleep[1].advance(&s.stack);
     let result = s.renew(&asleep[1], "rival", request(1, old[1]));
-    assert_eq!(result, Err(refusal.into()));
-    assert_eq!((asleep[1].advance(&s.stack), s.stack.mempool(), s.state("rival").1), (vec![], vec![], 0));
-    refused("REQ-22", "no-renewal-for-rival-holder", result, &refusal.to_string());
+    let found = (news, result, asleep[1].advance(&s.stack), s.stack.mempool(), s.state("rival").1);
+    let fact = format!("{refusal}: {} payments wait, {} are confirmed", found.3.len(), found.4);
+    let expected = (vec![News::Ended(End::Renewal(refusal))], Err(refusal.into()), vec![], vec![], 0);
+    equal("REQ-22", "no-renewal-for-rival-holder", found, expected, fact);
     // the same call with the present holder pays, and the bitcoin of the dropped payment is free again
     s.renew(&asleep[1], "rival", request(1, taken)).expect("the present holder");
     assert_eq!(paid(&asleep[1].advance(&s.stack)), [(1, PRICE)]);

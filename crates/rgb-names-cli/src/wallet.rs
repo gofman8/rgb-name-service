@@ -278,7 +278,10 @@ impl Restore {
         let order = RestoreOrder { seed: &self.seed, labels: &self.names, backup, fee_rate: self.fee.fee_rate };
         Wallet::restore(&folder.path, &root, &settings, &order, now()?)?;
         line(format_args!("created the wallet in {}. Use only this folder from now on", folder.path.display()))?;
-        status(&mut advance(&folder, folder.open()?)?)
+        let (mut wallet, reports) = work(&folder, folder.open()?)?;
+        // a wallet that waits for its server has nothing to show yet
+        let waits = |report: &Report| matches!(report.news, News::Failed(WalletError::ServerLate { .. }));
+        if reports.iter().any(waits) { Ok(()) } else { status(&mut wallet) }
     }
 }
 

@@ -379,6 +379,7 @@ impl Indexer {
     pub(crate) fn full_scan<K: Ord + Clone, R: Into<FullScanRequest<K>>>(
         &self,
         request: R,
+        stop_gap: usize,
     ) -> Result<FullScanResponse<K>, IndexerError> {
         match self {
             #[cfg(feature = "bitcoind")]
@@ -387,11 +388,13 @@ impl Indexer {
             }
             #[cfg(feature = "electrum")]
             Indexer::Electrum(client) => {
-                Ok(client.full_scan(request, INDEXER_STOP_GAP, INDEXER_BATCH_SIZE, true)?)
+                // larger batches keep the number of requests of a deep scan low
+                let batch_size = INDEXER_BATCH_SIZE.max(stop_gap / INDEXER_STOP_GAP);
+                Ok(client.full_scan(request, stop_gap, batch_size, true)?)
             }
             #[cfg(feature = "esplora")]
             Indexer::Esplora(client) => client
-                .full_scan(request, INDEXER_STOP_GAP, INDEXER_PARALLEL_REQUESTS)
+                .full_scan(request, stop_gap, INDEXER_PARALLEL_REQUESTS)
                 .map_err(|e| IndexerError::from(*e)),
         }
     }

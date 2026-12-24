@@ -900,7 +900,12 @@ pub trait WalletCore {
             entry.shared |= transfer.receive_dir.is_some();
         }
 
-        let mut kept_scripts = HashMap::new();
+        // each output paying the script of a pending receive is pending, not only the first one
+        let mut kept_scripts: HashMap<String, WatchedWitnessScript> = receives
+            .iter()
+            .filter(|(_, r)| r.pending)
+            .map(|(script, r)| (script.clone(), *r))
+            .collect();
         for pws in pending_witness_scripts {
             match receives.get(&pws.script) {
                 Some(r) => {
@@ -1157,7 +1162,9 @@ pub trait WalletCore {
                 let request = FullScanRequest::builder()
                     .chain_tip(latest_checkpoint)
                     .spks_for_keychain(kc, iter);
-                self.indexer().full_scan(request)?.into()
+                self.indexer()
+                    .full_scan(request, INDEXER_STOP_GAP)?
+                    .into()
             }
             SyncStrategy::FullSync => {
                 let spks: Vec<ScriptBuf> = self

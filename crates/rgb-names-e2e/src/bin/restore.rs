@@ -1,4 +1,5 @@
 //! A new wallet from the seed: which names come back, and when an asset can move again.
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bitcoin::{OutPoint, Txid};
@@ -6,11 +7,15 @@ use rgb_lib::Assignment::Fungible;
 use rgb_lib::ConsignmentExt;
 use rgb_names::numbers::Numbers;
 use rgb_names::token::name_token;
+use rgb_names_chain::electrum::script_hash;
 use rgb_names_check::{equal, holds};
 use rgb_names_e2e::proxy::ElectrumLine;
+use rgb_names_e2e::restored::RATE;
 use rgb_names_e2e::stack::now;
 use rgb_names_e2e::{AssetWallet, Home, IssuedRoot, Proxy, Servers, Stack, StoppingSource, TestWallet};
-use rgb_names_wallet::{End, News, ReceiveRequest, WalletError};
+use rgb_names_wallet::store::Attempt;
+use rgb_names_wallet::transactions::Coin;
+use rgb_names_wallet::{End, News, ReceiveRequest, Wait, WalletError};
 use serde_json::json;
 
 /// One term unit of a label with five or more characters.
@@ -40,6 +45,7 @@ fn main() {
     let mut s = Scenario { stack, root, servers, other, asset };
     scans(&s);
     names(&mut s);
+    hidden(&s);
     commits(&s);
     claims(&mut s);
 }
@@ -49,6 +55,14 @@ impl Scenario {
         let home = Home::new(&self.root, &self.servers);
         home.fund(&self.stack, 3, FUNDS);
         home
+    }
+
+    /// The wallet gives out scripts that nobody pays.
+    fn unused(&self, home: &Home) {
+        for _ in 0..UNUSED {
+            let request = ReceiveRequest { valid: 2, ..Default::default() };
+            home.open().receive_asset(&request, now()).expect("an invoice");
+        }
     }
 
     fn restore(&self, home: &Home, labels: &[&str]) -> (Home, String) {
@@ -81,12 +95,25 @@ impl Scenario {
         line.is_some_and(|line| line.ends_with(&id)) && self.stack.is_unspent(&output)
     }
 
-    /// The program refuses a send and a blind receive with this error, and the mempool stays the same.
-    fn refuses(&mut self, home: &Home, error: &WalletError) -> bool {
-        let before = self.stack.mempool();
-        let send = home.order(&mut self.other, &self.asset, SENT).expect_err("a refused send");
-        let blind = home.call("receive", &["--blind"]).expect_err("a refused receive");
-        [send, blind].iter().all(|text| text.contains(&error.to_string())) && self.stack.mempool() == before
+    /// What the program does at a send and a blind receive, apart from this refusal.
+    fn passes(&mut self, home: &Home, refusal: &WalletError) -> Vec<String> {
+        let (before, refusal) = (self.stack.mempool(), refusal.to_string());
+        let send = home.order(&mut self.other, &self.asset, SENT).map(|txid| txid.to_string());
+        let answers = [send, home.call("receive", &["--blind"])];
+        let sent = self.stack.mempool().into_iter().filter(|txid| !before.contains(txid)).map(|txid| txid.to_string());
+        let other = |answer: Result<String, String>| match answer {
+            Err(error) if error.contains(&refusal) => None,
+            Ok(text) | Err(text) => Some(text),
+        };
+        answers.into_iter().filter_map(other).chain(sent).collect()
+    }
+
+    /// The program, which each call starts again, refuses a send and a blind receive because of the claim.
+    fn waits(&mut self, home: &Home, case: &str, claim: Txid) {
+        let passed = self.passes(home, &WalletError::ClaimOnItsWay(claim));
+        let depth = self.stack.confirmations(&claim);
+        let fact = format!("the seed alone: no send and no blind receive at {depth} confirmations of {claim}");
+        equal("RUN-08", case, passed, vec![], fact);
     }
 
     /// Sends the other asset. The first call can order the free output that the transfer needs.
@@ -109,10 +136,7 @@ fn names(s: &mut Scenario) {
     let (first, far) = (s.home(), s.home());
     let foreign = TestWallet::new(0x51);
     let coin = foreign.fund(&s.stack, 1, 20_000).remove(0);
-    for _ in 0..UNUSED {
-        let request = ReceiveRequest { valid: 2, ..Default::default() };
-        far.open().receive_asset(&request, now()).expect("an invoice");
-    }
+    s.unused(&far);
     first.commit(&s.stack, "alice");
     first.commit(&s.stack, "moved");
     far.commit(&s.stack, "distant");
@@ -161,27 +185,20 @@ fn names(s: &mut Scenario) {
     let unknown = again.open().unknown_outputs().expect("the outputs");
     assert!(unknown.contains(&rest) && !unknown.contains(&output), "{unknown:?}");
     let listed = unknown.iter().all(|output| printed.contains(&output.to_string()));
-    let refused = s.refuses(&again, &WalletError::Locked(unknown.clone()));
+    let passed = s.passes(&again, &WalletError::Locked(unknown.clone()));
+    let fact = format!("{} outputs listed, {rest} with {} units too, and no send", unknown.len(), TAKEN - SENT);
+    equal("RUN-08", "unknown-output-locks-sends", (passed, listed), (vec![], true), fact);
     let accepted = again.call("accept-loss", &[]).expect("the user accepts the loss");
     assert!(unknown.iter().all(|output| accepted.contains(&output.to_string())), "{accepted}");
     let txid = s.send(&again);
-    let fact = format!("{} outputs listed, {rest} with {} units too; a send refused, then {txid}", unknown.len(), {
-        TAKEN - SENT
-    });
-    holds("RUN-08", "unknown-output-locks-sends", listed && refused, fact);
     let fact = format!("{output} is unspent after {txid}, the first send of the restored wallet");
     holds("REQ-62", "send-after-restore-leaves-token", s.shows(&again, "alice"), fact);
 
     println!("an Electrum server that is one block late can hide an output");
     let (late, old) = (Proxy::electrum(s.stack.port(), s.stack.electrs()), s.stack.height());
-    let mut line = ElectrumLine::open(s.stack.electrs()).expect("a connection");
-    let tip = line.call("blockchain.headers.subscribe", &json!([])).expect("the tip");
     s.stack.mine(1);
     s.stack.wait_electrs();
-    late.change(move |method, _, answer| match method {
-        "blockchain.headers.subscribe" => Ok(tip.clone()).into(),
-        _ => answer.into(),
-    });
+    late.end_at(s.stack.electrs(), old);
     let servers = Servers { electrum: late.address(), ..Servers::of(&s.stack) };
     let (home, printed) = s.restore_with(&servers, &first, &["alice"]);
     let error = WalletError::ServerLate { server: old, tip: old + 1 }.to_string();
@@ -196,6 +213,47 @@ fn names(s: &mut Scenario) {
     assert_eq!(again.call("names", &[]), Ok("".into()));
     again.call("find", &["distant"]).expect("the name");
     assert!(s.shows(&again, "distant"));
+
+    println!("a name of the first copy behind {UNUSED} more scripts, after the scan of the second one");
+    s.unused(&far);
+    far.commit(&s.stack, "farther");
+    s.stack.mine(1);
+    far.claim(&s.stack);
+    far.import(&s.stack);
+    again.open().find(&["farther".into()], None, now()).expect("an order");
+    assert_eq!(again.advance(&s.stack), [News::Waits(Wait::Start)]);
+    again.call("advance", &[]).expect("the name");
+    assert!(s.shows(&again, "farther"));
+}
+
+/// A server that leaves transactions out is no proof that the token of a name moved.
+fn hidden(s: &Scenario) {
+    println!("an Electrum server that hides the owner output");
+    let server = Proxy::electrum(s.stack.port(), s.stack.electrs());
+    let servers = Servers { electrum: server.address(), core: None, ..Servers::of(&s.stack) };
+    let home = Home::new(&s.root, &servers);
+    home.fund(&s.stack, 1, FUNDS);
+    home.commit(&s.stack, "hidden");
+    s.stack.mine(1);
+    let attempt = home.open().state().names["hidden"].attempt.clone().expect("a commit");
+    let shown = [&s.root.test.addresses("hidden").claim, &attempt.commit.tx.output[1].script_pubkey]
+        .map(|script| json!(script_hash(script)));
+    let (mut line, height) = (ElectrumLine::open(s.stack.electrs()).expect("a connection"), s.stack.height());
+    server.change(
+        move |method, params, answer| {
+            if shown.contains(&params[0]) { answer.into() } else { line.cut(height, method, params, answer) }
+        },
+    );
+    home.claim(&s.stack);
+    s.stack.mine(s.root.root.numbers().confirmations);
+    assert_eq!(home.advance(&s.stack), [News::Waits(Wait::OwnerOutput)]);
+    let (again, printed) = s.restore_with(&servers, &home, &["hidden"]);
+    assert!(printed.contains(&format!("hidden: {}", News::Waits(Wait::OwnerOutput))), "{printed}");
+    server.honest();
+    for wallet in [&home, &again] {
+        wallet.call("advance", &[]).expect("the name");
+        assert!(s.shows(wallet, "hidden"));
+    }
 }
 
 /// A restored wallet scans the node once for each block, and again when the user asks for a name.
@@ -223,20 +281,24 @@ fn scans(s: &Scenario) {
 /// The bitcoin of a commit whose registration only the lost wallet knew.
 fn commits(s: &Scenario) {
     let node = || Servers::of(&s.stack);
-    for (confirmed, servers) in [(true, node()), (false, node()), (true, s.electrum())] {
+    // the second name of a wallet has a later commit key
+    let variants =
+        [(true, node(), &["early", "later"][..]), (false, node(), &["early"]), (true, s.electrum(), &["early"])];
+    for (confirmed, servers, labels) in variants {
         let reader = if servers.core.is_some() { "node" } else { "Electrum server" };
         println!("a restore between commit and claim, commit confirmed: {confirmed}, seen by the {reader}");
         let lost = s.home();
-        lost.commit(&s.stack, "early");
-        let attempt = lost.open().state().names["early"].attempt.clone().expect("a commit");
-        let commit = attempt.coin().expect("the output of the commit");
+        labels.iter().for_each(|label| lost.commit(&s.stack, label));
+        let names = lost.open().state().names.clone();
+        let attempts: Vec<Attempt> = names.into_values().filter_map(|name| name.attempt).collect();
+        let commits: Vec<Coin> = attempts.iter().filter_map(Attempt::coin).collect();
         if confirmed {
             s.stack.mine(1);
         }
-        let (mut home, _) = s.restore_with(&servers, &lost, &["early"]);
+        let (mut home, _) = s.restore_with(&servers, &lost, labels);
         if !confirmed {
             // the node shows an unconfirmed commit to nobody who asks for its output
-            assert_eq!(s.stack.mempool(), [commit.outpoint.txid]);
+            assert_eq!(s.stack.mempool(), [commits[0].outpoint.txid]);
             s.stack.mine(1);
             // a stop after the write and before the broadcast, then a start
             home.use_source(Some(Arc::new(StoppingSource::before(s.stack.core(), 1))));
@@ -247,17 +309,23 @@ fn commits(s: &Scenario) {
             home.advance(&s.stack);
             assert_eq!(s.stack.mempool(), [sweeps[0].txid()]);
         }
-        let sweep = s.stack.mempool();
-        let [sweep] = sweep[..] else { panic!("{sweep:?}") };
-        let sweep = s.stack.transaction(&sweep);
-        assert_eq!(sweep.input[0].previous_output, commit.outpoint);
+        let sweeps: Vec<_> = s.stack.mempool().iter().map(|txid| s.stack.transaction(txid)).collect();
+        let swept: BTreeSet<OutPoint> = sweeps.iter().map(|sweep| sweep.input[0].previous_output).collect();
         s.stack.mine(1);
         s.stack.wait_electrs();
         let money = home.open().balance().expect("a balance").confirmed;
-        let committed = commit.output.value.to_sat();
-        let fees = attempt.commit.fee + committed - sweep.output[0].value.to_sat();
-        let fact = format!("{committed} sat of {} are back: {money} of {} sat", commit.outpoint, 3 * FUNDS);
-        equal("RUN-08", "commit-money-restored", money, 3 * FUNDS - fees, fact);
+        let committed: u64 = commits.iter().map(|commit| commit.output.value.to_sat()).sum();
+        let returned: u64 = sweeps.iter().map(|sweep| sweep.output[0].value.to_sat()).sum();
+        let fees = attempts.iter().map(|attempt| attempt.commit.fee).sum::<u64>() + committed - returned;
+        let keys: Vec<u32> = attempts.iter().map(|attempt| attempt.key).collect();
+        let size: u64 = sweeps.iter().map(|sweep| sweep.vsize() as u64).sum();
+        let fact = format!(
+            "{returned} of {committed} sat at the commit keys {keys:?} are back after {size} vB: {money} of {} sat",
+            3 * FUNDS
+        );
+        let expected =
+            (commits.iter().map(|commit| commit.outpoint).collect(), committed - RATE * size, 3 * FUNDS - fees);
+        equal("RUN-08", "commit-money-restored", (swept, returned, money), expected, fact);
     }
 }
 
@@ -278,12 +346,11 @@ fn claims(s: &mut Scenario) {
     s.stack.wait_electrs();
     let [first, second] = [&waiting, &shallow].map(|(label, home, claim)| {
         let (home, _) = s.restore(home, &[label]);
-        (home, WalletError::ClaimOnItsWay(claim.compute_txid()))
+        (home, claim.compute_txid())
     });
     // the Electrum server alone shows the claim in the mempool too
     let (third, _) = s.restore_with(&s.electrum(), &waiting.1, &[waiting.0]);
-    let text = third.call("receive", &["--blind"]).expect_err("a refused receive");
-    assert!(text.contains(&first.1.to_string()), "{text}");
+    let answer = third.call("receive", &["--blind"]);
     // another asset arrives, and the claim still waits
     let taken = [&first.0, &second.0].map(|home| home.take_from(&s.stack, &mut s.other, &s.asset, Fungible(TAKEN)));
     s.stack.block(&[&taken[0], &taken[1]]);
@@ -292,27 +359,27 @@ fn claims(s: &mut Scenario) {
     }
     let depth = |s: &Scenario, claim: &bitcoin::Transaction| s.stack.confirmations(&claim.compute_txid());
     assert_eq!((depth(s, &waiting.2), depth(s, &shallow.2)), (0, 2));
-    let quiet = s.refuses(&first.0, &first.1);
-    let early = s.refuses(&second.0, &second.1);
+    let [unconfirmed, below] = ["unconfirmed", "shallow"].map(|claim| format!("{claim}-claim-imported-before-send"));
+    s.waits(&first.0, &unconfirmed, first.1);
+    s.waits(&second.0, &below, second.1);
+    let text = answer.expect_err("a refused receive");
+    assert!(text.contains(&WalletError::ClaimOnItsWay(first.1).to_string()), "{text}");
     s.stack.mine(1);
     s.stack.wait_electrs();
     assert_eq!((depth(s, &waiting.2), depth(s, &shallow.2)), (1, 3));
-    let still_quiet = s.refuses(&first.0, &first.1);
+    s.waits(&first.0, &unconfirmed, first.1);
 
     println!("the tokens");
     let txid = s.send(&second.0);
-    let fact = format!("no send at 2 confirmations of {}, then the import and {txid}", shallow.2.compute_txid());
-    let case = "shallow-claim-imported-before-send";
-    holds("RUN-08", case, early && s.shows(&second.0, "david"), fact);
+    let fact = format!("the seed alone: {txid} followed the import of the token of {}", second.1);
+    holds("RUN-08", &below, s.shows(&second.0, "david"), fact);
     while depth(s, &waiting.2) < 3 {
         s.stack.mine(1);
     }
     s.stack.wait_electrs();
     let txid = s.send(&first.0);
-    let claim = waiting.2.compute_txid();
-    let fact = format!("no send at 0 and 1 confirmations of {claim}, then the import and {txid}");
-    let case = "unconfirmed-claim-imported-before-send";
-    holds("RUN-08", case, quiet && still_quiet && s.shows(&first.0, "carol"), fact);
+    let fact = format!("the seed alone: {txid} followed the import of the token of {}", first.1);
+    holds("RUN-08", &unconfirmed, s.shows(&first.0, "carol"), fact);
     third.call("advance", &[]).expect("the token of the third wallet");
     assert!(s.shows(&third, "carol"));
     for home in [&first.0, &second.0] {

@@ -59,8 +59,8 @@ impl Wallet {
             return Err(WalletError::InvoiceTime);
         }
         // rgb-lib imports a contract only once, so after this call the token of an own claim could never follow
-        let unspent = at_one_tip(&*source, now, |tip| source.unspent_output(&claim.outpoint, tip))?.1.is_some();
-        if unspent && self.rgb.script_index(&claim.script)?.is_some() {
+        let output = at_one_tip(&*source, now, |tip| source.output(&claim.outpoint, tip))?.1;
+        if !matches!(output, OutputState::Spent(_)) && self.rgb.script_index(&claim.script)?.is_some() {
             return Err(WalletError::OwnClaim);
         }
 

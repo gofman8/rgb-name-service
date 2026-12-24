@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 
 use bitcoin::hex::DisplayHex;
-use bitcoin::{Amount, OutPoint, Txid};
+use bitcoin::{Amount, OutPoint, Transaction, TxOut, Txid};
 use rgb_names::numbers::Numbers;
 use rgb_names::replay::Kind;
 use rgb_names_chain::Limits;
-use rgb_names_check::{equal, holds};
+use rgb_names_check::equal;
 use rgb_names_e2e::home::{program, script};
-use rgb_names_e2e::stack::wait;
+use rgb_names_e2e::stack::{reaches, wait};
 use rgb_names_e2e::{IssuedRoot, Proxy, Reply, Stack};
 use rgb_names_wallet::Wallet;
 use tempfile::TempDir;
@@ -157,15 +157,18 @@ fn main() {
     // other calls take their turn between the rounds of the running program
     let status = program.call("status", &[]).expect("a status");
     assert!(status.starts_with("alice: free\nalice: "), "{status}");
-    assert_eq!(stack.mempool(), []);
+    let early = stack.mempool();
     hold(&node, "sendrawtransaction");
     stack.mine(1);
-    let claim = sent(&stack);
-    let spent = stack.transaction(&claim).input[0].previous_output;
-    let fact = format!("a new process sent the claim {claim}, which spends the commit output {spent}");
-    let paid = stack.transaction(&claim).output[0].clone();
-    let expected = (output, root.test.addresses(LABEL).claim, PRICE);
-    equal("RUN-13", "stopped-after-commit", (spent, paid.script_pubkey, paid.value.to_sat()), expected, fact);
+    let claim = reaches(|| stack.mempool().len() == 1).then(|| stack.transaction(&stack.mempool()[0]));
+    let parts = |tx: &Transaction| (tx.input[0].previous_output, tx.output[0].clone());
+    let txid = claim.as_ref().map(Transaction::compute_txid);
+    let shown = txid.map_or("no claim".into(), |txid| format!("the claim {txid}"));
+    let fact = format!("a new process sent {shown}, which spends the commit output {output}");
+    let payment = TxOut { value: Amount::from_sat(PRICE), script_pubkey: root.test.addresses(LABEL).claim };
+    let found = (early, claim.as_ref().map(parts));
+    equal("RUN-13", "stopped-after-commit", found, (vec![], Some((output, payment))), fact);
+    let claim = txid.expect("a claim");
 
     println!("the program ends after it sent the claim");
     process.end();
@@ -173,18 +176,18 @@ fn main() {
     assert_eq!(program.on_disk().1, Some(claim));
     stack.mine(numbers.confirmations);
     let process = program.run();
-    wait("the token is in the wallet", || process.text().contains("the wallet holds its token"));
+    reaches(|| process.text().contains("the wallet holds its token"));
     process.end();
     let wallet = Wallet::open(&program.path("wallet"), Limits::default()).expect("the wallet opens");
-    let token = wallet.state().names[LABEL].token.clone().expect("a token");
-    let balance = wallet.token_balance(&token.asset_id);
+    let token = wallet.state().names[LABEL].token.clone();
+    let token = token.map(|token| (token.holder, wallet.token_balance(&token.asset_id)));
     drop(wallet);
     let claims = payments().0.len();
+    let owner = OutPoint { txid: claim, vout: 1 };
     let expiry = committed + numbers.commit_min + numbers.term_unit;
-    let fact = format!("a new process imported {} at {}, {claims} claim is in the chain", token.asset_id, token.holder);
-    let found = (balance, claims, holder());
-    equal("RUN-13", "stopped-after-claim", found, (Ok(1), 1, Some((token.holder, expiry))), fact);
-    assert_eq!(token.holder.txid, claim);
+    let fact = format!("a new process imported the token at {owner}, {claims} claim is in the chain");
+    let expected = (Some((owner, Ok(1))), 1, Some((owner, expiry)));
+    equal("RUN-13", "stopped-after-claim", (token, claims, holder()), expected, fact);
 
     println!("the program ends after it sent the payment of a renewal");
     // the block takes the free coloured output of the wallet
@@ -198,17 +201,18 @@ fn main() {
     node.honest();
     assert_eq!(program.on_disk().2, Some(renewal));
     let process = program.run();
-    wait("the program knows its renewal", || process.text().contains(&renewal.to_string()));
-    assert_eq!(stack.mempool(), [renewal]);
+    let known = reaches(|| process.text().contains(&renewal.to_string()));
+    let waiting = stack.mempool();
     stack.mine(numbers.confirmations);
-    wait("the renewal took effect", || process.text().contains("the renewal took effect"));
+    let ended = reaches(|| process.text().contains("the renewal took effect"));
     stack.mine(1);
     process.end();
-    let (_, renewals) = payments();
-    let once = matches!(&renewals[..], [payment] if payment.txid == renewal) && stack.mempool().is_empty();
+    let renewals: Vec<Txid> = payments().1.iter().map(|payment| payment.txid).collect();
     let (_, after) = holder().expect("a holder");
     let fact = format!("{} renewal in the chain, expiry height {expiry} before and {after} after", renewals.len());
-    holds("RUN-13", "stopped-during-renewal", once && after == expiry + numbers.term_unit, fact);
+    let found = (known, waiting, ended, renewals, stack.mempool(), after);
+    let expected = (true, vec![renewal], true, vec![renewal], vec![], expiry + numbers.term_unit);
+    equal("RUN-13", "stopped-during-renewal", found, expected, fact);
 }
 
 /// Creates the wallet from the seed file of another wallet.

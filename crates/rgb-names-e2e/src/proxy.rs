@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use bitcoin::hashes::{Hash, sha256};
 use serde_json::{Value, json};
 
 /// What the proxy sends.
@@ -49,6 +50,22 @@ pub struct Proxy {
 }
 
 impl Proxy {
+    /// The Electrum server behind the proxy knows no block above the height, and no mempool.
+    pub fn end_at(&self, server: &str, height: u64) {
+        let mut line = ElectrumLine::open(server).expect("a connection");
+        self.change(move |method, params, answer| match method {
+            "blockchain.headers.subscribe" => {
+                let header = line.call("blockchain.block.header", &json!([height])).expect("a header");
+                Reply::Result(json!({ "height": height, "hex": header }))
+            }
+            "blockchain.block.headers" => {
+                let [from, count] = [0, 1].map(|at| params[at].as_u64().expect("a number"));
+                line.call(method, &json!([from, count.min((height + 1).saturating_sub(from))])).into()
+            }
+            _ => line.cut(height, method, params, answer),
+        });
+    }
+
     /// A proxy in front of an Electrum server.
     pub fn electrum(port: u16, server: &str) -> Self {
         let server = server.to_owned();
@@ -159,6 +176,27 @@ impl ElectrumLine {
     /// The result, or the error object of the server.
     pub fn call(&mut self, method: &str, params: &Value) -> Result<Value, Value> {
         self.ask(method, params, |_| ()).unwrap_or_else(|e| panic!("{method}: {e}"))
+    }
+
+    /// The answer about a script without the mempool and the blocks above the height. Other answers stay as they are.
+    pub fn cut(&mut self, height: u64, method: &str, params: &Value, answer: Result<Value, Value>) -> Reply {
+        let old = |mut list: Value| {
+            let entries = list.as_array_mut().expect("a list");
+            entries.retain(|entry| entry["height"].as_u64().is_some_and(|at| (1..=height).contains(&at)));
+            list
+        };
+        match method {
+            "blockchain.scripthash.get_history" | "blockchain.scripthash.listunspent" => answer.map(old).into(),
+            "blockchain.scripthash.subscribe" => {
+                let history = old(self.call("blockchain.scripthash.get_history", params).expect("a history"));
+                let line =
+                    |entry: &Value| format!("{}:{}:", entry["tx_hash"].as_str().expect("an ID"), entry["height"]);
+                let lines: String = history.as_array().into_iter().flatten().map(line).collect();
+                let digest = (!lines.is_empty()).then(|| sha256::Hash::hash(lines.as_bytes()).to_string());
+                Reply::Result(digest.into())
+            }
+            _ => answer.into(),
+        }
     }
 }
 

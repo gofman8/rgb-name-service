@@ -1,16 +1,16 @@
 //! When the wallet sends no claim and takes the bitcoin of its commit back.
 use std::sync::Arc;
 
+use bitcoin::consensus::encode::deserialize_hex;
 use bitcoin::{OutPoint, Transaction, Txid};
 use rgb_names::numbers::Numbers;
 use rgb_names::replay::NameState;
 use rgb_names_check::{equal, holds};
-use rgb_names_e2e::stack::now;
+use rgb_names_e2e::stack::{now, wait};
 use rgb_names_e2e::{Coin, Home, IssuedRoot, Proxy, Reply, Servers, Stack, StoppingSource, TestWallet};
 use rgb_names_wallet::decide::Reason;
 use rgb_names_wallet::store::Attempt;
-use rgb_names_wallet::{Deed, End, News, Wait, WalletError};
-use serde_json::json;
+use rgb_names_wallet::{Deed, End, News, ReceiveRequest, Wait, WalletError};
 
 /// One term unit of a label with five or more characters.
 const PRICE: u64 = 1_000;
@@ -103,16 +103,24 @@ impl Scenario {
         spends.next().map(|(txid, tx)| (txid, tx.output.iter().any(|output| output.script_pubkey == claim)))
     }
 
-    /// A wallet with a commit of a good age sends a cancel and no claim in this state.
-    fn check_state(&self, buyer: &Buyer, case: &str, state: NameState) {
+    /// The commit age of a claim in the next block.
+    fn age(&self, buyer: &Buyer) -> u64 {
+        self.stack.confirmations(&buyer.output().txid)
+    }
+
+    /// For a name in this state, a wallet without a claim sends a cancel with this reason and no claim.
+    fn check_cancel(&self, buyer: &Buyer, (id, case): (&str, &str), state: NameState, reason: Reason) {
         assert_eq!(self.state(buyer.label), state);
-        let (commit, height) = (buyer.output(), self.stack.height());
         let news = buyer.home.advance(&self.stack);
-        let (txid, _, reason) = cancel(&news).expect("a cancel");
-        assert_eq!((reason, claim(&news), buyer.attempt().claim), (Reason::Rival, None, None));
-        let found = self.spend(buyer);
-        let fact = format!("{state:?} at height {height}: {txid} spends {commit} and pays no claim address");
-        equal("REQ-60", case, found, Some((txid, false)), fact);
+        let (sent, on_disk) = (cancel(&news), buyer.attempt().claim.map(|claim| claim.txid()));
+        let spend = self.spend(buyer);
+        let txid = spend.map(|(txid, _)| txid.to_string()).unwrap_or_default();
+        let (commit, age, height) = (buyer.output(), self.age(buyer), self.stack.height());
+        let fact = format!(
+            "{state:?} at height {height}, the commit age is {age}: {txid} spends {commit} and pays no claim address"
+        );
+        let found = (sent.map(|(.., reason)| reason), claim(&news).or(on_disk), spend);
+        equal(id, case, found, (Some(reason), None, sent.map(|(txid, ..)| (txid, false))), fact);
     }
 }
 
@@ -132,7 +140,7 @@ fn other_states(mut s: Scenario) {
     let taken = s.buyer("taken", &servers);
     let blind = s.buyer("blind", &watched);
     let aged = s.buyer("aged", &servers);
-    let mut older = s.buyer("older", &servers);
+    let mut older = s.buyer("older", &watched);
 
     let (first_commit, first_claim) = s.rival_claim("rival");
     let (second_commit, second_claim) = s.rival_claim("taken");
@@ -141,25 +149,27 @@ fn other_states(mut s: Scenario) {
         s.commit(buyer);
     }
     s.stack.mine(2);
-    let committed = s.stack.height() - 1;
     s.stack.block(&[&first_claim]);
     s.stack.wait_electrs();
 
     println!("the commits have the minimum age, and the claim of the rival has one confirmation");
     assert_eq!(aged.home.open().register("rival", None, now()), Err(WalletError::Pending));
-    s.check_state(&pending, "no-claim-when-pending", NameState::Pending);
+    s.check_cancel(&pending, ("REQ-60", "no-claim-when-pending"), NameState::Pending, Reason::Rival);
     let (sent, claim_fee) = {
         let sent = claim(&taken.home.advance(&s.stack)).expect("a claim of a free name");
         (sent, taken.attempt().claim.expect("the claim").fee)
     };
+    // rgb-lib knows the owner output of the claim before the cancel takes the place of the claim
+    taken.home.open().balance().expect("a balance");
     let hides = |method: &str, _: &_, answer: Result<_, _>| match method {
         "scanblocks" => Reply::Error(-1, "Index is not enabled".into()),
         _ => answer.into(),
     };
     node.change(hides);
     let news = blind.home.advance(&s.stack);
-    let [News::Waits(Wait::Unknown(why))] = &news[..] else { panic!("{news:?}") };
-    let quiet = (s.spend(&blind), blind.attempt().claim);
+    let waits = matches!(news[..], [News::Waits(Wait::Unknown(_))]);
+    let quiet = waits && s.spend(&blind).is_none() && blind.attempt().claim.is_none();
+    holds("REQ-60", "no-claim-when-unknown", quiet, format!("the commit age {}: {news:?}", s.age(&blind)));
     assert!(matches!(blind.home.open().register("other", None, now()), Err(WalletError::Unknown(_))));
     // the claim is on the disk, but it is not sent
     older.home.use_source(Some(Arc::new(StoppingSource::before(s.stack.core(), 1))));
@@ -172,37 +182,26 @@ fn other_states(mut s: Scenario) {
     s.stack.wait_electrs();
     let refusal = aged.home.open().register("rival", None, now());
     assert!(matches!(refusal, Err(WalletError::Held { .. })), "{refusal:?}");
-    s.check_state(&held, "no-claim-when-held", NameState::Held);
-    let (txid, fee, reason) = cancel(&taken.home.advance(&s.stack)).expect("a cancel");
-    let replaced = !s.stack.mempool().contains(&sent) && fee > claim_fee && reason == Reason::Rival;
-    let fact = format!("{txid} with a fee of {fee} sat takes the place of the claim {sent} with {claim_fee} sat");
-    holds("REQ-61", "cancel-after-rival-claim", replaced && s.spend(&taken) == Some((txid, false)), fact);
+    s.check_cancel(&held, ("REQ-60", "no-claim-when-held"), NameState::Held, Reason::Rival);
+    let news = taken.home.advance(&s.stack);
+    let higher = cancel(&news).filter(|(_, fee, reason)| *fee > claim_fee && *reason == Reason::Rival);
+    let replaced = higher.is_some_and(|(txid, ..)| s.spend(&taken) == Some((txid, false)));
+    let fact = format!("{news:?} after the claim of the rival, the own claim {sent} has a fee of {claim_fee} sat");
+    holds("REQ-61", "cancel-after-rival-claim", replaced && !s.stack.mempool().contains(&sent), fact);
     s.stack.mine(2);
-    s.check_state(&grace, "no-claim-in-grace", NameState::Grace);
+    s.check_cancel(&grace, ("REQ-60", "no-claim-in-grace"), NameState::Grace, Reason::Rival);
     let refusal = aged.home.open().register("rival", None, now());
     assert!(matches!(refusal, Err(WalletError::Held { .. })), "{refusal:?}");
 
     node.honest();
     let sent = claim(&blind.home.advance(&s.stack)).expect("a claim with the true answers");
-    let fact = format!("no claim while unknown ({why}), then the claim {sent}");
-    holds("REQ-60", "no-claim-when-unknown", quiet == (None, None) && s.spend(&blind) == Some((sent, true)), fact);
+    assert_eq!(s.spend(&blind), Some((sent, true)));
 
     println!("the commits come near the maximum age");
     s.stack.mine(2);
-    let age = s.stack.height() + 1 - committed;
-    assert_eq!(age, 8);
-    let (txid, _, reason) = cancel(&aged.home.advance(&s.stack)).expect("a cancel");
-    assert_eq!((reason, aged.attempt().claim), (Reason::Age, None));
-    let fact = format!("{txid} takes the bitcoin back, because a claim has the age {age} or more");
-    equal("REQ-61", "cancel-near-maximum-age", s.spend(&aged), Some((txid, false)), fact);
-    let old = older.attempt().claim.expect("the claim on the disk").txid();
-    let (txid, _, _) = cancel(&older.home.advance(&s.stack)).expect("a cancel");
-    let quiet = s.spend(&older) == Some((txid, false));
+    assert_eq!(s.age(&aged), 8);
+    s.check_cancel(&aged, ("REQ-61", "cancel-near-maximum-age"), NameState::Free, Reason::Age);
     s.stack.mine(1);
-    let known = s.stack.try_rpc("getrawtransaction", json!([old, 0]));
-    let fact = format!("the claim {old} from before the stop was never sent, {txid} is confirmed");
-    let unknown = known.is_err_and(|e| e.contains("No such mempool or blockchain transaction"));
-    holds("REQ-61", "no-claim-with-old-commit", quiet && unknown && s.stack.confirmations(&txid) == 1, fact);
 
     println!("the ends");
     for buyer in [&pending, &held, &grace, &taken] {
@@ -213,6 +212,22 @@ fn other_states(mut s: Scenario) {
     }
     // the wallet starts again with a new commit
     aged.home.advance_until(&s.stack, 8, import);
+
+    println!("a wallet starts again with a claim on the disk that is too late");
+    let (age, most) = (s.age(&older), s.root.root.numbers().commit_max);
+    assert!(age > most, "{age}");
+    let old = older.attempt().claim.expect("the claim on the disk").txid();
+    // the node counts the calls from here on
+    node.honest();
+    let sent_cancel = cancel(&older.home.advance(&s.stack)).map(|(txid, ..)| txid);
+    let id = |raw: &str| deserialize_hex::<Transaction>(raw).expect("a transaction").compute_txid();
+    let calls = node.calls().into_iter().filter(|(method, _)| method == "sendrawtransaction");
+    let sent: Vec<_> = calls.map(|(_, params)| params[0].as_str().map(id)).collect();
+    let ids: Vec<_> = sent.iter().map(|txid| txid.map_or("no transaction".into(), |txid| txid.to_string())).collect();
+    let ids = ids.join(", ");
+    let fact = format!("the commit age is {age} of at most {most}: the only broadcast is {ids}, not the claim {old}");
+    let expected = (vec![sent_cancel], sent_cancel.map(|txid| (txid, false)));
+    equal("REQ-61", "no-claim-with-old-commit", (sent, s.spend(&older)), expected, fact);
 }
 
 fn late_blocks(mut s: Scenario) {
@@ -231,12 +246,23 @@ fn late_blocks(mut s: Scenario) {
     let (copy, coin) = s.rival.commit(&coin, &s.root.test.commit_value("copied", &owner));
     s.stack.block(&[&copy]);
     s.stack.mine(1);
+    let coloured = || {
+        s.stack.wait_electrs();
+        victim.home.open().balance().expect("a balance").coloured
+    };
+    let before = coloured();
     let own = claim(&victim.home.advance(&s.stack)).expect("a claim");
+    wait("the Electrum server shows the own claim", || coloured() > before);
+    let one = coloured() - before;
     let waiting = claim(&slow.home.advance(&s.stack)).expect("a claim");
     let waiting = s.stack.transaction(&waiting);
     s.stack.block(&[]);
     let foreign = s.rival.claim(&coin, &s.root.test.addresses("copied"), PRICE, &owner);
     s.stack.block(&[&foreign]);
+    // the script holds two outputs now, and neither of them is free for a transfer
+    assert_eq!(coloured(), before + 2 * one);
+    let request = ReceiveRequest { blind: true, valid: 3_600, ..ReceiveRequest::default() };
+    assert_eq!(victim.home.open().receive_asset(&request, now()), Err(WalletError::NoFreeOutput));
     let (taken_back, _, reason) = cancel(&victim.home.advance(&s.stack)).expect("a cancel");
     assert_eq!((reason, s.stack.mempool().contains(&own)), (Reason::Own, false));
     let cancel_tx = s.stack.transaction(&taken_back);
@@ -253,13 +279,21 @@ fn late_blocks(mut s: Scenario) {
     assert_eq!(s.stack.height(), committed + 5);
     s.stack.block(&[]);
     assert_eq!(slow.home.advance(&s.stack), [News::Waits(Wait::Claim(waiting.compute_txid()))]);
+    slow.home.open().balance().expect("a balance");
     let mut fees = vec![slow.attempt().claim.expect("the claim").fee];
     for _ in 0..3 {
         s.stack.block(&[]);
-        let (txid, fee, reason) = cancel(&slow.home.advance(&s.stack)).expect("a cancel with a higher fee");
-        assert_eq!((reason, s.spend(&slow)), (Reason::Age, Some((txid, false))));
+        let sent = cancel(&slow.home.advance(&s.stack));
+        let found = (sent.map(|(.., reason)| reason), s.spend(&slow));
+        let expected = (Some(Reason::Age), sent.map(|(txid, ..)| (txid, false)));
+        let shown =
+            sent.map_or("no cancel".into(), |(txid, fee, _)| format!("the cancel {txid} with a fee of {fee} sat"));
+        let fact = format!("{shown} takes the place of the claim at the commit age {}", s.age(&slow));
+        equal("REQ-61", "cancel-near-maximum-age", found, expected, fact);
+        let (txid, fee, _) = sent.expect("a cancel");
         // a second look at the same tip changes nothing
         assert_eq!(slow.home.advance(&s.stack), [News::Waits(Wait::Cancel(txid))]);
+        slow.home.open().balance().expect("a balance after the claim is replaced");
         fees.push(fee);
     }
     assert!(fees.is_sorted_by(|a, b| a < b), "{fees:?}");

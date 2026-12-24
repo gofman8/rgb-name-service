@@ -99,8 +99,8 @@ impl Party {
     #[track_caller]
     fn wins(&self, record: &Signed, texts: &[&Signed]) -> bool {
         let backwards: Vec<&Signed> = texts.iter().rev().copied().collect();
-        let found = [self.select(texts), self.select(&backwards)].map(|s| s.unwrap());
-        found.iter().all(|s| s.record == *record && s.uri == uri_of(record))
+        let wins = |found: &Selected| found.record == *record && found.uri == uri_of(record);
+        [self.select(texts), self.select(&backwards)].iter().all(|found| found.as_ref().is_ok_and(wins))
     }
 
     fn gives_none(&self, texts: &[&Signed], why: NoAnswer) -> bool {
@@ -404,11 +404,13 @@ fn the_highest_delegation_counts() {
         let (d1, d2) = (party.delegation(1, LATER, &first), party.delegation(2, LATER, &second));
         let (r1, r2) = (party.delegated(&d1, 9, "old", &first), party.delegated(&d2, 1, "new", &second));
         assert!(party.wins(&r1, &[&d1, &r1]));
+        let unsigned = party.delegation(3, LATER, &first).statement().clone();
+        let forged = Signed::new(unsigned, d2.signature().into()).unwrap();
         holds(
             "REQ-47",
             "highest-delegation-counts",
-            party.wins(&r2, &[&d1, &r1, &d2, &r2]),
-            format!("seq 2 of 1 and 2: record {} with seq 1 counts", short(r2.statement().digest())),
+            party.wins(&r2, &[&d1, &r1, &d2, &r2, &forged]),
+            format!("seq 2 of 1, 2 and a forged 3: record {} with seq 1 counts", short(r2.statement().digest())),
         );
 
         let last = party.delegated(&d1, MAX_NUMBER, "last", &first);

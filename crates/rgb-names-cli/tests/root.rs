@@ -357,7 +357,9 @@ fn the_program_prints_every_field_from_the_file() {
     let mut p = parameters();
     p.timestamp = 1_799_123_456;
     p.token = layout::TokenTemplate::of_rule_set(p.timestamp);
+    p.tree = vec![leaf(1), leaf(2), leaf(2)];
     p.tree[1].script = ScriptBuf::from_hex("51").unwrap();
+    p.tree[2].version = 0xc2;
     p.reserved = vec!["-0-".into(), "bank".into(), "wallet".into()];
     p.numbers = Numbers {
         min_label: 3,
@@ -385,9 +387,10 @@ fn the_program_prints_every_field_from_the_file() {
         "issuer: ssi:anonymous".into(),
         format!("rule-set hash: {}", RULE_SET.as_hex()),
         format!("root key: {KEY}"),
-        "leaves of the script tree: 2".into(),
+        "leaves of the script tree: 3".into(),
         format!("leaf: depth 1, version c0, script 20{LEAF_KEY}ac"),
-        "leaf: depth 1, version c0, script 51".into(),
+        "leaf: depth 2, version c0, script 51".into(),
+        format!("leaf: depth 2, version c2, script 20{LEAF_KEY}ac"),
         "label length: 3 to 20 bytes".into(),
         "price of a term unit, length 3: 5001 sat".into(),
         "price of a term unit, length 4: 4002 sat".into(),

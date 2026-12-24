@@ -1,5 +1,5 @@
 //! The registration of a name: commit, claim or cancel, import of the token.
-use bitcoin::{Amount, FeeRate, OutPoint, TxOut, Txid};
+use bitcoin::{Amount, FeeRate, OutPoint, Script, TxOut, Txid};
 use rgb_lib::ConsignmentExt;
 use rgb_names::address::NameAddresses;
 use rgb_names::commit;
@@ -34,6 +34,11 @@ impl Look {
     /// The holder with the confirmation depth whose term or grace period runs.
     fn holder(&self) -> Option<&Holder> {
         self.standing()?.settled.state.holder_at(self.tip)
+    }
+
+    /// The last claim, also below the confirmation depth, if it names the owner script.
+    fn claimed(&self, owner: &Script) -> Option<&Holder> {
+        self.standing()?.confirmed.state.holder_at(self.tip).filter(|holder| *holder.owner.script == *owner)
     }
 }
 
@@ -128,7 +133,18 @@ impl Wallet {
         {
             match self.import(label, Some(attempt.receive), own)? {
                 Some(asset_id) => news.push(News::Did(Deed::Import { asset_id, expiry: own.expiry })),
-                None => return Ok(vec![News::Waits(Wait::OwnerOutput)]),
+                None => {
+                    let owner = own.owner.outpoint;
+                    let output = at_one_tip(&*source, now, |tip| source.output(&owner, tip))?.1;
+                    // a server that shows no such transaction proves nothing
+                    if !matches!(output, OutputState::Spent(_)) {
+                        return Ok(vec![News::Waits(Wait::OwnerOutput)]);
+                    }
+                    // another copy of this wallet moved the token
+                    self.forget_import(label, None)?;
+                    self.drop_attempt(label, attempt, false)?;
+                    return self.end_name(label, End::Moved);
+                }
             }
         }
         let sight = Sight {
@@ -147,7 +163,10 @@ impl Wallet {
             Step::Claim { value } => self.claim(label, &name, attempt, value, look.tip)?.into_iter().collect(),
             Step::RepeatClaim => vec![self.repeat_claim(label, &name, attempt, look.tip, now)?],
             Step::Cancel(reason) => vec![self.cancel(label, &name, attempt, reason, look.tip, now)?],
-            Step::WaitForDepth { at, .. } => vec![News::Waits(Wait::Depth { at })],
+            Step::WaitForDepth { at, .. } => {
+                self.keep_claim(label, attempt, &look)?;
+                vec![News::Waits(Wait::Depth { at })]
+            }
             Step::End(by) => match &look.reading {
                 Err(_) => vec![News::Waits(state_of(&look.reading))],
                 Ok(reading) => self.end(label, &name, attempt, by, reading, own.is_some())?,
@@ -182,7 +201,32 @@ impl Wallet {
             }
             Ok::<_, SourceError>((read_name(source, &self.root, label, now), commit, spend))
         })?;
-        Ok(Look { tip: tip.height, reading, commit, spend })
+        let mut look = Look { tip: tip.height, reading, commit, spend };
+        // another copy of this wallet can have sent the claim, such as the lost one after its backup
+        if matches!(look.spend, Some((Spender::Other, _)))
+            && let Some(claim) = look.claimed(&attempt.owner)
+        {
+            look.spend = Some((Spender::Claim, claim.claimed_at.height));
+        }
+        Ok(look)
+    }
+
+    /// Writes the claim of another copy of this wallet to the disk.
+    fn keep_claim(&mut self, label: &str, attempt: &Attempt, look: &Look) -> Result<(), WalletError> {
+        let known: Vec<Txid> = attempt.claim.iter().flat_map(Sent::versions).collect();
+        let claim = look.claimed(&attempt.owner).map(|claim| claim.owner.outpoint.txid);
+        let (Some(txid), Some(coin)) = (claim.filter(|txid| !known.contains(txid)), attempt.coin()) else {
+            return Ok(());
+        };
+        let tx = self.source()?.transaction(&txid)?.ok_or(SourceError::NoTransaction(txid))?;
+        // a stranger can send a claim with the same owner script
+        if tx.input.iter().all(|input| input.previous_output != coin.outpoint) {
+            return Ok(());
+        }
+        let fee = transactions::fee(&tx, &self.coins_of(&tx.input)?).ok_or(BuildError::Amount)?;
+        let version = Sent { fee, paid: PAID_OUTPUTS, tip: look.tip, shared_fee: fee, ..Sent::of_rgb_lib(tx) };
+        let claim = Some(Sent { replaced: known, ..version });
+        self.change_name(label, |name| name.attempt = Some(Attempt { claim, ..attempt.clone() }))
     }
 
     /// Starts with a new commit if the name is free.

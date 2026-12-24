@@ -20,7 +20,7 @@ use tempfile::TempDir;
 use crate::program::path;
 use crate::stack::{Stack, now, wait};
 use crate::stop::{StoppingStore, WriteStop};
-use crate::test_rgb::issue_root;
+use crate::test_rgb::{issue_root, walk};
 use crate::test_root::TestRoot;
 
 /// The login of the regtest node in the form of its cookie file.
@@ -104,6 +104,13 @@ impl Home {
     /// The folder of the wallet.
     pub fn folder(&self) -> PathBuf {
         self.files.path().join("wallet")
+    }
+
+    /// The number of consistency checks that rgb-lib has passed in this folder, by its log.
+    pub fn consistency_checks(&self) -> usize {
+        let logs = walk(&self.folder().join("rgb-lib")).into_iter().filter(|file| file.ends_with("log"));
+        let text = |log| fs::read_to_string(log).expect("a log");
+        logs.map(|log| text(log).matches("Consistency check completed").count()).sum()
     }
 
     /// The publishers of the wallet at its creation.

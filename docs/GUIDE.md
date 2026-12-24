@@ -253,6 +253,8 @@ rgb-names wallet restore --wallet new-wallet --root root.rgb --electrum 127.0.0.
 
 A restore goes into a new folder. Use only this folder from then on, and never two copies of one wallet.
 
+A restore with `--core` waits until the Electrum server has all blocks of your node. Without your own node, only this server shows what the wallet holds. If the server is behind, it can hide a payment that is not in the backup file, and a later send can then destroy these units.
+
 ### Publishers
 
 Name more than one publisher, so that your name does not depend on one server. The wallet gives each record to all of them.

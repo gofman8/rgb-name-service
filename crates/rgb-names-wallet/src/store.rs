@@ -214,6 +214,8 @@ pub struct Restore {
     pub sweeps: Vec<Sent>,
     /// The highest index of an owner script that the wallet made rgb-lib look for.
     pub revealed: Option<u32>,
+    /// The wallet has looked behind many unused scripts once.
+    pub scanned: bool,
     /// The chain tip of the last look, if it found no open work.
     pub seen: Option<BlockHash>,
     /// No earlier commit or claim can appear any more.

@@ -3,12 +3,13 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::time::SystemTime;
 
 use bitcoin::{OutPoint, ScriptBuf, Txid};
 use rgb_lib::ConsignmentExt;
 use rgb_names::replay::Holder;
 use rgb_names::token::name_token;
-use rgb_names_chain::{Electrum, Source, SourceError, Unknown, at_one_tip};
+use rgb_names_chain::{Electrum, OutputState, Source, SourceError, Unknown, at_one_tip};
 use rgb_names_verify::read_name;
 
 use crate::backup;
@@ -56,7 +57,7 @@ pub struct Loss {
 #[derive(Default)]
 struct Found {
     reports: Vec<Report>,
-    /// A transaction that can bring a name whose token is not imported yet.
+    /// A transaction that can bring a name from before the restore, whose token is not imported yet.
     claim: Option<Txid>,
     unknown: Vec<(String, Unknown)>,
     /// The server does not tell what a script of the wallet holds.
@@ -76,14 +77,22 @@ impl Found {
     }
 }
 
-impl Restore {
-    /// True if no transaction from before the restore can confirm any more, and every sweep has.
-    fn is_last_look(&self, now: u64) -> bool {
-        now.saturating_sub(self.started) > MEMPOOL_TIME && self.sweeps.is_empty()
-    }
-}
-
 impl State {
+    /// The claim of a registration that comes from the backup file, until its token is imported.
+    fn old_claim(&self, label: &str) -> Option<Txid> {
+        let name = self.names.get(label).filter(|name| name.token.is_none())?;
+        let attempt = name.attempt.as_ref().filter(|attempt| attempt.commit.old)?;
+        Some(attempt.claim.as_ref()?.txid())
+    }
+
+    /// True if no transaction from before the restore can confirm any more, every sweep has, and no registration of the
+    /// backup file is open.
+    fn is_last_look(&self, now: u64) -> bool {
+        let over = |restore: &Restore| now.saturating_sub(restore.started) > MEMPOOL_TIME && restore.sweeps.is_empty();
+        let mut open = self.names.values().filter_map(|name| name.attempt.as_ref());
+        self.restore.as_ref().is_some_and(over) && !open.any(|attempt| attempt.commit.old)
+    }
+
     /// The state of a wallet that starts again. An order of the file without a sent transaction is dropped, because the
     /// wallet may have carried it out after the backup. For the same reason a sent one is marked as old.
     fn restored(mut self, labels: &[String], from_file: bool, fee_rate: Option<u64>, now: u64) -> Self {
@@ -119,6 +128,7 @@ impl State {
             fee_rate,
             sweeps: before.sweeps,
             revealed: None,
+            scanned: false,
             seen: None,
             looked: false,
             locked: true,
@@ -169,7 +179,7 @@ impl Wallet {
             for label in labels {
                 state.names.entry(label.clone()).or_default();
             }
-            let new = Restore { looked: true, ..Restore::default() };
+            let new = Restore { looked: true, scanned: true, ..Restore::default() };
             let restore = state.restore.get_or_insert(new);
             if restore.looked {
                 (restore.started, restore.looked) = (now, false);
@@ -190,7 +200,6 @@ impl Wallet {
         if let Some(claim) = found.claim {
             return Err(WalletError::ClaimOnItsWay(claim));
         }
-        self.check_server(now)?;
         let labels: Vec<String> = found.unknown.into_iter().map(|(label, _)| label).collect();
         let locked = self.state.restore.as_ref().is_some_and(|restore| restore.locked);
         let outputs = if locked { self.unknown_outputs()? } else { vec![] };
@@ -202,16 +211,25 @@ impl Wallet {
         Ok(loss)
     }
 
-    /// A restored wallet starts with the consistency check of rgb-lib, because its file can be too old.
+    /// A restored wallet starts with the consistency check of rgb-lib, because its file can be too old. The server
+    /// must have the blocks of the own node before the scan, because a scan of a late one hides outputs and sends.
     pub(crate) fn check(&mut self) -> Result<(), WalletError> {
         let Some(restore) = &self.state.restore else {
             return Ok(());
         };
-        let from_file = restore.from_file;
-        match self.rgb.online() {
-            Err(rgb_lib::Error::Inconsistency { .. }) if from_file => Err(WalletError::OldBackup),
-            result => Ok(result.map(|_| ())?),
+        let (from_file, scanned) = (restore.from_file, restore.scanned);
+        if scanned && self.rgb.is_online() {
+            return Ok(());
         }
+        self.check_server()?;
+        if !scanned {
+            self.rgb.deep_scan()?;
+        }
+        match self.rgb.online() {
+            Err(rgb_lib::Error::Inconsistency { .. }) if from_file => return Err(WalletError::OldBackup),
+            result => result?,
+        };
+        if scanned { Ok(()) } else { self.change_restore(|restore| restore.scanned = true) }
     }
 
     /// Comes before each call that sends an asset or puts one on a free output.
@@ -228,7 +246,7 @@ impl Wallet {
             if let Some(why) = found.hidden.filter(|_| self.state.restore.as_ref().is_some_and(|r| r.locked)) {
                 return Err(why.into());
             }
-            let outputs = self.unlock(now)?;
+            let outputs = self.unlock()?;
             if !outputs.is_empty() {
                 return Err(WalletError::Locked(outputs));
             }
@@ -242,7 +260,6 @@ impl Wallet {
         if self.state.restore.is_none() {
             return Ok(vec![]);
         }
-        self.check()?;
         let looked = self.tip(now).and_then(|tip| {
             let seen = self.state.restore.as_ref().is_some_and(|restore| restore.seen == Some(tip.hash));
             let found = if seen { None } else { Some(self.look_for_names(now)?) };
@@ -262,7 +279,7 @@ impl Wallet {
         }
         let seen = found.reports.is_empty().then_some(tip);
         if !found.is_open() {
-            match self.unlock(now) {
+            match self.unlock() {
                 Err(e) if !e.stops_all() => found.add(None, News::Failed(e)),
                 outputs => {
                     let outputs = outputs?;
@@ -271,8 +288,9 @@ impl Wallet {
                     }
                 }
             }
+            let looked = looks && self.state.is_last_look(now);
             self.change_restore(|restore| {
-                restore.looked |= looks && restore.is_last_look(now);
+                restore.looked |= looked;
                 restore.seen = seen;
             })?;
         }
@@ -290,11 +308,10 @@ impl Wallet {
     }
 
     /// Removes the lock if each coloured output is known. Else it gives the unknown ones.
-    fn unlock(&mut self, now: u64) -> Result<Vec<OutPoint>, WalletError> {
+    fn unlock(&mut self) -> Result<Vec<OutPoint>, WalletError> {
         if self.state.restore.as_ref().is_none_or(|restore| !restore.locked) {
             return Ok(vec![]);
         }
-        self.check_server(now)?;
         let outputs = self.unknown_outputs()?;
         if outputs.is_empty() {
             self.change_restore(|restore| restore.locked = false)?;
@@ -302,11 +319,12 @@ impl Wallet {
         Ok(outputs)
     }
 
-    /// rgb-lib lists only what its Electrum server knows, so a server behind the own node could hide an output.
-    fn check_server(&mut self, now: u64) -> Result<(), WalletError> {
+    /// Fails if the Electrum server of rgb-lib is behind the own node.
+    fn check_server(&mut self) -> Result<(), WalletError> {
         if self.settings.core.is_none() {
             return Ok(());
         }
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |time| time.as_secs());
         let tip = self.tip(now)?.height;
         let network = bitcoin::Network::from(self.network);
         let server = Electrum::connect(&self.settings.electrum, false, network, self.limits.clone())?.tip(now)?.height;
@@ -316,6 +334,7 @@ impl Wallet {
     /// The coloured outputs that can hold an asset that rgb-lib does not know. The owner output of a claim that is on
     /// the disk is known.
     pub fn unknown_outputs(&mut self) -> Result<Vec<OutPoint>, WalletError> {
+        self.check()?;
         let known = self.own_spends();
         let mut outputs = self.rgb.free_outputs()?;
         outputs.retain(|output| !known.contains(&output.txid));
@@ -339,18 +358,17 @@ impl Wallet {
         // the commits come first: a claim that confirms between the two looks then shows in the state of its name
         self.look_at_commits(&*source, now, &mut found)?;
         for label in &restore.labels {
-            if let Err(e) = self.look_at_name(&*source, label, now, &mut found) {
-                match e {
-                    WalletError::Source(why @ SourceError::LongHistory { .. }) => {
-                        found.add(Some(label), News::Failed(why.clone().into()));
-                        found.hidden = Some(why);
-                    }
-                    WalletError::Unknown(why) => {
-                        found.add(Some(label), News::Waits(Wait::Unknown(why.to_string())));
-                        found.unknown.push((label.clone(), why));
-                    }
-                    e => return Err(e),
+            match self.look_at_name(&*source, label, now, &mut found) {
+                Ok(()) => found.claim = found.claim.or_else(|| self.state.old_claim(label)),
+                Err(WalletError::Source(why @ SourceError::LongHistory { .. })) => {
+                    found.add(Some(label), News::Failed(why.clone().into()));
+                    found.hidden = Some(why);
                 }
+                Err(WalletError::Unknown(why)) => {
+                    found.add(Some(label), News::Waits(Wait::Unknown(why.to_string())));
+                    found.unknown.push((label.clone(), why));
+                }
+                Err(e) => return Err(e),
             }
         }
         Ok(found)
@@ -433,8 +451,14 @@ impl Wallet {
             return Ok(());
         }
         let index = self.rgb.script_index(&holder.owner.script)?;
-        let unspent = |tip: &_| Ok::<_, SourceError>(source.unspent_output(&outpoint, tip)?.is_some());
-        let unspent = at_one_tip(source, now, unspent)?.1;
+        let output = at_one_tip(source, now, |tip| source.output(&outpoint, tip))?.1;
+        if output == OutputState::NotConfirmed {
+            // a server that shows no such transaction proves nothing
+            found.claim = Some(outpoint.txid);
+            found.add(Some(label), News::Waits(Wait::OwnerOutput));
+            return Ok(());
+        }
+        let unspent = matches!(output, OutputState::Unspent(_));
         let attempt = self.state.names.get(label).and_then(|name| name.attempt.clone());
         let attempt = attempt.filter(|attempt| attempt.owner == holder.owner.script);
         let own = match index {
@@ -617,15 +641,39 @@ mod tests {
     }
 
     #[test]
-    fn the_wallet_looks_for_14_days_and_until_each_sweep_confirms() {
-        let mut restore = Restore { started: NOW, ..Restore::default() };
+    fn the_wallet_looks_for_14_days_and_until_each_sweep_and_registration_is_over() {
         let days = |count: u64| NOW + count * 24 * 60 * 60;
+        let state = State::default().restored(&[], true, None, NOW);
         assert_eq!(
-            [0, days(0), days(14), days(14) + 1].map(|now| restore.is_last_look(now)),
+            [0, days(0), days(14), days(14) + 1].map(|now| state.is_last_look(now)),
             [false, false, false, true]
         );
-        restore.sweeps.push(sent(1));
-        assert!(!restore.is_last_look(days(30)));
+        let mut sweeps = state.clone();
+        sweeps.restore.as_mut().expect("an open restore").sweeps.push(sent(1));
+        assert!(!sweeps.is_last_look(days(30)));
+        for old in [true, false] {
+            let mut registers = state.clone();
+            let attempt = Attempt { commit: Sent { old, ..sent(1) }, ..attempt() };
+            registers.names.insert("alice".into(), Name { attempt: Some(attempt), ..Name::default() });
+            assert_eq!(registers.is_last_look(days(30)), !old);
+        }
+    }
+
+    #[test]
+    fn only_the_claim_of_a_registration_from_the_file_waits_for_its_import() {
+        let claim = sent(3);
+        let name = Name { wanted: true, attempt: Some(attempt()), ..Name::default() };
+        let mut state = State { names: [("alice".into(), name)].into(), ..State::default() };
+        let mut waits = |change: &dyn Fn(&mut Name)| {
+            change(state.names.get_mut("alice").expect("the name"));
+            state.old_claim("alice")
+        };
+        assert_eq!(waits(&|name| name.attempt.as_mut().expect("a commit").claim = Some(sent(3))), None);
+        assert_eq!(waits(&|name| name.attempt.as_mut().expect("a commit").commit.old = true), Some(claim.txid()));
+        let token = Token { holder: OutPoint { txid: claim.txid(), vout: 1 }, asset_id: String::new() };
+        assert_eq!(waits(&|name| name.token = Some(token.clone())), None);
+        assert_eq!(waits(&|name| *name = Name { attempt: Some(attempt()), ..Name::default() }), None);
+        assert_eq!(state.old_claim("bobby"), None);
     }
 
     #[test]

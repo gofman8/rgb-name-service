@@ -12,7 +12,7 @@ use crate::stack::{Stack, now};
 
 const PASSWORD: &str = "a test password";
 /// The fee rate of each transaction in sat/vB.
-const RATE: u64 = 2;
+pub const RATE: u64 = 2;
 
 fn run(command: &str, arguments: &[&str]) -> Result<String, String> {
     let words = command.split(' ');

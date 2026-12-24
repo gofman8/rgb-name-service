@@ -873,6 +873,8 @@ fn fee_estimates(s: &Scenario) {
             let rate = source.fee_rate().ok().flatten().map(FeeRate::to_sat_per_vb_ceil);
             assert_eq!(rate, expected);
         }
+        let asked = s.electrum.calls().into_iter().filter(|(method, _)| method == "blockchain.estimatefee");
+        assert_eq!(asked.map(|(_, params)| params).collect::<Vec<_>>(), [json!([1])], "the next block");
     }
 }
 

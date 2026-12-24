@@ -277,15 +277,24 @@
          for (transfer, batch_transfer) in
              txn.get_pending_or_recently_failed_incoming_transfers(failed_since)?
          {
-@@ -899,7 +898,6 @@
+@@ -899,10 +898,14 @@
              let entry = receives.entry(script.to_hex_string()).or_default();
              entry.pending |= batch_transfer.status.pending();
              entry.shared |= transfer.receive_dir.is_some();
 -            receives_by_asset_transfer.insert(transfer.asset_transfer_idx, batch_transfer);
          }
  
-         let mut kept_scripts = HashMap::new();
-@@ -922,21 +920,18 @@
+-        let mut kept_scripts = HashMap::new();
++        // each output paying the script of a pending receive is pending, not only the first one
++        let mut kept_scripts: HashMap<String, WatchedWitnessScript> = receives
++            .iter()
++            .filter(|(_, r)| r.pending)
++            .map(|(script, r)| (script.clone(), *r))
++            .collect();
+         for pws in pending_witness_scripts {
+             match receives.get(&pws.script) {
+                 Some(r) => {
+@@ -922,21 +925,18 @@
              pending_witness_txos.iter().map(|t| t.idx).collect(),
          )?;
          for txo in pending_witness_txos {
@@ -319,7 +328,18 @@
              if receive_pending {
                  continue;
              }
-@@ -1229,12 +1224,9 @@
+@@ -1162,7 +1162,9 @@
+                 let request = FullScanRequest::builder()
+                     .chain_tip(latest_checkpoint)
+                     .spks_for_keychain(kc, iter);
+-                self.indexer().full_scan(request)?.into()
++                self.indexer()
++                    .full_scan(request, INDEXER_STOP_GAP)?
++                    .into()
+             }
+             SyncStrategy::FullSync => {
+                 let spks: Vec<ScriptBuf> = self
+@@ -1229,12 +1231,9 @@
      /// `pending_witness_scripts`), as its receive is still pending: the TXO of a replacement
      /// paying it, or of the same TX if the indexer reports it again, gets flagged in turn.
      ///
@@ -335,7 +355,7 @@
      #[cfg(feature = "_online")]
      fn drop_db_txos_of_replaced_txs(
          &self,
-@@ -1258,30 +1250,22 @@
+@@ -1258,30 +1257,22 @@
          if replaced_txos.is_empty() {
              return Ok(());
          }
@@ -1185,7 +1205,7 @@
              let transfer_ids: Vec<String> = transfer_data.keys().cloned().collect();
 --- a/src/wallet/rust_only.rs
 +++ b/src/wallet/rust_only.rs
-@@ -510,6 +510,147 @@
+@@ -510,6 +510,173 @@
          Ok(())
      }
  
@@ -1321,6 +1341,32 @@
 +        Some(tx.as_ref().clone())
 +    }
 +
++    /// Scan both keychains with the provided stop gap behind their last revealed SPK, and save new
++    /// colored UTXOs to the DB. It is one update, because BDK indexes the outputs of a TX only
++    /// once, with the SPKs revealed until then.
++    #[cfg(any(feature = "electrum", feature = "esplora"))]
++    pub fn deep_scan(&mut self, online: Online, stop_gap: usize) -> Result<(), Error> {
++        info!(self.logger(), "Scanning with stop gap {stop_gap}...");
++        self.check_online(online)?;
++        let txn = self.database().begin_transaction()?;
++        let pending_witness_scripts = self.reconcile_pending_witness(&txn)?;
++        let request = self.bdk_wallet().start_full_scan();
++        let update: Update = self.indexer().full_scan(request, stop_gap)?.into();
++        self.bdk_wallet_mut()
++            .apply_update(update)
++            .map_err(|e| Error::FailedBdkSync {
++                details: e.to_string(),
++            })?;
++        let options = SyncOptions {
++            keychain: SyncKeychain::Colored,
++            strategy: SyncStrategy::FullScan,
++        };
++        self.finish_sync(&txn, options, false, &pending_witness_scripts)?;
++        self.persist_and_commit(txn)?;
++        info!(self.logger(), "Scan completed");
++        Ok(())
++    }
++
 +    /// Forget an unconfirmed transaction that can never confirm, so that its other inputs are
 +    /// unspent again. It counts again if the indexer reports it later.
 +    pub fn evict_transaction(&mut self, txid: Txid) -> Result<(), Error> {
@@ -1335,23 +1381,71 @@
      ///
 --- a/src/wallet/singlesig.rs
 +++ b/src/wallet/singlesig.rs
-@@ -157,20 +157,19 @@
+@@ -126,10 +126,14 @@
+ #[cfg(feature = "_online")]
+ impl WalletOnline for Wallet {
+     fn wallet_specific_consistency_checks(&mut self, txn: &DbTxn) -> Result<(), Error> {
++        // the colored sync comes last, as it drops the TXOs of replaced TXs from the DB, and only the
++        // vanilla sync knows a replacement that pays no colored output
+         self.sync_wallet(
+             txn,
+             SyncOptions {
+-                keychain: SyncKeychain::Colored,
++                keychain: SyncKeychain::Vanilla {
++                    lookback: self.vanilla_sync_lookback(),
++                },
+                 strategy: SyncStrategy::FullScan,
+             },
+             false,
+@@ -137,9 +141,7 @@
+         self.sync_wallet(
+             txn,
+             SyncOptions {
+-                keychain: SyncKeychain::Vanilla {
+-                    lookback: self.vanilla_sync_lookback(),
+-                },
++                keychain: SyncKeychain::Colored,
+                 strategy: SyncStrategy::FullScan,
+             },
+             false,
+@@ -150,27 +152,35 @@
+             .map(|u| u.outpoint.to_string())
+             .collect();
+         let bdk_utxos: HashSet<String> = HashSet::from_iter(bdk_utxos);
++        // the TX of an outgoing transfer waiting for the counterparty, or failed, may have been
++        // broadcast by a recipient, which leaves its inputs unspent in the DB until the next
++        // refresh
++        let outgoing_txids: HashSet<String> = txn
++            .iter_batch_transfers()?
++            .into_iter()
++            .filter(|bt| !bt.incoming)
++            .filter_map(|bt| bt.txid)
++            .collect();
++        // the change of such a TX, if it was spent before the DB marks it as existing
++        let spent_changes: HashSet<String> = self
++            .bdk_wallet()
++            .list_output()
++            .filter(|o| o.is_spent && o.keychain == KeychainKind::External)
++            .filter(|o| outgoing_txids.contains(&o.outpoint.txid.to_string()))
++            .map(|o| o.outpoint.to_string())
++            .collect();
+         let db_utxos: Vec<String> = txn
+             .iter_txos()?
+             .into_iter()
+-            .filter(|t| !t.spent && t.exists)
++            .filter(|t| !t.spent)
++            .filter(|t| t.exists || spent_changes.contains(&t.outpoint().to_string()))
              .map(|u| u.outpoint().to_string())
              .collect();
          let db_utxos: HashSet<String> = HashSet::from_iter(db_utxos);
 -        // the TX of an outgoing transfer waiting for the counterparty may have been broadcast by
 -        // a recipient, which leaves its inputs unspent in the DB until the next refresh
 -        let waiting_counterparty_txids: HashSet<String> = txn
-+        // the TX of an outgoing transfer waiting for the counterparty, or failed, may have been
-+        // broadcast by a recipient, which leaves its inputs unspent in the DB until the next
-+        // refresh
-+        let outgoing_txids: HashSet<String> = txn
-             .iter_batch_transfers()?
-             .into_iter()
+-            .iter_batch_transfers()?
+-            .into_iter()
 -            .filter(|bt| !bt.incoming && bt.status == TransferStatus::WaitingCounterparty)
-+            .filter(|bt| !bt.incoming)
-             .filter_map(|bt| bt.txid)
-             .collect();
+-            .filter_map(|bt| bt.txid)
+-            .collect();
          let spent_by_own_transfers: HashSet<String> = self
              .bdk_wallet()
              .transactions()
@@ -1362,7 +1456,7 @@
              .flat_map(|wallet_tx| {
                  wallet_tx
                      .tx_node
-@@ -1049,12 +1048,27 @@
+@@ -1049,12 +1059,27 @@
          fee_rate: u64,
          skip_sync: bool,
      ) -> Result<u8, Error> {
@@ -1392,7 +1486,7 @@
          self.sign_psbt_impl(&mut psbt, None)?;
          let res = self.create_utxos_end_impl(&txn, &psbt)?;
          self.update_backup_info(&txn, false)?;
-@@ -1103,8 +1117,8 @@
+@@ -1103,8 +1128,8 @@
          info!(self.logger(), "Creating UTXOs (begin)...");
          self.check_online(online)?;
          let txn = self.database().begin_transaction()?;
@@ -1403,3 +1497,29 @@
          if !dry_run {
              self.update_backup_info(&txn, false)?;
          }
+--- a/src/wallet/indexer.rs
++++ b/src/wallet/indexer.rs
+@@ -379,6 +379,7 @@
+     pub(crate) fn full_scan<K: Ord + Clone, R: Into<FullScanRequest<K>>>(
+         &self,
+         request: R,
++        stop_gap: usize,
+     ) -> Result<FullScanResponse<K>, IndexerError> {
+         match self {
+             #[cfg(feature = "bitcoind")]
+@@ -387,11 +388,13 @@
+             }
+             #[cfg(feature = "electrum")]
+             Indexer::Electrum(client) => {
+-                Ok(client.full_scan(request, INDEXER_STOP_GAP, INDEXER_BATCH_SIZE, true)?)
++                // larger batches keep the number of requests of a deep scan low
++                let batch_size = INDEXER_BATCH_SIZE.max(stop_gap / INDEXER_STOP_GAP);
++                Ok(client.full_scan(request, stop_gap, batch_size, true)?)
+             }
+             #[cfg(feature = "esplora")]
+             Indexer::Esplora(client) => client
+-                .full_scan(request, INDEXER_STOP_GAP, INDEXER_PARALLEL_REQUESTS)
++                .full_scan(request, stop_gap, INDEXER_PARALLEL_REQUESTS)
+                 .map_err(|e| IndexerError::from(*e)),
+         }
+     }
