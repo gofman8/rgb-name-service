@@ -1224,12 +1224,9 @@ pub trait WalletCore {
     /// `pending_witness_scripts`), as its receive is still pending: the TXO of a replacement
     /// paying it, or of the same TX if the indexer reports it again, gets flagged in turn.
     ///
-    /// A TXO a receive or an issuance refers to (with receive and issue colorings only) is not
-    /// dropped but marked as not existing, the state it was in before its TX was seen: the
-    /// transfer keeps its colorings, and the TXO exists again if its TX is reported again. The
-    /// TXOs with any other coloring, which the wallet created, are kept, and still fail the
-    /// consistency check. The ones not broadcast yet are kept too, as they are not marked as
-    /// existing.
+    /// A TXO with colorings is not dropped but marked as not existing, the state it was in before
+    /// its TX was seen: its transfer keeps the colorings, and the TXO exists again if its TX is
+    /// reported again. The ones not broadcast yet are kept too, as they are not marked as existing.
     #[cfg(feature = "_online")]
     fn drop_db_txos_of_replaced_txs(
         &self,
@@ -1253,30 +1250,22 @@ pub trait WalletCore {
         if replaced_txos.is_empty() {
             return Ok(());
         }
-        // by TXO, whether all its colorings are receive or issue ones (see `import_issued_uda`)
-        let mut colored_txo_idxs: HashMap<i32, bool> = HashMap::new();
-        for coloring in
-            txn.get_colorings_by_txo_idxs(replaced_txos.iter().map(|t| t.idx).collect())?
-        {
-            *colored_txo_idxs.entry(coloring.txo_idx).or_insert(true) &=
-                [ColoringType::Receive, ColoringType::Issue].contains(&coloring.r#type);
-        }
+        let colored_txo_idxs: HashSet<i32> = txn
+            .get_colorings_by_txo_idxs(replaced_txos.iter().map(|t| t.idx).collect())?
+            .into_iter()
+            .map(|c| c.txo_idx)
+            .collect();
         for txo in replaced_txos {
-            match colored_txo_idxs.get(&txo.idx) {
-                Some(true) => {
-                    debug!(
-                        self.logger(),
-                        "Marking TXO {} as not existing, the TX of its receive was replaced \
-                         before confirming",
-                        txo.outpoint()
-                    );
-                    let mut txo: DbTxoActMod = txo.into();
-                    txo.exists = ActiveValue::Set(false);
-                    txn.update_txo(txo)?;
-                    continue;
-                }
-                Some(false) => continue,
-                None => {}
+            if colored_txo_idxs.contains(&txo.idx) {
+                debug!(
+                    self.logger(),
+                    "Marking TXO {} as not existing, its TX was replaced before confirming",
+                    txo.outpoint()
+                );
+                let mut txo: DbTxoActMod = txo.into();
+                txo.exists = ActiveValue::Set(false);
+                txn.update_txo(txo)?;
+                continue;
             }
             debug!(
                 self.logger(),

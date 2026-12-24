@@ -5,7 +5,11 @@ use std::fmt;
 use std::io::{self, Read};
 use std::net::IpAddr;
 use std::str::FromStr;
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use ureq::{Agent, AgentBuilder, Response, Transport};
@@ -22,7 +26,7 @@ pub const DOCUMENT: &str = "/.well-known/rgb-names.json";
 const MAX_DOCUMENT: u64 = 64 * 1024;
 /// The most characters of the word that names an error.
 const MAX_WORD: usize = 40;
-/// The most characters of the reason of a refusal.
+/// The most characters of a text that comes from a stranger.
 const MAX_REASON: usize = 300;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -144,9 +148,44 @@ fn root<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<[u8; 32]>, 
     root.map_err(|_| serde::de::Error::custom("the root has no 64 hexadecimal digits"))
 }
 
-/// The time that an upload or an answer with at most `limit` bytes gets beside its fixed time.
-pub fn more_time(limit: u64) -> Duration {
-    Duration::from_secs(limit / BYTES_IN_SECOND)
+/// The time that an upload or an answer with this number of bytes gets beside its fixed time.
+pub fn more_time(bytes: u64) -> Duration {
+    Duration::from_secs(bytes / BYTES_IN_SECOND)
+}
+
+/// Counts the bytes that arrive.
+struct Counted<R> {
+    from: R,
+    count: Arc<AtomicU64>,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        let size = self.from.read(to)?;
+        self.count.fetch_add(size as u64, Ordering::Relaxed);
+        Ok(size)
+    }
+}
+
+/// Waits for an answer as long as its bytes arrive: they add [`more_time`] to the fixed time. The question counts its
+/// bytes and has an own end, because its thread can live longer than this call.
+fn in_time<T: Send + 'static>(
+    fixed: Duration,
+    question: impl FnOnce(Arc<AtomicU64>) -> Result<T, HttpError> + Send + 'static,
+) -> Result<T, HttpError> {
+    let (start, count, (done, answer)) = (Instant::now(), Arc::new(AtomicU64::new(0)), mpsc::channel());
+    let counter = count.clone();
+    thread::Builder::new().spawn(move || done.send(question(counter)).ok())?;
+    loop {
+        let time = fixed.saturating_add(more_time(count.load(Ordering::Relaxed)));
+        let left = time.checked_sub(start.elapsed()).ok_or(HttpError::TimeLimit)?;
+        match answer.recv_timeout(left) {
+            Ok(answer) => return answer,
+            // the bytes that came meanwhile give more time
+            Err(RecvTimeoutError::Timeout) => (),
+            Err(RecvTimeoutError::Disconnected) => return Err(HttpError::Connection("no answer".into())),
+        }
+    }
 }
 
 /// Asks publishers and mirrors.
@@ -155,7 +194,9 @@ pub struct Client {
     agent: Agent,
     /// Keeps no connection for the next upload: one that the server closes meanwhile would lose the upload.
     uploads: Agent,
+    /// The time for the start of an answer.
     limit: Duration,
+    upload_limit: Duration,
 }
 
 impl Default for Client {
@@ -165,11 +206,17 @@ impl Default for Client {
 }
 
 impl Client {
-    /// Ends each question after this time. A question that allows a large answer gets [`more_time`].
+    /// Ends each question after this time. The bytes that arrive, and those of an upload, add [`more_time`].
     pub fn new(limit: Duration) -> Self {
         // a redirect could lead to a server of this computer
         let agent = || AgentBuilder::new().redirects(0);
-        Client { agent: agent().build(), uploads: agent().max_idle_connections(0).build(), limit }
+        let uploads = agent().max_idle_connections(0).build();
+        Client { agent: agent().build(), uploads, limit, upload_limit: limit }
+    }
+
+    /// Ends each question after another time than an upload, which a publisher answers only after its checks.
+    pub fn answers_in(self, limit: Duration) -> Self {
+        Client { limit, ..self }
     }
 
     /// Reads at most `limit` bytes.
@@ -203,7 +250,7 @@ impl Client {
     }
 
     fn send(&self, method: &str, url: &str, json: &str) -> Result<(), HttpError> {
-        let time = self.limit.saturating_add(more_time(json.len() as u64));
+        let time = self.upload_limit.saturating_add(more_time(json.len() as u64));
         let request = self.uploads.request(method, url).timeout(time).set("Content-Type", "application/json");
         let response = answered(request.send_string(json))?;
         match response.status() {
@@ -219,12 +266,15 @@ impl Client {
         if let Some(tag) = tag {
             request = request.set("If-None-Match", &format!("\"{}\"", tag.as_hex()));
         }
-        let response = answered(request.call())?;
-        match response.status() {
-            200 => body(response, limit).map(Found::New),
-            304 if tag.is_some() => Ok(Found::Same),
-            _ => Err(problem(response)),
-        }
+        let has_tag = tag.is_some();
+        in_time(self.limit, move |count| {
+            let response = answered(request.call())?;
+            match response.status() {
+                200 => read(Counted { from: response.into_reader(), count }, limit).map(Found::New),
+                304 if has_tag => Ok(Found::Same),
+                _ => Err(problem(response)),
+            }
+        })
     }
 }
 
@@ -237,9 +287,13 @@ fn answered(result: Result<Response, ureq::Error>) -> Result<Response, HttpError
 }
 
 fn body(response: Response, limit: u64) -> Result<Vec<u8>, HttpError> {
+    read(response.into_reader(), limit)
+}
+
+fn read(from: impl Read, limit: u64) -> Result<Vec<u8>, HttpError> {
     let mut body = vec![];
     // the limit holds for the bytes after the decompression
-    let count = response.into_reader().take(limit.saturating_add(1)).read_to_end(&mut body)?;
+    let count = from.take(limit.saturating_add(1)).read_to_end(&mut body)?;
     if count as u64 > limit { Err(HttpError::TooLong(limit)) } else { Ok(body) }
 }
 
@@ -275,14 +329,17 @@ fn is_word(error: &str) -> bool {
     (1..=MAX_WORD).contains(&error.len()) && error.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
 }
 
-/// The text of a stranger with the characters that every terminal shows as they are.
-fn plain(reason: &str) -> String {
-    reason.chars().filter(|c| *c == ' ' || c.is_ascii_graphic()).take(MAX_REASON).collect()
+/// The text of a stranger in one line, with the characters that every terminal shows as they are.
+pub fn plain(text: &str) -> String {
+    let text = text.chars().map(|c| if c.is_whitespace() { ' ' } else { c });
+    text.filter(|c| *c == ' ' || c.is_ascii_graphic()).take(MAX_REASON).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
+
+    use rgb_names_verify::MAX_PROOF;
 
     use super::*;
     use crate::test_server::{TestServer, answer};
@@ -403,15 +460,22 @@ mod tests {
     }
 
     #[test]
-    fn a_large_answer_gets_more_time() {
-        let server = TestServer::new(|_| {
-            std::thread::sleep(Duration::from_millis(900));
-            answer(200, "", b"a")
-        });
-        let client = Client::new(Duration::from_millis(300));
-        let get = |limit: u64| client.get(&server.address(), "/a", limit);
-        assert_eq!(get(BYTES_IN_SECOND - 1), Err(HttpError::TimeLimit));
-        assert_eq!(get(BYTES_IN_SECOND * 5), Ok(b"a".to_vec()));
+    fn only_the_bytes_that_arrive_give_more_time() {
+        let whole = 4 * BYTES_IN_SECOND + 1;
+        // the first part after no time, and the last byte after the fixed time
+        let get = |first: u64| {
+            let server = TestServer::parts(move |_| {
+                let bytes = answer(200, "", &vec![7; whole as usize]);
+                let head = bytes.len() - whole as usize;
+                let (first, last) = bytes.split_at(head + first as usize);
+                vec![(Duration::ZERO, first.to_vec()), (Duration::from_secs(2), last.to_vec())]
+            });
+            let start = Instant::now();
+            let found = Client::new(Duration::from_secs(1)).get(&server.address(), "/a", MAX_PROOF as u64);
+            (found.map(|body| body.len() as u64), start.elapsed() < Duration::from_millis(1_900))
+        };
+        assert_eq!(get(whole - 1), (Ok(whole), false));
+        assert_eq!(get(BYTES_IN_SECOND - 1), (Err(HttpError::TimeLimit), true));
     }
 
     #[test]

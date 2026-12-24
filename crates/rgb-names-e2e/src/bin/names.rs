@@ -136,10 +136,12 @@ fn fields(shown: &Shown, names: &[&str]) -> Result<Vec<String>, String> {
 /// now.
 fn without_time(shown: Shown) -> Shown {
     shown.map_err(|error| match error.rsplit_once(" at the Unix time ") {
-        Some((start, time)) if time.parse().is_ok_and(|time| (now()..=now() + u64::from(MAX_TTL)).contains(&time)) => {
-            start.to_owned()
+        Some((start, time)) => {
+            let time = time.split(' ').next().and_then(|time| time.parse().ok());
+            let is_soon = time.is_some_and(|time| (now()..=now() + u64::from(MAX_TTL)).contains(&time));
+            if is_soon { start.to_owned() } else { error }
         }
-        _ => error,
+        None => error,
     })
 }
 

@@ -16,6 +16,12 @@ pub fn renewal_margin(numbers: &Numbers) -> u64 {
     (numbers.grace / 2).clamp(1, MAX_MARGIN)
 }
 
+/// The highest fee to which the wallet raises a renewal without a rate of the user: before the expiry the payment, and
+/// none in the grace period, in which the name is at stake.
+pub fn renewal_fee_limit(state: &State, tip: u64, payment: u64) -> u64 {
+    if state.holder.as_ref().is_some_and(|holder| tip < holder.expiry) { payment } else { u64::MAX }
+}
+
 /// The first tip at which Bitcoin accepts the claim, for a commit that is confirmed at this height.
 pub fn first_claim_tip(numbers: &Numbers, commit: u64) -> u64 {
     commit.saturating_add(numbers.commit_min).saturating_sub(1)
@@ -153,6 +159,12 @@ mod tests {
         );
         assert_eq!([Numbers::regtest(), Numbers::signet(1)].map(|n| renewal_margin(&n)), [4, 6]);
         assert_eq!(renewal_margin(&Numbers { grace: 0, ..Numbers::regtest() }), 1);
+    }
+
+    #[test]
+    fn a_renewal_costs_at_most_twice_its_payment_before_the_expiry() {
+        assert_eq!([199, 200, 201].map(|tip| renewal_fee_limit(&held(200), tip, 1_000)), [1_000, u64::MAX, u64::MAX]);
+        assert_eq!(renewal_fee_limit(&State::start(&Numbers::regtest()), 199, 1_000), u64::MAX);
     }
 
     #[test]

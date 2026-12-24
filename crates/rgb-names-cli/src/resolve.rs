@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 use bitcoin::hex::DisplayHex;
 use clap::Args;
+use rgb_names::clock::UnixTime;
 use rgb_names::root::{ChainNet, network_name};
 use rgb_names_publisher::config::SourceConfig;
 use rgb_names_publisher::open_source;
@@ -39,6 +40,9 @@ pub struct Query {
     /// The user has compared a name that is nearly an alias
     #[arg(long)]
     confirmed: bool,
+    /// Print the DNSSEC proof in hexadecimal digits
+    #[arg(long)]
+    show_proof: bool,
     /// Also check the proof of the name with the roots in this local JSON file, which names the root of each domain
     #[arg(long, value_name = "FILE")]
     full: Option<PathBuf>,
@@ -85,7 +89,7 @@ impl Resolve {
 impl Query {
     /// Finds the payment instruction for this network, and prints it with what was checked.
     pub fn answer(self, network: ChainNet) -> Result<Answer, Box<dyn Error>> {
-        let (name, confirmed) = (&self.name, self.confirmed);
+        let (name, confirmed, show_proof) = (&self.name, self.confirmed, self.show_proof);
         let mut resolver = Resolver::new(self.server);
         if !self.anchors.is_empty() {
             resolver = resolver.with_anchors(self.anchors);
@@ -93,7 +97,7 @@ impl Query {
         let Some(file) = self.full else {
             let answer = resolver.resolve(name, confirmed, network, now)?;
             let mut out = stdout().lock();
-            print(&mut out, &answer)?;
+            print(&mut out, &answer, show_proof)?;
             writeln!(out, "checked: only the DNS, not the root and the holder of the name")?;
             return Ok(answer);
         };
@@ -102,27 +106,28 @@ impl Query {
         let open = config.as_ref().map(|config| || open_source(config, network));
         let source = open.as_ref().map(|open| open as rgb_names_resolver::full::Open);
         let found = full.resolve(name, confirmed, network, source, now)?;
-        print_full(&found)?;
+        print_full(&found, show_proof)?;
         Ok(found.answer)
     }
 }
 
-fn print(out: &mut StdoutLock, answer: &Answer) -> Outcome {
+fn print(out: &mut StdoutLock, answer: &Answer, show_proof: bool) -> Outcome {
     writeln!(out, "name: {}@{}", answer.input.name.text(), answer.input.domain)?;
     writeln!(out, "URI: {}", answer.uri)?;
     // the text comes from the network and can hold characters that control a terminal
     writeln!(out, "invoice: {}", answer.invoice.text.escape_debug())?;
     writeln!(out, "network: {}", network_name(answer.invoice.network).unwrap_or("unknown"))?;
-    let expiry = answer.invoice.expiry.map_or("none".into(), |expiry| expiry.to_string());
+    let expiry = answer.invoice.expiry.map_or("none".into(), |expiry| UnixTime(expiry.into()).to_string());
     writeln!(out, "invoice expiry: {expiry}")?;
-    writeln!(out, "cache until: {}", answer.cache_until)?;
-    writeln!(out, "DNSSEC proof: {}", answer.proof.as_hex())?;
+    writeln!(out, "cache until: {}", UnixTime(answer.cache_until.into()))?;
+    let proof = if show_proof { answer.proof.to_lower_hex_string() } else { "checked".into() };
+    writeln!(out, "DNSSEC proof: {proof}")?;
     Ok(())
 }
 
-fn print_full(FullAnswer { answer, root, checked }: &FullAnswer) -> Outcome {
+fn print_full(FullAnswer { answer, root, checked }: &FullAnswer, show_proof: bool) -> Outcome {
     let mut out = stdout().lock();
-    print(&mut out, answer)?;
+    print(&mut out, answer, show_proof)?;
     writeln!(out, "root: {}", root.as_hex())?;
     let record = checked.selected().record.statement();
     writeln!(out, "record: {}", record.digest().as_hex())?;

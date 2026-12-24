@@ -381,7 +381,7 @@ fn the_program_prints_every_field_from_the_file() {
         "root: paid".into(),
         format!("contract ID: {}", id_of(&file)),
         "network: regtest".into(),
-        "timestamp: 1799123456".into(),
+        "timestamp: 1799123456 (2027-01-05 04:30:56 UTC)".into(),
         "issuer: ssi:anonymous".into(),
         format!("rule-set hash: {}", RULE_SET.as_hex()),
         format!("root key: {KEY}"),
@@ -404,7 +404,7 @@ fn the_program_prints_every_field_from_the_file() {
         "confirmation depth: 5 blocks".into(),
         "start height: 1234".into(),
         format!("token template, schema: {schema}"),
-        "token template, timestamp: 1799123456".into(),
+        "token template, timestamp: 1799123456 (2027-01-05 04:30:56 UTC)".into(),
         "token template, issuer: ssi:anonymous".into(),
         "token template, ticker: NAME".into(),
         "token template, name: RGB name".into(),
@@ -495,8 +495,9 @@ fn the_program_shows_the_free_root() {
     let (root, file) = FreeRoot::issue(NETWORK).unwrap();
     let id = root.contract_id().to_lower_hex_string();
     let rules = RULE_SET.as_hex();
+    let time = "1798000000 (2026-12-23 04:26:40 UTC)";
     let expected =
-        format!("root: free\ncontract ID: {id}\nnetwork: regtest\ntimestamp: 1798000000\nrule-set hash: {rules}\n");
+        format!("root: free\ncontract ID: {id}\nnetwork: regtest\ntimestamp: {time}\nrule-set hash: {rules}\n");
     for args in [&[][..], &["--root-id", &id]] {
         assert_eq!(show(&folder, &file, args).unwrap(), expected);
     }

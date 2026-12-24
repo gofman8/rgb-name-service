@@ -17,10 +17,11 @@ use rgb_names_verify::read_name;
 use crate::error::WalletError;
 use crate::payments::placeholder;
 use crate::publisher::{self, Publisher};
+use crate::record::Asked;
 use crate::report::{Deed, Move, News, Report, Wait};
 use crate::rgb::{self, Moving, Rgb, SPARE_VALUE};
-use crate::store::{self, Name, Settings, State, StateFile, Store};
-use crate::transactions::BuildError;
+use crate::store::{self, Name, Settings, Spare, State, StateFile, Store};
+use crate::transactions::{BuildError, Coin};
 
 const SEED: &str = "seed";
 const ROOT: &str = "root.rgb";
@@ -44,6 +45,7 @@ pub struct Wallet {
     source: Option<Arc<dyn Source>>,
     store: Box<dyn Store>,
     pub(crate) publishers: Vec<Box<dyn Publisher>>,
+    pub(crate) asked: Asked,
     pub(crate) state: State,
 }
 
@@ -107,7 +109,8 @@ impl Wallet {
         let folder = folder.to_owned();
         let store = Box::new(StateFile(path));
         let publishers = publisher::open_all(&settings.publishers)?;
-        Ok(Wallet { folder, settings, limits, network, root, keys, rgb, source: None, store, publishers, state })
+        let (source, asked) = (None, Asked::default());
+        Ok(Wallet { folder, settings, limits, network, root, keys, rgb, source, store, publishers, asked, state })
     }
 
     /// Reads names from another source than the one of the settings.
@@ -238,9 +241,13 @@ impl Wallet {
             add(Some(label), self.advance_purchase(label, now))?;
             add(Some(label), self.advance_sale(label))?;
         }
-        let names: Vec<String> = self.state.records.keys().cloned().collect();
+        self.asked = Asked::default();
+        let mut names: Vec<String> = self.state.records.keys().cloned().collect();
+        // an order of the user does not wait for slow publishers of other names
+        names.sort_by_key(|name| self.state.records.get(name).is_none_or(|record| record.order.is_none()));
         for name in &names {
             add(Some(name), self.advance_record(name, now))?;
+            self.rest_publishers(now)?;
         }
         add(None, self.advance_outputs())?;
         Ok(reports)
@@ -248,25 +255,10 @@ impl Wallet {
 
     /// Creates the free coloured output for the next transfer, and ends the receives that nobody waits for.
     fn advance_outputs(&mut self) -> Result<Vec<News>, WalletError> {
-        let mut news = vec![];
         // a new free output looks like an unknown one to a wallet that is locked
         let locked = self.state.restore.as_ref().is_some_and(|restore| restore.locked);
-        if let Some(spare) = self.state.spare.clone().filter(|_| !locked) {
-            let Some(rate) = self.fee_rate(spare.fee_rate)? else {
-                return Ok(vec![News::Waits(Wait::FeeRate)]);
-            };
-            let (value, up_to) = (spare.value.unwrap_or(SPARE_VALUE), spare.value.is_none());
-            let created = match self.make_outputs(1, value, up_to, rate) {
-                Err(WalletError::Build(BuildError::Funds { needed, available })) => {
-                    return Ok(vec![News::Waits(Wait::Money { needed, available })]);
-                }
-                result => result?,
-            };
-            self.change(|state| state.spare = None)?;
-            if created > 0 {
-                news.push(News::Did(Deed::Spare));
-            }
-        }
+        let spare = self.state.spare.clone().filter(|_| !locked);
+        let news = spare.map(|spare| self.create_spare(&spare)).transpose()?.flatten();
         // the call sends the hash of each coloured script, so it waits for the open claims
         if !self.state.old_receives.is_empty() && self.state.names.values().all(|name| name.attempt.is_none()) {
             for receive in self.state.old_receives.clone() {
@@ -274,7 +266,21 @@ impl Wallet {
             }
             self.change(|state| state.old_receives.clear())?;
         }
-        Ok(news)
+        Ok(news.into_iter().collect())
+    }
+
+    fn create_spare(&mut self, spare: &Spare) -> Result<Option<News>, WalletError> {
+        let Some(rate) = self.fee_rate(spare.fee_rate)? else {
+            // an output that no command asked for waits for an estimate, or for the rate of the first payment
+            return Ok(spare.value.map(|_| News::Waits(Wait::FeeRate)));
+        };
+        let created = self.make_outputs(1, spare.value.unwrap_or(SPARE_VALUE), spare.value.is_none(), rate);
+        if let Err(WalletError::Build(BuildError::Funds { needed, available })) = created {
+            return Ok(Some(News::Waits(Wait::SpareMoney { needed, available })));
+        }
+        let (count, fee) = created?;
+        self.change(|state| state.spare = None)?;
+        Ok((count > 0).then_some(News::Did(Deed::Spare { fee })))
     }
 
     /// Comes before each call that builds a transaction. An output whose token is not imported would be free.
@@ -319,11 +325,17 @@ impl Wallet {
         if self.state.restore.as_ref().is_some_and(|restore| restore.locked) {
             return Err(WalletError::Locked(self.unknown_outputs()?));
         }
-        self.make_outputs(count, SPARE_VALUE, false, rate)
+        Ok(self.make_outputs(count, SPARE_VALUE, false, rate)?.0)
     }
 
-    /// Creates coloured outputs, with `up_to` only until `count` are free, and gives the number of new ones.
-    fn make_outputs(&mut self, count: u8, value: u64, up_to: bool, rate: FeeRate) -> Result<u8, WalletError> {
+    /// Creates coloured outputs, with `up_to` only until `count` are free. Gives the number of new ones and the fee.
+    fn make_outputs(
+        &mut self,
+        count: u8,
+        value: u64,
+        up_to: bool,
+        rate: FeeRate,
+    ) -> Result<(u8, Option<u64>), WalletError> {
         self.before_building()?;
         let output = TxOut { value: Amount::from_sat(value), script_pubkey: placeholder() };
         let least = TxOut { value: output.script_pubkey.minimal_non_dust(), ..output.clone() };
@@ -331,7 +343,7 @@ impl Wallet {
         // rgb-lib adds the change
         outputs.push(least);
         let rate = whole(rate);
-        let (coins, missing) = match self.coins_for(&outputs, FeeRate::from_sat_per_vb(rate), None) {
+        let (coins, missing) = match self.coins_for(&outputs, FeeRate::from_sat_per_vb(rate), vec![], None) {
             Err(WalletError::Build(missing @ BuildError::Funds { .. })) => (vec![], Some(missing)),
             coins => (coins?, None),
         };
@@ -339,7 +351,11 @@ impl Wallet {
         let value = u32::try_from(value).unwrap_or(u32::MAX);
         match (self.rgb.create_outputs(&inputs, count, value, up_to, rate), missing) {
             (Err(rgb_lib::Error::InsufficientBitcoins { .. }), Some(missing)) => Err(missing.into()),
-            (created, _) => Ok(created?),
+            (created, _) => {
+                let spends = |tx: &Transaction| tx.input.iter().any(|input| inputs.contains(&input.previous_output));
+                let made = self.rgb.unconfirmed().into_iter().find(spends);
+                Ok((created?, made.and_then(|made| fee(&made, &coins))))
+            }
         }
     }
 
@@ -427,6 +443,13 @@ pub(crate) fn is_waiting(source: &dyn Source, tx: &Transaction) -> Result<bool, 
         return Ok(false);
     };
     Ok(source.spender(&input.previous_output)? == Some(tx.compute_txid()))
+}
+
+/// The fee of a transaction with these inputs.
+fn fee(tx: &Transaction, coins: &[Coin]) -> Option<u64> {
+    let spent = coins.iter().map(|coin| coin.output.value).try_fold(Amount::ZERO, Amount::checked_add)?;
+    let paid = tx.output.iter().map(|output| output.value).try_fold(Amount::ZERO, Amount::checked_add)?;
+    spent.checked_sub(paid).filter(|_| tx.input.len() == coins.len()).map(Amount::to_sat)
 }
 
 /// The fee rate for rgb-lib, which takes whole satoshis.

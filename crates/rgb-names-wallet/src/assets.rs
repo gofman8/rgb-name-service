@@ -1,10 +1,10 @@
 //! Other RGB assets: what the wallet holds, and how it receives and sends them. The token of a name stays where it is.
 use std::collections::{BTreeMap, BTreeSet};
 
-use bitcoin::Txid;
+use bitcoin::{Amount, Psbt, Txid};
 use rgb_lib::no_wallet::script_buf_from_recipient_id;
 use rgb_lib::wallet::{Invoice, InvoiceData, Recipient, WitnessData};
-use rgb_lib::{Assignment, ReceiveAmountPolicy};
+use rgb_lib::{Assignment, ReceiveAmountPolicy, TransferStatus};
 use rgb_names::token;
 
 use crate::error::WalletError;
@@ -65,6 +65,14 @@ pub struct SendRequest<'a> {
     pub amount: Option<u64>,
     /// In sat/vB.
     pub fee_rate: Option<u64>,
+}
+
+/// A transfer that waits for the other wallet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SentAsset {
+    pub txid: Txid,
+    /// In satoshis.
+    pub fee: Option<u64>,
 }
 
 /// One transfer to an invoice.
@@ -128,6 +136,8 @@ impl Wallet {
         } else {
             self.before_building()?
         }
+        // for the output that the wallet creates when the asset arrives
+        self.change(|state| state.receive_rate = fee_rate.or(state.receive_rate))?;
         let (assignment, policy) = match amount {
             Some(amount) => (Assignment::Fungible(amount), ReceiveAmountPolicy::AtLeast),
             None => (Assignment::Any, ReceiveAmountPolicy::Whatever),
@@ -139,7 +149,7 @@ impl Wallet {
     }
 
     /// Sends another asset to an invoice. The transaction follows when the other wallet has accepted the transfer.
-    pub fn send_asset(&mut self, request: &SendRequest, now: u64) -> Result<Txid, WalletError> {
+    pub fn send_asset(&mut self, request: &SendRequest, now: u64) -> Result<SentAsset, WalletError> {
         Self::check_fee_rate(request.fee_rate)?;
         let invoice = Invoice::new(request.invoice.to_owned())?.invoice_data();
         let asset_id = match (request.asset_id, &invoice.asset_id) {
@@ -173,7 +183,7 @@ impl Wallet {
     }
 
     /// Sends an asset. Nothing leaves the wallet before a restore has found the names.
-    pub(crate) fn transfer(&mut self, payment: Payment, now: u64) -> Result<Txid, WalletError> {
+    pub(crate) fn transfer(&mut self, payment: Payment, now: u64) -> Result<SentAsset, WalletError> {
         let Payment { asset_id, assignment, invoice, fee_rate } = payment;
         let proxy = self.settings.rgb_proxy.clone().ok_or(WalletError::NoProxy)?;
         if invoice.transport_endpoints.is_empty() {
@@ -198,14 +208,70 @@ impl Wallet {
         };
         let rate = whole(rate);
         let needed = TRANSFER_SIZE.saturating_mul(rate).saturating_add(OWNER_VALUE).max(SPARE_VALUE);
-        let sent = self.rgb.transfer(asset_id, to, expiry, proxy, rate);
-        let txid = self.with_free_output(sent, fee_rate, needed)?;
-        // the transfer can have used the last free output
+        let begun = self.rgb.begin_transfer(asset_id.clone(), to, expiry, proxy, rate);
+        if matches!(begun, Err(rgb_lib::Error::InsufficientAssignments { .. })) {
+            return Err(self.missing_units(&asset_id)?);
+        }
+        let psbt = self.with_free_output(begun, fee_rate, needed)?;
+        // from the next call on the receiver can send the transaction
         self.change(|state| {
+            state.unsent.push(psbt.clone());
+            // the transfer can have used the last free output
             let value = state.spare.as_ref().and_then(|spare| spare.value);
             state.spare = Some(Spare { fee_rate, value });
         })?;
-        txid.parse().map_err(|_| WalletError::Psbt)
+        self.finish_transfer(&psbt)?;
+        let psbt = read_psbt(&psbt)?;
+        Ok(SentAsset { txid: psbt.unsigned_tx.compute_txid(), fee: psbt.fee().ok().map(Amount::to_sat) })
+    }
+
+    /// Why the wallet cannot send so many units of an asset now.
+    fn missing_units(&self, asset_id: &str) -> Result<WalletError, WalletError> {
+        let (free, all) = self.rgb.units(asset_id)?;
+        let transfers = self.rgb.transfers_of(asset_id)?;
+        let mut open = transfers.iter().filter(|transfer| transfer.is_open() && transfer.txid.is_some());
+        let sent = open.all(|transfer| transfer.status == TransferStatus::WaitingConfirmations);
+        Ok(WalletError::Units { free, waiting: all.saturating_sub(free), sent })
+    }
+
+    /// The transfers during which the program stopped. The next [`Wallet::advance`] goes on with them.
+    pub fn stopped_transfers(&self) -> Result<Vec<Txid>, WalletError> {
+        self.state.unsent.iter().map(|psbt| unsigned_txid(psbt)).collect()
+    }
+
+    /// Sends a signed transfer. After an error it is over, or the next [`Wallet::advance`] sends it again.
+    fn finish_transfer(&mut self, psbt: &str) -> Result<(), WalletError> {
+        let ended = self.rgb.end_transfer(psbt);
+        if let Err(why) = &ended {
+            let txid = unsigned_txid(psbt)?;
+            let batch = self.rgb.unsent()?.into_iter().find(|unsent| unsent.txid == Some(txid.to_string()));
+            if !batch.is_none_or(|unsent| self.rgb.end_unsent(unsent.batch).unwrap_or(false)) {
+                return Err(WalletError::PaymentUnsure { txid, why: Box::new(why.clone().into()) });
+            }
+        }
+        self.change(|state| state.unsent.retain(|unsent| unsent != psbt))?;
+        Ok(ended?)
+    }
+
+    /// Goes on with the transfers during which the program stopped. One whose signature is not on the disk is over.
+    fn finish_transfers(&mut self) -> Result<Vec<News>, WalletError> {
+        let mut news = vec![];
+        for psbt in self.state.unsent.clone() {
+            match self.finish_transfer(&psbt) {
+                Err(e) if !e.stops_all() => news.push(News::Failed(e)),
+                result => result?,
+            }
+        }
+        let signed = self.state.unsent.iter().map(|psbt| Ok(unsigned_txid(psbt)?.to_string()));
+        let signed: BTreeSet<String> = signed.collect::<Result<_, WalletError>>()?;
+        for unsent in self.rgb.unsent()? {
+            if unsent.txid.is_none_or(|txid| !signed.contains(&txid))
+                && let Err(e) = self.rgb.end_unsent(unsent.batch)
+            {
+                news.push(News::Failed(e.into()));
+            }
+        }
+        Ok(news)
     }
 
     /// Orders one more free coloured output of this value if the call lacks one.
@@ -231,6 +297,8 @@ impl Wallet {
     /// It calls no RGB proxy if there is none and no published invoice. A send of a backup file goes on, because its
     /// receiver has the signed transaction already.
     pub(crate) fn advance_transfers(&mut self, now: u64) -> Result<Vec<Report>, WalletError> {
+        let unsent = self.finish_transfers()?;
+        let mut reports: Vec<Report> = unsent.into_iter().map(|news| Report { label: None, news }).collect();
         let before = self.rgb.transfers()?;
         let records = self.state.records.iter();
         let published: BTreeMap<String, String> = records
@@ -240,13 +308,12 @@ impl Wallet {
             })
             .collect();
         if published.is_empty() && !before.iter().any(Moving::can_confirm) {
-            return Ok(vec![]);
+            return Ok(reports);
         }
         // a wrong clock would end the receives that protect the owner outputs
         self.tip(now)?;
         let result = self.rgb.refresh()?;
         let labels = self.labels_of_transfers()?;
-        let mut reports = vec![];
         // a payment to a published invoice is a new transfer
         for after in self.rgb.transfers()? {
             let label = after.invoice.as_ref().and_then(|invoice| published.get(invoice));
@@ -257,6 +324,14 @@ impl Wallet {
             let idle = label.is_some() && after.txid.is_none() && after.consignment.is_none();
             if (!changed && !open) || (idle && failure.is_none()) {
                 continue;
+            }
+            // the first payment with the asset needs a free output for the rest
+            let arrived = changed && after.incoming && after.status == TransferStatus::Settled;
+            if arrived && !labels.contains_key(&after.batch) {
+                self.change(|state| {
+                    let fee_rate = state.receive_rate;
+                    state.spare.get_or_insert(Spare { fee_rate, value: None });
+                })?;
             }
             let label = label.or_else(|| labels.get(&after.batch)).cloned();
             let moved = Move::from(after);
@@ -282,6 +357,15 @@ impl Wallet {
         }
         Ok(labels)
     }
+}
+
+/// The ID of the transaction of a PSBT.
+fn unsigned_txid(psbt: &str) -> Result<Txid, WalletError> {
+    Ok(read_psbt(psbt)?.unsigned_tx.compute_txid())
+}
+
+fn read_psbt(psbt: &str) -> Result<Psbt, WalletError> {
+    psbt.parse().map_err(|_| WalletError::Psbt)
 }
 
 /// The details of an asset that looks like the token of a name.

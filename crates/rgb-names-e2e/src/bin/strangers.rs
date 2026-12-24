@@ -1,5 +1,5 @@
-//! What anybody can send to the published invoice of a wallet: payments whose sender never answers, and assets that look
-//! like the tokens of names.
+//! What anybody can send to the published invoice of a wallet: payments whose sender never answers or lies, and assets
+//! that look like the tokens of names.
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -9,6 +9,8 @@ use rgb_lib::Assignment::{Fungible, NonFungible};
 use rgb_names::numbers::Numbers;
 use rgb_names::replay::NameState;
 use rgb_names::token::details;
+use rgb_names_e2e::home::program;
+use rgb_names_e2e::hostile::stop_when;
 use rgb_names_e2e::{AssetWallet, Gate, Home, IssuedRoot, Mode, Proxy, Servers, Stack};
 use rgb_names_wallet::WalletError;
 use serde_json::{Value, json};
@@ -24,6 +26,8 @@ const ASKED: usize = 6;
 const REQUESTS: usize = 5;
 /// The longest time for one step of the wallet, whatever the RGB proxies of strangers do.
 const LIMIT: Duration = Duration::from_secs(60);
+/// More bytes than the wallet takes from an RGB proxy in one answer, with those that wait in the connection.
+const LONGEST: usize = 1 << 24;
 /// The RGB proxy has no such transfer any more, so it uses no place of the invoice.
 const DELETED: i64 = -400;
 /// The wallet has the consignment, and the transfer keeps its place.
@@ -44,6 +48,7 @@ fn main() {
     for mode in [Mode::Silent, Mode::Closed] {
         payments_without_an_answer(&s, mode);
     }
+    lying_proxy(&s);
     tokens_of_strangers(&s);
     received_name(&s);
 }
@@ -133,6 +138,42 @@ fn payments_without_an_answer(s: &Scenario, mode: Mode) {
     s.stack.mine(1);
     home.settle(&s.stack, &mut honest);
     assert_eq!(home.open().token_balance(&asset), Ok(1));
+}
+
+/// The RGB proxy of a sender answers with lines of its own, with a text that has no end, or never.
+fn lying_proxy(s: &Scenario) {
+    println!("a sender proxy that writes into the output, and one whose answer does not end");
+    let home = s.home("lies", &s.servers);
+    let gate = Gate::new(&s.stack, &s.servers.rgb_proxy);
+    let mut stranger = AssetWallet::new(&s.stack, &Servers { rgb_proxy: gate.address(), ..Servers::of(&s.stack) });
+    let asset = stranger.issue(&[1; 2]);
+    let invoice = home.call("receive", &[]).expect("an invoice");
+    let payment = stranger.send(&asset, Fungible(1), &invoice);
+    gate.set(Mode::Forges);
+    home.call("advance", &[]).expect("the wallet accepts the transfer");
+    let printed = home.call("advance", &[]).expect("a state on the disk");
+    assert!(printed.contains("busy wallet: the incoming transfer is complete"), "{printed}");
+    let forged = |line: &str| line == "wallet: the incoming transfer is complete" || line.contains(char::is_control);
+    assert!(!printed.lines().any(forged), "{printed}");
+    gate.set(Mode::Floods);
+    home.call("advance", &[]).expect("a state on the disk");
+    println!("  the wallet took {} bytes", gate.longest());
+    assert!((1..LONGEST).contains(&gate.longest()));
+    gate.set(Mode::Open);
+    home.call("advance", &[]).expect("a state on the disk");
+    stranger.refresh();
+    assert_eq!(s.stack.mempool(), [payment]);
+
+    println!("a stop during a question to a sender proxy");
+    stranger.send(&asset, Fungible(1), &publish(&home));
+    gate.set(Mode::Silent);
+    let mut advance = program();
+    advance.args(["wallet", "advance", "--wallet"]).arg(home.folder());
+    stop_when(&mut advance, || gate.connections() > 0);
+    let asked = gate.connections();
+    home.call("advance", &[]).expect("a state on the disk");
+    assert_eq!(gate.connections(), asked);
+    s.stack.mine(1);
 }
 
 /// Assets with the details of name tokens come to the published invoice.

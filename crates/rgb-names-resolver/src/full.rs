@@ -6,6 +6,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use bitcoin::hex::{DisplayHex, FromHex};
+use rgb_names::clock::UnixTime;
 use rgb_names::input::{self, Input, Name};
 use rgb_names::root::{ChainNet, MAX_FILE, PaidRoot, RootError};
 use rgb_names::select::Selected;
@@ -22,7 +23,7 @@ use crate::light::{self, Answer, ResolveError, Resolver};
 /// The most bytes of the local file about the domains.
 const MAX_DOMAINS: u64 = 1 << 20;
 /// The most bytes of the proof of a free name, which has no consignment.
-const MAX_FREE_PROOF: usize = MAX_PROOF - MAX_CONSIGNMENT.div_ceil(3) * 4;
+pub const MAX_FREE_PROOF: usize = MAX_PROOF - MAX_CONSIGNMENT.div_ceil(3) * 4;
 
 /// Opens the source of Bitcoin data that the user chose. Only a readable name needs it.
 pub type Open<'a> = &'a dyn Fn() -> Result<Box<dyn Source>, SourceError>;
@@ -81,7 +82,7 @@ pub enum FullError {
     /// DNS in Unix seconds.
     #[error(
         "the DNS gives {dns} and the record that the holder signed gives {signed}; pay to neither: the DNS can be up to \
-         one TTL behind, so ask again at the Unix time {ask_again}"
+         one TTL behind, so ask again at the Unix time {}", UnixTime((*ask_again).into())
     )]
     OtherUri { dns: String, signed: String, ask_again: u64 },
 }
@@ -423,7 +424,7 @@ mod tests {
                  one TTL behind, so ask again at the Unix time {}",
                 uri("b", None),
                 uri("a", None),
-                NOW + 300
+                UnixTime((NOW + 300).into())
             )
         );
 

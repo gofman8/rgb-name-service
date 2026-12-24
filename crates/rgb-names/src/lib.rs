@@ -2,6 +2,7 @@
 pub mod address;
 pub mod alias;
 pub mod bip322;
+pub mod clock;
 pub mod commit;
 pub mod hash;
 pub mod input;

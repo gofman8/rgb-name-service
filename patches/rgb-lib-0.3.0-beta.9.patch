@@ -1,11 +1,17 @@
 --- a/src/api/mod.rs
 +++ b/src/api/mod.rs
-@@ -12,6 +12,8 @@
+@@ -12,6 +12,14 @@
  const OCTET_STREAM: &str = "application/octet-stream";
  const CONNECT_TIMEOUT: u64 = 10;
  const READ_WRITE_TIMEOUT: u64 = 120;
 +#[cfg(feature = "_online")]
 +const SENDER_PROXY_TIMEOUT: u64 = 5;
++/// Maximum size of an answer of a proxy without a file
++#[cfg(feature = "_online")]
++const MAX_PROXY_ANSWER_SIZE: u64 = 1024 * 1024;
++/// Maximum size of an answer of a proxy with a file in base64
++#[cfg(feature = "_online")]
++const MAX_PROXY_FILE_ANSWER_SIZE: u64 = 100 * 1024 * 1024;
  /// Maximum number of entries of a reject list, whether kept by an EVM contract or served at a URL
  ///
  /// The source a reject list is read from is chosen by the contract issuer, so it is not trusted: a
@@ -32,6 +38,222 @@
              .build()?;
          Ok(Self {
              client,
+@@ -419,10 +429,38 @@
+         Ok(std::fs::metadata(path).map_err(Self::req_err)?.len())
+     }
+ 
++    /// Read an answer up to a maximum size: the counterparty can pick the proxy, whose answer can have
++    /// no end.
++    fn read_answer<R: serde::de::DeserializeOwned>(
++        answer: reqwest::blocking::Response,
++        max_size: u64,
++    ) -> Result<JsonRpcResponse<R>, Error> {
++        let url = answer.url().clone();
++        let mut body = vec![];
++        answer
++            .take(max_size + 1)
++            .read_to_end(&mut body)
++            .map_err(Self::req_err)?;
++        if body.len() as u64 > max_size {
++            return Err(Self::req_err(format!("the answer for url ({url}) is too big")));
++        }
++        serde_json::from_slice(&body)
++            .map_err(|_| Self::req_err(format!("error decoding response body for url ({url})")))
++    }
++
+     fn call<P: Serialize, R: serde::de::DeserializeOwned>(
+         &self,
+         method: &str,
+         params: Option<P>,
++    ) -> Result<JsonRpcResponse<R>, Error> {
++        self.call_up_to(method, params, MAX_PROXY_ANSWER_SIZE)
++    }
++
++    fn call_up_to<P: Serialize, R: serde::de::DeserializeOwned>(
++        &self,
++        method: &str,
++        params: Option<P>,
++        max_size: u64,
+     ) -> Result<JsonRpcResponse<R>, Error> {
+         let body = JsonRpcRequest {
+             method: method.to_string(),
+@@ -430,14 +468,14 @@
+             id: None,
+             params,
+         };
+-        self.client
++        let answer = self
++            .client
+             .post(&self.base_url)
+             .header(CONTENT_TYPE, JSON)
+             .json(&body)
+             .send()
+-            .map_err(Self::req_err)?
+-            .json::<JsonRpcResponse<R>>()
+-            .map_err(Self::req_err)
++            .map_err(Self::req_err)?;
++        Self::read_answer(answer, max_size)
+     }
+ 
+     fn call_multipart<R: serde::de::DeserializeOwned>(
+@@ -481,7 +519,7 @@
+             })
+             .and_then(|res| {
+                 *maybe_received = true;
+-                res.json::<JsonRpcResponse<R>>().map_err(Self::req_err)
++                Self::read_answer(res, MAX_PROXY_ANSWER_SIZE)
+             })
+     }
+ 
+@@ -525,11 +563,12 @@
+         &self,
+         transfer_id: &str,
+     ) -> Result<JsonRpcResponse<GetConsignmentResponse>, Error> {
+-        self.call(
++        self.call_up_to(
+             "consignment.get",
+             Some(TransferIDParam {
+                 transfer_id: transfer_id.to_string(),
+             }),
++            MAX_PROXY_FILE_ANSWER_SIZE,
+         )
+     }
+ 
+@@ -564,12 +603,13 @@
+         transfer_id: &str,
+         media_id: &str,
+     ) -> Result<JsonRpcResponse<String>, Error> {
+-        self.call(
++        self.call_up_to(
+             "media.get",
+             Some(MediaGetParams {
+                 transfer_id: transfer_id.to_string(),
+                 media_id: media_id.to_string(),
+             }),
++            MAX_PROXY_FILE_ANSWER_SIZE,
+         )
+     }
+ 
+--- a/src/database/mod.rs
++++ b/src/database/mod.rs
+@@ -233,6 +233,28 @@
+             }
+             _ => None,
+         })
++}
++
++/// The UTXOs of the failed blind receives whose accepted TX can still confirm: spending one before
++/// would lose the allocation. The colorings go once an input of that TX is spent elsewhere.
++fn late_receive_utxos<'a>(
++    transfers: &'a [DbTransfer],
++    asset_transfers: &'a [DbAssetTransfer],
++    batch_transfers: &'a [DbBatchTransfer],
++    colorings: &[DbColoring],
++) -> impl Iterator<Item = &'a Outpoint> {
++    let colored: HashSet<i32> = colorings.iter().map(|c| c.asset_transfer_idx).collect();
++    transfers.iter().filter_map(move |t| match &t.recipient_type {
++        Some(RecipientTypeFull::Blind { unblinded_utxo }) => {
++            let (_, bt) = t.related_transfers(asset_transfers, batch_transfers);
++            (bt.incoming
++                && bt.failed()
++                && bt.txid.is_some()
++                && colored.contains(&t.asset_transfer_idx))
++            .then_some(unblinded_utxo)
++        }
++        _ => None,
++    })
+ }
+ 
+ /// The number of unpaid blind invoices on each UTXO (see `unpaid_invoices`).
+@@ -1352,42 +1374,41 @@
+             Some(transfers),
+         )?;
+ 
+-        let mut allocations: Vec<LocalRgbAllocation> = vec![];
+-        txos_allocations
+-            .iter()
+-            .for_each(|u| allocations.extend(u.rgb_allocations.clone()));
+-        let ass_allocations: Vec<LocalRgbAllocation> = allocations
+-            .into_iter()
+-            .filter(|a| a.asset_id == Some(asset_id.clone()))
+-            .collect();
++        // the TXs of two outgoing transfers can spend the same TXO, as a failed transfer is taken up
++        // again when its TX appears: together they count no more than the TXO holds
++        let amount = |u: &LocalUnspent, counts: &dyn Fn(&LocalRgbAllocation) -> bool| -> u128 {
++            let sum = |counts: &dyn Fn(&LocalRgbAllocation) -> bool| -> u128 {
++                u.rgb_allocations
++                    .iter()
++                    .filter(|a| a.asset_id.as_ref() == Some(&asset_id) && counts(a))
++                    .map(|a| u128::from(a.assignment.main_amount()))
++                    .sum()
++            };
++            sum(counts).min(sum(&|a| a.incoming && !a.status.failed()))
++        };
+ 
+         // the amounts are summed as u128, as pending transfers may double-spend each other (e.g.
+         // incoming ones with conflicting TXs not broadcast yet) and allocations of assets with no
+         // fixed supply may exceed a u64 together (but not a u128); balances are then capped to
+         // u64::MAX
+-        let settled: u128 = ass_allocations
++        let settled: u128 = txos_allocations
+             .iter()
+-            .filter(|a| a.settled())
+-            .map(|a| u128::from(a.assignment.main_amount()))
++            .map(|u| amount(u, &|a| a.settled()))
+             .sum();
+ 
+-        let ass_pending_incoming: u128 = ass_allocations
++        let ass_pending_incoming: u128 = txos_allocations
+             .iter()
+-            .filter(|a| !a.txo_spent && a.incoming && a.status.pending())
+-            .map(|a| u128::from(a.assignment.main_amount()))
++            .map(|u| amount(u, &|a| !a.txo_spent && a.incoming && a.status.pending()))
+             .sum();
+-        let ass_pending_outgoing: u128 = ass_allocations
++        let ass_pending_outgoing: u128 = txos_allocations
+             .iter()
+-            .filter(|a| !a.incoming && a.status.pending())
+-            .map(|a| u128::from(a.assignment.main_amount()))
++            .map(|u| amount(u, &|a| !a.incoming && a.status.pending()))
+             .sum();
+ 
+-        let future = (settled + ass_pending_incoming)
+-            .checked_sub(ass_pending_outgoing)
+-            .expect("pending outgoing cannot exceed available balance");
++        let future = (settled + ass_pending_incoming).saturating_sub(ass_pending_outgoing);
+ 
+         let unspendable: u128 = txos_allocations
+-            .into_iter()
++            .iter()
+             .filter(|u| {
+                 // unspent
+                 (!u.utxo.spent
+@@ -1405,14 +1426,7 @@
+                             .iter()
+                             .any(|a| !a.incoming && a.status.waiting_confirmations()))
+             })
+-            .collect::<Vec<LocalUnspent>>()
+-            .iter()
+-            .flat_map(|u| {
+-                u.rgb_allocations
+-                    .iter()
+-                    .filter(|a| a.asset_id == Some(asset_id.clone()) && a.settled())
+-                    .map(|a| u128::from(a.assignment.main_amount()))
+-            })
++            .map(|u| amount(u, &|a| a.settled()))
+             .sum();
+ 
+         let spendable = settled
+@@ -1476,6 +1490,9 @@
+ 
+         let mut pending_blinded_utxos =
+             unpaid_invoice_utxos(&transfers, &asset_transfers, &batch_transfers, &colorings);
++        for utxo in late_receive_utxos(&transfers, &asset_transfers, &batch_transfers, &colorings) {
++            *pending_blinded_utxos.entry(utxo).or_insert(0) += 1;
++        }
+         // a reusable blind invoice can still receive transfers (each one assigning to its blinded
+         // UTXO) until its deadline, so its UTXO is kept, with room for the transfers it can still
+         // receive
 --- a/src/wallet/core.rs
 +++ b/src/wallet/core.rs
 @@ -849,9 +849,9 @@
@@ -97,35 +319,68 @@
              if receive_pending {
                  continue;
              }
-@@ -1229,9 +1224,9 @@
+@@ -1229,12 +1224,9 @@
      /// `pending_witness_scripts`), as its receive is still pending: the TXO of a replacement
      /// paying it, or of the same TX if the indexer reports it again, gets flagged in turn.
      ///
 -    /// A TXO a receive refers to (with receive colorings only) is not dropped but marked as not
 -    /// existing, the state it was in when its consignment was accepted, before its TX was seen:
 -    /// the transfer keeps its colorings, and the TXO exists again if its TX is reported again. The
-+    /// A TXO a receive or an issuance refers to (with receive and issue colorings only) is not
-+    /// dropped but marked as not existing, the state it was in before its TX was seen: the
-+    /// transfer keeps its colorings, and the TXO exists again if its TX is reported again. The
-     /// TXOs with any other coloring, which the wallet created, are kept, and still fail the
-     /// consistency check. The ones not broadcast yet are kept too, as they are not marked as
-     /// existing.
-@@ -1258,13 +1253,13 @@
+-    /// TXOs with any other coloring, which the wallet created, are kept, and still fail the
+-    /// consistency check. The ones not broadcast yet are kept too, as they are not marked as
+-    /// existing.
++    /// A TXO with colorings is not dropped but marked as not existing, the state it was in before
++    /// its TX was seen: its transfer keeps the colorings, and the TXO exists again if its TX is
++    /// reported again. The ones not broadcast yet are kept too, as they are not marked as existing.
+     #[cfg(feature = "_online")]
+     fn drop_db_txos_of_replaced_txs(
+         &self,
+@@ -1258,30 +1250,22 @@
          if replaced_txos.is_empty() {
              return Ok(());
          }
 -        // by TXO, whether all its colorings are receive ones
-+        // by TXO, whether all its colorings are receive or issue ones (see `import_issued_uda`)
-         let mut colored_txo_idxs: HashMap<i32, bool> = HashMap::new();
-         for coloring in
-             txn.get_colorings_by_txo_idxs(replaced_txos.iter().map(|t| t.idx).collect())?
-         {
-             *colored_txo_idxs.entry(coloring.txo_idx).or_insert(true) &=
+-        let mut colored_txo_idxs: HashMap<i32, bool> = HashMap::new();
+-        for coloring in
+-            txn.get_colorings_by_txo_idxs(replaced_txos.iter().map(|t| t.idx).collect())?
+-        {
+-            *colored_txo_idxs.entry(coloring.txo_idx).or_insert(true) &=
 -                coloring.r#type == ColoringType::Receive;
-+                [ColoringType::Receive, ColoringType::Issue].contains(&coloring.r#type);
-         }
+-        }
++        let colored_txo_idxs: HashSet<i32> = txn
++            .get_colorings_by_txo_idxs(replaced_txos.iter().map(|t| t.idx).collect())?
++            .into_iter()
++            .map(|c| c.txo_idx)
++            .collect();
          for txo in replaced_txos {
-             match colored_txo_idxs.get(&txo.idx) {
+-            match colored_txo_idxs.get(&txo.idx) {
+-                Some(true) => {
+-                    debug!(
+-                        self.logger(),
+-                        "Marking TXO {} as not existing, the TX of its receive was replaced \
+-                         before confirming",
+-                        txo.outpoint()
+-                    );
+-                    let mut txo: DbTxoActMod = txo.into();
+-                    txo.exists = ActiveValue::Set(false);
+-                    txn.update_txo(txo)?;
+-                    continue;
+-                }
+-                Some(false) => continue,
+-                None => {}
++            if colored_txo_idxs.contains(&txo.idx) {
++                debug!(
++                    self.logger(),
++                    "Marking TXO {} as not existing, its TX was replaced before confirming",
++                    txo.outpoint()
++                );
++                let mut txo: DbTxoActMod = txo.into();
++                txo.exists = ActiveValue::Set(false);
++                txn.update_txo(txo)?;
++                continue;
+             }
+             debug!(
+                 self.logger(),
 --- a/src/wallet/multisig.rs
 +++ b/src/wallet/multisig.rs
 @@ -2426,7 +2426,7 @@
@@ -150,15 +405,15 @@
  #[cfg(feature = "_online")]
 --- a/src/wallet/online.rs
 +++ b/src/wallet/online.rs
-@@ -2,6 +2,8 @@
+@@ -1,6 +1,8 @@
+ //! Online functionality.
  //!
  //! This module defines the online wallet methods.
- 
-+use std::sync::atomic;
 +
++use std::sync::atomic;
+ 
  use super::*;
  
- /// Signed TX of an outgoing transfer, saved to broadcast it once the transfer is accepted
 @@ -10,6 +12,16 @@
  const SIGNED_PSBT_FILE: &str = "signed.psbt";
  /// Signed TX released to a recipient, saved to broadcast it again until the broadcast deadline
@@ -195,15 +450,16 @@
          tx: BdkTransaction,
      ) -> Result<BdkTransaction, Error> {
          let tx = self.broadcast_tx(tx)?;
+-
 +        self.apply_signed_tx(txn, &tx)?;
 +        Ok(tx)
 +    }
- 
++
 +    fn apply_signed_tx(&mut self, txn: &DbTxn, tx: &BdkTransaction) -> Result<(), Error> {
          // apply the broadcast TX into BDK directly so its outputs are immediately visible
          // (revealed change SPKs match without needing a wallet sync)
          let seen_at = now().unix_timestamp() as u64;
-@@ -523,9 +539,7 @@
+@@ -523,9 +539,37 @@
              }
          }
          // the inputs are spent now, release the reservations of the pending transfer
@@ -211,10 +467,40 @@
 -
 -        Ok(tx)
 +        txn.del_colored_reserved_txos_by_outpoints(&input_outpoints)
++    }
++
++    /// Undo [`Self::apply_signed_tx`] for a TX that can never confirm: the inputs that no other TX
++    /// spends hold their allocations again. A sync marks its outputs as not existing.
++    fn undo_signed_tx(&self, txn: &DbTxn, batch_transfer: &DbBatchTransfer) -> Result<(), Error> {
++        let Some(txid) = &batch_transfer.txid else {
++            return Ok(());
++        };
++        let tx = self.get_signed_tx(&self.get_transfer_dir(txid))?;
++        let spent: HashSet<BdkOutPoint> = self
++            .bdk_wallet()
++            .transactions()
++            .flat_map(|wallet_tx| wallet_tx.tx_node.tx.input.clone())
++            .map(|i| i.previous_output)
++            .collect();
++        for outpoint in tx.input.iter().map(|i| i.previous_output) {
++            if spent.contains(&outpoint) {
++                continue;
++            }
++            if let Some(db_txo) = txn.get_txo(&Outpoint::from(outpoint))? {
++                let mut db_txo: DbTxoActMod = db_txo.into();
++                db_txo.spent = ActiveValue::Set(false);
++                txn.update_txo(db_txo)?;
++            }
++        }
++        let witness_id = RgbTxid::from_str(txid).map_err(|_| Error::Internal {
++            details: s!("invalid TXID"),
++        })?;
++        self.rgb_stock(txn)?
++            .upsert_witness(witness_id, WitnessOrd::Archived)
      }
  
      fn reserve_vanilla_txos(
-@@ -673,9 +687,11 @@
+@@ -673,9 +717,11 @@
          Ok(psbt)
      }
  
@@ -226,7 +512,7 @@
          up_to: bool,
          num: Option<u8>,
          size: Option<u32>,
-@@ -724,9 +740,11 @@
+@@ -724,9 +770,11 @@
              .get_reserved_vanilla_outpoints(txn)?
              .into_iter()
              .collect();
@@ -241,7 +527,7 @@
                  let outpoint = u.outpoint;
                  let value = u.txout.value.to_sat();
                  if reserved.contains(&outpoint) {
-@@ -738,8 +756,7 @@
+@@ -738,8 +786,7 @@
                          .expect("total UTXO value cannot exceed u64::MAX");
                      (inputs, usable_btc_amount)
                  }
@@ -251,7 +537,7 @@
          let utxo_size = size.unwrap_or(UTXO_SIZE);
          if utxo_size == 0 {
              return Err(Error::InvalidAmountZero);
-@@ -951,15 +968,14 @@
+@@ -951,15 +998,14 @@
      }
  
      /// Clear the pending witness flag of the TXOs flagged for witness receives that are not pending
@@ -272,7 +558,7 @@
          scripts: &HashSet<ScriptBuf>,
      ) -> Result<(), Error> {
          for txo in txn.iter_pending_witness_txos()? {
-@@ -970,7 +986,7 @@
+@@ -970,7 +1016,7 @@
                      .get_txout(outpoint.clone().into())
                      .is_some_and(|txout| scripts.contains(&txout.script_pubkey))
              };
@@ -281,7 +567,7 @@
                  continue;
              }
              let mut txo: DbTxoActMod = txo.into();
-@@ -981,27 +997,23 @@
+@@ -981,27 +1027,23 @@
      }
  
      /// Clear the pending witness flag of the TXOs flagged for the witness receives of a batch
@@ -317,7 +603,7 @@
              }
              // a script shared with other transfers (reusable invoice or reused address) is left to
              // the pending witness reconciliation, as its other TXOs may belong to transfers that are
-@@ -1013,10 +1025,10 @@
+@@ -1013,10 +1055,10 @@
                  scripts.insert(script);
              }
          }
@@ -330,7 +616,18 @@
      }
  
      fn fail_batch_transfer(
-@@ -1517,6 +1529,7 @@
+@@ -1026,6 +1068,10 @@
+     ) -> Result<DbBatchTransfer, Error> {
+         self.set_hub_fail_status(batch_transfer.idx)?;
+         self.clean_failed_witness_receives(txn, batch_transfer)?;
++        if !batch_transfer.incoming && batch_transfer.status == TransferStatus::WaitingConfirmations
++        {
++            self.undo_signed_tx(txn, batch_transfer)?;
++        }
+         txn.del_reserved_txos_for_batch_transfer(batch_transfer.idx)?;
+         let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
+         updated_batch_transfer.status = ActiveValue::Set(TransferStatus::Failed);
+@@ -1517,6 +1563,7 @@
              vanilla_sync_lookback: online_options.vanilla_sync_lookback,
              failed_witness_receive_grace_secs: online_options.failed_witness_receive_grace_secs,
              proxy_auth_keys,
@@ -338,7 +635,52 @@
          };
  
          Ok((online, online_data))
-@@ -1756,9 +1769,75 @@
+@@ -1568,15 +1615,19 @@
+     }
+ 
+     /// Whether one of the inputs of the TX of an outgoing transfer has been spent by another
+-    /// confirmed transaction, so that the TX can never confirm.
+-    fn tx_inputs_spent_elsewhere(&self, batch_transfer: &DbBatchTransfer) -> Result<bool, Error> {
++    /// transaction. Once that one is `confirmed` the TX can never confirm.
++    fn tx_inputs_spent_elsewhere(
++        &self,
++        batch_transfer: &DbBatchTransfer,
++        confirmed: bool,
++    ) -> Result<bool, Error> {
+         let Some(txid) = &batch_transfer.txid else {
+             return Ok(false);
+         };
+         let tx = self.get_signed_tx(&self.get_transfer_dir(txid))?;
+         let inputs: HashSet<BdkOutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
+         Ok(self.bdk_wallet().transactions().any(|wallet_tx| {
+-            wallet_tx.chain_position.is_confirmed()
++            (wallet_tx.chain_position.is_confirmed() || !confirmed)
+                 && wallet_tx.tx_node.txid.to_string() != *txid
+                 && wallet_tx
+                     .tx_node
+@@ -1587,9 +1638,9 @@
+         }))
+     }
+ 
+-    /// Whether one of the inputs of the TX of the mint received by the given transfer has been
+-    /// spent by another confirmed transaction, so that the TX can never confirm.
+-    fn received_mint_tx_inputs_spent_elsewhere(
++    /// Whether one of the inputs of the TX of the given accepted receive has been spent by another
++    /// confirmed transaction, so that the TX can never confirm.
++    fn received_tx_inputs_spent_elsewhere(
+         &self,
+         batch_transfer: &DbBatchTransfer,
+         transfer: &DbTransfer,
+@@ -1611,7 +1662,7 @@
+                 .indexer()
+                 .output_spent_on_chain(&input.previous_output)?
+             {
+-                // the mint TX itself spends it if it has been confirmed meanwhile
++                // the TX itself spends it if it has been confirmed meanwhile
+                 return Ok(self
+                     .indexer()
+                     .get_tx_confirmations(txid)?
+@@ -1756,9 +1807,77 @@
          })
      }
  
@@ -382,16 +724,18 @@
 +                details: s!("the proxy of the sender is asked again later"),
 +            });
 +        }
++        // counted before the call: a proxy whose answer stops the program is not asked again at once
++        if let Some(file) = &file {
++            atomic_write(file, failures.saturating_add(1).to_string().as_bytes())?;
++        }
 +        let start = std::time::Instant::now();
 +        let result = ask();
 +        let millis = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 +        spent.fetch_add(millis, atomic::Ordering::Relaxed);
-+        match (&result, file) {
-+            (Err(Error::Proxy { .. }), Some(file)) => {
-+                atomic_write(&file, failures.saturating_add(1).to_string().as_bytes())?;
-+            }
-+            (_, Some(file)) if failures > 0 => fs::remove_file(file)?,
-+            _ => {}
++        if let Some(file) = file
++            && !matches!(result, Err(Error::Proxy { .. }))
++        {
++            fs::remove_file(file)?;
 +        }
 +        result
 +    }
@@ -415,7 +759,7 @@
          sender_proxy: &str,
          transfer_id: &str,
          ack: bool,
-@@ -1771,8 +1850,9 @@
+@@ -1771,8 +1890,9 @@
          let sk = ed25519_from_seed(&seed);
          let digest = Self::ack_digest(transfer_id, ack, consignment_hash);
          let sig = hex::encode(sign_ed25519(&sk, &digest));
@@ -427,7 +771,7 @@
          if let Some(err) = res.error {
              return Err(map_proxy_error(err));
          }
-@@ -1900,6 +1980,7 @@
+@@ -1900,6 +2020,7 @@
              && !mint_consignment
          {
              match self.sign_and_post_ack(
@@ -435,7 +779,7 @@
                  &data.sender_proxy,
                  &data.transfer_id,
                  false,
-@@ -1912,10 +1993,8 @@
+@@ -1912,10 +2033,8 @@
                  }
                  // the sender proxy may have no operation (e.g. donation): just fail locally
                  Err(Error::OperationNotFound) => {}
@@ -448,7 +792,7 @@
              };
          }
  
-@@ -1927,7 +2006,7 @@
+@@ -1927,7 +2046,7 @@
              let scripts = script_buf_from_recipient_id(recipient_id.to_string())?
                  .into_iter()
                  .collect();
@@ -457,7 +801,7 @@
          }
          self.delete_valid_consignment(transfer)?;
          updated_batch_transfer.status = ActiveValue::Set(TransferStatus::Failed);
-@@ -2413,7 +2492,14 @@
+@@ -2413,7 +2532,14 @@
              && donation_tx.is_none()
              && !mint_consignment
          {
@@ -473,7 +817,7 @@
              if grace < min_sender_retention_grace() {
                  warn!(
                      self.logger(),
-@@ -2459,6 +2545,7 @@
+@@ -2459,6 +2585,7 @@
              }
              ReceiveMode::Proxy(data) => {
                  let res = match self.sign_and_post_ack(
@@ -481,7 +825,7 @@
                      &data.sender_proxy,
                      &data.transfer_id,
                      true,
-@@ -2484,7 +2571,7 @@
+@@ -2484,7 +2611,7 @@
                          );
                          return Ok(Some(self.fail_batch_transfer(txn, batch_transfer)?));
                      }
@@ -490,10 +834,13 @@
                  };
                  debug!(self.logger(), "Consignment ACK response: {:?}", res);
  
-@@ -2569,6 +2656,19 @@
-         Ok(Some(txn.update_batch_transfer(updated_batch_transfer)?))
-     }
+@@ -2566,6 +2693,19 @@
+             }
+         }
  
++        Ok(Some(txn.update_batch_transfer(updated_batch_transfer)?))
++    }
++
 +    /// Keep an accepted consignment whose sender proxy gave no usable answer: the ACK may have
 +    /// arrived, so the TX can come at any time. [`Self::wait_broadcast`] posts the ACK again.
 +    fn await_sender_proxy(
@@ -504,13 +851,10 @@
 +    ) -> Result<Option<DbBatchTransfer>, Error> {
 +        warn!(self.logger(), "No answer of the sender proxy: {reason}");
 +        updated_batch_transfer.status = ActiveValue::Set(TransferStatus::WaitingBroadcast);
-+        Ok(Some(txn.update_batch_transfer(updated_batch_transfer)?))
-+    }
-+
-     /// the canonical ACK/NACK content message digest used both when signing (recipient) and
-     /// verifying (sender) an ACK (SHA-256 of `recipient_id || true|false || consignment_hash`)
-     fn ack_digest(transfer_id: &str, ack: bool, consignment_hash: &str) -> [u8; 32] {
-@@ -3130,6 +3230,7 @@
+         Ok(Some(txn.update_batch_transfer(updated_batch_transfer)?))
+     }
+ 
+@@ -3130,6 +3270,7 @@
                              if let Ok(sender_proxy) = self
                                  .convert_transport_endpoint_url(&result.sender_transport_endpoint)
                                  && let Err(e) = self.sign_and_post_ack(
@@ -518,7 +862,7 @@
                                      &sender_proxy,
                                      &transfer_id,
                                      false,
-@@ -4914,11 +5015,9 @@
+@@ -4914,11 +5055,9 @@
          // don't broadcast a transfer that has expired: past its expiration the recipient is allowed
          // to fail it, so broadcasting now could complete a transfer the recipient has already given
          // up on. When every ACK came (signed) from the sender proxy, the proxy released the TX to
@@ -533,7 +877,7 @@
          let released = transfers.iter().all(|t| t.ack_signature.is_some());
          let now = now().unix_timestamp();
          if !released && batch_transfer.is_expired(now) {
-@@ -4928,48 +5027,32 @@
+@@ -4928,62 +5067,68 @@
              );
              return Ok(Some(self.fail_batch_transfer(txn, batch_transfer)?));
          }
@@ -553,7 +897,7 @@
 -            warn!(
 +        // the TX can never confirm once one of its inputs has been spent by another confirmed
 +        // transaction, which is the only way such an operation can fail
-+        if released && self.tx_inputs_spent_elsewhere(batch_transfer)? {
++        if released && self.tx_inputs_spent_elsewhere(batch_transfer, true)? {
 +            info!(
                  self.logger(),
 -                "Every recipient ACKed but an invoice has expired: not broadcasting the TX"
@@ -568,9 +912,8 @@
              None => return Ok(None),
          }
 -        Ok(Some(self.broadcast_batch(txn, batch_transfer)?))
-+        Ok(Some(self.broadcast_batch(txn, batch_transfer, released)?))
-     }
- 
+-    }
+-
 -    /// Whether the invoice expiration of any recipient has passed, accounting for the clock skew
 -    /// with the recipient.
 -    fn any_invoice_expired(transfers: &[DbTransfer], now: i64) -> bool {
@@ -578,43 +921,69 @@
 -            .iter()
 -            .filter_map(|t| t.invoice_expiration)
 -            .any(|exp| now + PROXY_CLOCK_SKEW_MARGIN_SECS as i64 >= exp)
--    }
--
++        self.broadcast_batch(txn, batch_transfer, released)
+     }
+ 
      /// Broadcast the TX of an outgoing batch transfer (a no-op on the network if a recipient
 -    /// already did), update the RGB state and move the transfer to `WaitingConfirmations`.
 +    /// already did), update the RGB state and move the transfer to `WaitingConfirmations`. A TX
 +    /// that is `released` to the recipients counts as sent also if the broadcast fails now, and
-+    /// [`Self::wait_confirmations`] broadcasts it again.
++    /// [`Self::wait_confirmations`] broadcasts it again. It keeps waiting (None is returned) while
++    /// another TX with one of its inputs is in the mempool or in the chain, as only one of the two
++    /// can have outputs.
      fn broadcast_batch(
          &mut self,
          txn: &DbTxn,
          batch_transfer: &DbBatchTransfer,
+-    ) -> Result<DbBatchTransfer, Error> {
 +        released: bool,
-     ) -> Result<DbBatchTransfer, Error> {
++    ) -> Result<Option<DbBatchTransfer>, Error> {
          let txid = batch_transfer
              .txid
-@@ -4979,7 +5062,12 @@
+             .as_ref()
+             .expect("batch transfer should have a TXID");
+         let transfer_dir = self.get_transfers_dir().join(txid);
          let signed_tx = self.get_signed_tx(&transfer_dir)?;
++        if let Err(e) = self.broadcast_tx(signed_tx.clone()) {
++            if !released {
++                return Err(e);
++            }
++            warn!(self.logger(), "Failed to broadcast a released TX: {e}");
++            self.sync_wallet(
++                txn,
++                SyncOptions {
++                    keychain: SyncKeychain::Colored,
++                    strategy: SyncStrategy::FullSync,
++                },
++                false,
++            )?;
++            if self.tx_inputs_spent_elsewhere(batch_transfer, false)? {
++                return Ok(None);
++            }
++        }
          let mut stock = self.rgb_stock(txn)?;
          let fascia = read_fascia(&transfer_dir.join(FASCIA_FILE))?;
 -        self.broadcast_and_update_rgb(txn, &mut stock, signed_tx, fascia)?;
-+        match self.broadcast_tx(signed_tx.clone()) {
-+            Err(e) if released => warn!(self.logger(), "Failed to broadcast a released TX: {e}"),
-+            result => _ = result?,
-+        }
 +        self.apply_signed_tx(txn, &signed_tx)?;
 +        stock.consume_fascia(fascia, None)?;
          let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
          updated_batch_transfer.status = ActiveValue::Set(TransferStatus::WaitingConfirmations);
  
-@@ -5039,9 +5127,55 @@
+-        txn.update_batch_transfer(&mut updated_batch_transfer)
++        Ok(Some(
++            txn.update_batch_transfer(&mut updated_batch_transfer)?,
++        ))
+     }
+ 
+     /// Settle an outgoing batch transfer whose sender proxy can no longer be relied upon to tell
+@@ -5039,7 +5184,65 @@
              self.logger(),
              "TX of a transfer waiting for the counterparty found on-chain"
          );
 -        Ok(Some(self.broadcast_batch(txn, batch_transfer)?))
-+        Ok(Some(self.broadcast_batch(txn, batch_transfer, false)?))
-     }
- 
++        self.broadcast_batch(txn, batch_transfer, false)
++    }
++
 +    /// Take a failed transfer up again when its TX is found: a recipient can hold the TX of a send
 +    /// whose proxy lost the operation, and the TX of a receive can confirm after its deadline.
 +    fn resume_failed_transfer(
@@ -650,7 +1019,19 @@
 +            transfer.recipient_type,
 +            Some(RecipientTypeFull::Witness { .. })
 +        );
-+        if (witness && !known_to_bdk) || self.indexer().get_tx_confirmations(txid)?.is_none() {
++        // the UTXO of a blind receive is free again
++        let given_up = !witness
++            && !db_data
++                .colorings
++                .iter()
++                .any(|c| c.asset_transfer_idx == transfer.asset_transfer_idx);
++        if given_up || (witness && !known_to_bdk) {
++            return Ok(None);
++        }
++        if self.indexer().get_tx_confirmations(txid)?.is_none() {
++            if !witness && self.received_tx_inputs_spent_elsewhere(batch_transfer, &transfer)? {
++                txn.del_coloring(transfer.asset_transfer_idx)?;
++            }
 +            return Ok(None);
 +        }
 +        info!(self.logger(), "TX of a failed receive found on-chain");
@@ -659,12 +1040,10 @@
 +        Ok(Some(
 +            txn.update_batch_transfer(&mut updated_batch_transfer)?,
 +        ))
-+    }
-+
+     }
+ 
      fn provide_out_of_band_ack_impl(
-         &mut self,
-         txn: &DbTxn,
-@@ -5205,29 +5339,37 @@
+@@ -5205,28 +5408,36 @@
          let confirmations = self.indexer().get_tx_confirmations(&txid)?;
          debug!(self.logger(), "Confirmations: {:?}", confirmations);
  
@@ -674,6 +1053,8 @@
 -        if incoming
 -            && batch_transfer.broadcast_deadline.is_some()
 -            && confirmations.unwrap_or(0) == 0
+-        {
+-            if confirmation_deadline_passed(batch_transfer) {
 +        // a missing TX is broadcast again. An incoming transfer with a broadcast deadline (released
 +        // via the sender proxy) whose TX is still missing is failed once past the deadline plus
 +        // the confirmation margin (v1.0-changes-spec.md 6.4), but not while its TX waits in the
@@ -685,25 +1066,10 @@
 +            if confirmation_deadline_passed(batch_transfer)
 +                && self.indexer().get_tx_confirmations(&txid)?.is_none()
 +            {
-+                info!(
-+                    self.logger(),
-+                    "TX missing past the broadcast deadline, failing the transfer"
-+                );
-+                return Ok(Some(self.fail_batch_transfer(txn, batch_transfer)?));
-+            }
-+        }
-+        if !incoming
-+            && confirmations.is_none()
-+            && let Ok(tx) = self.get_signed_tx(&self.get_transfer_dir(&txid))
-+            && let Err(e) = self.broadcast_tx(tx)
-         {
--            if confirmation_deadline_passed(batch_transfer) {
-+            warn!(self.logger(), "Failed to broadcast the TX again: {e}");
-+            if self.tx_inputs_spent_elsewhere(batch_transfer)? {
                  info!(
                      self.logger(),
 -                    "TX not confirmed past the broadcast deadline, failing the transfer"
-+                    "An input of the TX has been spent by another confirmed transaction, failing the transfer"
++                    "TX missing past the broadcast deadline, failing the transfer"
                  );
                  return Ok(Some(self.fail_batch_transfer(txn, batch_transfer)?));
              }
@@ -715,11 +1081,23 @@
 -                let (_, transfer) = batch_transfer
 -                    .get_incoming_transfer(&db_data.asset_transfers, &db_data.transfers)?;
 -                self.rebroadcast_received_tx(&transfer);
--            }
++        }
++        if !incoming
++            && confirmations.is_none()
++            && let Ok(tx) = self.get_signed_tx(&self.get_transfer_dir(&txid))
++            && let Err(e) = self.broadcast_tx(tx)
++        {
++            warn!(self.logger(), "Failed to broadcast the TX again: {e}");
++            if self.tx_inputs_spent_elsewhere(batch_transfer, true)? {
++                info!(
++                    self.logger(),
++                    "An input of the TX has been spent by another confirmed transaction, failing the transfer"
++                );
++                return Ok(Some(self.fail_batch_transfer(txn, batch_transfer)?));
+             }
          }
  
-         let Some(confirmations) = confirmations else {
-@@ -5389,6 +5531,7 @@
+@@ -5389,6 +5600,7 @@
              TransferStatus::WaitingConfirmations => {
                  self.wait_confirmations(txn, transfer, db_data, incoming, skip_sync)
              }
@@ -727,7 +1105,16 @@
              _ => Ok(None),
          }
      }
-@@ -5488,6 +5631,7 @@
+@@ -5427,7 +5639,7 @@
+         // for until its TX is broadcast (detected by wait_confirmations, tried before this on
+         // every refresh), or failed once the TX can never confirm
+         if self.is_mint(batch_transfer, db_data)? {
+-            if self.received_mint_tx_inputs_spent_elsewhere(batch_transfer, &transfer)? {
++            if self.received_tx_inputs_spent_elsewhere(batch_transfer, &transfer)? {
+                 info!(
+                     self.logger(),
+                     "An input of the mint TX has been spent by another confirmed transaction, \
+@@ -5488,6 +5700,7 @@
              Ok(None)
          };
          let res = match self.sign_and_post_ack(
@@ -735,7 +1122,7 @@
              &sender_proxy,
              &transfer_id,
              true,
-@@ -5510,6 +5654,16 @@
+@@ -5510,6 +5723,16 @@
                  if let Some(updated) = fail_if_past_deadline(self)? {
                      return Ok(Some(updated));
                  }
@@ -752,7 +1139,7 @@
                  return Err(e);
              }
          };
-@@ -5521,7 +5675,8 @@
+@@ -5521,7 +5744,8 @@
          if batch_transfer.broadcast_deadline.is_none()
              && let Some(deadline) = broadcast_deadline(
                  res.expires_at.as_deref(),
@@ -762,7 +1149,7 @@
                  batch_transfer.expiration,
              )
          {
-@@ -5575,6 +5730,11 @@
+@@ -5575,6 +5799,11 @@
          filter: Vec<RefreshFilter>,
          skip_sync: bool,
      ) -> Result<RefreshResult, Error> {
@@ -774,7 +1161,7 @@
          // the transfers to reusable invoices are discovered as new incoming transfers waiting for
          // the counterparty
          let discover = filter.is_empty()
-@@ -5598,7 +5758,10 @@
+@@ -5598,7 +5827,10 @@
                  .batch_transfers
                  .retain(|t| batch_transfers_ids.contains(&t.idx));
          };
@@ -786,7 +1173,7 @@
  
          let mut refresh_result = HashMap::new();
          for transfer in &db_data.batch_transfers {
-@@ -8227,7 +8390,8 @@
+@@ -8227,7 +8459,8 @@
                      })?;
              let sender_proxy_url =
                  self.convert_transport_endpoint_url(sender_transport_endpoint)?;
@@ -798,7 +1185,7 @@
              let transfer_ids: Vec<String> = transfer_data.keys().cloned().collect();
 --- a/src/wallet/rust_only.rs
 +++ b/src/wallet/rust_only.rs
-@@ -510,6 +510,141 @@
+@@ -510,6 +510,147 @@
          Ok(())
      }
  
@@ -926,6 +1313,12 @@
 +            .map(|tx| tx.tx_node.tx.as_ref().clone())
 +            .filter(|tx| spends(tx, KeychainKind::Internal) && !spends(tx, KeychainKind::External))
 +            .collect()
++    }
++
++    /// Get a transaction that touches this wallet, also if no block and no mempool has it any more.
++    pub fn find_transaction(&self, txid: &Txid) -> Option<BdkTransaction> {
++        let tx = self.bdk_wallet().tx_graph().get_tx(*txid)?;
++        Some(tx.as_ref().clone())
 +    }
 +
 +    /// Forget an unconfirmed transaction that can never confirm, so that its other inputs are

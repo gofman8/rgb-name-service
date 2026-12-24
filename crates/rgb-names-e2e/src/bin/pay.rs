@@ -1,16 +1,23 @@
 //! A payer with the program `rgb-names` who knows a name, and in the full mode also holds the file of the root. The
 //! program checks the name and pays the invoice of its record.
+use std::io::{BufRead, BufReader};
+use std::process::Stdio;
+
 use bitcoin::Txid;
 use rgb_lib::Assignment::Fungible;
 use rgb_names::numbers::Numbers;
 use rgb_names::uri;
 use rgb_names_check::equal;
+use rgb_names_e2e::home::program;
+use rgb_names_e2e::hostile::stop_when;
 use rgb_names_e2e::program::field;
 use rgb_names_e2e::stack::now;
 use rgb_names_e2e::test_dns::{DOMAINS, invoice, invoice_uri};
 use rgb_names_e2e::test_publisher::core_source;
 use rgb_names_e2e::trade::{last_uri, record};
-use rgb_names_e2e::{AssetWallet, DnsProxy, Home, IssuedRoot, Servers, Stack, TestDns, TestPublisher, TestUser};
+use rgb_names_e2e::{
+    AssetWallet, DnsProxy, Gate, Home, IssuedRoot, Mode, Servers, Stack, TestDns, TestPublisher, TestUser,
+};
 use rgb_names_publisher::dns::MAX_TTL;
 use rgb_names_resolver::{ProofError, ResolveError};
 use rgb_names_wallet::WalletError;
@@ -64,6 +71,8 @@ fn main() {
     for home in [&shop, &payer] {
         home.fund(&stack, 3, FUNDS);
     }
+    // the rate for the output that the wallet creates when the units arrive
+    payer.call("receive", &["--fee-rate", "2"]).expect("an invoice");
     for _ in 0..2 {
         payer.receive(&stack, &mut other, &asset, Fungible(TAKEN));
     }
@@ -81,12 +90,6 @@ fn main() {
         assert!(printed.contains(&format!("{name}: published the record 1, ")), "{printed}");
         s.publisher.wait_uri(name, &last_uri(&record(&s.shop, name)));
     }
-    // each output of the payer holds units, and a payment needs a free one for the rest
-    let full = s.user.pay(&s.name(LABEL), &s.payer, (&s.asset, 3), &[]).expect_err("no free output");
-    assert_eq!(full, WalletError::NoFreeOutput.to_string());
-    // the program has created one, which the next block confirms
-    s.stack.mine(1);
-    s.stack.wait_electrs();
     let shown = s.publisher.get(&format!("/v1/names/{LABEL}/status")).1["record"].clone();
     let first = s.paid("paid-after-dns-check", LABEL, 3, &[]);
     let second = s.paid("second-payment-on-same-record", LABEL, 4, &[]);
@@ -98,6 +101,9 @@ fn main() {
     let checked = s.paid("paid-free-name", &alias, 6, &s.user.full_mode(&[]));
     assert_eq!(field(&checked, "checked"), Some("the DNS, and the record against the key in the alias"));
 
+    waiting_units(&s);
+    readers_that_end(&s);
+    stopped(&s);
     near_aliases(&s);
     dishonest_zone(&s, &node);
     refused_payments(&mut s);
@@ -111,10 +117,26 @@ impl Scenario {
 
     /// The settled units of the asset, as the program prints them for the wallet.
     fn balance(&self, home: &Home) -> u64 {
+        self.units(home, "settled")
+    }
+
+    fn units(&self, home: &Home, which: &str) -> u64 {
         let assets = home.call("assets", &[]).expect("the assets");
         let line = assets.lines().find(|line| line.starts_with(&self.asset));
-        let settled = line.and_then(|line| line.split(", settled ").nth(1)?.split(',').next());
-        settled.map_or(0, |settled| settled.parse().expect("a number"))
+        let units = line.and_then(|line| line.split(&format!(", {which} ")).nth(1)?.split(',').next());
+        units.map_or(0, |units| units.parse().expect("a number"))
+    }
+
+    /// Pays while the reader of the output ends after the line with this start, or at once. Says whether the program
+    /// ends well, and gives its errors.
+    fn cut(&self, units: u64, last: Option<&str>) -> (bool, String) {
+        let arguments = self.user.payment(&self.name(LABEL), &self.payer, (&self.asset, units));
+        let mut call = program().args(arguments).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("a call");
+        let mut output = BufReader::new(call.stdout.take().expect("an output")).lines();
+        assert!(last.is_none_or(|last| output.any(|line| line.expect("a line").starts_with(last))));
+        drop(output);
+        let ended = call.wait_with_output().expect("the end of the program");
+        (ended.status.success(), String::from_utf8(ended.stderr).expect("a text"))
     }
 
     /// Both wallets do what their program does by itself with `run`: the shop accepts the transfer, the payer sends the
@@ -164,6 +186,74 @@ impl Scenario {
         assert!(refusal.contains(reason), "{refusal}\nexpected: {reason}");
         assert_eq!((self.content(from), self.stack.mempool()), (before, mempool));
     }
+}
+
+/// The program says how many units can be sent while the others wait, and what helps.
+fn waiting_units(s: &Scenario) {
+    println!("units that wait for a confirmation");
+    let (name, held) = (s.name(LABEL), s.balance(&s.payer));
+    let refused = |sent: bool| {
+        let free = s.units(&s.payer, "spendable");
+        let refusal = s.user.pay(&name, &s.payer, (&s.asset, held - 1), &[]).expect_err("too few units");
+        assert_eq!(refusal, WalletError::Units { free, waiting: held - 1 - free, sent }.to_string());
+        assert!(free > 0 && free < held - 1 && refusal.contains(&format!("only {free} units")), "{refusal}");
+    };
+    let printed = s.user.pay(&name, &s.payer, (&s.asset, 1), &[]).expect("a payment");
+    refused(false);
+    for home in [&s.shop, &s.payer] {
+        home.call("advance", &[]).expect("the transfer goes on");
+    }
+    refused(true);
+    s.stack.mine(1);
+    s.stack.wait_electrs();
+    for home in [&s.shop, &s.payer] {
+        home.call("advance", &[]).expect("the wallet sees the block");
+    }
+    let txid = field(&printed, "transaction").expect("a transaction").parse().expect("an ID");
+    let paid = s.stack.rpc("getrawtransaction", json!([txid, 2]))["fee"].as_f64().expect("a fee");
+    assert_eq!(s.stack.confirmations(&txid), 1);
+    assert_eq!(field(&printed, "fee"), Some(format!("{} sat", (paid * 1e8).round()).as_str()));
+}
+
+/// The reader of the output ends, as `head` does. Before the payment the program pays nothing, and after it the program
+/// ends well, so that nobody pays twice.
+fn readers_that_end(s: &Scenario) {
+    println!("readers that end before and during a payment");
+    let before = (s.content(&s.payer), s.balance(&s.shop));
+    let (good, error) = s.cut(6, None);
+    println!("  {error}");
+    assert_eq!((good, (s.content(&s.payer), s.balance(&s.shop)), s.stack.mempool()), (false, before.clone(), vec![]));
+    let (good, error) = s.cut(6, Some("asset: "));
+    println!("  {error}");
+    let txid = error.strip_prefix("the transaction ").and_then(|error| error.split(' ').next());
+    let txid = txid.unwrap_or_else(|| panic!("{error}")).parse().expect("an ID");
+    s.complete(&txid);
+    assert_eq!((good, s.balance(&s.shop)), (true, before.1 + 6));
+}
+
+/// The program stops while the RGB proxy of the receiver keeps it waiting, and the receiver sends the transaction.
+fn stopped(s: &Scenario) {
+    println!("a stop during a payment");
+    let gate = Gate::new(&s.stack, &s.servers.rgb_proxy);
+    let receiver = Home::new(&s.root, &Servers { rgb_proxy: gate.address(), ..Servers::of(&s.stack) });
+    gate.set(Mode::Mute);
+    let invoice = receiver.call("receive", &["--hours", "240"]).expect("an invoice");
+    let [_, (domain, _)] = DOMAINS;
+    let uri = uri::from_invoice(invoice.trim()).expect("a URI");
+    s.dns.zone(domain).set("halted", &uri, MAX_TTL).expect("a change of the zone");
+    let before = s.balance(&s.payer);
+    let arguments = s.user.payment(&format!("halted@{domain}"), &s.payer, (&s.asset, 2));
+    stop_when(program().args(arguments), || {
+        receiver.call("advance", &[]).expect("the receiver accepts the transfer");
+        !s.stack.mempool().is_empty()
+    });
+    s.payer.call("advance", &[]).expect("the wallet goes on with the transfer");
+    s.stack.mine(1);
+    s.stack.wait_electrs();
+    for home in [&receiver, &s.payer] {
+        home.call("advance", &[]).expect("the wallet sees the block");
+    }
+    assert_eq!((s.balance(&receiver), s.balance(&s.payer)), (2, before - 2));
 }
 
 /// The program sends no DNS query for a name that is nearly an alias before the user confirms it, and pays it then.
@@ -237,7 +327,7 @@ fn refused_payments(s: &mut Scenario) {
             &good,
             &s.payer,
             (asset, held + 1),
-            format!("rgb-lib: Insufficient total assignments for asset: {asset}"),
+            WalletError::Units { free: held, waiting: 0, sent: true }.to_string(),
         ),
         ("open", &good, &s.shop, (&another, 1), format!("rgb-lib: Asset with id {another} not found")),
     ] {
@@ -249,7 +339,7 @@ fn refused_payments(s: &mut Scenario) {
     let poor = Home::created::<&str>(&s.root, &s.servers, &[]);
     poor.receive(&s.stack, &mut s.other, &s.asset, Fungible(TAKEN));
     let refusal = s.user.pay(&format!("open@{domain}"), &poor, (&s.asset, 1), &[]).expect_err("no bitcoin");
-    let missing = "sat are needed, and 0 sat are confirmed and free";
+    let missing = " sat, and 0 sat are confirmed and free";
     assert!(refusal.starts_with(&WalletError::NoFreeOutput.to_string()) && refusal.ends_with(missing), "{refusal}");
     assert_eq!((s.balance(&poor), s.stack.mempool()), (TAKEN, vec![]));
 

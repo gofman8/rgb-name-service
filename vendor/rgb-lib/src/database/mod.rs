@@ -235,6 +235,28 @@ fn unpaid_invoices<'a>(
         })
 }
 
+/// The UTXOs of the failed blind receives whose accepted TX can still confirm: spending one before
+/// would lose the allocation. The colorings go once an input of that TX is spent elsewhere.
+fn late_receive_utxos<'a>(
+    transfers: &'a [DbTransfer],
+    asset_transfers: &'a [DbAssetTransfer],
+    batch_transfers: &'a [DbBatchTransfer],
+    colorings: &[DbColoring],
+) -> impl Iterator<Item = &'a Outpoint> {
+    let colored: HashSet<i32> = colorings.iter().map(|c| c.asset_transfer_idx).collect();
+    transfers.iter().filter_map(move |t| match &t.recipient_type {
+        Some(RecipientTypeFull::Blind { unblinded_utxo }) => {
+            let (_, bt) = t.related_transfers(asset_transfers, batch_transfers);
+            (bt.incoming
+                && bt.failed()
+                && bt.txid.is_some()
+                && colored.contains(&t.asset_transfer_idx))
+            .then_some(unblinded_utxo)
+        }
+        _ => None,
+    })
+}
+
 /// The number of unpaid blind invoices on each UTXO (see `unpaid_invoices`).
 fn unpaid_invoice_utxos<'a>(
     transfers: &'a [DbTransfer],
@@ -1352,42 +1374,41 @@ impl DbTxn {
             Some(transfers),
         )?;
 
-        let mut allocations: Vec<LocalRgbAllocation> = vec![];
-        txos_allocations
-            .iter()
-            .for_each(|u| allocations.extend(u.rgb_allocations.clone()));
-        let ass_allocations: Vec<LocalRgbAllocation> = allocations
-            .into_iter()
-            .filter(|a| a.asset_id == Some(asset_id.clone()))
-            .collect();
+        // the TXs of two outgoing transfers can spend the same TXO, as a failed transfer is taken up
+        // again when its TX appears: together they count no more than the TXO holds
+        let amount = |u: &LocalUnspent, counts: &dyn Fn(&LocalRgbAllocation) -> bool| -> u128 {
+            let sum = |counts: &dyn Fn(&LocalRgbAllocation) -> bool| -> u128 {
+                u.rgb_allocations
+                    .iter()
+                    .filter(|a| a.asset_id.as_ref() == Some(&asset_id) && counts(a))
+                    .map(|a| u128::from(a.assignment.main_amount()))
+                    .sum()
+            };
+            sum(counts).min(sum(&|a| a.incoming && !a.status.failed()))
+        };
 
         // the amounts are summed as u128, as pending transfers may double-spend each other (e.g.
         // incoming ones with conflicting TXs not broadcast yet) and allocations of assets with no
         // fixed supply may exceed a u64 together (but not a u128); balances are then capped to
         // u64::MAX
-        let settled: u128 = ass_allocations
+        let settled: u128 = txos_allocations
             .iter()
-            .filter(|a| a.settled())
-            .map(|a| u128::from(a.assignment.main_amount()))
+            .map(|u| amount(u, &|a| a.settled()))
             .sum();
 
-        let ass_pending_incoming: u128 = ass_allocations
+        let ass_pending_incoming: u128 = txos_allocations
             .iter()
-            .filter(|a| !a.txo_spent && a.incoming && a.status.pending())
-            .map(|a| u128::from(a.assignment.main_amount()))
+            .map(|u| amount(u, &|a| !a.txo_spent && a.incoming && a.status.pending()))
             .sum();
-        let ass_pending_outgoing: u128 = ass_allocations
+        let ass_pending_outgoing: u128 = txos_allocations
             .iter()
-            .filter(|a| !a.incoming && a.status.pending())
-            .map(|a| u128::from(a.assignment.main_amount()))
+            .map(|u| amount(u, &|a| !a.incoming && a.status.pending()))
             .sum();
 
-        let future = (settled + ass_pending_incoming)
-            .checked_sub(ass_pending_outgoing)
-            .expect("pending outgoing cannot exceed available balance");
+        let future = (settled + ass_pending_incoming).saturating_sub(ass_pending_outgoing);
 
         let unspendable: u128 = txos_allocations
-            .into_iter()
+            .iter()
             .filter(|u| {
                 // unspent
                 (!u.utxo.spent
@@ -1405,14 +1426,7 @@ impl DbTxn {
                             .iter()
                             .any(|a| !a.incoming && a.status.waiting_confirmations()))
             })
-            .collect::<Vec<LocalUnspent>>()
-            .iter()
-            .flat_map(|u| {
-                u.rgb_allocations
-                    .iter()
-                    .filter(|a| a.asset_id == Some(asset_id.clone()) && a.settled())
-                    .map(|a| u128::from(a.assignment.main_amount()))
-            })
+            .map(|u| amount(u, &|a| a.settled()))
             .sum();
 
         let spendable = settled
@@ -1476,6 +1490,9 @@ impl DbTxn {
 
         let mut pending_blinded_utxos =
             unpaid_invoice_utxos(&transfers, &asset_transfers, &batch_transfers, &colorings);
+        for utxo in late_receive_utxos(&transfers, &asset_transfers, &batch_transfers, &colorings) {
+            *pending_blinded_utxos.entry(utxo).or_insert(0) += 1;
+        }
         // a reusable blind invoice can still receive transfers (each one assigning to its blinded
         // UTXO) until its deadline, so its UTXO is kept, with room for the transfers it can still
         // receive

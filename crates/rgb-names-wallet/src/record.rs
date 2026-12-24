@@ -1,17 +1,19 @@
 //! The published record of a name: a delegation of its holder to a record key, and a record of this key with an invoice.
 //!
 //! The holder never signs a record itself, so that a new delegation can end every record of a stolen record key.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use bitcoin::key::Keypair;
 use rgb_lib::{Assignment, ReceiveAmountPolicy, TransferStatus};
+use rgb_names::clock::UnixTime;
 use rgb_names::select::{Context, Holder, Known, Next, NoNumber, Text, rank};
 use rgb_names::text::{Body, RecordKey, Signed, Signer, Statement};
 use rgb_names::{bip322, label, uri};
 
 use crate::error::WalletError;
 use crate::holding::{Signing, signed};
-use crate::publisher::PublisherError;
+use crate::publisher::{Publisher, PublisherError};
 use crate::report::{Deed, End, News, Wait};
 use crate::rgb::{PAYMENTS, ReceiveOrder, Target};
 use crate::store::{Invoice, Record, RecordOrder};
@@ -38,6 +40,15 @@ const WITHDRAWN: u64 = 0;
 const SILENCE: u64 = DAY;
 /// The same as a part of the life of the invoice, so that the new record comes before the end of the old one.
 const SILENT_PART: u64 = 8;
+/// The time between two questions to a publisher that serves another root, in seconds.
+const OTHER_ROOT_PAUSE: u64 = DAY;
+/// The time that the answers of one publisher for one name can take without a rest after them.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// The shortest rest in seconds, and the least number of times that it is longer than the answers were.
+const REST: u64 = 5 * 60;
+const REST_TIMES: u64 = 5;
+/// After this time for the publishers of some names, the others wait for the next call of [`Wallet::advance`].
+const ROUND: Duration = Duration::from_secs(30);
 
 /// The record that the user wants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +82,26 @@ pub struct RecordStatus {
 struct Look {
     texts: Vec<(String, Vec<String>)>,
     silent: Vec<(String, PublisherError)>,
+}
+
+/// The time that the publishers have taken. The wallet is closed for other programs meanwhile.
+#[derive(Default)]
+pub(crate) struct Asked {
+    /// The time of each publisher for the present name.
+    name: BTreeMap<String, Duration>,
+    /// The time of all of them in one call of [`Wallet::advance`].
+    round: Duration,
+}
+
+impl Asked {
+    fn ask<T>(&mut self, publisher: &dyn Publisher, question: impl FnOnce(&dyn Publisher) -> T) -> T {
+        let start = Instant::now();
+        let answer = question(publisher);
+        let time = start.elapsed();
+        *self.name.entry(publisher.address().to_owned()).or_default() += time;
+        self.round += time;
+        answer
+    }
 }
 
 impl Look {
@@ -147,6 +178,8 @@ impl Wallet {
         } else {
             self.own(name, now)?;
         }
+        // the user does not wait for the end of a rest
+        self.change(|state| state.resting.clear())?;
         self.change_record(name, |record| {
             (record.end, record.looked) = (None, 0);
             order(record);
@@ -159,22 +192,36 @@ impl Wallet {
 
     /// The records that this wallet has signed or will sign.
     pub fn records(&self) -> Vec<RecordStatus> {
-        let addresses = self.addresses();
         let told = |record: &Record| record.live || record.end.is_some() || !record.texts.is_empty();
         let records = self.state.records.iter().filter(|(_, record)| told(record));
-        let status = |(name, record): (&String, &Record)| RecordStatus {
-            name: name.clone(),
-            signed: record.present().map(|record| (record.seq, record.expires)),
-            live: record.live,
-            kept_by: addresses.intersection(&record.kept_by).cloned().collect(),
-            missing: addresses.difference(&record.kept_by).cloned().collect(),
-            end: record.end.clone(),
+        let status = |(name, record): (&String, &Record)| {
+            let addresses = self.publishers_of(record);
+            RecordStatus {
+                name: name.clone(),
+                signed: record.present().map(|record| (record.seq, record.expires)),
+                live: record.live,
+                kept_by: addresses.intersection(&record.kept_by).cloned().collect(),
+                missing: addresses.difference(&record.kept_by).cloned().collect(),
+                end: record.end.clone(),
+            }
         };
         records.map(status).collect()
     }
 
-    fn addresses(&self) -> BTreeSet<String> {
-        self.publishers.iter().map(|publisher| publisher.address().to_owned()).collect()
+    /// The publishers that can keep the record.
+    fn publishers_of(&self, record: &Record) -> BTreeSet<String> {
+        let addresses = self.publishers.iter().map(|publisher| publisher.address().to_owned());
+        addresses.filter(|address| !record.other_root.contains_key(address)).collect()
+    }
+
+    /// Lets each publisher rest that was slow for the last name, so that other programs can open the wallet.
+    pub(crate) fn rest_publishers(&mut self, now: u64) -> Result<(), WalletError> {
+        let slow = std::mem::take(&mut self.asked.name).into_iter().filter(|(_, time)| *time >= PATIENCE);
+        let rest = |time: Duration| now.saturating_add(time.as_secs().saturating_mul(REST_TIMES).max(REST));
+        self.change(|state| {
+            state.resting.retain(|_, end| now < *end);
+            state.resting.extend(slow.map(|(address, time)| (address, rest(time))));
+        })
     }
 
     /// Signs a new record if one is ordered or needed, and sends the last texts to each publisher without them.
@@ -189,12 +236,16 @@ impl Wallet {
         if self.publishers.is_empty() && (record.live || record.order.is_some()) {
             return Err(WalletError::NoPublisher);
         }
-        let complete = self.addresses().is_subset(&record.kept_by);
+        let complete = self.publishers_of(&record).is_subset(&record.kept_by);
         let worn = record.live && self.is_worn(&record, now)?;
         let due = record.order.is_some() || worn;
         let pause = if complete { LOOK_PAUSE } else { SEND_PAUSE };
         let guards = record.live || !complete || now < record.delegated_until();
-        if !due && (!guards || now < record.looked.saturating_add(pause)) {
+        let rests = !due && (!guards || now < record.looked.saturating_add(pause));
+        // a new block can change the holder of a paid name
+        let is_checked = record.live && !label::has_alias_form(name);
+        let tip = if is_checked { Some(self.tip(now)?.hash) } else { None };
+        if rests && (tip.is_none() || record.held_at == tip) {
             return Ok(self.published(name));
         }
 
@@ -208,7 +259,14 @@ impl Wallet {
             Err(WalletError::Shallow { at }) => return Ok(vec![News::Waits(Wait::Depth { at })]),
             Err(e) => return Err(e),
         };
-        let look = self.look_at_publishers(name);
+        self.change_record(name, |record| record.held_at = tip)?;
+        if rests {
+            return Ok(self.published(name));
+        }
+        if self.asked.round >= ROUND {
+            return Ok(vec![News::Waits(Wait::Round)]);
+        }
+        let look = self.look_at_publishers(name, &record, now);
         self.change_record(name, |record| {
             let since = |address: &String| record.silent.get(address).copied().unwrap_or(now);
             record.silent = look.silent.iter().map(|(address, _)| (address.clone(), since(address))).collect();
@@ -264,19 +322,33 @@ impl Wallet {
         let Some(record) = self.state.records.get(name) else {
             return vec![];
         };
-        let missing: Vec<String> = self.addresses().difference(&record.kept_by).cloned().collect();
+        let missing: Vec<String> = self.publishers_of(record).difference(&record.kept_by).cloned().collect();
         if !missing.is_empty() {
             return vec![News::Waits(Wait::Publishers(missing))];
+        }
+        if record.kept_by.is_empty() {
+            let why = || PublisherError::OtherRoot;
+            let refusal = |address: &String| News::Waits(Wait::Publisher { address: address.clone(), why: why() });
+            return record.other_root.keys().map(refusal).collect();
         }
         let live = record.present().filter(|_| record.live);
         live.map(|Statement { seq, expires, .. }| News::Waits(Wait::Record { seq, expires })).into_iter().collect()
     }
 
-    fn look_at_publishers(&self, name: &str) -> Look {
+    fn look_at_publishers(&mut self, name: &str, record: &Record, now: u64) -> Look {
         let mut look = Look::default();
         for publisher in &self.publishers {
             let address = publisher.address().to_owned();
-            match publisher.texts(name) {
+            let asked = record.other_root.get(&address);
+            if asked.is_some_and(|asked| now < asked.saturating_add(OTHER_ROOT_PAUSE)) {
+                continue;
+            }
+            let rest = self.state.resting.get(&address).filter(|end| now < **end);
+            let texts = match rest {
+                Some(end) => Err(PublisherError::Rests(UnixTime((*end).into()))),
+                None => self.asked.ask(&**publisher, |publisher| publisher.texts(name)),
+            };
+            match texts {
                 Ok(texts) => look.texts.push((address, texts)),
                 Err(why) => look.silent.push((address, why)),
             }
@@ -438,7 +510,7 @@ impl Wallet {
     fn send_texts(&mut self, signing: &Signing, look: &Look, now: u64) -> Result<Vec<News>, WalletError> {
         let name = signing.context.name();
         let texts: Vec<String> = self.present_texts(&signing.context).iter().map(Signed::encode).collect();
-        let (mut proof, mut kept, mut refusals) = (None, vec![], vec![]);
+        let (mut proof, mut kept, mut refusals, mut other_root) = (None, vec![], vec![], vec![]);
         for (address, published) in &look.texts {
             if texts.iter().all(|text| published.contains(text)) {
                 kept.push((address, true));
@@ -448,16 +520,22 @@ impl Wallet {
                 proof = Some(self.proof_of(signing)?);
             }
             let publisher = self.publishers.iter().find(|publisher| publisher.address() == address);
-            let sent = publisher.zip(proof.as_ref()).map(|(publisher, proof)| publisher.send(proof));
+            let sent = publisher.zip(proof.as_ref());
+            let sent = sent.map(|(publisher, proof)| self.asked.ask(&**publisher, |publisher| publisher.send(proof)));
             kept.push((address, sent == Some(Ok(()))));
             if let Some(Err(why)) = sent {
+                if why == PublisherError::OtherRoot {
+                    other_root.push((address.clone(), now));
+                }
                 refusals.push(News::Waits(Wait::Publisher { address: address.clone(), why }));
             }
         }
         self.change_record(name, |record| {
             record.looked = now;
+            record.other_root.extend(other_root);
             for (address, kept) in kept {
                 if kept {
+                    record.other_root.remove(address);
                     record.kept_by.insert(address.clone());
                 } else {
                     record.kept_by.remove(address);
@@ -481,17 +559,22 @@ enum Place {
     Counts,
     /// Another record wins, or none counts.
     Beaten,
-    /// It is a complete withdrawal, and the holder signed a later delegation with another copy of the wallet.
+    /// It is a withdrawal, and the holder signed a later delegation with another copy of the wallet.
     Replaced,
 }
 
 fn place(context: &Context, record: &Record, look: &Look, complete: bool, now: u64) -> Place {
     let texts = [signed(&record.texts), signed(&look.all())].concat();
-    let in_force = context.delegation_in_force(&texts, now);
-    let foreign = in_force.is_some_and(|delegation| !record.texts.contains(&delegation.encode()));
+    let foreign = context.delegation_in_force(&texts, now).map(Signed::encode);
+    let foreign = foreign.filter(|delegation| !record.texts.contains(delegation));
+    // a publisher that kept the withdrawal got every other text after it
+    let is_later = |delegation: &String| {
+        let mut later = look.texts.iter().filter(|(address, _)| complete || record.kept_by.contains(address));
+        later.any(|(_, texts)| texts.contains(delegation))
+    };
     let winner = winner(context, &texts, now);
     match winner {
-        _ if foreign && complete && !record.live => Place::Replaced,
+        _ if !record.live && foreign.as_ref().is_some_and(is_later) => Place::Replaced,
         Some(_) if winner == record.present() => Place::Counts,
         None if !record.live => Place::Counts,
         _ => Place::Beaten,

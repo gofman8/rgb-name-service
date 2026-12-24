@@ -1,5 +1,4 @@
 //! The sale of a name: the buyer makes an invoice for exactly the token of the name, and the seller sends the token.
-use bitcoin::Txid;
 use rgb_lib::wallet::Invoice as RgbInvoice;
 use rgb_lib::{Assignment, ConsignmentExt, ReceiveAmountPolicy, TransferStatus};
 use rgb_names::replay::{Holder, NameState};
@@ -7,7 +6,7 @@ use rgb_names::token::name_token;
 use rgb_names_chain::{OutputState, at_one_tip};
 use rgb_names_verify::{check, read_name};
 
-use crate::assets::{INVOICE_MARGIN, LEAST_TIME, Payment};
+use crate::assets::{INVOICE_MARGIN, LEAST_TIME, Payment, SentAsset};
 use crate::error::WalletError;
 use crate::holding::holder;
 use crate::report::{Deed, End, News, Wait};
@@ -93,7 +92,13 @@ impl Wallet {
 
     /// Sends the token of an own name to an invoice that names exactly this token. The transaction follows when the
     /// buyer has accepted it. An open renewal goes on and pays for the buyer.
-    pub fn sell(&mut self, label: &str, invoice: &str, fee_rate: Option<u64>, now: u64) -> Result<Txid, WalletError> {
+    pub fn sell(
+        &mut self,
+        label: &str,
+        invoice: &str,
+        fee_rate: Option<u64>,
+        now: u64,
+    ) -> Result<SentAsset, WalletError> {
         Self::check_fee_rate(fee_rate)?;
         let invoice = RgbInvoice::new(invoice.to_owned())?.invoice_data();
         let held = self.own(label, now)?;
@@ -216,7 +221,9 @@ impl Wallet {
         let Some(token) = self.state.names.get(label).and_then(|name| name.token.clone()) else {
             return Ok(vec![]);
         };
-        let last = self.rgb.transfers_of(&token.asset_id)?.pop();
+        // a sale that failed can be later than the one that confirmed
+        let mut last = self.rgb.transfers_of(&token.asset_id)?.into_iter();
+        let last = last.rfind(|transfer| transfer.status != TransferStatus::Failed);
         let Some(last) = last.filter(|last| !last.incoming && last.status == TransferStatus::Settled) else {
             return Ok(vec![]);
         };

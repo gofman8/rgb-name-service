@@ -113,6 +113,9 @@ fn main() {
     let status = s.home.call("status", &[]).expect("a status");
     assert!(status.contains(&format!("held by {holder}")) && !status.contains("this wallet holds"), "{status}");
 
+    let printed = s.home.call("advance", &[]).expect("a state on the disk");
+    assert!(!printed.contains("the record 1 is "), "{printed}");
+
     let gone = (s.publisher.loses(LABEL), s.resolved());
     let (state, reason) = s.publisher.state(LABEL);
     let why = gone.1.as_ref().err().map_or("a record", String::as_str);

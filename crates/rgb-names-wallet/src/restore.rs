@@ -85,7 +85,7 @@ impl Restore {
 
 impl State {
     /// The state of a wallet that starts again. An order of the file without a sent transaction is dropped, because the
-    /// wallet may have carried it out after the backup.
+    /// wallet may have carried it out after the backup. For the same reason a sent one is marked as old.
     fn restored(mut self, labels: &[String], from_file: bool, fee_rate: Option<u64>, now: u64) -> Self {
         for name in self.names.values_mut() {
             let unsent = |renewal: &store::Renewal| renewal.payment.as_ref().is_none_or(|payment| !payment.sent);
@@ -94,7 +94,11 @@ impl State {
                 name.end = Some(End::OldOrder.to_string());
             }
             name.wanted &= name.attempt.is_some();
+            let commit = name.attempt.iter_mut().map(|attempt| &mut attempt.commit);
+            let payment = name.renewal.iter_mut().filter_map(|renewal| Some(&mut renewal.payment.as_mut()?.tx));
+            commit.chain(payment).for_each(|sent| sent.old = true);
         }
+        self.sends.iter_mut().for_each(|sent| sent.old = true);
         for label in labels {
             self.names.entry(label.clone()).or_default();
         }
@@ -107,6 +111,7 @@ impl State {
         let before = self.restore.take().unwrap_or_default();
         self.importing = None;
         self.gone.clear();
+        self.unsent.clear();
         self.restore = Some(Restore {
             started: now,
             from_file,
@@ -156,8 +161,7 @@ impl Wallet {
         fill().inspect_err(|_| empty(folder))
     }
 
-    /// Looks for more names and for old commits, also in a wallet that was not restored. No asset moves until each
-    /// coloured output is known or its loss accepted.
+    /// Looks for more names and for old commits, also in a wallet that was not restored, which knows all its outputs.
     pub fn find(&mut self, labels: &[String], fee_rate: Option<u64>, now: u64) -> Result<(), WalletError> {
         labels.iter().try_for_each(|label| self.root.check_label(label))?;
         Self::check_fee_rate(fee_rate)?;
@@ -170,7 +174,7 @@ impl Wallet {
             if restore.looked {
                 (restore.started, restore.looked) = (now, false);
             }
-            (restore.locked, restore.seen) = (true, None);
+            restore.seen = None;
             restore.labels.extend(labels.iter().cloned());
             restore.fee_rate = fee_rate.or(restore.fee_rate);
         })
@@ -188,7 +192,9 @@ impl Wallet {
         }
         self.check_server(now)?;
         let labels: Vec<String> = found.unknown.into_iter().map(|(label, _)| label).collect();
-        let loss = Loss { outputs: self.unknown_outputs()?, labels };
+        let locked = self.state.restore.as_ref().is_some_and(|restore| restore.locked);
+        let outputs = if locked { self.unknown_outputs()? } else { vec![] };
+        let loss = Loss { outputs, labels };
         self.change_restore(|restore| {
             restore.locked = false;
             restore.labels.retain(|label| !loss.labels.contains(label));
@@ -476,9 +482,12 @@ impl Wallet {
         let Some(restore) = self.state.restore.clone() else {
             return Ok(None);
         };
-        let Some(rate) = self.fee_rate(restore.fee_rate)? else {
+        let Some(mut rate) = self.fee_rate(restore.fee_rate)? else {
             return Ok(Some(News::Waits(Wait::FeeRate)));
         };
+        if restore.fee_rate.is_none() {
+            rate = transactions::cancel_rate(rate, coin.output.value.to_sat());
+        }
         let before = restore.sweeps.iter().find(|sweep| spent_by(sweep) == Some(coin.outpoint));
         let (coins, replaced) = (std::slice::from_ref(coin), before.map(|before| before.fee));
         let build = |to: &ScriptBuf| transactions::payment(coins, &[], to, Some(rate), replaced);
@@ -550,7 +559,7 @@ mod tests {
             input: vec![],
             output: vec![],
         };
-        Sent { tx, fee: 0, paid: 0, tip: 100, replaced: vec![] }
+        Sent { tip: 100, ..Sent::of_rgb_lib(tx) }
     }
 
     fn attempt() -> Attempt {
@@ -583,14 +592,23 @@ mod tests {
             ("paid", order(false, None, Some(renewal(Some(true))))),
             ("held", Name::default()),
         ];
-        let before = State { names: names.map(|(label, name)| (label.into(), name)).into(), ..State::default() };
+        let names = names.map(|(label, name)| (label.into(), name)).into();
+        let before = State { names, sends: vec![sent(5)], unsent: vec!["a PSBT".into()], ..State::default() };
         let after = before.clone().restored(&["asked".into(), "held".into()], true, Some(3), NOW);
         for label in ["ordered", "unsigned", "signed"] {
             assert_eq!(after.names[label], Name { end: Some(End::OldOrder.to_string()), ..Name::default() });
         }
-        for label in ["committed", "paid", "held"] {
-            assert_eq!(after.names[label], before.names[label]);
+        // the lost wallet can have signed a later version of each kept transaction
+        let mut kept = before.clone();
+        for name in kept.names.values_mut() {
+            name.attempt.iter_mut().for_each(|attempt| attempt.commit.old = true);
+            let payments = name.renewal.iter_mut().flat_map(|renewal| &mut renewal.payment);
+            payments.for_each(|payment| payment.tx.old = true);
         }
+        for label in ["committed", "paid", "held"] {
+            assert_eq!(after.names[label], kept.names[label]);
+        }
+        assert_eq!((after.sends, after.unsent), (vec![Sent { old: true, ..sent(5) }], vec![]));
         let restore = after.restore.expect("an open restore");
         let labels: Vec<&str> = restore.labels.iter().map(String::as_str).collect();
         assert_eq!(labels, ["asked", "committed", "held", "ordered", "paid", "signed", "unsigned"]);
@@ -737,7 +755,7 @@ mod tests {
         assert_eq!(wallet.accept_loss(NOW), Err(WalletError::NotRestored));
         wallet.find(&["alice".into()], Some(2), NOW).expect("an order");
         let restore = wallet.state().restore.clone().expect("an open restore");
-        assert!(restore.locked && !restore.looked && !restore.from_file);
+        assert!(!restore.locked && !restore.looked && !restore.from_file);
         assert_eq!((restore.started, restore.fee_rate), (NOW, Some(2)));
         assert_eq!(restore.labels, ["alice".to_owned()].into());
     }

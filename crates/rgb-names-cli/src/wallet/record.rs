@@ -1,5 +1,6 @@
 //! `rgb-names wallet record`: the signed record with the invoice that everybody finds under a name.
 use clap::{Args, Subcommand};
+use rgb_names::clock::UnixTime;
 use rgb_names_wallet::{PublishRequest, RecordStatus, Wallet};
 
 use super::{Folder, advance, line, now, seconds};
@@ -74,7 +75,9 @@ impl Withdraw {
 pub fn status(wallet: &Wallet) -> Outcome {
     for RecordStatus { name, signed, live, kept_by, missing, end } in wallet.records() {
         let state = match signed {
-            Some((seq, expires)) if live => format!("record {seq}, valid before the Unix time {expires}"),
+            Some((seq, expires)) if live => {
+                format!("record {seq}, valid before the Unix time {}", UnixTime(expires.into()))
+            }
             Some((seq, _)) => format!("withdrawn with the record {seq}"),
             None if live => "the record is not signed yet".into(),
             None => "no record".into(),

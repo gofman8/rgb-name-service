@@ -17,7 +17,7 @@ use rgb_names_e2e::{
     AssetWallet, Checked, DnsProxy, Home, IssuedRoot, Proxy, Reply, Servers, Stack, TestDns, TestPublisher, TestUser,
 };
 use rgb_names_resolver::http::Client;
-use rgb_names_wallet::{Deed, HttpPublisher, News, Proof, PublishRequest, PublisherError, Report, Wait};
+use rgb_names_wallet::{Deed, HttpPublisher, News, Proof, PublishRequest, Publisher, PublisherError, Report, Wait};
 use serde_json::{Value, json};
 
 const FUNDS: u64 = 40_000;
@@ -26,6 +26,8 @@ const DAY: u64 = 24 * 60 * 60;
 const LATER: u64 = 2 * 60;
 /// The name that one wallet sells to another one.
 const SOLD: &str = "sold";
+/// The longest time that one publisher closes the wallet for other programs, which is less than their patience.
+const CLOSED: Duration = Duration::from_secs(40);
 
 struct Scenario {
     stack: Stack,
@@ -50,9 +52,11 @@ fn main() {
     down_at_the_first_record(&mut s, &seller);
     cut_answers(&s, &seller);
     slow_answers(&s, &seller);
-    s.web.honest();
+    silent_publisher(&s, &seller);
+    many_slow_names(&s);
     seller.register(&s.stack, SOLD);
     another_list(&s, &seller);
+    another_copy(&s);
     sale(&s, &seller);
     s.publisher.stop();
 }
@@ -213,6 +217,64 @@ fn slow_answers(s: &Scenario, home: &Home) {
     same_texts(s, home, &silent);
 }
 
+/// A publisher that takes each connection and never answers closes the wallet for a short time, and then rests.
+fn silent_publisher(s: &Scenario, home: &Home) {
+    println!("a publisher that never answers");
+    let name = home.open().alias(6).expect("a name");
+    s.web.change(|_, _, _| Reply::Silence);
+    let start = Instant::now();
+    let printed = s.publish(home, &name);
+    assert!(printed.contains("it gives no usable answer") && start.elapsed() < CLOSED, "{:?}", start.elapsed());
+    // the next start of the program knows it too
+    let calls = s.web.calls().len();
+    let printed = home.call("advance", &[]).expect("a state on the disk");
+    assert!(printed.contains("it was slow, so the wallet asks it again after the Unix time "), "{printed}");
+    assert_eq!(s.web.calls().len(), calls);
+    // the user does not wait for the end of the rest
+    s.web.honest();
+    let printed = s.publish(home, &name);
+    assert!(printed.contains(&published(&name, 1)), "{printed}");
+}
+
+/// A publisher that gives each answer just before it would rest.
+struct Slow;
+
+impl Slow {
+    const PAUSE: Duration = Duration::from_secs(9);
+}
+
+impl Publisher for Slow {
+    fn address(&self) -> &str {
+        "slow"
+    }
+
+    fn texts(&self, _: &str) -> Result<Vec<String>, PublisherError> {
+        thread::sleep(Slow::PAUSE);
+        Err(PublisherError::NoAnswer("later".into()))
+    }
+
+    fn send(&self, _: &Proof) -> Result<(), PublisherError> {
+        unreachable!("it gives no texts")
+    }
+}
+
+/// The time for the publishers in one round is limited, whatever the number of names is.
+fn many_slow_names(s: &Scenario) {
+    println!("a slow publisher and many names");
+    let home = Home::created::<&str>(&s.root, &s.servers, &[]);
+    let mut wallet = home.open();
+    wallet.use_publishers(vec![Box::new(Slow)]);
+    for index in 0..6 {
+        let name = wallet.alias(index).expect("a name");
+        let request = PublishRequest { name: &name, asset_id: None, valid: 10 * DAY, accept_jump: false };
+        wallet.publish(&request, now()).expect("an order");
+    }
+    let start = Instant::now();
+    let reports = wallet.advance(now()).expect("a state on the disk");
+    let waiting = reports.iter().filter(|report| report.news == News::Waits(Wait::Round)).count();
+    assert!(waiting == 2 && start.elapsed() < 5 * Slow::PAUSE, "{:?}: {reports:?}", start.elapsed());
+}
+
 /// The user adds publishers and takes one away that is gone for ever.
 fn another_list(s: &Scenario, home: &Home) {
     println!("publishers that the user adds and removes");
@@ -277,6 +339,43 @@ fn another_list(s: &Scenario, home: &Home) {
     fs::remove_dir_all(&folder).expect("the folder");
     home.call("publishers remove", &[&folder]).expect("the folder leaves");
     assert_eq!(show(), own);
+}
+
+/// A wallet withdrew a name, and a copy from its seed publishes it again. The old wallet leaves the name to the copy,
+/// also with a publisher of another root and one that is gone.
+fn another_copy(s: &Scenario) {
+    println!("a withdrawn name that a copy of the wallet publishes");
+    let label = "copied";
+    let root = IssuedRoot::new(Numbers { grace: Numbers::regtest().grace + 2, ..Numbers::regtest() });
+    let [_, (domain, _)] = DOMAINS;
+    let source = core_source(s.servers.core.as_ref().expect("a node"));
+    let mut other = TestPublisher::new((&s.stack, &s.dns), domain, &root.test, &root.contract, source, json!({}));
+    other.start();
+    let web = Proxy::web(s.stack.port(), other.url("").trim_start_matches("http://"));
+    let home = s.home();
+    let folder = home.files().join("folder");
+    fs::create_dir(&folder).expect("a folder");
+    for address in [format!("http://{}", web.address()), folder.to_str().expect("a path in UTF-8").into()] {
+        home.call("publishers add", &[&address]).expect("a publisher");
+    }
+    home.register(&s.stack, label);
+    s.publish(&home, label);
+    fs::remove_dir_all(&folder).expect("the folder");
+    let printed = home.call("record withdraw", &[label]).expect("a withdrawal");
+    assert!(printed.contains("withdrew all records with the record "), "{printed}");
+    assert!(!home.call("status", &[]).expect("the state").contains(&web.address()));
+
+    let (copy, printed) = home.restore(&s.root, &s.servers, &[label], None);
+    printed.expect("a restored wallet");
+    s.publish(&copy, label);
+    s.is_published(&copy, label);
+    web.honest();
+    for _ in 0..2 {
+        later(&home);
+    }
+    s.is_published(&copy, label);
+    assert_eq!(web.calls(), []);
+    other.stop();
 }
 
 /// The seller signs a record with the last number, and the buyer starts with the first one.

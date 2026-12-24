@@ -12,6 +12,7 @@ use rgb_names::text::TextError;
 use rgb_names::token::TokenError;
 use rgb_names::uri::{MAX_PUBLISHED_URI, UriError};
 use rgb_names_chain::{SourceError, Unknown};
+use rgb_names_resolver::http::plain;
 use rgb_names_verify::Refusal;
 
 use crate::publisher::PublisherError;
@@ -50,7 +51,8 @@ pub enum WalletError {
     Unknown(#[from] Unknown),
     #[error("{0}")]
     Source(#[from] SourceError),
-    #[error("rgb-lib: {0}")]
+    // the RGB proxy of a stranger can write a part of the text
+    #[error("rgb-lib: {}", plain(&.0.to_string()))]
     Rgb(#[from] rgb_lib::Error),
     #[error("{0}")]
     Build(#[from] BuildError),
@@ -84,6 +86,8 @@ pub enum WalletError {
          again when it advances its work"
     )]
     PaymentUnsure { txid: Txid, why: Box<WalletError> },
+    #[error("the payment {txid} is in the chain, so nothing takes it back. Number of confirmations: {confirmations}")]
+    PaymentConfirmed { txid: Txid, confirmations: u64 },
     #[error("the wallet has no open payment {0}")]
     NoPayment(Txid),
     #[error("this wallet does not hold the name: name its holder, which is {0}")]
@@ -126,6 +130,9 @@ pub enum WalletError {
     InvoiceTime,
     #[error("the invoice names no RGB proxy")]
     NoEndpoint,
+    /// The wallet has too few free units of an asset. `sent` means that every open transfer of it is in the mempool.
+    #[error("only {free} units of this asset can be sent now{}", waiting_units(*waiting, *sent))]
+    Units { free: u64, waiting: u64, sent: bool },
     #[error("the settings of the wallet have no RGB proxy")]
     NoProxy,
     #[error("the wallet has no free coloured output: advance its work, which creates one, and repeat the call")]
@@ -179,6 +186,21 @@ pub enum WalletError {
     NoRecordKey,
     #[error("the wallet signed a delegation that does not verify: {0}")]
     BadDelegation(#[from] Refused),
+}
+
+fn waiting_units(waiting: u64, sent: bool) -> String {
+    match (waiting, sent) {
+        (0, _) => String::new(),
+        (_, true) => {
+            format!(
+                ", and {waiting} more wait for the confirmation of a transfer: repeat the call after the next block"
+            )
+        }
+        (_, false) => format!(
+            ", and {waiting} more wait for a transfer that is not in the mempool yet: advance the work of the wallet, \
+             and repeat the call one block after it"
+        ),
+    }
 }
 
 /// The outputs in one line.

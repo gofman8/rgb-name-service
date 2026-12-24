@@ -1,6 +1,6 @@
 //! `rgb-names wallet`: a wallet in a folder that registers, renews, buys and sells names and publishes their records.
 use std::fs;
-use std::io::{Write, stdout};
+use std::io::{Write, stderr, stdout};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -11,7 +11,7 @@ use rgb_names::replay::NameState;
 use rgb_names_chain::Limits;
 use rgb_names_wallet::{
     Asset, CoreLogin, NameStatus, News, Pause, ReceiveRequest, RenewalRequest, Report, RestoreOrder, SendRequest,
-    Settings, Wait, Wallet, WalletError, store::Sent,
+    SentAsset, Settings, Wait, Wallet, WalletError, store::Sent,
 };
 
 use crate::Outcome;
@@ -21,8 +21,8 @@ mod name;
 mod publishers;
 mod record;
 
-/// How long a command waits for another program that has the wallet open.
-const IN_USE: Duration = Duration::from_secs(60);
+/// How long a command waits for another program that has the wallet open, such as `run` with a slow publisher.
+const IN_USE: Duration = Duration::from_secs(3 * 60);
 const POLL: Duration = Duration::from_millis(100);
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -140,6 +140,24 @@ fn seconds(hours: u64) -> Result<u64, Box<dyn std::error::Error>> {
 
 pub fn line(text: impl std::fmt::Display) -> Outcome {
     Ok(writeln!(stdout(), "{text}")?)
+}
+
+/// Prints the rest about a transaction on its way. If nobody reads the output any more, the command still ends well,
+/// because a second one would pay once more.
+pub fn sent(txid: &Txid, print: impl FnOnce() -> Outcome) -> Outcome {
+    if let Err(e) = print() {
+        writeln!(stderr(), "the transaction {txid} is on its way, so do not repeat this command: {e}").ok();
+    }
+    Ok(())
+}
+
+/// Prints a transfer of an asset, first its transaction.
+fn sent_asset(wallet: &Wallet, SentAsset { txid, fee }: &SentAsset) -> Outcome {
+    sent(txid, || {
+        line(txid)?;
+        fee.iter().try_for_each(|fee| line(format_args!("fee: {fee} sat")))?;
+        ask_for_backup(wallet)
+    })
 }
 
 /// Advances all open work and prints what the wallet did and what it waits for. Gives the wallet for more calls.
@@ -341,9 +359,12 @@ impl Send {
     }
 }
 
-fn paid(sent: &Sent) -> Outcome {
-    line(sent.txid())?;
-    line(format_args!("fee: {} sat", sent.fee))
+fn paid(payment: &Sent) -> Outcome {
+    let txid = payment.txid();
+    sent(&txid, || {
+        line(txid)?;
+        line(format_args!("fee: {} sat", payment.fee))
+    })
 }
 
 #[derive(Args)]
@@ -364,7 +385,8 @@ impl TakeBack {
 
 #[derive(Args)]
 pub struct Fee {
-    /// Fee rate in satoshis for a virtual byte; without it the estimate for the next block counts
+    /// Fee rate in satoshis for a virtual byte; without it the estimate for the next block counts, and a later version
+    /// of a transaction costs no more than it saves
     #[arg(long, value_name = "SAT")]
     pub fee_rate: Option<u64>,
 }
@@ -530,8 +552,8 @@ impl SendAsset {
             amount: self.amount,
             fee_rate: self.fee.fee_rate,
         };
-        line(wallet.send_asset(&request, now()?)?)?;
-        ask_for_backup(&wallet)
+        let transfer = wallet.send_asset(&request, now()?)?;
+        sent_asset(&wallet, &transfer)
     }
 }
 
@@ -563,6 +585,12 @@ fn status(wallet: &mut Wallet) -> Outcome {
         line(format_args!(
             "wallet: received assets look like the tokens of {}: `name accept` checks one of these names",
             unchecked.join(", ")
+        ))?;
+    }
+    for txid in wallet.stopped_transfers()? {
+        line(format_args!(
+            "wallet: the program stopped during the transfer {txid}, whose receiver can have it already: advance the \
+             work of the wallet, which goes on with it"
         ))?;
     }
     for sent in &wallet.state().sends {

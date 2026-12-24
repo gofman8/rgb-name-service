@@ -18,6 +18,10 @@ const INPUT_WEIGHT: Weight = Weight::from_wu(230);
 const MAX_COINS: usize = 150;
 /// The weight of a signed claim with a change output.
 const CLAIM_WEIGHT: Weight = Weight::from_wu(788);
+/// The weight of a signed transaction with one input and one output.
+const CANCEL_WEIGHT: Weight = Weight::from_wu(444);
+/// Without a rate of the user, the fee of a transaction that takes a commit back is at most this part of its value.
+const CANCEL_PART: u64 = 4;
 /// A commit holds the fee of its claim this many times, because the fee rate can rise before the claim.
 const RESERVE: u64 = 5;
 /// The lowest fee rate by which a replacement has to exceed the transaction before it.
@@ -72,6 +76,12 @@ fn sum(mut values: impl Iterator<Item = u64>) -> Option<u64> {
 /// The fee for the virtual size, as a node counts it.
 pub fn fee_of(rate: FeeRate, weight: Weight) -> Result<u64, BuildError> {
     rate.fee_vb(weight.to_vbytes_ceil()).map(Amount::to_sat).ok_or(BuildError::Amount)
+}
+
+/// The highest rate whose fee is at most `fee`.
+pub fn rate_of(fee: u64, weight: Weight) -> FeeRate {
+    let weight = weight.to_vbytes_ceil().saturating_mul(4);
+    FeeRate::from_sat_per_kwu(fee.saturating_mul(1_000).checked_div(weight).unwrap_or_default())
 }
 
 /// The value of the output that a claim spends: the highest payment, the owner output and a reserve for the fee.
@@ -178,6 +188,17 @@ pub fn claim(
     let fee = |weight| Ok(next_fee(Some(rate), replaced, weight)?.min(if capped { highest } else { u64::MAX }));
     let version = transaction::Version(3);
     unsigned(version, Sequence::from_height(lock), inputs, vec![claim.payment.clone(), owner], claim.change, fee)
+}
+
+/// The highest fee without a rate of the user for the transaction that takes a commit of this value back, when no claim
+/// is on its way. Nobody else can spend the output, so the transaction can wait for its confirmation.
+pub fn most_for_cancel(value: u64) -> u64 {
+    value / CANCEL_PART
+}
+
+/// The estimate, limited by that fee.
+pub fn cancel_rate(estimate: FeeRate, value: u64) -> FeeRate {
+    estimate.min(rate_of(most_for_cancel(value), CANCEL_WEIGHT))
 }
 
 /// The highest fee of a cancel: the rest of its inputs is no dust.
@@ -330,6 +351,22 @@ mod tests {
         let value = coins[0].value();
         let poor = claimed(own, value, 2, None);
         assert_eq!(poor, Err(BuildError::Funds { needed: value + OWNER_VALUE, available: value }));
+    }
+
+    #[test]
+    fn an_estimate_costs_at_most_a_part_of_a_commit() {
+        let (coin, to) = ([coin(1, 4_000)], key_script(&key(2)));
+        for (estimate, part) in [(2, false), (300, true)] {
+            let tx = cancel(&coin, &to, Some(cancel_rate(rate(estimate), 4_000)), None).expect("a cancel");
+            assert_eq!(signed_weight(&tx), CANCEL_WEIGHT.to_wu());
+            let paid = fee(&tx, &coin).expect("a fee");
+            let expected = if part { 990..=most_for_cancel(4_000) } else { 222..=222 };
+            assert!(expected.contains(&paid), "{paid} sat at {estimate} sat/vB");
+        }
+        for most in [0, 1, 999, 1_000] {
+            assert!(fee_of(rate_of(most, CLAIM_WEIGHT), CLAIM_WEIGHT).is_ok_and(|fee| fee <= most));
+        }
+        assert!(rate_of(u64::MAX, CLAIM_WEIGHT) > rate(1_000_000));
     }
 
     #[test]

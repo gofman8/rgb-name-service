@@ -9,6 +9,7 @@ use bitcoin::ScriptBuf;
 use bitcoin::hex::{DisplayHex, FromHex};
 use clap::{Args, Subcommand};
 use rgb_names::address::TreeLeaf;
+use rgb_names::clock::UnixTime;
 use rgb_names::numbers::Numbers;
 use rgb_names::root::{
     ChainNet, FreeRoot, Header, Kind, MAX_FILE, NETWORKS, PaidRoot, Parameters, RootError, TokenTemplate, network_name,
@@ -246,7 +247,7 @@ fn free_fields(root: &FreeRoot) -> Fields {
         field("root", "free"),
         field("contract ID", root.contract_id().as_hex()),
         network_field(root.network()),
-        field("timestamp", FREE_ROOT_TIMESTAMP),
+        field("timestamp", UnixTime(FREE_ROOT_TIMESTAMP.into())),
         field("rule-set hash", RULE_SET.as_hex()),
     ]
 }
@@ -257,7 +258,7 @@ fn paid_fields(root: &PaidRoot) -> Result<Fields, serde_json::Error> {
         field("root", "paid"),
         field("contract ID", root.contract_id().as_hex()),
         network_field(root.network()),
-        field("timestamp", root.timestamp()),
+        field("timestamp", UnixTime(root.timestamp().into())),
         field("issuer", root.issuer()),
         field("rule-set hash", root.rule_set().as_hex()),
         field("root key", root.key().key()),
@@ -288,7 +289,7 @@ fn paid_fields(root: &PaidRoot) -> Result<Fields, serde_json::Error> {
         field("confirmation depth", format_args!("{} blocks", n.confirmations)),
         field("start height", n.start_height),
         field("token template, schema", token.schema),
-        field("token template, timestamp", token.timestamp),
+        field("token template, timestamp", UnixTime(token.timestamp.into())),
         field("token template, issuer", &token.issuer),
         field("token template, ticker", token.spec.ticker()),
         field("token template, name", token.spec.name()),

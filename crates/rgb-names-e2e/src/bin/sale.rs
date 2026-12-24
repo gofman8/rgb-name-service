@@ -339,7 +339,7 @@ fn refusals_of_assets(s: &mut Scenario, home: &Home) {
     refuse(s, home, WalletError::NameHolder(claim), |w| w.renew("fourth", &sold, now()));
 
     // the same input without the fault
-    let txid = home.open().send_asset(&ask(&right), now()).expect("a transfer");
+    let txid = home.open().send_asset(&ask(&right), now()).expect("a transfer").txid;
     home.finish(&s.stack, &mut s.other, &txid);
     assert_eq!(s.other.balance(&asset), 100 + UNITS);
 }

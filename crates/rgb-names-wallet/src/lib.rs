@@ -22,7 +22,7 @@ pub mod store;
 pub mod transactions;
 pub mod wallet;
 
-pub use assets::{Asset, ReceiveRequest, SendRequest};
+pub use assets::{Asset, ReceiveRequest, SendRequest, SentAsset};
 pub use error::WalletError;
 pub use publisher::{FolderPublisher, HttpPublisher, Publisher, PublisherError, PublisherStatus, Roots};
 pub use purchase::PurchaseRequest;

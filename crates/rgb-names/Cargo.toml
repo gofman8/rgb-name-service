@@ -21,6 +21,7 @@ rgb-strict-encoding.workspace = true
 rgb-strict-types.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+time.workspace = true
 
 [dev-dependencies]
 bitcoinconsensus.workspace = true

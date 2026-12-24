@@ -636,6 +636,12 @@ impl Wallet {
             .collect()
     }
 
+    /// Get a transaction that touches this wallet, also if no block and no mempool has it any more.
+    pub fn find_transaction(&self, txid: &Txid) -> Option<BdkTransaction> {
+        let tx = self.bdk_wallet().tx_graph().get_tx(*txid)?;
+        Some(tx.as_ref().clone())
+    }
+
     /// Forget an unconfirmed transaction that can never confirm, so that its other inputs are
     /// unspent again. It counts again if the indexer reports it later.
     pub fn evict_transaction(&mut self, txid: Txid) -> Result<(), Error> {

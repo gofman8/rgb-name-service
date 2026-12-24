@@ -429,10 +429,38 @@ impl ProxyClient {
         Ok(std::fs::metadata(path).map_err(Self::req_err)?.len())
     }
 
+    /// Read an answer up to a maximum size: the counterparty can pick the proxy, whose answer can have
+    /// no end.
+    fn read_answer<R: serde::de::DeserializeOwned>(
+        answer: reqwest::blocking::Response,
+        max_size: u64,
+    ) -> Result<JsonRpcResponse<R>, Error> {
+        let url = answer.url().clone();
+        let mut body = vec![];
+        answer
+            .take(max_size + 1)
+            .read_to_end(&mut body)
+            .map_err(Self::req_err)?;
+        if body.len() as u64 > max_size {
+            return Err(Self::req_err(format!("the answer for url ({url}) is too big")));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|_| Self::req_err(format!("error decoding response body for url ({url})")))
+    }
+
     fn call<P: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         method: &str,
         params: Option<P>,
+    ) -> Result<JsonRpcResponse<R>, Error> {
+        self.call_up_to(method, params, MAX_PROXY_ANSWER_SIZE)
+    }
+
+    fn call_up_to<P: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Option<P>,
+        max_size: u64,
     ) -> Result<JsonRpcResponse<R>, Error> {
         let body = JsonRpcRequest {
             method: method.to_string(),
@@ -440,14 +468,14 @@ impl ProxyClient {
             id: None,
             params,
         };
-        self.client
+        let answer = self
+            .client
             .post(&self.base_url)
             .header(CONTENT_TYPE, JSON)
             .json(&body)
             .send()
-            .map_err(Self::req_err)?
-            .json::<JsonRpcResponse<R>>()
-            .map_err(Self::req_err)
+            .map_err(Self::req_err)?;
+        Self::read_answer(answer, max_size)
     }
 
     fn call_multipart<R: serde::de::DeserializeOwned>(
@@ -491,7 +519,7 @@ impl ProxyClient {
             })
             .and_then(|res| {
                 *maybe_received = true;
-                res.json::<JsonRpcResponse<R>>().map_err(Self::req_err)
+                Self::read_answer(res, MAX_PROXY_ANSWER_SIZE)
             })
     }
 
@@ -535,11 +563,12 @@ impl ProxyClient {
         &self,
         transfer_id: &str,
     ) -> Result<JsonRpcResponse<GetConsignmentResponse>, Error> {
-        self.call(
+        self.call_up_to(
             "consignment.get",
             Some(TransferIDParam {
                 transfer_id: transfer_id.to_string(),
             }),
+            MAX_PROXY_FILE_ANSWER_SIZE,
         )
     }
 
@@ -574,12 +603,13 @@ impl ProxyClient {
         transfer_id: &str,
         media_id: &str,
     ) -> Result<JsonRpcResponse<String>, Error> {
-        self.call(
+        self.call_up_to(
             "media.get",
             Some(MediaGetParams {
                 transfer_id: transfer_id.to_string(),
                 media_id: media_id.to_string(),
             }),
+            MAX_PROXY_FILE_ANSWER_SIZE,
         )
     }
 

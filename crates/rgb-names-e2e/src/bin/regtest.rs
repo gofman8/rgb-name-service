@@ -29,16 +29,15 @@ fn main() {
             let units = units.parse().expect("a number of units");
             let mut issuer = AssetWallet::new(&stack, &Servers::of(&stack));
             let asset = issuer.issue(&[units]);
-            issuer.send(&asset, Fungible(units), wallet(folder, &["receive"]).trim());
+            issuer.send(&asset, Fungible(units), wallet(folder, &["receive", "--fee-rate", "2"]).trim());
             wallet(folder, &["advance"]);
             issuer.refresh();
-            stack.mine(1);
-            stack.wait_electrs();
-            // a payment needs a free output for the rest, and the wallet creates one after the first refusal
-            wallet(folder, &["receive", "--blind", "--fee-rate", "2"]);
-            wallet(folder, &["advance"]);
-            stack.mine(1);
-            stack.wait_electrs();
+            // the first block brings the units, and the second one the free output for the rest of the first payment
+            for _ in 0..2 {
+                stack.mine(1);
+                stack.wait_electrs();
+                wallet(folder, &["advance"]);
+            }
             println!("{asset}");
         }
         ["dns", port, server] => {

@@ -5,7 +5,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use rgb_names::clock::UnixTime;
+use rgb_names::label;
 use rgb_names::spec::free_root_id;
+use rgb_names_resolver::full::MAX_FREE_PROOF;
 use rgb_names_resolver::http::{Address, Client, HttpError};
 use rgb_names_verify::{MAX_PROOF, Proof, check};
 
@@ -15,7 +18,9 @@ use crate::wallet::{SETTINGS, Wallet};
 
 /// The word of a publisher for a name that it does not have.
 const NO_NAME: &str = "no-name";
-/// How long the wallet does not ask a publisher again that gave no answer in time.
+/// The time for the start of an answer. The wallet is closed for other programs meanwhile.
+const ANSWER: Duration = Duration::from_secs(20);
+/// How long an open publisher does not ask its server again that gave no answer.
 const REST: Duration = Duration::from_secs(60);
 
 /// A publisher. The wallet trusts none of its answers.
@@ -39,6 +44,8 @@ pub trait Publisher: Send {
 pub enum PublisherError {
     #[error("it gives no usable answer: {0}")]
     NoAnswer(String),
+    #[error("it was slow, so the wallet asks it again after the Unix time {0}")]
+    Rests(UnixTime),
     #[error("it refuses the proof: {0}")]
     Refused(String),
     #[error("it does not serve the root of this name, so it never keeps the record")]
@@ -53,7 +60,7 @@ pub fn open(text: &str) -> Result<Box<dyn Publisher>, WalletError> {
         return Ok(Box::new(FolderPublisher::new(text)));
     }
     let wrong = |e: HttpError| WalletError::PublisherAddress { address: text.to_owned(), why: e.to_string() };
-    Ok(Box::new(HttpPublisher::new(&text.parse().map_err(wrong)?, Client::default())))
+    Ok(Box::new(HttpPublisher::new(&text.parse().map_err(wrong)?, Client::default().answers_in(ANSWER))))
 }
 
 pub(crate) fn open_all(texts: &[String]) -> Result<Vec<Box<dyn Publisher>>, WalletError> {
@@ -157,7 +164,8 @@ impl Publisher for HttpPublisher {
     }
 
     fn texts(&self, name: &str) -> Result<Vec<String>, PublisherError> {
-        match self.ask(|client, server| client.get(server, &format!("/v1/names/{name}"), MAX_PROOF as u64)) {
+        let limit = if label::has_alias_form(name) { MAX_FREE_PROOF } else { MAX_PROOF };
+        match self.ask(|client, server| client.get(server, &format!("/v1/names/{name}"), limit as u64)) {
             Ok(json) => Ok(Proof::from_json(&json).map_err(no_answer)?.texts),
             // the same status without the word comes from another program, such as a proxy in front of the publisher
             Err(HttpError::Status { status: 404, word: Some(word), .. }) if word == NO_NAME => Ok(vec![]),
@@ -255,6 +263,7 @@ impl Wallet {
         self.change(|state| {
             for record in state.records.values_mut() {
                 record.kept_by.retain(|address| opened.iter().any(|publisher| publisher.address() == address));
+                record.other_root.clear();
                 record.looked = 0;
             }
         })?;

@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use bitcoin::consensus::serde::{Hex, With};
-use bitcoin::{Amount, BlockHash, FeeRate, OutPoint, ScriptBuf, Transaction, Txid};
+use bitcoin::{Amount, BlockHash, FeeRate, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -161,14 +161,42 @@ pub struct State {
     pub old_receives: Vec<i32>,
     /// A later transfer needs one more free coloured output.
     pub spare: Option<Spare>,
+    /// The last fee rate of the user for an asset that arrives, in sat/vB.
+    pub receive_rate: Option<u64>,
     /// The payments of bitcoin that do not have the confirmation depth yet.
     pub sends: Vec<Sent>,
-    /// The refused transactions with an input that does not exist or is spent, by the first chain tip that showed it.
-    pub gone: BTreeMap<Txid, u64>,
+    /// The refused transactions with an input that is spent or that the source does not know.
+    pub gone: BTreeMap<Txid, Gone>,
+    /// The signed transfers of assets, as PSBTs, whose consignment is perhaps not at the RGB proxy yet.
+    pub unsent: Vec<String>,
     /// The wallet comes from a seed or a backup file and can miss names, commits and assets.
     pub restore: Option<Restore>,
     /// The published records by label or alias.
     pub records: BTreeMap<String, Record>,
+    /// The slow publishers, and until when the wallet asks each of them nothing, in Unix seconds.
+    pub resting: BTreeMap<String, u64>,
+}
+
+/// What becomes of a transaction. The worst one of its inputs counts, and it is the last one here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Fate {
+    /// It can confirm.
+    Open,
+    /// An input that only the last versions have is gone. A version without it can confirm.
+    Rebuild,
+    /// The source does not know an input that every version has. This proves nothing.
+    Unknown,
+    /// A confirmed transaction spends an input that every version has.
+    Spent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Gone {
+    /// The first chain tip that showed this fate.
+    pub since: u64,
+    pub fate: Fate,
 }
 
 /// What a restored wallet still looks for.
@@ -262,8 +290,13 @@ pub struct Record {
     pub invoices: Vec<Invoice>,
     /// The publishers that keep the present texts.
     pub kept_by: BTreeSet<String>,
+    /// The publishers that never keep the record, because they serve another root, by the last time that each one was
+    /// asked in Unix seconds.
+    pub other_root: BTreeMap<String, u64>,
     /// The last look at the publishers in Unix seconds.
     pub looked: u64,
+    /// The chain tip at which this wallet was the holder.
+    pub held_at: Option<BlockHash>,
     /// The publishers that gave no answer at the last look, by the first look without one in Unix seconds.
     pub silent: BTreeMap<String, u64>,
     /// Why the wallet does not keep the record published any more.
@@ -314,8 +347,14 @@ pub struct Sent {
     pub paid: usize,
     /// The height of the chain tip when the wallet signed it.
     pub tip: u64,
-    /// The versions with a lower fee. One of them can still confirm.
+    /// The versions before this one. One of them can still confirm.
     pub replaced: Vec<Txid>,
+    /// The number of first inputs that every version has.
+    pub shared: usize,
+    /// The fee of the last version that has only these inputs.
+    pub shared_fee: u64,
+    /// The first version comes from a backup file, so the lost wallet may have signed a later one.
+    pub old: bool,
 }
 
 impl Sent {
@@ -337,6 +376,22 @@ impl Sent {
     pub(crate) fn is_raised_by(&self, rate: FeeRate) -> bool {
         let weight = self.tx.weight();
         transactions::fee_of(rate, weight).is_ok_and(|fee| transactions::replaces(fee, weight, self.fee))
+    }
+
+    /// A transaction that rgb-lib signed. It has only one version.
+    pub(crate) fn of_rgb_lib(tx: Transaction) -> Self {
+        let shared = tx.input.len();
+        Sent { tx, fee: 0, paid: 0, tip: 0, replaced: vec![], shared, shared_fee: 0, old: false }
+    }
+
+    /// The inputs that every version has.
+    pub(crate) fn shared_inputs(&self) -> &[TxIn] {
+        self.tx.input.get(..self.shared).unwrap_or(&self.tx.input)
+    }
+
+    /// What the transaction pays, without the change.
+    pub(crate) fn outputs(&self) -> &[TxOut] {
+        self.tx.output.get(..self.paid).unwrap_or(&self.tx.output)
     }
 
     /// The script of the change.

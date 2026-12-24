@@ -7,6 +7,7 @@ use std::sync::Arc;
 use bitcoin::NetworkKind;
 use bitcoin::key::Keypair;
 use rgb_lib::Assignment::Fungible;
+use rgb_names::clock::UnixTime;
 use rgb_names::keys::NameKeys;
 use rgb_names::numbers::Numbers;
 use rgb_names::select::{Context, MAX_STEP, NoAnswer, NoNumber, Selected};
@@ -165,7 +166,10 @@ fn published_invoice(s: &mut Scenario) -> Home {
     let (seq, expires) = (selected.record.statement().seq, selected.record.statement().expires);
     assert!(seq == 1 && (LIFE * DAY - HOUR..=LIFE * DAY).contains(&(expires - now())), "{seq} {expires}");
     let status = home.call("status", &[]).expect("the state");
-    assert!(status.contains(&format!("signed: record 1, valid before the Unix time {expires}")), "{status}");
+    assert!(
+        status.contains(&format!("signed: record 1, valid before the Unix time {}", UnixTime(expires.into()))),
+        "{status}"
+    );
 
     let invoice = record(&home, "signed").invoices[0].text.clone();
     let payments = [3, 4].map(|units| s.other.send(&s.asset, Fungible(units), &invoice));

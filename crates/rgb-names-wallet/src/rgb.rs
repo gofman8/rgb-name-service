@@ -232,6 +232,11 @@ impl Rgb {
         self.wallet.list_unconfirmed_vanilla_spends()
     }
 
+    /// A transaction that touches this wallet, also if it is not in the chain any more. It sends no request.
+    pub fn transaction(&self, txid: &Txid) -> Option<Transaction> {
+        self.wallet.find_transaction(txid)
+    }
+
     /// Frees the inputs of a transaction that can never confirm. It sends no request.
     pub fn evict(&mut self, txid: Txid) -> Result<(), Error> {
         self.wallet.evict_transaction(txid)
@@ -379,9 +384,14 @@ impl Rgb {
 
     /// The spendable units of an asset, which is 1 for the token of an own name.
     pub fn asset_balance(&self, asset_id: &str) -> Result<u64, Error> {
+        Ok(self.units(asset_id)?.0)
+    }
+
+    /// The units of an asset that the wallet can send now, and all that it has after its open transfers.
+    pub fn units(&self, asset_id: &str) -> Result<(u64, u64), Error> {
         match self.wallet.get_asset_balance(asset_id.to_owned()) {
-            Ok(balance) => Ok(balance.spendable),
-            Err(Error::AssetNotFound { .. }) => Ok(0),
+            Ok(balance) => Ok((balance.spendable, balance.future)),
+            Err(Error::AssetNotFound { .. }) => Ok((0, 0)),
             Err(e) => Err(e),
         }
     }
@@ -410,6 +420,13 @@ impl Rgb {
         Ok(found.into_iter().map(Moving::from).collect())
     }
 
+    /// The transfers that began and whose consignment is not known to be sent.
+    pub fn unsent(&self) -> Result<Vec<Moving>, Error> {
+        let mut found = self.transfers()?;
+        found.retain(|transfer| !transfer.incoming && transfer.status == TransferStatus::Initiated);
+        Ok(found)
+    }
+
     /// Takes each open transfer one step further, and ends those whose time is over.
     pub fn refresh(&mut self) -> Result<RefreshResult, Error> {
         let online = self.online()?;
@@ -436,8 +453,8 @@ impl Rgb {
         Ok((receive.invoice, receive.batch_transfer_idx))
     }
 
-    /// Sends the consignment to the proxy. The transaction follows when the receiver has accepted it.
-    pub fn transfer(
+    /// Signs a transfer and gives its PSBT. Nobody else has it before [`Rgb::end_transfer`].
+    pub fn begin_transfer(
         &mut self,
         asset_id: String,
         to: Recipient,
@@ -447,8 +464,27 @@ impl Rgb {
     ) -> Result<String, Error> {
         let online = self.online()?;
         let to = HashMap::from([(asset_id, vec![to])]);
-        let sent = self.wallet.send(online, to, false, fee_rate, CONFIRMATIONS, expiry, Some(proxy))?;
-        Ok(sent.txid)
+        let begun = self.wallet.send_begin(online, to, false, fee_rate, CONFIRMATIONS, expiry, Some(proxy), false)?;
+        self.wallet.sign_psbt(begun.psbt, None)
+    }
+
+    /// Sends the consignment to the proxy. The transaction follows when the receiver has accepted it. The same PSBT
+    /// again takes up a call that was stopped, and never makes a second transfer.
+    pub fn end_transfer(&mut self, psbt: &str) -> Result<(), Error> {
+        let online = self.online()?;
+        match self.wallet.send_end(online, psbt.to_owned()) {
+            Ok(_) | Err(Error::CannotEndTransfer { .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Ends a transfer whose consignment is not sent. False if the receiver can have its transaction.
+    pub fn end_unsent(&mut self, batch: i32) -> Result<bool, Error> {
+        let online = self.online()?;
+        match self.wallet.fail_transfers(online, Some(batch), false, false) {
+            Err(Error::CannotFailBatchTransfer) => Ok(false),
+            result => result.map(|_| true),
+        }
     }
 
     /// Creates free coloured outputs of this value from these inputs, with `up_to` only until there are `count`. Gives

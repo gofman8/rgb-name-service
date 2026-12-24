@@ -102,11 +102,12 @@ fn lost_answer(s: &Scenario) {
     assert_eq!((second.len(), second != sent), (1, true));
     assert_eq!(printed, format!("{}\nfee: {} sat\n", second[0], 5 * size));
     home.call("take-back", &[&second[0].to_string()]).expect("a replacement");
-    assert_eq!((s.payments(&script), s.stack.mempool().len()), (vec![], 1));
+    let [back] = s.stack.mempool()[..] else { panic!("not one transaction") };
+    assert_eq!(s.payments(&script), []);
     s.stack.mine(1);
     assert!(matches!(home.advance(&s.stack)[..], [News::Waits(Wait::Depth { .. })]));
     s.stack.mine(1);
-    assert_eq!(home.advance(&s.stack), []);
+    assert_eq!(home.advance(&s.stack), [News::Did(Deed::Back(back))]);
     let wallet = home.open().balance().expect("a balance").confirmed;
     assert!(home.open().state().sends.is_empty() && wallet > 2 * FUNDS - 3_000, "{wallet}");
 }

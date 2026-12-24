@@ -126,7 +126,7 @@ rgb-names resolve alice@names.example --server "$DNS" --anchor "$DNS_ROOT" --net
 
 Bob knows only the name, the asset and the amount. `pay` finds the invoice, checks it in the mode that you choose, and hands the transfer to the wallet of Alice. Do not start it twice for one payment, because each start pays.
 
-An RGB payment needs both wallets. The wallet of Alice accepts the transfer, and only then the wallet of Bob sends the Bitcoin transaction. After one block the units belong to Alice. Bob can send the rest of his units again after his wallet has seen this block.
+An RGB payment needs both wallets. The wallet of Alice accepts the transfer, and only then the wallet of Bob sends the Bitcoin transaction. After one block the units belong to Alice. Bob can send the rest of his units again after his wallet has seen this block. Before it, the program says how many units he can send now and how many wait.
 
 ```sh
 rgb-names wallet assets --wallet alice-wallet
@@ -140,7 +140,7 @@ rgb-names wallet advance --wallet alice-wallet
 rgb-names wallet assets --wallet alice-wallet
 ```
 
-The first payment of a new wallet can end with `the wallet has no free coloured output`. The program then creates this output by itself. Wait for one block and repeat the payment. The demo does this for Bob when he gets his units.
+A payment needs a small bitcoin output for the rest of the units. The wallet creates this output by itself when its first units arrive, so give it a little bitcoin before. If a payment comes before the next block, it ends with `the wallet has no free coloured output` and pays nothing. Wait for one block and repeat it.
 
 ### 6. A free name
 
@@ -191,8 +191,8 @@ Carol bought the name, so her seed words alone do not bring it back. She has to 
 
 - `settled` counts the units that belong to the wallet for good. `spendable` counts those that it can send now.
 - `has no confirmation yet`: the transfer waits for the other wallet or for a block.
-- `waits: the record 1 is published and valid before the Unix time ...`: all is well, and there is nothing to do until then.
-- `created a free coloured output for the next transfer`: the wallet has set aside a small bitcoin output, because an RGB transfer needs one for the rest of the asset.
+- `published: the record 1 is valid before the Unix time ...`: all is well, and there is nothing to do until then. The date in UTC stands beside each Unix time.
+- `created a free coloured output for the next transfer`: the wallet has set aside a small bitcoin output, because an RGB transfer needs one for the rest of the asset. If the wallet has too little bitcoin for it, `advance` says how much it takes.
 - `received assets look like the tokens of ...`: somebody sent the wallet a token, and the wallet has not checked its name. `rgb-names wallet name accept` checks one name.
 - `an asset moved, so make a new backup file`: older backup files do not hold the present state. [Seed and backup](#seed-and-backup) explains this.
 - `signed by: a record key under ...`: the holder of the name has allowed this key to sign records. The key of the token itself signs only this permission.
@@ -232,6 +232,8 @@ rgb-names wallet take-back --wallet alice-wallet 5df6e0e2761359d30a8275058e299fc
 rgb-names wallet give-up --wallet alice-wallet bobby --fee-rate 20
 ```
 
+Without `--fee-rate` the fee follows the estimate of your servers, but a later version of a transaction costs no more than it saves. `advance` and `run` tell you if the estimate is higher, and a call with `--fee-rate` pays more.
+
 ### Seed and backup
 
 The file `seed` in the folder of the wallet holds the seed words. Keep a copy that nobody else can read. A backup file is the second thing that you need:
@@ -256,6 +258,7 @@ A restore goes into a new folder. Use only this folder from then on, and never t
 Name more than one publisher, so that your name does not depend on one server. The wallet gives each record to all of them.
 
 - **A silent publisher delays a new record.** Each record has a number, and the wallet asks all its publishers for the last one before it signs the next. If one of them does not answer, the wallet waits for it and says which one it is. After one day, or earlier if the invoice is short, it signs the new record for the others. A withdrawal does not wait. When the publisher answers again, it gets the newest texts.
+- **A slow publisher rests.** If a publisher takes longer than ten seconds for a name, the wallet asks it again only after five minutes or more, so that other commands can use the wallet meanwhile. A new `record publish` or `record withdraw` asks it at once.
 - **Take a publisher out if it stays silent.** The list can change at any time. A removed publisher can still show the last record that it has until this record ends.
 
 ```sh
@@ -274,6 +277,7 @@ rgb-names wallet publishers remove --wallet alice-wallet https://publisher.examp
 | If something is wrong | A wrong invoice from the publisher looks good | The program refuses it and pays nothing |
 
 - `rgb-names resolve` and `rgb-names pay` use the light mode, and with `--full` the full mode.
+- Both check the DNSSEC proof, and `--show-proof` prints it too.
 - Get the root file and its contract ID from a source that you trust, and not from the DNS or the publisher.
 - With `--electrum` instead of `--core` the full mode trusts this server: it can hide a payment. The result then names it after `on trust of`.
 - A free name needs no node and no root file in the full mode, because the name itself is the key.

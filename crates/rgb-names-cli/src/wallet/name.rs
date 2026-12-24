@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 use rgb_names_wallet::{PurchaseRequest, store::Purchase};
 
-use super::{Fee, Folder, advance, ask_for_backup, line, now, seconds};
+use super::{Fee, Folder, advance, line, now, seconds, sent_asset};
 use crate::Outcome;
 
 #[derive(Subcommand)]
@@ -95,8 +95,8 @@ pub struct Sell {
 impl Sell {
     fn run(self) -> Outcome {
         let mut wallet = self.folder.open()?;
-        line(wallet.sell(&self.name, &self.invoice, self.fee.fee_rate, now()?)?)?;
-        ask_for_backup(&wallet)
+        let transfer = wallet.sell(&self.name, &self.invoice, self.fee.fee_rate, now()?)?;
+        sent_asset(&wallet, &transfer)
     }
 }
 

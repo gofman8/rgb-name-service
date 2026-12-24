@@ -1,5 +1,5 @@
 //! The registration of a name: commit, claim or cancel, import of the token.
-use bitcoin::{Amount, OutPoint, TxOut, Txid};
+use bitcoin::{Amount, FeeRate, OutPoint, TxOut, Txid};
 use rgb_lib::ConsignmentExt;
 use rgb_names::address::NameAddresses;
 use rgb_names::commit;
@@ -13,7 +13,7 @@ use crate::error::WalletError;
 use crate::payments::{confirmed, placeholder};
 use crate::report::{Deed, End, News, Wait};
 use crate::rules::highest_claim_value;
-use crate::store::{Attempt, Importing, Name, Sent, Spare, Token};
+use crate::store::{Attempt, Fate, Importing, Name, Sent, Spare, Token};
 use crate::transactions::{self, BuildError, COMMIT_OUTPUT, Claim, Coin, PAID_OUTPUTS};
 use crate::wallet::Wallet;
 
@@ -53,17 +53,12 @@ impl Wallet {
             })?;
             return Ok(None);
         }
-        // a renewal that is over ends here
-        if known.renewal.is_some() {
-            self.advance_renewal(label, now)?;
-            if self.state.names.get(label).is_some_and(|name| name.renewal.is_some()) {
-                return Err(WalletError::RenewalRuns);
-            }
-        }
         let source = self.source()?;
         let standing = read_name(&*source, &self.root, label, now)?.standing;
         match (standing.state, &standing.settled.state.holder) {
+            // the next call of `advance` ends a renewal, which buys nothing now
             (NameState::Free, _) => (),
+            _ if known.renewal.is_some() => return Err(WalletError::RenewalRuns),
             (NameState::Held | NameState::Grace, Some(holder)) => {
                 if known.token.is_some_and(|token| token.holder == holder.owner.outpoint) {
                     return Err(WalletError::Known);
@@ -77,7 +72,8 @@ impl Wallet {
         let payment = highest_claim_value(self.root.numbers(), label, state, standing.tip);
         let payment = payment.ok_or(BuildError::Amount)?;
         // the token of an earlier term is worthless
-        let name = Name { wanted: true, free_since: state.free_since, fee_rate, ..Name::default() };
+        let renewal = known.renewal;
+        let name = Name { wanted: true, free_since: state.free_since, fee_rate, renewal, ..Name::default() };
         self.change_name(label, |old| *old = name)?;
         Ok(Some(payment))
     }
@@ -214,7 +210,7 @@ impl Wallet {
         let to_claim = Amount::from_sat(transactions::commit_output_value(payment, rate)?);
         let to_claim = |script_pubkey| TxOut { value: to_claim, script_pubkey };
         let outputs = transactions::commit_outputs(&[0; 32], to_claim(placeholder()));
-        let coins = match self.coins_for(&outputs, Some(rate), None) {
+        let coins = match self.coins_for(&outputs, Some(rate), vec![], None) {
             Err(WalletError::Build(BuildError::Funds { needed, available })) => {
                 return Ok(vec![News::Waits(Wait::Money { needed, available })]);
             }
@@ -266,29 +262,67 @@ impl Wallet {
         now: u64,
     ) -> Result<Vec<News>, WalletError> {
         let commit = &attempt.commit;
-        let gives_up = attempt.reason == Some(Reason::User) && attempt.coin().is_some();
-        let rate = if gives_up { self.fee_rate(name.fee_rate)? } else { self.raised(name.fee_rate, commit) };
-        if gives_up || rate.is_some() {
-            let outputs = commit.tx.output.get(..commit.paid).filter(|_| !gives_up).unwrap_or_default();
-            if let Some(next) = self.next_version(outputs, rate, tip, commit)? {
-                let (tx, txid, fee) = (next.tx.clone(), next.txid(), next.fee);
-                let deed = if gives_up {
-                    Deed::Cancel { txid, fee, reason: Reason::User }
-                } else {
-                    Deed::Commit { txid, fee }
-                };
-                let attempt = Attempt { commit: next, claim: None, cancel: None, ..attempt.clone() };
-                self.change_name(label, |name| name.attempt = Some(attempt))?;
-                self.broadcast(&tx)?;
-                return Ok(vec![News::Did(deed)]);
+        let coin = attempt.coin();
+        let gives_up = attempt.reason == Some(Reason::User) && coin.is_some();
+        let mut waits = vec![News::Waits(Wait::Commit(commit.txid()))];
+        let rate = if gives_up {
+            Some(name.fee_rate.and_then(FeeRate::from_sat_per_vb))
+        } else {
+            // a version that gives the commit up saves nothing more
+            let most = coin.map_or(0, |coin| coin.output.value.to_sat());
+            self.raised(name.fee_rate, commit, most).map(|rate| rate.map(Some)).unwrap_or_else(|wait| {
+                waits = vec![News::Waits(wait)];
+                None
+            })
+        };
+        if let Some(rate) = rate {
+            let outputs = if gives_up { &[] } else { commit.outputs() };
+            match self.next_version(outputs, rate, tip, commit) {
+                Err(WalletError::Build(BuildError::Funds { needed, available })) => {
+                    waits.push(News::Waits(Wait::Money { needed, available }));
+                }
+                next => {
+                    if let Some(next) = next? {
+                        return self.send_commit(label, attempt, next);
+                    }
+                }
             }
         }
-        if self.repeat(&commit.tx, now)? {
-            self.drop_attempt(label, attempt, false)?;
-            let end = End::Commit(commit.txid());
-            return if name.wanted { Ok(vec![News::Ended(end)]) } else { self.end_name(label, end) };
+        match self.repeat(commit, now)? {
+            Fate::Open => return Ok(waits),
+            Fate::Rebuild => {
+                let next = self.rebuild(commit, tip)?;
+                self.evict(commit)?;
+                return self.send_commit(label, attempt, next);
+            }
+            // the commit can still confirm, and only the attempt shows its bitcoin then
+            Fate::Unknown if name.wanted => return Ok(vec![News::Waits(Wait::Unseen(commit.txid()))]),
+            fate => {
+                self.evict(commit)?;
+                self.drop_attempt(label, attempt, false)?;
+                if fate == Fate::Unknown {
+                    return self.end_name(label, End::UnseenCommit(commit.txid()));
+                }
+            }
         }
-        Ok(vec![News::Waits(Wait::Commit(commit.txid()))])
+        if commit.old {
+            return self.end_name(label, End::OldOrder);
+        }
+        let end = End::Commit(commit.txid());
+        if name.wanted { Ok(vec![News::Ended(end)]) } else { self.end_name(label, end) }
+    }
+
+    /// Sends the next version of a commit. Only the one that gives the commit up has no output for a claim.
+    fn send_commit(&mut self, label: &str, attempt: &Attempt, next: Sent) -> Result<Vec<News>, WalletError> {
+        let (tx, txid, fee) = (next.tx.clone(), next.txid(), next.fee);
+        let attempt = Attempt { commit: next, claim: None, cancel: None, ..attempt.clone() };
+        let deed = match attempt.coin() {
+            Some(_) => Deed::Commit { txid, fee },
+            None => Deed::Cancel { txid, fee, reason: Reason::User },
+        };
+        self.change_name(label, |name| name.attempt = Some(attempt))?;
+        self.broadcast(&tx)?;
+        Ok(vec![News::Did(deed)])
     }
 
     /// Sends the claim again, with a higher fee if the fee rate rose.
@@ -302,7 +336,8 @@ impl Wallet {
     ) -> Result<News, WalletError> {
         let claim = attempt.claim.as_ref().ok_or(WalletError::Psbt)?;
         let paid = claim.tx.output.first().ok_or(WalletError::Psbt)?.value.to_sat();
-        if self.raised(name.fee_rate, claim).is_some()
+        // a claim has a deadline, so its fee follows each estimate
+        if self.raised(name.fee_rate, claim, u64::MAX).is_ok_and(|rate| rate.is_some())
             && let Some(news) = self.claim(label, name, attempt, paid, tip)?
         {
             return Ok(news);
@@ -313,7 +348,8 @@ impl Wallet {
 
     /// Sends a claim or a cancel again. If it can never confirm, the next one spends only the output of the commit.
     fn repeat_spend(&mut self, label: &str, attempt: &Attempt, sent: &Sent, now: u64) -> Result<(), WalletError> {
-        if self.repeat(&sent.tx, now)? {
+        if self.repeat(sent, now)? != Fate::Open {
+            self.evict(sent)?;
             let next = Attempt { claim: None, cancel: None, ..attempt.clone() };
             self.change_name(label, |name| name.attempt = Some(next))?;
         }
@@ -322,7 +358,7 @@ impl Wallet {
 
     /// The inputs of the next spend of a commit: those of the version before, if all of them still exist.
     fn inputs_after(&mut self, before: Option<&Sent>, attempt: &Attempt) -> Result<Vec<Coin>, WalletError> {
-        match before.map(|before| self.coins_of(&before.tx)) {
+        match before.map(|before| self.coins_of(&before.tx.input)) {
             None | Some(Err(WalletError::Source(SourceError::NoTransaction(_)))) => {
                 Ok(vec![attempt.coin().ok_or(WalletError::Psbt)?])
             }
@@ -386,20 +422,39 @@ impl Wallet {
         tip: u64,
         now: u64,
     ) -> Result<News, WalletError> {
-        let rate = self.fee_rate(name.fee_rate)?.or(Some(attempt.commit.rate()));
         let coin = attempt.coin().ok_or(WalletError::Psbt)?;
+        let value = coin.output.value.to_sat();
         let before = attempt.cancel.as_ref().or(attempt.claim.as_ref());
+        let user = name.fee_rate.and_then(FeeRate::from_sat_per_vb);
         // the bitcoin that a claim with more inputs adds does not count
         let loss =
             |claim: &Sent| claim.tx.output.first().map_or(0, |paid| claim.fee.saturating_add(paid.value.to_sat()));
-        let highest = transactions::highest_cancel_fee(std::slice::from_ref(&coin));
-        let highest = highest.max(attempt.claim.as_ref().map_or(0, loss));
+        let loss = attempt.claim.as_ref().map(loss);
+        let all = transactions::highest_cancel_fee(std::slice::from_ref(&coin));
+        let highest = if user.is_some() { all.max(loss.unwrap_or(0)) } else { loss.unwrap_or(all) };
+        let rate = match loss {
+            // the smallest step takes the place of the claim, and the next block brings the next one
+            Some(_) => user,
+            None => {
+                let estimate = self.fee_rate(None)?.unwrap_or(attempt.commit.rate());
+                Some(user.unwrap_or(transactions::cancel_rate(estimate, value)))
+            }
+        };
         if let Some(cancel) = &attempt.cancel {
-            let wanted = rate.map(|rate| transactions::fee_of(rate, cancel.tx.weight())).transpose()?;
-            let raise = tip > cancel.tip && (attempt.claim.is_some() || wanted.is_some_and(|fee| fee > cancel.fee));
-            if !raise || highest <= cancel.fee {
+            let mut wait = Wait::Cancel(cancel.txid());
+            let raise = match loss {
+                Some(_) => true,
+                None => match self.raised(name.fee_rate, cancel, transactions::most_for_cancel(value)) {
+                    Ok(rate) => rate.is_some(),
+                    Err(high) => {
+                        wait = high;
+                        false
+                    }
+                },
+            };
+            if tip <= cancel.tip || !raise || !transactions::replaces(highest, cancel.tx.weight(), cancel.fee) {
                 self.repeat_spend(label, attempt, cancel, now)?;
-                return Ok(News::Waits(Wait::Cancel(cancel.txid())));
+                return Ok(News::Waits(wait));
             }
         }
         let inputs = self.inputs_after(before, attempt)?;

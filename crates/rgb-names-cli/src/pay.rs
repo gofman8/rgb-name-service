@@ -1,11 +1,11 @@
 //! `rgb-names pay`: pays a name. The payer knows the name, the asset and the amount, and everything else is checked.
 use clap::Args;
 use rgb_names::uri::InvoiceState;
-use rgb_names_wallet::{News, SendRequest, Wait, WalletError};
+use rgb_names_wallet::{News, SendRequest, SentAsset, Wait, WalletError};
 
 use crate::Outcome;
 use crate::resolve::Query;
-use crate::wallet::{Fee, Folder, ask_for_backup, line, now, work};
+use crate::wallet::{Fee, Folder, ask_for_backup, line, now, sent, work};
 
 #[derive(Args)]
 pub struct Pay {
@@ -40,23 +40,27 @@ impl Pay {
             amount: Some(amount),
             fee_rate: fee.fee_rate,
         };
-        let txid = match wallet.send_asset(&request, now()?) {
+        // nobody pays for a reader that has ended
+        line(format_args!("amount: {amount}"))?;
+        line(format_args!("asset: {asset}"))?;
+        let SentAsset { txid, fee } = match wallet.send_asset(&request, now()?) {
             Err(error @ WalletError::NoFreeOutput) => {
                 // the work that creates the output says which bitcoin is missing
                 let (_, reports) = work(&folder, wallet)?;
-                let money = reports.iter().find(|report| matches!(report.news, News::Waits(Wait::Money { .. })));
+                let money = reports.iter().find(|report| matches!(report.news, News::Waits(Wait::SpareMoney { .. })));
                 return Err(money.map_or(error.to_string(), |report| format!("{error}: {}", report.news)).into());
             }
             result => result?,
         };
-        line(format_args!("amount: {amount}"))?;
-        line(format_args!("asset: {asset}"))?;
-        line(format_args!("transaction: {txid}"))?;
-        line(
-            "the payment is on its way: when the wallet of the receiver has accepted it, `rgb-names wallet advance` or \
-             `rgb-names wallet run` sends the transaction",
-        )?;
-        line("do not start this command again for the same payment: each start pays once more")?;
-        ask_for_backup(&wallet)
+        sent(&txid, || {
+            line(format_args!("transaction: {txid}"))?;
+            fee.iter().try_for_each(|fee| line(format_args!("fee: {fee} sat")))?;
+            line(
+                "the payment is on its way: when the wallet of the receiver has accepted it, `rgb-names wallet \
+                 advance` or `rgb-names wallet run` sends the transaction",
+            )?;
+            line("do not start this command again for the same payment: each start pays once more")?;
+            ask_for_backup(&wallet)
+        })
     }
 }

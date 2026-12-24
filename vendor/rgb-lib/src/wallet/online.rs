@@ -542,6 +542,36 @@ pub trait WalletOnline: WalletOffline {
         txn.del_colored_reserved_txos_by_outpoints(&input_outpoints)
     }
 
+    /// Undo [`Self::apply_signed_tx`] for a TX that can never confirm: the inputs that no other TX
+    /// spends hold their allocations again. A sync marks its outputs as not existing.
+    fn undo_signed_tx(&self, txn: &DbTxn, batch_transfer: &DbBatchTransfer) -> Result<(), Error> {
+        let Some(txid) = &batch_transfer.txid else {
+            return Ok(());
+        };
+        let tx = self.get_signed_tx(&self.get_transfer_dir(txid))?;
+        let spent: HashSet<BdkOutPoint> = self
+            .bdk_wallet()
+            .transactions()
+            .flat_map(|wallet_tx| wallet_tx.tx_node.tx.input.clone())
+            .map(|i| i.previous_output)
+            .collect();
+        for outpoint in tx.input.iter().map(|i| i.previous_output) {
+            if spent.contains(&outpoint) {
+                continue;
+            }
+            if let Some(db_txo) = txn.get_txo(&Outpoint::from(outpoint))? {
+                let mut db_txo: DbTxoActMod = db_txo.into();
+                db_txo.spent = ActiveValue::Set(false);
+                txn.update_txo(db_txo)?;
+            }
+        }
+        let witness_id = RgbTxid::from_str(txid).map_err(|_| Error::Internal {
+            details: s!("invalid TXID"),
+        })?;
+        self.rgb_stock(txn)?
+            .upsert_witness(witness_id, WitnessOrd::Archived)
+    }
+
     fn reserve_vanilla_txos(
         &self,
         txn: &DbTxn,
@@ -1038,6 +1068,10 @@ pub trait WalletOnline: WalletOffline {
     ) -> Result<DbBatchTransfer, Error> {
         self.set_hub_fail_status(batch_transfer.idx)?;
         self.clean_failed_witness_receives(txn, batch_transfer)?;
+        if !batch_transfer.incoming && batch_transfer.status == TransferStatus::WaitingConfirmations
+        {
+            self.undo_signed_tx(txn, batch_transfer)?;
+        }
         txn.del_reserved_txos_for_batch_transfer(batch_transfer.idx)?;
         let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
         updated_batch_transfer.status = ActiveValue::Set(TransferStatus::Failed);
@@ -1581,15 +1615,19 @@ pub trait WalletOnline: WalletOffline {
     }
 
     /// Whether one of the inputs of the TX of an outgoing transfer has been spent by another
-    /// confirmed transaction, so that the TX can never confirm.
-    fn tx_inputs_spent_elsewhere(&self, batch_transfer: &DbBatchTransfer) -> Result<bool, Error> {
+    /// transaction. Once that one is `confirmed` the TX can never confirm.
+    fn tx_inputs_spent_elsewhere(
+        &self,
+        batch_transfer: &DbBatchTransfer,
+        confirmed: bool,
+    ) -> Result<bool, Error> {
         let Some(txid) = &batch_transfer.txid else {
             return Ok(false);
         };
         let tx = self.get_signed_tx(&self.get_transfer_dir(txid))?;
         let inputs: HashSet<BdkOutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
         Ok(self.bdk_wallet().transactions().any(|wallet_tx| {
-            wallet_tx.chain_position.is_confirmed()
+            (wallet_tx.chain_position.is_confirmed() || !confirmed)
                 && wallet_tx.tx_node.txid.to_string() != *txid
                 && wallet_tx
                     .tx_node
@@ -1600,9 +1638,9 @@ pub trait WalletOnline: WalletOffline {
         }))
     }
 
-    /// Whether one of the inputs of the TX of the mint received by the given transfer has been
-    /// spent by another confirmed transaction, so that the TX can never confirm.
-    fn received_mint_tx_inputs_spent_elsewhere(
+    /// Whether one of the inputs of the TX of the given accepted receive has been spent by another
+    /// confirmed transaction, so that the TX can never confirm.
+    fn received_tx_inputs_spent_elsewhere(
         &self,
         batch_transfer: &DbBatchTransfer,
         transfer: &DbTransfer,
@@ -1624,7 +1662,7 @@ pub trait WalletOnline: WalletOffline {
                 .indexer()
                 .output_spent_on_chain(&input.previous_output)?
             {
-                // the mint TX itself spends it if it has been confirmed meanwhile
+                // the TX itself spends it if it has been confirmed meanwhile
                 return Ok(self
                     .indexer()
                     .get_tx_confirmations(txid)?
@@ -1808,16 +1846,18 @@ pub trait WalletOnline: WalletOffline {
                 details: s!("the proxy of the sender is asked again later"),
             });
         }
+        // counted before the call: a proxy whose answer stops the program is not asked again at once
+        if let Some(file) = &file {
+            atomic_write(file, failures.saturating_add(1).to_string().as_bytes())?;
+        }
         let start = std::time::Instant::now();
         let result = ask();
         let millis = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         spent.fetch_add(millis, atomic::Ordering::Relaxed);
-        match (&result, file) {
-            (Err(Error::Proxy { .. }), Some(file)) => {
-                atomic_write(&file, failures.saturating_add(1).to_string().as_bytes())?;
-            }
-            (_, Some(file)) if failures > 0 => fs::remove_file(file)?,
-            _ => {}
+        if let Some(file) = file
+            && !matches!(result, Err(Error::Proxy { .. }))
+        {
+            fs::remove_file(file)?;
         }
         result
     }
@@ -5029,7 +5069,7 @@ pub trait WalletOnline: WalletOffline {
         }
         // the TX can never confirm once one of its inputs has been spent by another confirmed
         // transaction, which is the only way such an operation can fail
-        if released && self.tx_inputs_spent_elsewhere(batch_transfer)? {
+        if released && self.tx_inputs_spent_elsewhere(batch_transfer, true)? {
             info!(
                 self.logger(),
                 "An input of the TX has been spent by another confirmed transaction, failing the transfer"
@@ -5041,37 +5081,54 @@ pub trait WalletOnline: WalletOffline {
             Some(false) => return Ok(Some(self.fail_batch_transfer(txn, batch_transfer)?)),
             None => return Ok(None),
         }
-        Ok(Some(self.broadcast_batch(txn, batch_transfer, released)?))
+        self.broadcast_batch(txn, batch_transfer, released)
     }
 
     /// Broadcast the TX of an outgoing batch transfer (a no-op on the network if a recipient
     /// already did), update the RGB state and move the transfer to `WaitingConfirmations`. A TX
     /// that is `released` to the recipients counts as sent also if the broadcast fails now, and
-    /// [`Self::wait_confirmations`] broadcasts it again.
+    /// [`Self::wait_confirmations`] broadcasts it again. It keeps waiting (None is returned) while
+    /// another TX with one of its inputs is in the mempool or in the chain, as only one of the two
+    /// can have outputs.
     fn broadcast_batch(
         &mut self,
         txn: &DbTxn,
         batch_transfer: &DbBatchTransfer,
         released: bool,
-    ) -> Result<DbBatchTransfer, Error> {
+    ) -> Result<Option<DbBatchTransfer>, Error> {
         let txid = batch_transfer
             .txid
             .as_ref()
             .expect("batch transfer should have a TXID");
         let transfer_dir = self.get_transfers_dir().join(txid);
         let signed_tx = self.get_signed_tx(&transfer_dir)?;
+        if let Err(e) = self.broadcast_tx(signed_tx.clone()) {
+            if !released {
+                return Err(e);
+            }
+            warn!(self.logger(), "Failed to broadcast a released TX: {e}");
+            self.sync_wallet(
+                txn,
+                SyncOptions {
+                    keychain: SyncKeychain::Colored,
+                    strategy: SyncStrategy::FullSync,
+                },
+                false,
+            )?;
+            if self.tx_inputs_spent_elsewhere(batch_transfer, false)? {
+                return Ok(None);
+            }
+        }
         let mut stock = self.rgb_stock(txn)?;
         let fascia = read_fascia(&transfer_dir.join(FASCIA_FILE))?;
-        match self.broadcast_tx(signed_tx.clone()) {
-            Err(e) if released => warn!(self.logger(), "Failed to broadcast a released TX: {e}"),
-            result => _ = result?,
-        }
         self.apply_signed_tx(txn, &signed_tx)?;
         stock.consume_fascia(fascia, None)?;
         let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
         updated_batch_transfer.status = ActiveValue::Set(TransferStatus::WaitingConfirmations);
 
-        txn.update_batch_transfer(&mut updated_batch_transfer)
+        Ok(Some(
+            txn.update_batch_transfer(&mut updated_batch_transfer)?,
+        ))
     }
 
     /// Settle an outgoing batch transfer whose sender proxy can no longer be relied upon to tell
@@ -5127,7 +5184,7 @@ pub trait WalletOnline: WalletOffline {
             self.logger(),
             "TX of a transfer waiting for the counterparty found on-chain"
         );
-        Ok(Some(self.broadcast_batch(txn, batch_transfer, false)?))
+        self.broadcast_batch(txn, batch_transfer, false)
     }
 
     /// Take a failed transfer up again when its TX is found: a recipient can hold the TX of a send
@@ -5165,7 +5222,19 @@ pub trait WalletOnline: WalletOffline {
             transfer.recipient_type,
             Some(RecipientTypeFull::Witness { .. })
         );
-        if (witness && !known_to_bdk) || self.indexer().get_tx_confirmations(txid)?.is_none() {
+        // the UTXO of a blind receive is free again
+        let given_up = !witness
+            && !db_data
+                .colorings
+                .iter()
+                .any(|c| c.asset_transfer_idx == transfer.asset_transfer_idx);
+        if given_up || (witness && !known_to_bdk) {
+            return Ok(None);
+        }
+        if self.indexer().get_tx_confirmations(txid)?.is_none() {
+            if !witness && self.received_tx_inputs_spent_elsewhere(batch_transfer, &transfer)? {
+                txn.del_coloring(transfer.asset_transfer_idx)?;
+            }
             return Ok(None);
         }
         info!(self.logger(), "TX of a failed receive found on-chain");
@@ -5363,7 +5432,7 @@ pub trait WalletOnline: WalletOffline {
             && let Err(e) = self.broadcast_tx(tx)
         {
             warn!(self.logger(), "Failed to broadcast the TX again: {e}");
-            if self.tx_inputs_spent_elsewhere(batch_transfer)? {
+            if self.tx_inputs_spent_elsewhere(batch_transfer, true)? {
                 info!(
                     self.logger(),
                     "An input of the TX has been spent by another confirmed transaction, failing the transfer"
@@ -5570,7 +5639,7 @@ pub trait WalletOnline: WalletOffline {
         // for until its TX is broadcast (detected by wait_confirmations, tried before this on
         // every refresh), or failed once the TX can never confirm
         if self.is_mint(batch_transfer, db_data)? {
-            if self.received_mint_tx_inputs_spent_elsewhere(batch_transfer, &transfer)? {
+            if self.received_tx_inputs_spent_elsewhere(batch_transfer, &transfer)? {
                 info!(
                     self.logger(),
                     "An input of the mint TX has been spent by another confirmed transaction, \

@@ -3,6 +3,7 @@ use std::fmt;
 
 use bitcoin::{OutPoint, Txid};
 use rgb_lib::TransferStatus;
+use rgb_names::clock::UnixTime;
 use rgb_names::replay::{NameState, NoEffect};
 use rgb_names::select::NoNumber;
 
@@ -49,7 +50,10 @@ pub enum Deed {
         asset_id: String,
         expiry: u64,
     },
-    Spare,
+    /// The wallet has a free coloured output for the next transfer.
+    Spare {
+        fee: Option<u64>,
+    },
     Renewal {
         txid: Txid,
         units: u64,
@@ -58,6 +62,14 @@ pub enum Deed {
     },
     Renewed {
         expiry: u64,
+    },
+    /// The transaction that took a payment back is confirmed.
+    Back(Txid),
+    /// A payment without the input that is gone.
+    Rebuilt {
+        txid: Txid,
+        before: Txid,
+        fee: u64,
     },
     /// The bitcoin of a commit from before the restore goes back to the wallet.
     Sweep {
@@ -117,9 +129,21 @@ pub enum Wait {
         needed: u64,
         available: u64,
     },
+    /// The same for the free coloured output of the next transfer.
+    SpareMoney {
+        needed: u64,
+        available: u64,
+    },
     /// The Electrum server does not show the owner output yet.
     OwnerOutput,
     Renewal(Txid),
+    /// Without a rate of the user the fee of the transaction does not follow the estimate, in sat/vB, any further.
+    HighFee {
+        txid: Txid,
+        estimate: u64,
+    },
+    /// The source does not show the bitcoin that the commit spends.
+    Unseen(Txid),
     /// The renewal can confirm too late.
     Confirmation {
         left: u64,
@@ -147,6 +171,8 @@ pub enum Wait {
     },
     /// These publishers do not keep the last texts yet.
     Publishers(Vec<String>),
+    /// The publishers of other names took the time for all publishers.
+    Round,
     /// Every publisher keeps the record. A payment to its invoice can come at any time.
     Record {
         seq: u64,
@@ -164,7 +190,9 @@ impl News {
     pub fn pause(&self) -> Pause {
         match self {
             News::Waits(Wait::Unknown(_) | Wait::FeeRate | Wait::OwnerOutput | Wait::Start) => Pause::None,
-            News::Waits(Wait::Publisher { .. } | Wait::Publishers(_) | Wait::Record { .. }) => Pause::Minute,
+            News::Waits(Wait::Publisher { .. } | Wait::Publishers(_) | Wait::Round | Wait::Record { .. }) => {
+                Pause::Minute
+            }
             News::Waits(Wait::Transfer(transfer)) if transfer.status != TransferStatus::WaitingConfirmations => {
                 Pause::None
             }
@@ -203,12 +231,20 @@ pub enum End {
     Commit(Txid),
     /// The bitcoin that the transaction spends does not exist any more.
     Gone(Txid),
+    /// The source does not show the bitcoin that the transaction spends, which proves nothing.
+    Unseen(Txid),
+    /// The same for the commit of a registration that the user gave up.
+    UnseenCommit(Txid),
+    /// The payment confirmed, and not the transaction that takes it back.
+    Paid(Txid),
+    /// Another transaction spent the bitcoin of a payment from the backup file.
+    OldPayment(Txid),
     /// The user gave the registration up.
     GivenUp,
     Renewal(RenewalRefusal),
     /// The renewal confirmed without an effect.
     RenewalLost(NoEffect),
-    /// The backup file holds an order without a sent transaction.
+    /// The lost wallet may have carried out the order of the backup file.
     OldOrder,
     /// The owner output of the last claim is spent or belongs to another wallet.
     Moved,
@@ -243,6 +279,8 @@ impl fmt::Display for News {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             News::Did(deed) => write!(f, "{deed}"),
+            // nothing is missing here
+            News::Waits(wait @ Wait::Record { .. }) => write!(f, "published: {wait}"),
             News::Waits(wait) => write!(f, "waits: {wait}"),
             News::Ended(end) => write!(f, "ended: {end}"),
             News::Failed(e) => write!(f, "tries again later: {e}"),
@@ -263,7 +301,10 @@ impl fmt::Display for Deed {
             Deed::Import { asset_id, expiry } => {
                 write!(f, "the name is registered until height {expiry}, and the wallet holds its token {asset_id}")
             }
-            Deed::Spare => f.write_str("created a free coloured output for the next transfer"),
+            Deed::Spare { fee } => {
+                f.write_str("created a free coloured output for the next transfer")?;
+                fee.iter().try_for_each(|fee| write!(f, ", with a fee of {fee} sat"))
+            }
             Deed::Renewal { txid, units, value, fee } => {
                 write!(
                     f,
@@ -271,6 +312,12 @@ impl fmt::Display for Deed {
                 )
             }
             Deed::Renewed { expiry } => write!(f, "the renewal took effect: the name resolves until height {expiry}"),
+            Deed::Back(txid) => write!(f, "the transaction {txid} brought the bitcoin of a payment back"),
+            Deed::Rebuilt { txid, before, fee } => write!(
+                f,
+                "sent {txid} with a fee of {fee} sat in the place of {before}, which can never confirm: one of its \
+                 inputs does not exist any more"
+            ),
             Deed::Sweep { txid, value, fee } => write!(
                 f,
                 "sent {txid} with a fee of {fee} sat, which takes {value} sat of a commit from before the restore back"
@@ -283,7 +330,11 @@ impl fmt::Display for Deed {
             ),
             Deed::Sold { txid } => write!(f, "the name is sold: its token left the wallet with {txid}"),
             Deed::Published { seq, expires } => {
-                write!(f, "published the record {seq}, which is valid before the Unix time {expires}")
+                write!(
+                    f,
+                    "published the record {seq}, which is valid before the Unix time {}",
+                    UnixTime((*expires).into())
+                )
             }
             Deed::Withdrawn { seq } => write!(f, "withdrew all records with the record {seq}"),
         }
@@ -328,9 +379,22 @@ impl fmt::Display for Wait {
             Wait::Money { needed, available } => {
                 write!(f, "{needed} sat are needed, and {available} sat are confirmed and free")
             }
+            Wait::SpareMoney { needed, available } => write!(
+                f,
+                "a free coloured output for the next transfer takes {needed} sat, and {available} sat are confirmed \
+                 and free"
+            ),
             Wait::OwnerOutput => f.write_str("the Electrum server does not show the owner output yet"),
             Wait::Start => f.write_str("the next start of the wallet imports the token"),
             Wait::Renewal(txid) => write!(f, "the renewal {txid} has no confirmation"),
+            Wait::HighFee { txid, estimate } => write!(
+                f,
+                "the transaction {txid} has no confirmation, and its fee does not follow the estimate of {estimate} \
+                 sat/vB: repeat the call with a fee rate to raise it"
+            ),
+            Wait::Unseen(txid) => {
+                write!(f, "the source does not show the bitcoin of the commit {txid}, which can still confirm")
+            }
             Wait::Confirmation { left, last } => {
                 write!(f, "only {left} blocks up to height {last} can confirm the renewal: confirm that it may be lost")
             }
@@ -359,8 +423,9 @@ impl fmt::Display for Wait {
             Wait::Publishers(missing) => {
                 write!(f, "the record is not at {} yet, and the wallet tries again in a minute", missing.join(", "))
             }
+            Wait::Round => f.write_str("the publishers were slow, so the wallet goes on with this record in a minute"),
             Wait::Record { seq, expires } => {
-                write!(f, "the record {seq} is published and valid before the Unix time {expires}")
+                write!(f, "the record {seq} is valid before the Unix time {}", UnixTime((*expires).into()))
             }
         }
     }
@@ -382,12 +447,28 @@ impl fmt::Display for End {
             End::Gone(txid) => {
                 write!(f, "the transaction {txid} can never confirm: its bitcoin is spent or does not exist any more")
             }
+            End::Unseen(txid) => write!(
+                f,
+                "the source does not show the bitcoin that the transaction {txid} spends. This transaction can still \
+                 confirm, so look for it with another source before you pay again"
+            ),
+            End::UnseenCommit(txid) => write!(
+                f,
+                "the source does not show the bitcoin of the commit {txid}. If it still confirms, `find` with the name \
+                 takes its bitcoin back"
+            ),
+            End::Paid(txid) => write!(f, "the payment {txid} confirmed before it could be taken back"),
+            End::OldPayment(txid) => write!(
+                f,
+                "another transaction spent the bitcoin of the payment {txid} after the backup. It can be a later \
+                 version of the same payment, so ask the recipient before you pay again"
+            ),
             End::GivenUp => f.write_str("you gave the registration up"),
             End::Renewal(refusal) => write!(f, "{refusal}"),
             End::RenewalLost(why) => write!(f, "the renewal has no effect: {why}"),
             End::OldOrder => f.write_str(
-                "the backup file holds an order without a sent transaction, which the wallet may have carried out \
-                 later: look at the state of the name and order again",
+                "the lost wallet may have carried out this order after the backup: look at the state of the name \
+                 before you order again",
             ),
             End::Moved => f.write_str(
                 "the token of the name was moved or belongs to another wallet: only a backup file can hold it",
@@ -431,6 +512,6 @@ mod tests {
         assert_eq!(pause(&[&depth, &open(TransferStatus::WaitingConfirmations)]), Some(Pause::Block));
         assert_eq!(pause(&[&depth, &record]), Some(Pause::Minute));
         assert_eq!(pause(&[&record, &open(TransferStatus::WaitingCounterparty), &depth]), Some(Pause::None));
-        assert_eq!(pause(&[&record, &News::Did(Deed::Spare)]), Some(Pause::None));
+        assert_eq!(pause(&[&record, &News::Did(Deed::Spare { fee: None })]), Some(Pause::None));
     }
 }
