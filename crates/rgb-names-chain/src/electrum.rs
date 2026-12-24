@@ -143,6 +143,18 @@ impl Electrum {
         Ok(Electrum { address, trusted, network, state: Mutex::new(state) })
     }
 
+    /// The height of a server, and the hash of its block at `height` if it has one there. It checks no rule of the
+    /// network, so it only shows that a server is behind another source.
+    pub fn block_of(address: &str, height: u64, limits: &Limits) -> Result<(u64, Option<BlockHash>), SourceError> {
+        let mut line = Line::open(address.strip_prefix("tcp://").unwrap_or(address), limits)?;
+        let Announced { height: tip, .. } = line.ask("blockchain.headers.subscribe", &json!([]), limits)?.result()?;
+        if tip < height {
+            return Ok((tip, None));
+        }
+        let header: String = line.ask("blockchain.block.header", &json!([height]), limits)?.result()?;
+        Ok((tip, Some(from_hex::<Header>(&header)?.block_hash())))
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.end = read_start() + state.limits.read;
@@ -607,6 +619,12 @@ impl Source for Electrum {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use bitcoin::blockdata::constants::genesis_block;
+
     use super::*;
 
     #[test]
@@ -630,6 +648,34 @@ mod tests {
             assert!(matches!(connect(true, network), Some(SourceError::Connection(_))));
         }
         assert!(matches!(connect(false, Network::Regtest), Some(SourceError::Connection(_))));
+    }
+
+    #[test]
+    fn the_block_of_a_server_needs_no_rule_of_the_network() {
+        let header = genesis_block(Network::Testnet).header;
+        let (tip, hash) = (2, header.block_hash());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let address = listener.local_addr().expect("its address").to_string();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("a client");
+                let lines = BufReader::new(stream.try_clone().expect("a second handle")).lines();
+                for line in lines.map_while(Result::ok) {
+                    let question: Value = serde_json::from_str(&line).expect("a question");
+                    let result = match question["method"].as_str() {
+                        Some("server.version") => json!(["test", PROTOCOL]),
+                        Some("blockchain.headers.subscribe") => json!({ "height": tip, "hex": serialize_hex(&header) }),
+                        _ => json!(serialize_hex(&header)),
+                    };
+                    let answer = json!({ "jsonrpc": "2.0", "id": question["id"], "result": result });
+                    writeln!(stream, "{answer}").expect("the client reads");
+                }
+            }
+        });
+        let block_of = |height| Electrum::block_of(&address, height, &Limits::default());
+        assert_eq!(block_of(tip), Ok((tip, Some(hash))));
+        assert_eq!(block_of(tip + 1), Ok((tip, None)));
+        server.join().expect("the server ends");
     }
 
     #[test]

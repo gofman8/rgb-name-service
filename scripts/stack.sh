@@ -48,7 +48,7 @@ start_bitcoin() {
     dc up -d --quiet-pull && retry electrs_ready && retry proxy_ready &&
     echo "height $(cli getblockcount)"
 }
-# Under amd64 emulation a service can die before its first output, so a failed start is repeated with new containers.
+# A failed start is repeated with new containers.
 bitcoin_up() {
   local attempt
   for attempt in 1 2 3; do

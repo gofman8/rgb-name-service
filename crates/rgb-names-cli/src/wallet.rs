@@ -46,7 +46,7 @@ pub enum Command {
     Send(Send),
     /// Take a payment of bitcoin back that has no confirmation: its bitcoin goes to the wallet with a higher fee
     TakeBack(TakeBack),
-    /// Register a free name: send its commit now; the claim and the token follow with `advance` or `run`
+    /// Register a readable name that nobody holds: send its commit now; the claim and the token follow with `advance` or `run`
     Register(Register),
     /// End the registration of a name before its claim is confirmed, and take the bitcoin of its commit back
     GiveUp(GiveUp),
@@ -377,7 +377,7 @@ pub struct TakeBack {
     /// ID of the payment
     payment: Txid,
     #[command(flatten)]
-    fee: Fee,
+    fee: HigherFee,
 }
 
 impl TakeBack {
@@ -388,10 +388,18 @@ impl TakeBack {
 
 #[derive(Args)]
 pub struct Fee {
-    /// Fee rate in satoshis for a virtual byte; without it the estimate for the next block counts, and a later version
-    /// of a transaction costs no more than it saves
+    /// Fee rate in satoshis for a virtual byte; without it the estimate for the next block counts
     #[arg(long, value_name = "SAT")]
     pub fee_rate: Option<u64>,
+}
+
+/// The fee of a transaction that can replace an open one.
+#[derive(Args)]
+struct HigherFee {
+    /// Fee rate in satoshis for a virtual byte; without it a transaction that replaces another one pays only the
+    /// smallest step more
+    #[arg(long, value_name = "SAT")]
+    fee_rate: Option<u64>,
 }
 
 #[derive(Args)]
@@ -421,7 +429,7 @@ pub struct GiveUp {
     /// The name whose registration ends, without a domain
     name: String,
     #[command(flatten)]
-    fee: Fee,
+    fee: HigherFee,
 }
 
 impl GiveUp {

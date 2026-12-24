@@ -78,7 +78,7 @@ rgb-names wallet create --wallet alice-wallet --root root.rgb --electrum "$ELECT
 regtest coins "$(rgb-names wallet address --wallet alice-wallet)" 100000
 ```
 
-Bob gets coins for fees and 1000 units of a test asset. `$asset` is its ID. The wallet can receive every RGB asset with amounts, but it issues none.
+Bob gets coins for fees and 1000 units of a test asset. `$asset` is its ID. The wallet can receive RGB assets of the schemas NIA (amounts) and UDA (one token), but it issues none.
 
 ```sh
 rgb-names wallet create --wallet bob-wallet --root root.rgb --electrum "$ELECTRUM" --core "$NODE" --core-login node-login \
@@ -232,7 +232,12 @@ rgb-names wallet take-back --wallet alice-wallet 5df6e0e2761359d30a8275058e299fc
 rgb-names wallet give-up --wallet alice-wallet bobby --fee-rate 20
 ```
 
-Without `--fee-rate` the fee follows the estimate of your servers, but a later version of a transaction costs no more than it saves. `advance` and `run` tell you if the estimate is higher, and a call with `--fee-rate` pays more.
+Without `--fee-rate` the first version of a transaction pays the estimate of your servers. After that:
+
+- **A registration or a renewal** follows a higher estimate, but only as long as the fee is not higher than the bitcoin that the transaction moves. `advance` and `run` tell you if the estimate is higher, and a call with `--fee-rate` pays more.
+- **A claim, and a renewal in the grace period,** have a deadline. Their fee follows each estimate up to 300 satoshis for a virtual byte.
+- **An open `send`** keeps its fee until you repeat it with a higher `--fee-rate`.
+- **`take-back` and `give-up`** pay only the smallest step more than the transaction that they replace. If that one is stuck because of its fee, give a `--fee-rate`.
 
 ### Seed and backup
 
@@ -248,10 +253,19 @@ rgb-names wallet backup --wallet alice-wallet --out alice-1.backup --password-fi
 - **Only the newest backup file is good.** Each asset that you send makes all older files useless, and the wallet refuses such a file. A file from before a payment or a purchase does not hold what you received. The program tells you when an asset moved and a new file is needed.
 
 ```sh
-rgb-names wallet restore --wallet new-wallet --root root.rgb --electrum 127.0.0.1:50001 --seed seed --name alice --backup alice-1.backup --password-file password
+rgb-names wallet restore --wallet new-wallet --root root.rgb --electrum "$ELECTRUM" --core "$NODE" --core-login node-login \
+    --rgb-proxy "$RGB_PROXY" --publisher "$PUBLISHER" --seed seed --name alice --backup alice-1.backup --password-file password
 ```
 
 A restore goes into a new folder. Use only this folder from then on, and never two copies of one wallet.
+
+- **Name your servers again.** The backup file does not hold them. A wallet without an RGB proxy cannot receive or send an asset, and only a new restore can add one.
+- **Publish each record again** with `wallet record publish`. The new wallet does not renew a record of the lost one.
+- **Free the assets.** The new wallet lists outputs that can hold an asset that it does not know, and moves no asset. With the newest backup file they are empty, and `accept-loss` ends the lock. With an older file, or without one, they can hold an asset that you received: look for a newer file first, because after `accept-loss` a send can destroy it.
+
+```sh
+rgb-names wallet accept-loss --wallet new-wallet
+```
 
 A restore with `--core` waits until the Electrum server has all blocks of your node. Without your own node, only this server shows what the wallet holds. If the server is behind, it can hide a payment that is not in the backup file, and a later send can then destroy these units.
 
@@ -347,7 +361,7 @@ The keys of `limits`. "Address" means one IPv4 address or one IPv6 network: 64 b
 | `parallelChecks` | Proofs that are checked at one time | 4 |
 | `queue` | Complete uploads that wait for a check | 100 |
 | `parallelUploads` | Uploads of one address at one time, fewer than `parallelChecks` | 2 |
-| `checkSeconds` | Seconds for one check, for the wait before it and for a silent client, 1 to 3600 | 60 |
+| `checkSeconds` | Seconds for one check and for the wait before it, 1 to 3600. A client that stops in a transfer has the same time, but at most 20 seconds. A connection without a request ends after four times this time | 60 |
 | `newAliasesPerDay` | New free names of one address in a day | 20 |
 | `aliases` | Free names that the publisher keeps | 100000 |
 | `aliasDays` | Days until a free name without a valid record does not count any more | 30 |

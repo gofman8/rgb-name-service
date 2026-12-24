@@ -85,7 +85,7 @@ step() {
 later() {
   local end=$((SECONDS + 60))
   printf '\n%s\n$ %s\n' "$1" "$2"
-  until eval "$2" >result 2>&1 || true; is_right "$3"; do
+  until eval "$2" >result 2>&1; is_right "$3"; do
     [ "$SECONDS" -lt "$end" ] || { show; fail "after 60 seconds the expected result is still missing: $3"; }
     sleep 0.5
   done

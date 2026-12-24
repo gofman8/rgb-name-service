@@ -156,7 +156,7 @@ fn other_states(mut s: Scenario) {
     assert_eq!(aged.home.open().register("rival", None, now()), Err(WalletError::Pending));
     s.check_cancel(&pending, ("REQ-60", "no-claim-when-pending"), NameState::Pending, Reason::Rival);
     let (sent, claim_fee) = {
-        let sent = claim(&taken.home.advance(&s.stack)).expect("a claim of a free name");
+        let sent = claim(&taken.home.advance(&s.stack)).expect("a claim of a name that nobody holds");
         (sent, taken.attempt().claim.expect("the claim").fee)
     };
     // rgb-lib knows the owner output of the claim before the cancel takes the place of the claim

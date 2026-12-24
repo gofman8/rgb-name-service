@@ -719,7 +719,7 @@ fn payments_without_a_commit(s: &Scenario) {
         s.electrum.change(on("blockchain.transaction.get", hide(other)));
     };
 
-    // claims below the price of a free name, and a claim of a name that is not free
+    // claims below the price of a name that nobody holds, and a claim of a name that is not free
     let mut found = vec![];
     for (label, state, payments) in [(JUNK, NameState::Free, 3), (HELD, NameState::Held, 2)] {
         assert_eq!(s.without_fault(label, state).payments.len(), payments);

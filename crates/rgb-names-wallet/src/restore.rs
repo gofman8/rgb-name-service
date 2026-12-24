@@ -319,16 +319,18 @@ impl Wallet {
         Ok(outputs)
     }
 
-    /// Fails if the Electrum server of rgb-lib is behind the own node.
+    /// Fails if the Electrum server of rgb-lib does not have the last block of the own node.
     fn check_server(&mut self) -> Result<(), WalletError> {
         if self.settings.core.is_none() {
             return Ok(());
         }
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |time| time.as_secs());
-        let tip = self.tip(now)?.height;
-        let network = bitcoin::Network::from(self.network);
-        let server = Electrum::connect(&self.settings.electrum, false, network, self.limits.clone())?.tip(now)?.height;
-        if server < tip { Err(WalletError::ServerLate { server, tip }) } else { Ok(()) }
+        let tip = self.tip(now)?;
+        match Electrum::block_of(&self.settings.electrum, tip.height, &self.limits)? {
+            (_, Some(hash)) if hash == tip.hash => Ok(()),
+            (_, Some(_)) => Err(SourceError::OtherTip.into()),
+            (server, None) => Err(WalletError::ServerLate { server, tip: tip.height }),
+        }
     }
 
     /// The coloured outputs that can hold an asset that rgb-lib does not know. The owner output of a claim that is on

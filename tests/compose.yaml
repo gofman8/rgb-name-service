@@ -14,7 +14,7 @@ services:
   electrs:
     image: registry.gitlab.com/hashbeam/docker/electrs:0.12.1@sha256:adc77ff9dc1f715f944d8d13ad52114a7aa6e63e11c4cae64208936dabcf4ef4
     platform: linux/amd64
-    # under amd64 emulation electrs can die with exit code 139 at start
+    # a failed start is repeated
     restart: on-failure:5
     ports: ["127.0.0.1:${RNS_ELECTRS_PORT:?call scripts/stack.sh}:50001"]
     depends_on:
