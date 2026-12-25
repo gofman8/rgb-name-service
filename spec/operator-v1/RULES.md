@@ -52,7 +52,7 @@ RGB guarantees that a right is spent once, that nobody changes an operation, and
 - **Link coin.** The output that holds the link right.
 - **Looks like an append.** A transaction looks like an append if it spends the last log coin and its output 1 pays the log address, whatever else it holds. Any other transaction is never an append.
 - **Copy.** What a reader has: files of logs with block proofs, and other transactions with block proofs. All of it can come from anybody. The first file of a log counts, and a further file with the same contract ID gives nothing. A file whose genesis does not satisfy section 2.3, apart from the root ID, gives nothing.
-- **Transactions of a copy.** Those that RGB accepts in each of its logs, also in a log that no link names, and the other transactions. A transaction that RGB refuses belongs to the copy only if it also stands among the other transactions.
+- **Transactions of a copy.** Those that RGB accepts in each of its logs, also in a log that no link names, and the other transactions. A transaction that RGB refuses belongs to the copy only if it also stands among the other transactions, and then only with the block proof that it has there. A block proof belongs to the copy if its transaction does.
 - **Newest block.** The newest block of the source of Bitcoin data that the reader trusts. All questions of one answer belong to one newest block.
 
 ### 2.3 The root
@@ -95,7 +95,7 @@ A label is the readable name without a domain. It is valid if all of these hold:
 - It does not start with `xn--`.
 - It does not have 60 bytes and start with `k1`, whatever the other bytes are. Names of this form are free names.
 
-The rules see lower case only. A program turns the ASCII letters of the input of a user into lower case first.
+The rules see lower case only. A program turns the ASCII letters of the input of a user into lower case before it asks a reader. The reader takes a label as it is.
 
 ## 5. The chain
 
@@ -255,7 +255,7 @@ Else the reader takes the list without this one append. Then the longer list of 
 ### 11.2 Two lists
 
 - **The first list** holds the appends of the list with at least as many confirmations as the confirmation depth.
-- **The longer list** holds all appends of the list. Behind them come the waiting appends: the appends of the log that goes on, behind its last append in the chain, which satisfy points 1 and 2 of section 7.2 and do not stand in the chain. They end before the first one that fails point 1 or 2. The longer list goes up to the last waiting append whose log coin exists and is unspent, where a transaction that waits for a block makes and spends coins too. If there is none, no waiting append counts. If one exists, the append that section 11.1 leaves out stands in the longer list, in front of the waiting ones.
+- **The longer list** holds all appends of the list. Behind them come the waiting appends: the appends of the log that goes on, behind its last append in the chain, which satisfy points 1 and 2 of section 7.2 and do not stand in the chain. They continue the list without a gap, so they end before the first append of the file that fails point 1 or 2, also if this one stands in the chain. The longer list goes up to the last waiting append whose log coin exists and is unspent, where a transaction that waits for a block makes and spends coins too. If there is none, no waiting append counts. If one exists, the append that section 11.1 leaves out stands in the longer list, in front of the waiting ones.
 
 **The last log coin of the longer list** is the log coin of its last append, or of the genesis if the log that goes on has no append. It is **open** if it exists and nothing spends it, also no transaction that waits. If the list has ended (section 8.3), there is none.
 
@@ -263,7 +263,7 @@ The offer key is the last one of the list as section 11.1 leaves it, whatever th
 
 ### 11.3 The answer for a label
 
-`T` is the height of the newest block. The first line that fits is the answer.
+`T` is the height of the newest block. The first line that fits is the answer. "Unknown" is the answer for every label.
 
 | Answer | Condition |
 | --- | --- |
@@ -280,7 +280,7 @@ The answer "held" for a name whose newest line stands in an append with another 
 
 ### 11.4 Limits of a copy
 
-A reader looks at the first 100 waiting appends of the log that goes on, and at the block proofs of one copy at no more than 1,000 different heights, the highest ones first. A height above the newest block does not count here. What is behind these limits counts as not given.
+A reader looks at the first 100 waiting appends of the log that goes on, and at the block proofs of one copy at no more than 1,000 different heights, the highest ones first. The heights of all block proofs of the copy count here, also of those that are not good, but no height above the newest block. What is behind these limits counts as not given.
 
 ## 12. The checks of a name
 
