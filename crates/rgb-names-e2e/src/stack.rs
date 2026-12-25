@@ -11,7 +11,7 @@ use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::{Address, Amount, BlockHash, Network, OutPoint, Script, Transaction, Txid};
 use rgb_names_chain::electrum::script_hash;
 use rgb_names_chain::{Core, Electrum, Limits};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::proxy::ElectrumLine;
 
@@ -200,8 +200,14 @@ impl Stack {
 
     /// Sends coins of the miner to a script. The transaction waits in the mempool.
     pub fn pay(&self, script: &Script, value: Amount) -> Transaction {
-        let sent = self.miner.call("sendtoaddress", json!([address(script).to_string(), value.to_btc()]));
-        let txid: Txid = sent.expect("the miner pays");
+        self.pay_all(&[(script, value)])
+    }
+
+    /// Sends coins of the miner to several scripts in one transaction.
+    pub fn pay_all(&self, outputs: &[(&Script, Amount)]) -> Transaction {
+        let outputs: Map<_, _> =
+            outputs.iter().map(|(script, value)| (address(script).to_string(), json!(value.to_btc()))).collect();
+        let txid: Txid = self.miner.call("sendmany", json!(["", outputs])).expect("the miner pays");
         self.transaction(&txid)
     }
 

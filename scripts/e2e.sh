@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 scenario="${1:?usage: scripts/e2e.sh <scenario> [dns|only-dns]}"
 cargo build --locked -p rgb-names-cli --bin rgb-names
+cargo build --locked -p rgb-names-operator --bin rgb-names-operator
 cargo build --locked -p rgb-names-e2e --bin "$scenario"
 trap 'scripts/stack.sh down' EXIT
 scripts/stack.sh up ${2:+"$2"}
