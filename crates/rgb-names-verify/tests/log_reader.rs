@@ -5,18 +5,22 @@ use std::num::NonZeroU32;
 use bitcoin::{OutPoint, ScriptBuf};
 use rgb_names::audit_log::schema::{APPEND_RIGHT, LINK, MOVE};
 use rgb_names::audit_log::writer::{self, Rights, Step};
-use rgb_names::audit_log::{Line, Log, Tx};
+use rgb_names::audit_log::{Line, Log, Tx, file};
 use rgb_names_chain::chain::Chain;
 use rgb_names_chain::{SourceError, at_one_block};
+use rgb_names_check::holds;
 use rgb_names_testkit::forge::{hiding, showing};
 use rgb_names_testkit::{
-    Files, Form, NETWORK, Operator, Question, RULE_SET, Takes, TestChain, entry, export, regtest_rules, sale, word,
+    Dice, Files, Form, NETWORK, Operator, Question, RULE_SET, Takes, TestChain, entry, export, hash, regtest_rules,
+    sale, word,
 };
 use rgb_names_verify::logs::{MAX_HEIGHTS, MAX_WAITING, Names, ReadError};
 use serde_json::Value;
 
 const START: u32 = 1_000;
 const END: u32 = START + 50;
+/// The number of files with changed bytes.
+const CHANGED: usize = 1_000;
 
 fn operator() -> Operator {
     Operator::new(regtest_rules(2), START - 1)
@@ -356,4 +360,38 @@ fn the_export_has_every_answer_of_the_chain() {
     assert_eq!(keys(&answers["names"]), ["alice", "bob", "carol", "dave"]);
     assert_eq!((&answers["names"]["dave"], &answers["names"]["carol"]), (&"free".into(), &"pending".into()));
     assert_eq!((&answers["links"], &answers["all"], &answers["log"]), (&1.into(), &2.into(), &logs[1]["id"]));
+}
+
+#[test]
+fn a_file_with_changed_bytes_gives_an_error_or_an_answer() {
+    let mut operator = Operator::new(regtest_rules(2), 100);
+    for n in 1..5 {
+        operator.append(&[entry(&[sale("alice", n, 150)]), entry(&[Line::Key(hash(n))])]);
+    }
+    let coin = operator.link_coin();
+    let tx = operator.write_move(Some(coin), &Form::default());
+    operator.mine(&tx);
+    operator.link(Takes::Right);
+    let good = operator.files();
+    let bytes = file::save(&good.logs[0]).unwrap();
+    let seed = Dice::seed();
+    println!("seed {seed}");
+    let (mut dice, mut answers, mut errors) = (Dice(seed), 0, 0);
+    for _ in 0..CHANGED {
+        let mut bad = bytes.to_vec();
+        for _ in 0..1 + dice.below(3) {
+            let at = dice.below(bad.len() as u32) as usize;
+            bad[at] = [0, 1, 0xff, dice.below(256) as u8][dice.below(4) as usize];
+        }
+        let Ok(log) = file::load(&bad, file::MAX_FILE) else { continue };
+        let logs = [vec![log], good.logs[1..].to_vec()].concat();
+        // a panic ends the test
+        match (Files { logs, ..good.clone() }).read(None, &operator.chain) {
+            Ok(names) => answers += usize::from(!names.says(b"alice").to_string().is_empty()),
+            Err(_) => errors += 1,
+        }
+    }
+    let fact =
+        format!("{CHANGED} files with changed bytes up to a name: {answers} answers and {errors} errors, seed {seed}");
+    holds("REQ-47", "changed-bytes-no-panic", answers > CHANGED / 2 && errors > 0, fact);
 }

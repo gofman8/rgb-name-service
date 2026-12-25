@@ -149,38 +149,23 @@ fn waiting_appends_change_the_answer_of_a_name_without_a_holder() {
     equal("REQ-33", "else-not-proven", found, words(["not proven", "free", "not proven"]), fact);
 }
 
-/// What a payer sees: a failure of the source is the answer unknown for every name.
-fn payer(files: &Files, name: &str, chain: &TestChain) -> String {
-    match files.read(None, chain) {
-        Ok(names) => word(names.says(name.as_bytes())),
-        Err(ReadError::Source(error)) => format!("{} because {error}", Says::Unknown),
-        Err(error) => panic!("{error}"),
-    }
-}
-
 #[test]
 fn a_source_that_fails_gives_no_answer() {
     let mut operator = operator();
     let files = operator.files();
-    let ask = |chain: &TestChain| NAMES.map(|name| payer(&files, name, chain));
-    let good = words(["1", "2", "free"]);
-    equal("REQ-34", "good-source-answers", ask(&operator.chain), good.clone(), "two held names and a free one");
-    let with = |fault| {
-        let mut chain = operator.chain.clone();
-        chain.fault = Some(fault);
-        chain
+    let ask = |chain: &TestChain| {
+        let names = files.read(None, chain)?;
+        Ok(NAMES.map(|name| word(names.says(name.as_bytes()))))
     };
-    let unknown = |error: &SourceError| [(); 3].map(|()| format!("unknown because {error}"));
-    let faults = [SourceError::Cut, SourceError::InitialDownload, SourceError::MissingBlocks { blocks: 5, headers: 6 }];
-    let found = faults.clone().map(|fault| ask(&with(fault)));
-    let expected = faults.each_ref().map(unknown);
-    equal("REQ-34", "error-is-unknown", found, expected, "3 names with a cut answer and with a node that still loads");
-    let late = ask(&with(SourceError::TimeOut));
-    equal("REQ-34", "time-out-is-unknown", late, unknown(&SourceError::TimeOut), "3 names with a late answer");
+    let good = Ok(words(["1", "2", "free"]));
+    equal("REQ-34", "good-source-answers", ask(&operator.chain), good, "two held names and a free one");
+    for fault in [SourceError::Cut, SourceError::TimeOut] {
+        assert_eq!(ask(&operator.chain.failing(fault.clone())), Err(ReadError::Source(fault)));
+    }
     let mut stale = operator.chain.clone();
     stale.is_old = true;
     let old = ask(&stale);
-    equal("REQ-34", "stale-tip-is-unknown", old, words(["unknown"; 3]), "3 names with an old newest block");
+    equal("REQ-34", "stale-tip-is-unknown", old, Ok(words(["unknown"; 3])), "3 names with an old newest block");
 
     // a block with a payment that spends the log coin comes during the first read
     let coin = operator.log().log_coin;

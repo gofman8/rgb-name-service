@@ -11,6 +11,7 @@ use bitcoin::{
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use rgb_names_chain::checkpoint::TIMES;
 use rgb_names_chain::{Chain, Checkpoint, Electrum, Limits, Source, SourceError, at_newest_block};
 use rgb_names_e2e::stack::{core_at, now};
 use rgb_names_e2e::{Proxy, Reply, Stack};
@@ -315,7 +316,10 @@ fn headers(s: &Scenario) {
         assert_eq!(header.map(|header| json!(header.block_hash())), hash);
     }
     assert_eq!(headers_at(&s.stack.second().core(), &heights), Ok(known.clone()));
-    let checkpoint = Checkpoint { height: PERIOD, header: known[4].expect("a header") };
+    let before: [u32; TIMES] = std::array::from_fn(|back| first - 1 - back as u32);
+    let before = headers_at(&s.stack.core(), &before).expect("headers");
+    let times = std::array::from_fn(|back| before[back].expect("a header").time);
+    let checkpoint = Checkpoint { height: PERIOD, header: known[4].expect("a header"), times };
     let mut calls = vec![];
     for start in [None, Some(checkpoint)] {
         let base = start.map_or(0, |checkpoint| checkpoint.height as u32);
@@ -334,10 +338,10 @@ fn headers(s: &Scenario) {
     let all = u64::from(tip) + 1;
     assert_eq!(calls, [(0, all, 2), (first, all - PERIOD, 1)]);
     // a header of another height, and one inside of a period
-    let wrong = Checkpoint { height: PERIOD, header: known[3].expect("a header") };
+    let wrong = Checkpoint { header: known[3].expect("a header"), ..checkpoint };
     let source = connect(s.stack.electrs(), Some(wrong)).expect("the server");
     assert_eq!(source.tip(now()), Err(SourceError::Network));
-    let inside = Checkpoint { height: PERIOD + 1, header: known[5].expect("a header") };
+    let inside = Checkpoint { height: PERIOD + 1, header: known[5].expect("a header"), ..checkpoint };
     assert!(matches!(connect(s.stack.electrs(), Some(inside)), Err(SourceError::Header(_))));
 }
 

@@ -108,8 +108,9 @@ fn changed(dice: &mut Dice, good: &[u8], file: &[u8], start: usize) -> Vec<u8> {
     format!(r#"{{"logs":["{}"],"others":[]}}"#, BASE64_STANDARD.encode(bytes)).into_bytes()
 }
 
-/// Sends changed requests to a signer. Gives the number of answers with a signature. Each one has to belong to the good
-/// append, or to the same append with a lower output 1, which is a higher fee.
+/// Sends changed requests to a signer. Gives the number of answers with a signature. All of them have to belong to one
+/// append of the good line, whose output 1 can only fall, which is a higher fee. Before the first signature a request
+/// can also change the lock time.
 fn damage(seed: u64) -> usize {
     let mut dice = Dice(seed);
     let mut lab = Lab::new(100, 2);
@@ -129,7 +130,12 @@ fn damage(seed: u64) -> usize {
         found.retain(|built| built.first_input() == coin);
         for built in &found {
             let mut same = built.tx().clone();
-            same.output[1].value = good.tx.output[1].value;
+            same.output[1].value = found[0].tx().output[1].value;
+            assert_eq!(same, *found[0].tx(), "seed {seed}");
+        }
+        if let Some(first) = found.first() {
+            let mut same = first.tx().clone();
+            (same.output[1].value, same.lock_time) = (good.tx.output[1].value, good.tx.lock_time);
             assert_eq!(same, good.tx, "seed {seed}");
         }
         assert!(found.windows(2).all(|pair| pair[1].value() < pair[0].value()), "seed {seed}");

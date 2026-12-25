@@ -148,8 +148,8 @@ fn a_right_answer_and_a_wrong_record_in_the_zone() {
     let light = payer.resolver().resolve(ALICE, false, NETWORK, || NOW).unwrap();
     assert_eq!(light.uri, wrong, "the light mode trusts the zone");
     let detected = ask();
-    assert!(matches!(&detected, Err(FullError::OtherUri { dns, signed, .. }) if (dns, signed) == (&wrong, &right)));
-    refused("REQ-126", "wrong-dns-record-detected", detected, &format!("gives {right}; pay to neither"));
+    refused("REQ-126", "wrong-dns-record-detected", detected.as_ref(), &format!("gives {right}; pay to neither"));
+    assert!(matches!(detected, Err(FullError::OtherUri { dns, signed, .. }) if (&dns, &signed) == (&wrong, &right)));
 
     payer.zone.set(ALICE, &right);
     assert_eq!(ask().unwrap().answer.uri, right);
@@ -336,6 +336,12 @@ fn each_answer_without_a_holder_has_its_word_and_a_sentence() {
         let start = format!("the answer for {label} is \"{says}\": {sentence}, so nobody is paid (");
         assert!(error.to_string().starts_with(&start), "{error}");
     }
+    // the source fails while the program reads the log
+    let fails = |fault| word(&ask("alice", &chain.failing(fault)).unwrap_err());
+    let faults = [SourceError::Cut, SourceError::InitialDownload, SourceError::MissingBlocks { blocks: 5, headers: 6 }];
+    let fact = "with a cut answer and with a node that still loads";
+    equal("REQ-34", "error-is-unknown", faults.map(fails), [(); 3].map(|()| "unknown".to_owned()), fact);
+    equal("REQ-34", "time-out-is-unknown", fails(SourceError::TimeOut), "unknown".to_owned(), "with a late answer");
     assert_eq!(payer.zone.queries(), Vec::<String>::new(), "the DNS cannot name a holder");
 
     // a source that does not open, and a server that the user does not trust

@@ -677,6 +677,22 @@ fn the_board_is_readable_during_a_step() {
     assert_eq!(status.check(&sale("alice", 9, 130)), Some(Ok(())));
 }
 
+/// With a node of another network the operator does not know the state of the log, so it makes no offer.
+#[test]
+fn a_wrong_node_makes_the_state_unknown() {
+    let office = Office::usual();
+    let (mut writer, mut sales) = (office.writer(), TestSales::default());
+    let board = writer.board();
+    assert_eq!(writer.step(&mut sales).unwrap(), Step::Nothing);
+    let known = board.status();
+    assert_eq!(known.state, LogState::Open);
+    office.lab.core.load_blocks("main");
+    assert!(writer.step(&mut sales).is_err());
+    let status = board.status();
+    assert_eq!(status.state, LogState::Unknown);
+    assert_eq!(status.names.as_ref().map(|names| names.tip), known.names.as_ref().map(|names| names.tip));
+}
+
 /// The second signer has a node of its own that gets the blocks later.
 #[test]
 fn a_signer_with_a_node_behind() {

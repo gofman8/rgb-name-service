@@ -853,7 +853,10 @@ mod tests {
             });
             Electrum::connect_from(checkpoint, &address, true, Network::Regtest, Limits::default())
         };
-        let checkpoint = |height: u64| Checkpoint { height, header: headers[height as usize] };
+        let checkpoint = |height: u64| {
+            let times = std::array::from_fn(|back| headers[height as usize - 1 - back].time);
+            Checkpoint { height, header: headers[height as usize], times }
+        };
         let tip = Tip { hash: headers[4_050].block_hash(), height: 4_050, time: headers[4_050].time.into() };
         for (start, base, asked) in [
             (None, 0, [json!([0, 2_016]), json!([2_016, 2_016]), json!([4_032, 19])].to_vec()),

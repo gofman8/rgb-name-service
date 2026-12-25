@@ -88,6 +88,23 @@ fn main() {
     assert_eq!([field(&printed, "mode"), field(&printed, "URI")], [Some("full"), Some(uri(&record))]);
     assert!(field(&printed, "trust").is_some_and(|trust| trust.starts_with("only your own node")), "{printed}");
 
+    // the same answer over an Electrum server, but only if the payer trusts it
+    let server = s.world.stack.electrs().to_owned();
+    let over = |trust: &[&str]| {
+        s.zone.ask(
+            "resolve",
+            LABEL,
+            &[&["--network", "regtest", "--full", &file, "--electrum", &server], trust].concat(),
+        )
+    };
+    let printed = over(&["--trust-electrum"]).expect("an answer");
+    let trust = field(&printed, "trust").unwrap_or_default();
+    let found = (field(&printed, "mode"), field(&printed, "URI"), trust.contains(&server));
+    let fact = format!("the full mode over the Electrum server {server} gives the URI of the holder");
+    equal("REQ-51", "same-answer-as-the-own-node", found, (Some("full"), Some(uri(&record)), true), fact);
+    let refusal = over(&[]).expect_err("a server without trust");
+    assert!(refusal.contains("is \"unknown\""), "{refusal}");
+
     // without an argument the root, the publishers and the node of the wallet count
     let printed = s.paid("second-payment-on-same-record", LABEL, 4, &[]);
     assert!(field(&printed, "mode").is_some_and(|mode| mode.starts_with("full, with the root of the wallet")));

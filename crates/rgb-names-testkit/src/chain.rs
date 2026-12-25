@@ -99,6 +99,11 @@ impl TestChain {
         TestChain { tip: height, ..Default::default() }
     }
 
+    /// The same chain behind a source that fails.
+    pub fn failing(&self, fault: SourceError) -> Self {
+        TestChain { fault: Some(fault), ..self.clone() }
+    }
+
     pub fn height(&self) -> u32 {
         self.tip
     }

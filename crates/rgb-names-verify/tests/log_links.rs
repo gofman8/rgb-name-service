@@ -232,11 +232,12 @@ fn every_transaction_of_a_link_stands_in_the_chain() {
     }
 
     // the appends of the next log are deep, and the last transaction that the link needs gets its block now
-    for (case, pays, missing) in
-        [("appends-behind-a-young-link-wait", false, "link"), ("appends-behind-a-young-payment-wait", true, "payment")]
-    {
-        let takes = if pays { Takes::Nothing } else { Takes::Right };
-        let (mut operator, late) = linked(takes, false, pays, missing);
+    for (case, takes, moves, missing) in [
+        ("appends-behind-a-young-link-wait", Takes::Right, false, "link"),
+        ("appends-behind-a-young-link-wait", Takes::Right, true, "move"),
+        ("appends-behind-a-young-payment-wait", Takes::Nothing, false, "payment"),
+    ] {
+        let (mut operator, late) = linked(takes, moves, missing == "payment", missing);
         operator.mine(&late[0]);
         let says: Vec<_> = (1..=DEPTH)
             .map(|confirmations| {

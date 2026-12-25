@@ -465,7 +465,13 @@ fn failures(s: &mut Scenario, root: &mut Root) {
     let time = node.newest(now()).expect("the newest block").0.time;
     assert_eq!(ask(&node, time + MAX_TIP_AGE, id, &copy, &names, &[]), Ok(good));
     let late = ask(&node, time + MAX_TIP_AGE + 1, id, &copy, &names, &[]).expect("an answer");
-    assert!(names.iter().all(|name| late.word(name) == "unknown"), "{late:?}");
+    let words: Vec<_> = names.iter().map(|name| late.word(name)).collect();
+    let fact = format!(
+        "{} names with a newest block that is {} s old, and not with {MAX_TIP_AGE} s",
+        words.len(),
+        MAX_TIP_AGE + 1
+    );
+    equal("REQ-34", "stale-tip-is-unknown", words, names.iter().map(|_| "unknown".to_owned()).collect(), fact);
     s.readers.node.honest();
 
     let (node, server) = (s.readers.core(Network::Regtest, SHORT), s.readers.electrum(SHORT));
