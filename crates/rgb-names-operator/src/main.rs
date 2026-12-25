@@ -2,19 +2,27 @@
 use std::error::Error;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use bitcoin::hashes::{Hash, sha256};
 use bitcoin::hex::{DisplayHex, FromHex};
-use bitcoin::{Network, Txid, XOnlyPublicKey};
+use bitcoin::{Amount, Network, OutPoint, Txid, XOnlyPublicKey};
 use clap::{Args, Parser, Subcommand};
-use rgb_names::audit_log::{LogKeys, Rules, file};
+use rgb_names::audit_log::{Line, LogKeys, Rules, file};
 use rgb_names::clock::now;
 use rgb_names::root::{ChainNet, bitcoin_network, network};
 use rgb_names::spec::RULE_SET;
-use rgb_names_chain::{Core, Limits};
+use rgb_names_chain::{Core, Limits, Source};
+use rgb_names_operator::journal::OwnLog;
 use rgb_names_operator::new_log::{address, check_keys, coins, genesis};
 use rgb_names_operator::numbers::Numbers;
+use rgb_names_operator::offline::{Made, RequestForm, SignaturesForm};
+use rgb_names_operator::sales::NoSales;
+use rgb_names_operator::settings::{SignerForm, read};
+use rgb_names_operator::signer::Signer;
+use rgb_names_operator::writer::{Writer, add_log};
+use rgb_names_operator::{lines, offline, signer_http};
 use rgbstd::Operation;
 
 type Outcome = Result<(), Box<dyn Error>>;
@@ -35,6 +43,136 @@ enum Command {
     Addresses(Keys),
     /// Write the file of a new log, whose two coins stand in one payment
     NewLog(NewLog),
+    /// Run the program that holds one daily key and signs the appends
+    Signer(Folder),
+    /// Allow one signature for a key line or a settings line on the computer of a signer
+    Allow(LineOf),
+    /// Order a key line or a settings line, which both signers have to allow
+    Line(LineOf),
+    /// Name a payment to the log address, which the next append spends
+    Refill(Refill),
+    /// Write into the log what is possible now, one step after the other
+    Step(Folder),
+    /// Say what happened to the last log coin
+    Look(Folder),
+    /// Compare a text with the terms with its hash in the log
+    Terms(Terms),
+    /// Write the request that puts the link right on another coin
+    Move(MakeRequest),
+    /// Write the request that ends this log and goes on in the newest one that lies ready
+    Link(MakeRequest),
+    /// Show a request in words, and sign it with an offline key after a yes
+    Offline(Offline),
+    /// Send a link or a move with the signatures of two offline keys
+    Finish(Finish),
+}
+
+/// The two public files of a step with the offline keys.
+#[derive(Args)]
+struct MakeRequest {
+    #[command(flatten)]
+    folder: Folder,
+    /// The fee in satoshis in the place of the lowest one
+    #[arg(long, value_name = "SAT")]
+    fee: Option<u64>,
+    /// The new file with the request
+    #[arg(long, value_name = "FILE")]
+    out: PathBuf,
+}
+
+#[derive(Args)]
+struct Offline {
+    #[command(flatten)]
+    folder: Folder,
+    /// The file with the request
+    #[arg(long, value_name = "FILE")]
+    request: PathBuf,
+    /// Sign what the program shows
+    #[arg(long, requires = "out")]
+    yes: bool,
+    /// The new file with the signatures
+    #[arg(long, value_name = "FILE", requires = "yes")]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct Finish {
+    #[command(flatten)]
+    folder: Folder,
+    /// The file with the request
+    #[arg(long, value_name = "FILE")]
+    request: PathBuf,
+    /// The two files with signatures
+    #[arg(long, value_name = "FILE", num_args = 2, required = true)]
+    signatures: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+struct Refill {
+    #[command(flatten)]
+    folder: Folder,
+    /// The output at the log address
+    #[arg(long, value_name = "TXID:VOUT")]
+    coin: OutPoint,
+}
+
+#[derive(Args)]
+struct Terms {
+    #[command(flatten)]
+    folder: Folder,
+    /// The file with the terms
+    #[arg(long, value_name = "FILE")]
+    text: PathBuf,
+}
+
+#[derive(Args)]
+struct Folder {
+    /// The folder of the program with its file settings.json
+    #[arg(long, value_name = "DIR")]
+    folder: PathBuf,
+}
+
+/// A line that only a person can ask for.
+#[derive(Args)]
+struct LineOf {
+    #[command(flatten)]
+    folder: Folder,
+    #[command(subcommand)]
+    line: PersonLine,
+}
+
+#[derive(Subcommand)]
+enum PersonLine {
+    /// The next offer key
+    Key {
+        /// The public key, x-only
+        #[arg(value_name = "KEY")]
+        key: XOnlyPublicKey,
+    },
+    /// The maximum term, the grace period and the text with the terms
+    Settings {
+        /// The maximum term in blocks
+        #[arg(long, value_name = "BLOCKS")]
+        term: u32,
+        /// The grace period in blocks
+        #[arg(long, value_name = "BLOCKS")]
+        grace: u32,
+        /// The file with the terms, whose SHA-256 stands in the line
+        #[arg(long, value_name = "FILE")]
+        terms: PathBuf,
+    },
+}
+
+impl PersonLine {
+    fn read(&self) -> Result<Line, Box<dyn Error>> {
+        Ok(match self {
+            PersonLine::Key { key } => Line::Key(key.serialize()),
+            PersonLine::Settings { term, grace, terms } => {
+                let terms = hash_of(terms)?;
+                Line::Settings { term: *term, grace: *grace, terms }
+            }
+        })
+    }
 }
 
 /// The public keys behind the addresses of a log.
@@ -79,6 +217,19 @@ struct NewLog {
     /// The new file of the log
     #[arg(long, value_name = "FILE")]
     out: PathBuf,
+    /// The folder of the operator. The first log is its root, and each later one lies ready for a link
+    #[arg(long, value_name = "DIR")]
+    folder: Option<PathBuf>,
+}
+
+/// The SHA-256 of a file.
+fn hash_of(path: &Path) -> std::io::Result<[u8; 32]> {
+    Ok(sha256::Hash::hash(&fs::read(path)?).to_byte_array())
+}
+
+/// Writes a file that does not exist yet.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(bytes)
 }
 
 fn network_of(name: &str) -> Result<ChainNet, String> {
@@ -128,12 +279,136 @@ impl NewLog {
         let node = core(&self.node, &self.node_login, node)?;
         let coins = coins(&node, &keys, rules.depth, self.payment, now())?;
         let genesis = genesis(network, &rules, &keys, &coins)?;
-        let bytes = file::save(&file::assemble(&genesis, vec![])?)?;
-        fs::OpenOptions::new().write(true).create_new(true).open(&self.out)?.write_all(&bytes)?;
+        write_new(&self.out, &file::save(&file::assemble(&genesis, vec![])?)?)?;
+        if let Some(folder) = &self.folder {
+            let payment = node.transaction(&self.payment)?.ok_or("the node does not have the payment")?;
+            add_log(folder, &OwnLog::new(genesis.clone(), keys, &coins, payment))?;
+        }
         let mut out = std::io::stdout().lock();
         writeln!(out, "contract ID: {}", genesis.contract_id().to_byte_array().as_hex())?;
         writeln!(out, "log coin: {} with {} sat", coins.log.outpoint, coins.log.output.value.to_sat())?;
         writeln!(out, "link coin: {} with {} sat", coins.link.outpoint, coins.link.output.value.to_sat())?;
+        Ok(())
+    }
+}
+
+impl Folder {
+    fn signer(&self) -> Outcome {
+        let form = SignerForm::load(&self.folder)?;
+        let signer = Signer::open(&self.folder, &form)?;
+        let runtime = tokio::runtime::Runtime::new()?;
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind(form.listen).await?;
+            let (address, root, count) = (listener.local_addr()?, signer.root(), signer.count());
+            println!("the signer of the root {root} with {count} signed appends listens on http://{address}");
+            Ok(signer_http::serve(signer, listener).await?)
+        })
+    }
+}
+
+impl MakeRequest {
+    /// Writes the request and says what it does.
+    fn write(&self, made: &Made) -> Outcome {
+        write_new(&self.out, &serde_json::to_vec(&made.request)?)?;
+        print!("{}", made.text);
+        if made.missing > Amount::ZERO {
+            println!(
+                "the link coin of the next log holds {} sat too little for the money of both logs",
+                made.missing.to_sat()
+            );
+        }
+        println!("the request for {} waits for two offline keys", made.tx);
+        Ok(())
+    }
+
+    fn make_move(&self) -> Outcome {
+        self.write(&Writer::open(&self.folder.folder)?.make_move(self.fee)?)
+    }
+
+    fn make_link(&self) -> Outcome {
+        self.write(&Writer::open(&self.folder.folder)?.make_link(self.fee)?)
+    }
+}
+
+impl Offline {
+    fn run(&self) -> Outcome {
+        let program = offline::Offline::open(&self.folder.folder)?;
+        let request: RequestForm = read(&self.request)?;
+        let checked = program.read(&request)?;
+        print!("{}", checked.text);
+        match &self.out {
+            Some(out) if self.yes => {
+                write_new(out, &serde_json::to_vec(&program.sign(&request, &checked)?)?)?;
+                println!("signed with one offline key");
+            }
+            _ => println!("nothing is signed: --yes signs it"),
+        }
+        Ok(())
+    }
+}
+
+impl Finish {
+    fn run(&self) -> Outcome {
+        let request: RequestForm = read(&self.request)?;
+        let [first, second] = &self.signatures[..] else { return Err("two files with signatures are needed".into()) };
+        let signatures: [SignaturesForm; 2] = [read(first)?, read(second)?];
+        let step = Writer::open(&self.folder.folder)?.finish(&request, signatures.each_ref())?;
+        println!("{step}");
+        Ok(())
+    }
+}
+
+impl Folder {
+    /// Takes one step after the other until there is nothing more to do now.
+    fn step(&self) -> Outcome {
+        let mut writer = Writer::open(&self.folder)?;
+        loop {
+            let step = writer.step(&mut NoSales)?;
+            println!("{step}");
+            if !step.goes_on() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn look(&self) -> Outcome {
+        println!("{}", Writer::open(&self.folder)?.explain()?);
+        Ok(())
+    }
+}
+
+impl Refill {
+    fn run(&self) -> Outcome {
+        Writer::open(&self.folder.folder)?.refill(self.coin)?;
+        println!("the next append after its first block spends {}", self.coin);
+        Ok(())
+    }
+}
+
+impl Terms {
+    fn run(&self) -> Outcome {
+        let (own, there) = (hash_of(&self.text)?, Writer::open(&self.folder.folder)?.terms()?);
+        match there {
+            Some(there) if there == own => println!("the text is the one of the newest settings line in the log"),
+            Some(there) => {
+                return Err(format!("the log has the hash {} and not {}", there.as_hex(), own.as_hex()).into());
+            }
+            None => return Err("the log has no settings line".into()),
+        }
+        Ok(())
+    }
+}
+
+impl LineOf {
+    fn order(&self) -> Outcome {
+        lines::order(&self.folder.folder, &self.line.read()?)?;
+        println!("the next free step writes this line, if both signers allow it");
+        Ok(())
+    }
+
+    fn allow(&self) -> Outcome {
+        lines::allow(&self.folder.folder, &self.line.read()?)?;
+        println!("this signer signs this line once");
         Ok(())
     }
 }
@@ -143,6 +418,17 @@ fn main() -> ExitCode {
         Command::Rules(rules) => rules.run(),
         Command::Addresses(keys) => keys.addresses(),
         Command::NewLog(log) => log.run(),
+        Command::Signer(folder) => folder.signer(),
+        Command::Allow(line) => line.allow(),
+        Command::Line(line) => line.order(),
+        Command::Refill(refill) => refill.run(),
+        Command::Step(folder) => folder.step(),
+        Command::Look(folder) => folder.look(),
+        Command::Terms(terms) => terms.run(),
+        Command::Move(request) => request.make_move(),
+        Command::Link(request) => request.make_link(),
+        Command::Offline(request) => request.run(),
+        Command::Finish(finish) => finish.run(),
     };
     match outcome {
         Ok(()) => ExitCode::SUCCESS,

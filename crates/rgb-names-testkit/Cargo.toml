@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 amplify.workspace = true
 bitcoin.workspace = true
+bitcoinconsensus.workspace = true
 rgb-consensus.workspace = true
 rgb-names.workspace = true
 rgb-names-chain.workspace = true

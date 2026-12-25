@@ -3522,17 +3522,24 @@ dependencies = [
 name = "rgb-names-operator"
 version = "0.1.0"
 dependencies = [
+ "amplify",
+ "axum",
  "bitcoin",
  "clap",
  "rgb-names",
  "rgb-names-chain",
  "rgb-names-check",
+ "rgb-names-publisher",
+ "rgb-names-resolver",
  "rgb-names-testkit",
+ "rgb-names-verify",
  "rgb-ops",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.22",
+ "tokio",
+ "ureq",
 ]
 
 [[package]]
@@ -3579,6 +3586,7 @@ version = "0.1.0"
 dependencies = [
  "amplify",
  "bitcoin",
+ "bitcoinconsensus",
  "rgb-consensus",
  "rgb-names",
  "rgb-names-chain",

@@ -1,0 +1,275 @@
+//! The operator of a check: its folder, two signer programs, two publishers, and a seller that keeps everything in
+//! memory.
+use std::fs;
+use std::path::PathBuf;
+
+use bitcoin::absolute::LockTime;
+use bitcoin::hex::DisplayHex;
+use bitcoin::secp256k1::Secp256k1;
+use bitcoin::transaction::Version;
+use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid};
+use rgb_names::audit_log::{Id, Leaf, Line};
+use rgb_names::spec::RULE_SET;
+use rgb_names_operator::journal::{Built, Journal};
+use rgb_names_operator::sales::{Append, Paid, Sales, SalesError};
+use rgb_names_operator::writer::{Step, Writer};
+use rgb_names_testkit::uploads::Uploads;
+use rgb_names_testkit::{NETWORK, TestKeys, hash, sale};
+use rgb_names_verify::log_files::LogFiles;
+use rgb_names_verify::logs::Names;
+use rgbstd::containers::WitnessBundle;
+use rgbstd::{ContractId, Operation};
+use serde_json::json;
+
+use super::{DAILY, Lab, OneLog, VALUE, pays, run, secret_file};
+
+/// The confirmation depth of the logs.
+pub const DEPTH: u8 = 2;
+/// The fee rate of the operator.
+pub const RATE: u64 = 2;
+
+/// A seller whose buyers have paid.
+#[derive(Default)]
+pub struct TestSales {
+    pub paid: Vec<Paid>,
+    pub answers: Vec<(Id, Append)>,
+    pub returned: Vec<(Id, String)>,
+    /// It can write no answer.
+    pub is_broken: bool,
+}
+
+impl Sales for TestSales {
+    fn paid(&mut self, _names: &Names) -> Result<Vec<Paid>, SalesError> {
+        let is_open = |paid: &&Paid| self.returned.iter().all(|(offer, _)| *offer != paid.offer);
+        Ok(self.paid.iter().filter(is_open).cloned().collect())
+    }
+
+    fn answer(&mut self, offer: &Id, append: &Append) -> Result<(), SalesError> {
+        if self.is_broken {
+            return Err(SalesError("the disk is full".into()));
+        }
+        self.answers.push((*offer, append.clone()));
+        Ok(())
+    }
+
+    fn give_back(&mut self, offer: &Id, reason: &str) -> Result<(), SalesError> {
+        self.returned.push((*offer, reason.into()));
+        Ok(())
+    }
+}
+
+impl TestSales {
+    /// A buyer has paid for this line. Gives the digest of the offer.
+    pub fn pay(&mut self, line: Line, append_until: u32) -> Id {
+        let offer = hash(1_000 + self.paid.len() as u64);
+        self.paid.push(Paid { offer, line, append_until });
+        offer
+    }
+
+    /// Sells the names `<word>0`, `<word>1` and so on, with a first coin of their own.
+    pub fn sell(&mut self, word: &str, count: u64) {
+        for n in 0..count {
+            let first = self.paid.len() as u64 + 1;
+            self.pay(sale(&format!("{word}{n}"), first, 150), 1_000);
+        }
+    }
+
+    /// The transaction that the buyer of this offer has as the answer.
+    pub fn answer_of(&self, offer: &Id) -> Option<Txid> {
+        self.answers.iter().rfind(|(own, _)| own == offer).map(|(_, append)| append.txid)
+    }
+}
+
+pub struct Office {
+    pub lab: Lab,
+    pub publishers: [Uploads; 2],
+    pub folder: PathBuf,
+    pub rate: u64,
+}
+
+impl Office {
+    /// The operator with a log whose two coins hold this much.
+    pub fn new(values: [u64; 2]) -> Self {
+        let mut lab = Lab::new(100, DEPTH);
+        let keys = TestKeys::new(DAILY, super::OFFLINE);
+        lab.logs = vec![OneLog::new(&lab.core, keys, &super::rules(DEPTH), values)];
+        lab.core.mine();
+        let root = lab.logs[0].id();
+        let publisher = || Uploads::new(LogFiles::new(NETWORK, RULE_SET, root));
+        let folder = lab.path("operator");
+        fs::create_dir_all(&folder).unwrap();
+        secret_file(&folder.join("login"), "user:word");
+        lab.start_signer(1, DAILY[0]);
+        lab.start_signer(2, DAILY[1]);
+        let office = Office { publishers: [publisher(), publisher()], folder, rate: RATE, lab };
+        office.new_log(&office.lab.logs[0]);
+        office.write_settings();
+        office
+    }
+
+    pub fn usual() -> Self {
+        Office::new([VALUE, 2 * VALUE])
+    }
+
+    /// The real program makes the log from its payment and writes it into the journal.
+    pub fn new_log(&self, log: &OneLog) {
+        let (public, read) = (log.keys.public(), log.read());
+        let key_words = |keys: [bitcoin::XOnlyPublicKey; 3]| keys.map(|key| key.to_string());
+        let (daily, offline) = (key_words(public.daily), key_words(public.offline));
+        let rules = read.rules().write().to_lower_hex_string();
+        let payment = read.append_coin().unwrap().txid.to_string();
+        let id = super::id_text(log.id());
+        let out = self.lab.path(&format!("{id}.rgb"));
+        let (login, out, folder) = (self.folder.join("login"), out.to_str().unwrap().to_owned(), self.folder.to_str());
+        let mut words = vec!["new-log", "--network", "regtest", "--rules", &rules, "--payment", &payment];
+        words.extend(["--node", &self.lab.core.url, "--node-login", login.to_str().unwrap(), "--out", &out]);
+        words.extend(["--folder", folder.unwrap(), "--daily"]);
+        words.extend(daily.iter().map(String::as_str));
+        words.push("--offline");
+        words.extend(offline.iter().map(String::as_str));
+        assert!(run(&words).unwrap().contains(&id));
+    }
+
+    /// A next log with other daily keys that lies ready.
+    pub fn next_log(&self, daily: [u8; 3], values: [u64; 2]) -> OneLog {
+        let log = OneLog::new(&self.lab.core, TestKeys::new(daily, super::OFFLINE), &super::rules(DEPTH), values);
+        self.lab.core.mine();
+        self.new_log(&log);
+        log
+    }
+
+    pub fn write_settings(&self) {
+        let settings = json!({ "log": {
+            "network": "regtest", "root": self.lab.root(), "node": { "url": self.lab.core.url, "loginFile": "login" },
+            "signers": self.lab.signers.iter().map(|signer| &signer.url).collect::<Vec<_>>(),
+            "publishers": self.publishers.each_ref().map(|publisher| &publisher.address), "feeRate": self.rate,
+        } });
+        fs::write(self.folder.join("settings.json"), settings.to_string()).unwrap();
+    }
+
+    pub fn set_rate(&mut self, rate: u64) {
+        self.rate = rate;
+        self.write_settings();
+    }
+
+    /// The signer runs again, at another address.
+    pub fn start_signer_again(&mut self, n: usize) {
+        self.lab.signers[n].start_again();
+        self.write_settings();
+    }
+
+    pub fn writer(&self) -> Writer {
+        Writer::open(&self.folder).unwrap()
+    }
+
+    /// One step of a program that starts new.
+    pub fn step(&self, sales: &mut TestSales) -> Result<Step, String> {
+        self.writer().step(sales).map_err(|e| e.to_string())
+    }
+
+    /// The transaction that the next step sends.
+    #[track_caller]
+    pub fn sent(&self, sales: &mut TestSales) -> Txid {
+        match self.step(sales) {
+            Ok(Step::Sent { tx, .. }) => tx,
+            other => panic!("the step sends nothing: {other:?}"),
+        }
+    }
+
+    /// Steps until there is nothing to do now. Gives the last one.
+    pub fn work(&self, sales: &mut TestSales) -> Step {
+        let mut writer = self.writer();
+        loop {
+            let step = writer.step(sales).unwrap();
+            if !step.goes_on() {
+                return step;
+            }
+        }
+    }
+
+    /// Runs the real program with this command and the folder of the operator.
+    pub fn run(&self, command: &str, words: &[&str]) -> Result<String, String> {
+        run(&[&[command, "--folder", self.folder.to_str().unwrap()], words].concat())
+    }
+
+    /// Both signers allow the line, and the operator gets it.
+    pub fn order(&self, words: &[&str]) {
+        self.allow(words);
+        self.run("line", words).unwrap();
+    }
+
+    pub fn allow(&self, words: &[&str]) {
+        for signer in &self.lab.signers {
+            run(&[&["allow", "--folder", signer.folder.to_str().unwrap()], words].concat()).unwrap();
+        }
+    }
+
+    pub fn journal(&self) -> Vec<Built> {
+        Journal::open(&self.folder, None).unwrap().operations
+    }
+
+    /// The lab gets the operations of the last log that the first publisher has, so it can build on them.
+    pub fn sync(&mut self) {
+        let log = self.lab.logs.last_mut().unwrap();
+        log.bundles =
+            self.publishers[0].file(log.genesis.contract_id()).map(|file| file.bundles.to_vec()).unwrap_or_default();
+    }
+
+    /// A thief with two daily keys spends the last log coin.
+    pub fn steal(&mut self, new: impl Fn(&Lab) -> WitnessBundle) -> Transaction {
+        self.sync();
+        let witness = self.lab.sign_with_test_keys(new(&self.lab));
+        self.lab.core.send(&witness.tx).unwrap();
+        witness.tx
+    }
+
+    /// The same with a payment that no log shows. It pays its fee from the coin.
+    pub fn steal_coin(&self, coin: OutPoint, output: TxOut, to: &ScriptBuf, leaf: Leaf) -> Transaction {
+        let value = output.value.to_sat() - 1_000;
+        let mut tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: coin,
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                ..Default::default()
+            }],
+            output: vec![pays(&ScriptBuf::new_op_return([0; 32]), 0), pays(to, value)],
+        };
+        self.lab.log().keys.sign(&Secp256k1::new(), &mut tx, &[output], 0, leaf);
+        self.lab.core.send(&tx).unwrap();
+        tx
+    }
+
+    /// The last log coin of the operator with its output.
+    pub fn coin(&mut self) -> (OutPoint, TxOut) {
+        self.sync();
+        self.lab.coin()
+    }
+
+    /// The labels of the sales in the logs of both publishers, in their order.
+    pub fn labels(&self) -> Vec<String> {
+        let [first, second] = self.publishers.each_ref().map(|publisher| {
+            let logs = self.lab.logs.iter().filter_map(|log| publisher.file(log.id()));
+            logs.flat_map(|file| labels(&file)).collect::<Vec<_>>()
+        });
+        assert_eq!(first, second);
+        first
+    }
+
+    pub fn root(&self) -> ContractId {
+        self.lab.logs[0].id()
+    }
+}
+
+fn labels(file: &rgbstd::containers::Transfer) -> Vec<String> {
+    let log = rgb_names::audit_log::Log::read(NETWORK, &RULE_SET, file).unwrap();
+    let entries = log.appends().iter().flat_map(|append| append.entries.clone());
+    let lines = entries.filter_map(|entry| rgb_names::audit_log::read_entry(&entry)).flatten();
+    lines.filter_map(|line| line.label().map(|label| String::from_utf8(label.into()).unwrap())).collect()
+}
+
+/// The output that a transaction spends first.
+pub fn first_input(tx: &Transaction) -> OutPoint {
+    tx.input[0].previous_output
+}

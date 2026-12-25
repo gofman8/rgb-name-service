@@ -1,6 +1,7 @@
 //! What the checks of several crates share: a made-up chain, an operator on it with test keys, false forms of an
 //! append, the export of a copy for a reader in another language, and servers that answer as a check wants. It ends the
 //! check at the first surprise.
+pub mod bitcoin_core;
 pub mod chain;
 pub mod dice;
 pub mod export;
@@ -13,6 +14,7 @@ pub mod server;
 pub mod source;
 pub mod stranger;
 pub mod token;
+pub mod uploads;
 pub mod worked;
 
 pub use chain::{Question, TestChain};

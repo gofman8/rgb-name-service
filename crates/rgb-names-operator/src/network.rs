@@ -1,0 +1,486 @@
+//! Finds where the operations of the journal stand: in the chain, in the network, or nowhere, and who else spent a coin
+//! of the log. It keeps the files of the logs as they stand there.
+use std::collections::HashMap;
+
+use bitcoin::{Amount, OutPoint, Transaction, Txid};
+use rgb_names::audit_log::schema::{APPEND, LINK, MOVE};
+use rgb_names::audit_log::{LogError, Tx};
+use rgb_names::clock::now;
+use rgb_names::spec::RULE_SET;
+use rgb_names_chain::{Core, Source, SourceError, at_newest_block};
+use rgb_names_resolver::logs::id_text;
+use rgb_names_verify::log_files::{LogFiles, LogFilesError};
+use rgb_names_verify::logs::{Known, Names, ReadError, read};
+use rgbstd::{ChainNet, ContractId, TransitionType};
+
+use crate::journal::{Built, Entry, Journal, JournalError, OwnLog, Place};
+use crate::node;
+
+/// How often a look starts again because a new block came.
+const LOOKS: usize = 5;
+
+#[derive(Debug, thiserror::Error)]
+pub enum NetworkError {
+    #[error(transparent)]
+    Source(#[from] SourceError),
+    #[error(transparent)]
+    Journal(#[from] JournalError),
+    #[error(transparent)]
+    Files(#[from] LogFilesError),
+    #[error(transparent)]
+    Log(#[from] LogError),
+    #[error(transparent)]
+    Read(#[from] ReadError),
+    #[error("the journal does not hold the log {0}")]
+    NoLog(String),
+    #[error("the node knows neither the coin {0} nor a transaction that spends it")]
+    NoCoin(OutPoint),
+    #[error("the newest block of the node does not count")]
+    OldTip,
+}
+
+/// What somebody else did with a coin of the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// This transaction spends the last log coin and has no block yet.
+    Waiting { tx: Txid, coin: OutPoint },
+    /// A payment to another address spent the last log coin.
+    Payment { tx: Txid },
+    /// A transaction that looks like an append spent the last log coin, and nobody can read it.
+    Unreadable { tx: Txid },
+    /// Two such transactions stand in the chain, the second one at this height.
+    TwoUnknown { first: Txid, second: Txid, height: u32 },
+    /// This transaction spends the link coin. None: it has no block yet.
+    LinkCoin { tx: Txid, height: Option<u32> },
+}
+
+impl Trouble {
+    /// The height of the block that ends the log for good.
+    pub fn end(&self) -> Option<u32> {
+        match self {
+            Trouble::TwoUnknown { height, .. } => Some(*height),
+            Trouble::LinkCoin { height, .. } => *height,
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Trouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Trouble::Waiting { tx, coin } => {
+                write!(
+                    f,
+                    "the unconfirmed transaction {tx}, which this program did not make, spends the log coin {coin}"
+                )
+            }
+            Trouble::Payment { tx } => write!(f, "the payment {tx}, which is no append, spent the last log coin"),
+            Trouble::Unreadable { tx } => {
+                write!(f, "the transaction {tx} looks like an append, and nobody can read it")
+            }
+            Trouble::TwoUnknown { first, second, .. } => {
+                write!(f, "two unknown transactions stand in the chain behind the last append: {first} and {second}")
+            }
+            Trouble::LinkCoin { tx, height: None } => {
+                write!(f, "the unconfirmed transaction {tx}, which this program did not make, spends the link coin")
+            }
+            Trouble::LinkCoin { tx, .. } => {
+                write!(f, "the transaction {tx}, which this program did not make, spent the link coin")
+            }
+        }
+    }
+}
+
+/// Where the last log ends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    /// The last log coin exists, and nothing spends it.
+    Open {
+        coin: OutPoint,
+        value: Amount,
+    },
+    /// This link of the operator waits for its first block.
+    Link(Txid),
+    Trouble(Trouble),
+}
+
+/// The logs at one newest block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct View {
+    /// The height of the newest block.
+    pub tip: u32,
+    /// The log that goes on.
+    pub log: ContractId,
+    /// Its newest append in the network. None: it has none.
+    pub last: Option<Txid>,
+    pub end: End,
+    /// The coin of the newest link right.
+    pub link_coin: OutPoint,
+    /// A link or a move that the offline keys signed and that is not in the network.
+    pub lost: Option<Txid>,
+    /// Output 1 of the link that leads to this log.
+    pub money: Option<OutPoint>,
+}
+
+/// Where an operation stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stand {
+    Chain,
+    Waits,
+    Nowhere,
+}
+
+/// The journal, the node, and the files of the logs.
+pub struct Network {
+    pub journal: Journal,
+    pub files: LogFiles,
+    pub node: Core,
+    network: ChainNet,
+    root: ContractId,
+    known: Known,
+}
+
+impl Network {
+    pub fn new(journal: Journal, node: Core, network: ChainNet, root: ContractId) -> Self {
+        Network { journal, files: LogFiles::new(network, RULE_SET, root), node, network, root, known: Known::default() }
+    }
+
+    pub fn log(&self, id: ContractId) -> Result<&OwnLog, NetworkError> {
+        self.journal.log(id).ok_or_else(|| NetworkError::NoLog(id_text(id)))
+    }
+
+    /// Reads where everything stands, and the names there.
+    pub fn look(&mut self) -> Result<(View, Names), NetworkError> {
+        for _ in 0..LOOKS {
+            self.journal.refresh()?;
+            let view = self.view()?;
+            let copy = self.files.copy();
+            let names = at_newest_block(&self.node, now(), |chain| {
+                read(self.network, self.root, &RULE_SET, copy, None, &self.known, chain)
+            })?;
+            if names.old {
+                return Err(NetworkError::OldTip);
+            }
+            if names.tip == view.tip {
+                return Ok((view, names));
+            }
+        }
+        Err(SourceError::NewBlocks.into())
+    }
+
+    fn view(&mut self) -> Result<View, NetworkError> {
+        let tip = u32::try_from(self.node.newest(now())?.0.height).unwrap_or(u32::MAX);
+        self.drop_old_places()?;
+        let (mut log, mut money) = (self.root, None);
+        // each log has another ID, so the links end
+        loop {
+            let (link, lost) = self.newest(log, LINK, tip)?;
+            let Some((link, stand)) = link else { return self.open_log(tip, log, lost, money) };
+            let last = self.journal.operation(&link).and_then(|link| link.behind);
+            self.keep(log, last, Some(link), stand)?;
+            let link_coin = OutPoint::new(link, 1);
+            if stand == Stand::Waits {
+                return Ok(View { tip, log, last, end: End::Link(link), link_coin, lost: None, money });
+            }
+            let next = self.files.log(log).and_then(|log| log.link()).map(|link| link.next_log);
+            (log, money) = (self.log(next.unwrap_or(log))?.id(), Some(link_coin));
+        }
+    }
+
+    /// The log without a link in the network.
+    fn open_log(
+        &mut self,
+        tip: u32,
+        log: ContractId,
+        lost_link: Option<Txid>,
+        money: Option<OutPoint>,
+    ) -> Result<View, NetworkError> {
+        let (moved, lost_move) = self.newest(log, MOVE, tip)?;
+        let moved = moved.map(|(moved, _)| moved);
+        let own = self.log(log)?;
+        let [(first, _), (first_link, _)] = own.coins.clone();
+        let link_coin = moved.map_or(first_link, |moved| OutPoint::new(moved, 1));
+        let last = self.last_append(log, first)?;
+        let (last, end) = match last {
+            Some((last, coin, value)) => (last, End::Open { coin, value }),
+            None => {
+                let (last, trouble) = self.trouble(log, tip)?;
+                (last, End::Trouble(trouble))
+            }
+        };
+        let foreign = self.foreign_link(log, link_coin, tip)?;
+        self.keep(log, last, moved, Stand::Waits)?;
+        // one that spends another coin than the link coin can never come again
+        let can_come = |tx: &Txid| self.journal.operation(tx).is_some_and(|built| built.first_input() == link_coin);
+        let lost = [lost_link, lost_move].into_iter().flatten().find(can_come);
+        let end = foreign.map_or(end, End::Trouble);
+        Ok(View { tip, log, last, end, link_coin, lost, money })
+    }
+
+    /// A reorganization took these blocks away.
+    fn drop_old_places(&mut self) -> Result<(), NetworkError> {
+        while let Some(newest) = self.journal.places.values().max_by_key(|place| place.height()).cloned() {
+            if self.is_active(newest.height(), &newest.block)? {
+                break;
+            }
+            self.journal.places.retain(|_, place| place.height() < newest.height());
+        }
+        for (tx, block) in std::mem::take(&mut self.journal.others) {
+            let height = tx.proof.as_ref().map_or(0, |proof| proof.block_height.get());
+            if self.is_active(height, &block)? {
+                self.journal.others.push((tx, block));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_active(&self, height: u32, block: &bitcoin::BlockHash) -> Result<bool, SourceError> {
+        match self.node.block_hash(height.into()) {
+            // the chain is shorter now
+            Err(SourceError::Refused { .. }) => Ok(false),
+            found => Ok(found? == *block),
+        }
+    }
+
+    /// Where a link or a move of the journal stands.
+    fn stand(&mut self, tx: Txid, coin: OutPoint, from: u32, tip: u32) -> Result<Stand, NetworkError> {
+        let is_placed = self.journal.places.contains_key(&tx);
+        if is_placed || node::coin(&self.node, OutPoint::new(tx, 1), false)?.is_some() {
+            return Ok(Stand::Chain);
+        }
+        if node::entry(&self.node, tx)?.is_some() {
+            return Ok(Stand::Waits);
+        }
+        if !self.is_spent_in_chain(coin)? {
+            return Ok(Stand::Nowhere);
+        }
+        // its own output 1 can be spent too
+        match self.spender(coin, from, tip) {
+            Ok((spender, _)) if spender.compute_txid() == tx => Ok(Stand::Chain),
+            Ok(_) | Err(NetworkError::NoCoin(_)) => Ok(Stand::Nowhere),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// No block of the chain leaves the coin unspent, and its transaction does not wait.
+    fn is_spent_in_chain(&self, coin: OutPoint) -> Result<bool, NetworkError> {
+        Ok(node::coin(&self.node, coin, false)?.is_none() && node::entry(&self.node, coin.txid)?.is_none())
+    }
+
+    /// The newest operation of this kind in the network, and the newest one of all if it is not there.
+    #[expect(clippy::type_complexity)]
+    fn newest(
+        &mut self,
+        log: ContractId,
+        kind: TransitionType,
+        tip: u32,
+    ) -> Result<(Option<(Txid, Stand)>, Option<Txid>), NetworkError> {
+        let kinds = [kind];
+        let all = self.journal.newest(log, &kinds).map(|built| (built.id(), built.first_input(), built.height));
+        let all: Vec<_> = all.collect();
+        for (tx, coin, from) in &all {
+            let stand = self.stand(*tx, *coin, *from, tip)?;
+            if stand != Stand::Nowhere {
+                return Ok((Some((*tx, stand)), all.first().map(|first| first.0).filter(|first| first != tx)));
+            }
+        }
+        Ok((None, all.first().map(|first| first.0)))
+    }
+
+    /// The newest append whose log coin nothing spends, or the first log coin. None: something spends each of them.
+    fn last_append(
+        &self,
+        log: ContractId,
+        first: OutPoint,
+    ) -> Result<Option<(Option<Txid>, OutPoint, Amount)>, NetworkError> {
+        for built in self.journal.newest(log, &[APPEND]) {
+            if let Some(coin) = node::coin(&self.node, built.coin(), true)? {
+                return Ok(Some((Some(built.id()), built.coin(), coin.output.value)));
+            }
+            // every coin before an append in the chain is spent
+            if self.journal.places.contains_key(&built.id()) {
+                return Ok(None);
+            }
+        }
+        Ok(node::coin(&self.node, first, true)?.map(|coin| (None, first, coin.output.value)))
+    }
+
+    /// Follows the log coin from the newest append in the chain to the transaction of somebody else. Gives also the
+    /// last append of the operator.
+    fn trouble(&mut self, log: ContractId, tip: u32) -> Result<(Option<Txid>, Trouble), NetworkError> {
+        let own = self.log(log)?;
+        let address = own.keys.log_address();
+        let placed = self.journal.newest(log, &[APPEND]).find(|built| self.journal.places.contains_key(&built.id()));
+        let mut last = placed.map(Built::id);
+        let mut coin = last.map_or(own.coins[0].0, |last| OutPoint::new(last, 1));
+        let mut from = last.and_then(|last| self.journal.places.get(&last)).map_or(own.height, Place::height);
+        loop {
+            let (tx, height) = if self.is_spent_in_chain(coin)? {
+                let (tx, height) = self.spender(coin, from, tip)?;
+                (tx.compute_txid(), Some((tx, height)))
+            } else {
+                (self.node.spender(&coin)?.ok_or(NetworkError::NoCoin(coin))?, None)
+            };
+            if self.journal.operation(&tx).is_some() {
+                (last, coin) = (Some(tx), OutPoint::new(tx, 1));
+                from = height.map_or(from, |(_, height)| height);
+                continue;
+            }
+            let Some((found, height)) = height else { return Ok((last, Trouble::Waiting { tx, coin })) };
+            if found.output.get(1).is_none_or(|output| output.script_pubkey != address) {
+                return Ok((last, Trouble::Payment { tx }));
+            }
+            let next = OutPoint::new(tx, 1);
+            if !self.is_spent_in_chain(next)? {
+                return Ok((last, Trouble::Unreadable { tx }));
+            }
+            let (second, height) = self.spender(next, height, tip)?;
+            let trouble = Trouble::TwoUnknown { first: tx, second: second.compute_txid(), height };
+            return Ok((last, trouble));
+        }
+    }
+
+    /// Somebody else spends the link coin.
+    fn foreign_link(&mut self, log: ContractId, coin: OutPoint, tip: u32) -> Result<Option<Trouble>, NetworkError> {
+        if node::coin(&self.node, coin, true)?.is_some() {
+            return Ok(None);
+        }
+        if !self.is_spent_in_chain(coin)? {
+            let tx = self.node.spender(&coin)?.ok_or(NetworkError::NoCoin(coin))?;
+            return Ok(Some(Trouble::LinkCoin { tx, height: None }));
+        }
+        let from = match self.journal.operation(&coin.txid) {
+            Some(moved) => moved.height,
+            None => self.log(log)?.height,
+        };
+        let (tx, height) = self.spender(coin, from, tip)?;
+        Ok(Some(Trouble::LinkCoin { tx: tx.compute_txid(), height: Some(height) }))
+    }
+
+    /// The transaction in the blocks that spends the coin, with its height. One of somebody else goes into the journal,
+    /// so the next look does not search for it again.
+    fn spender(&mut self, coin: OutPoint, from: u32, to: u32) -> Result<(Transaction, u32), NetworkError> {
+        let known = self.journal.others.iter().find(|(tx, _)| tx.spends(coin));
+        if let Some((tx, proof)) = known.and_then(|(tx, _)| Some((tx.tx().clone(), tx.proof.as_ref()?))) {
+            return Ok((tx, proof.block_height.get()));
+        }
+        for height in from..=to {
+            let (hash, block) = node::block(&self.node, height)?;
+            let spends = |tx: &Transaction| tx.input.iter().any(|input| input.previous_output == coin);
+            let Some(position) = block.txdata.iter().position(spends) else { continue };
+            let tx = block.txdata[position].clone();
+            let place = node::place(hash, &block, height, position).ok_or(SourceError::NewBlocks)?;
+            if self.journal.operation(&tx.compute_txid()).is_some() {
+                self.journal.add(Entry::Place { tx: tx.compute_txid(), place })?;
+            } else {
+                self.journal.add_other(&Tx::new(tx.clone(), Some(place.proof)), place.block)?;
+            }
+            return Ok((tx, height));
+        }
+        Err(NetworkError::NoCoin(coin))
+    }
+
+    /// Brings the file of a log to these operations: the appends up to `last`, and the link or the newest move.
+    /// `stand` is the place of the link.
+    fn keep(
+        &mut self,
+        log: ContractId,
+        last: Option<Txid>,
+        other: Option<Txid>,
+        stand: Stand,
+    ) -> Result<(), NetworkError> {
+        let mut path = [self.journal.line(last), self.journal.line(other)].concat();
+        path.sort_by_key(|tx| self.journal.order(tx));
+        self.find_places(&path, stand != Stand::Waits)?;
+        self.write_file(log, &path)
+    }
+
+    /// Finds the blocks of the operations that have one and writes them into the journal.
+    fn find_places(&mut self, path: &[Txid], is_closed: bool) -> Result<(), NetworkError> {
+        let open = path.iter().filter(|tx| !self.journal.places.contains_key(*tx));
+        let open: Vec<Built> = open.filter_map(|tx| self.journal.operation(tx)).cloned().collect();
+        let mut wanted: HashMap<Txid, u32> = HashMap::new();
+        for kinds in [&[APPEND][..], &[LINK, MOVE]] {
+            let is_wanted = |built: &&Built| built.kind().is_some_and(|kind| kinds.contains(&kind));
+            let line: Vec<_> = open.iter().filter(is_wanted).collect();
+            // everything in front of a link with a block has one, and else everything in front of a coin in the chain
+            let mut count = line.len();
+            while !is_closed
+                && let Some(built) = count.checked_sub(1).and_then(|n| line.get(n))
+                && node::coin(&self.node, built.coin(), false)?.is_none()
+            {
+                count -= 1;
+            }
+            wanted.extend(line.iter().take(count).map(|built| (built.id(), built.height)));
+        }
+        let Some(from) = wanted.values().min() else { return Ok(()) };
+        let mut height = *from;
+        while !wanted.is_empty() {
+            height += 1;
+            let (hash, block) = node::block(&self.node, height)?;
+            for (position, tx) in block.txdata.iter().enumerate() {
+                let tx = tx.compute_txid();
+                if wanted.remove(&tx).is_some() {
+                    let place = node::place(hash, &block, height, position).ok_or(SourceError::NewBlocks)?;
+                    self.journal.add(Entry::Place { tx, place })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the file of a log hold exactly these operations of the journal, with their block proofs.
+    pub fn write_file(&mut self, log: ContractId, path: &[Txid]) -> Result<(), NetworkError> {
+        let genesis = self.log(log)?.genesis.clone();
+        self.files.add_log(&genesis)?;
+        let bundles = self.files.file(log).map(|file| &file.bundles[..]).unwrap_or_default();
+        let same = |(bundle, tx): (&rgbstd::containers::WitnessBundle, &Txid)| {
+            self.journal.operation(tx).is_some_and(|built| *built.tx() == bundle.tx)
+        };
+        let count = bundles.iter().zip(path).take_while(|pair| same(*pair)).count();
+        self.files.cut(log, count);
+        for tx in path.iter().skip(count) {
+            if let Some(built) = self.journal.operation(tx) {
+                self.files.add(log, &built.witness)?;
+            }
+        }
+        for (at, tx) in path.iter().enumerate() {
+            let proof = self.journal.places.get(tx).map(|place| place.proof.clone());
+            let old = self.files.log(log).and_then(|log| log.txs().get(at)).and_then(|tx| tx.proof.as_ref());
+            if old != proof.as_ref() {
+                self.files.prove(log, at, proof);
+            }
+        }
+        let old: Vec<_> = self.files.copy().others.iter().map(Tx::id).collect();
+        old.into_iter().for_each(|other| self.files.remove_other(other));
+        self.journal.others.iter().try_for_each(|(other, _)| self.files.add_other(other.clone()))?;
+        // the next log belongs to the link that names it
+        let next = self.files.log(log).and_then(|log| log.link()).map(|link| link.next_log);
+        if let Some(next) = next {
+            let genesis = self.log(next)?.genesis.clone();
+            self.files.add_log(&genesis)?;
+        }
+        Ok(())
+    }
+
+    /// Puts a link or a move of the journal at the end of the file of its log. A link stands behind the append that it
+    /// keeps or drops, and no later one.
+    pub fn put_last(&mut self, built: &Built) -> Result<(), NetworkError> {
+        let (log, tx) = (built.log(), built.id());
+        let mut path = if built.kind() == Some(LINK) {
+            [self.journal.line(built.behind), self.journal.line(Some(tx))].concat()
+        } else {
+            self.path(log)
+        };
+        path.retain(|other| *other != tx);
+        path.sort_by_key(|tx| self.journal.order(tx));
+        path.push(tx);
+        self.write_file(log, &path)
+    }
+
+    /// The operations of the file of a log.
+    pub fn path(&self, log: ContractId) -> Vec<Txid> {
+        let txs = self.files.log(log).map(|log| log.txs()).unwrap_or_default();
+        txs.iter().map(Tx::id).collect()
+    }
+}

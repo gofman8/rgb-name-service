@@ -7,14 +7,21 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+amplify.workspace = true
+axum.workspace = true
 bitcoin.workspace = true
 clap.workspace = true
 rgb-names.workspace = true
 rgb-names-chain.workspace = true
+rgb-names-publisher.workspace = true
+rgb-names-resolver.workspace = true
+rgb-names-verify.workspace = true
 rgb-ops.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 rgb-names-check.workspace = true
