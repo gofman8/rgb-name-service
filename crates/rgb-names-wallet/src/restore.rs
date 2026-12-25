@@ -303,7 +303,7 @@ mod tests {
         let mut wallet = open("first");
         let carol = Name { token: Some("rgb:token".into()), ..Name::default() };
         wallet.change_name("carol", |name| *name = carol.clone()).expect("a write");
-        let order = Order::new("alice", 11, false, Currency::Bitcoin);
+        let order = Order::new("alice", 11, false, Currency::Bitcoin, 1);
         let paid_from = PaidFrom::Bitcoin("a PSBT".into());
         let payment = Payment { txid: transaction().compute_txid(), transaction: transaction(), paid_from };
         let paid = Order { payment: Some(payment), ..order.clone() };

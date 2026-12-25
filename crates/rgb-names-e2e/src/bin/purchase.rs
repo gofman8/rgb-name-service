@@ -1,6 +1,7 @@
 //! The purchase of names from an operator on regtest, with the real program `rgb-names` and its files.
 use std::process::Child;
 
+use bitcoin::hashes::Hash;
 use bitcoin::hex::DisplayHex;
 use bitcoin::{Amount, Transaction, Txid};
 use rgb_lib::{Assignment, ReceiveAmountPolicy};
@@ -104,6 +105,22 @@ fn good_purchase(w: &mut World, alice: &Buyer) {
     equal("REQ-104", "right-entry-not-reported", reports, vec![], fact);
 }
 
+/// The price without an order, and an order without a limit.
+fn prices(w: &mut World, bob: &Buyer) {
+    w.next_offer(Word::Yes);
+    let term = TERM.to_string();
+    let ask = |more: &[&str]| bob.run(&[&["price", "bella", "--term", &term, "--currency"], more].concat());
+    assert_eq!(ask(&[BITCOIN]), Ok(format!("price: {SATS} sat")));
+    assert_eq!(ask(&[&w.units, "--renewal"]), Ok(format!("price: {UNITS} units of the asset")));
+    let asked: Vec<Value> = w.service.asked(PRICE).iter().map(|asked| asked.body["renewal"].clone()).collect();
+    assert_eq!(asked, [json!(false), json!(true)]);
+    for command in ["buy", "renew"] {
+        let refusal = bob.run(&[command, "bella", "--term", &term, "--currency", BITCOIN]).expect_err("no limit");
+        assert!(refusal.contains("--at-most <AMOUNT>"), "{refusal}");
+    }
+    assert!(w.service.asked(ORDER).is_empty() && bob.order_line("bella").is_empty());
+}
+
 /// The answers of the log without a payment. One name goes through all of them.
 fn other_answers(w: &mut World, bob: &Buyer) {
     w.next_offer(Word::Yes);
@@ -148,7 +165,7 @@ fn other_answers(w: &mut World, bob: &Buyer) {
     // the operator holds its answer until the log has another sale of the name
     w.next_offer(Word::Yes);
     w.service.change(|script| script.held = Some(ORDER));
-    let program = bob.start(&Buyer::order("bruno", BITCOIN, &[]));
+    let program = bob.start(&Buyer::order("buy", "bruno", BITCOIN, &[]));
     wait("the order arrives", || !w.service.asked(ORDER).is_empty());
     w.write(&[sale("bruno", 4, w.newest() + 40)]);
     w.blocks(DEPTH.into());
@@ -314,32 +331,70 @@ fn wrong_entries(w: &mut World, bob: &Buyer) {
 }
 
 /// An accepted payment without an entry, and its refund in bitcoin.
-fn missing_entry(w: &mut World, bob: &Buyer) {
+fn missing_entry(w: &mut World, erin: &Buyer) {
     w.next_offer(Word::Yes);
-    bob.buy("bodo", BITCOIN, &[]).expect("a purchase");
+    erin.buy("bodo", BITCOIN, &[]).expect("a purchase");
     let offer = w.service.offer();
     let of_name = |output: &str| {
         output.lines().filter(|line| line.starts_with("bodo: ")).map(str::to_owned).collect::<Vec<_>>().join("; ")
     };
     w.blocks_until(offer.append_until);
-    let before = of_name(&bob.advance());
+    let before = of_name(&erin.advance());
     w.blocks(1);
-    let after = of_name(&bob.advance());
+    let after = of_name(&erin.advance());
     let is_good = before.contains("the operator has time up to block")
         && !before.contains(BROKEN)
         && after.contains(&format!("{BROKEN}: up to block {} neither the entry nor a refund", offer.append_until));
     let fact = format!("at block {}: {before}; at the next one: {after}", offer.append_until);
     holds("REQ-104", "missing-entry-reported", is_good, fact);
 
-    let before = bob.satoshis();
-    let refund = w.stack.pay(&script(&offer.refund), Amount::from_sat(SATS)).compute_txid();
-    w.service.change(|script| script.refund = Some((refund, None)));
-    let output = of_name(&bob.advance());
-    assert!(output.contains(&format!("the refund {refund} has no confirmation")), "{output}");
+    // the first payment of a wallet has its change on the address for the refund
+    let payment = w.payment().transaction();
+    let to = script(&offer.refund);
+    assert!(payment.output.iter().any(|output| output.script_pubkey == to));
+    let own = erin.ok(&["send", &offer.refund, "--amount", &SATS.to_string()]);
+    let own: Txid = own.lines().next().and_then(|line| line.parse().ok()).expect("an ID");
+    w.blocks(DEPTH.into());
+    let refund_with = |txid: Txid| {
+        w.service.change(|script| script.refund = Some((txid, None)));
+        of_name(&erin.advance())
+    };
+    for txid in [payment.compute_txid(), own] {
+        let output = refund_with(txid);
+        assert!(output.contains(BROKEN) && !output.contains(&txid.to_string()), "{output}");
+    }
+    let again = erin.buy("bodo", BITCOIN, &[]).expect_err("a paid order");
+    assert!(again.contains("the wallet has paid the order"), "{again}");
+
+    // the operator takes the fee of the refund from the amount
+    let (before, back) = (erin.satoshis(), SATS - 400);
+    let refund = w.stack.pay(&to, Amount::from_sat(back)).compute_txid();
+    let waits = format!("the refund {refund} does not have the confirmation depth yet");
+    let output = refund_with(refund);
+    assert!(output.contains(&waits), "{output}");
+    w.blocks(u64::from(DEPTH) - 1);
+    let output = of_name(&erin.advance());
+    assert!(output.contains(&waits), "{output}");
     w.blocks(1);
-    let output = of_name(&bob.advance());
-    assert!(output.contains(&format!("the operator paid the money back with {refund}")), "{output}");
-    assert_eq!(bob.satoshis(), before + SATS);
+    let output = of_name(&erin.advance());
+    let says = format!("the operator paid {back} sat back with {refund}, and 400 sat of the payment are missing");
+    assert!(output.contains(&says) && !output.contains(BROKEN), "{output}");
+    assert_eq!(erin.satoshis(), before + back);
+    let proof = w.path("payment.json");
+    erin.ok(&["payment", "proof", "bodo", "--out", &proof]);
+    w.next_offer(Word::No("late"));
+    erin.buy("bodo", BITCOIN, &[]).expect("a new order");
+}
+
+/// The operator writes the entry and names a refund that does not exist.
+fn false_refund(w: &mut World, bob: &Buyer) {
+    w.next_offer(Word::Yes);
+    bob.buy("bert", BITCOIN, &[]).expect("a purchase");
+    w.service.change(|script| script.refund = Some((Txid::from_byte_array([1; 32]), None)));
+    let output = bob.advance();
+    assert!(output.contains("bert: waits: the refund "), "{output}");
+    let output = w.enter(bob);
+    assert!(output.contains("bert: the name works until height "), "{output}");
 }
 
 /// An append with the entry that the next link drops.
@@ -391,7 +446,7 @@ fn sent_anyway(w: &mut World, dora: &Buyer) {
     let refund_id = refund.0;
     w.service.change(|script| script.refund = Some(refund));
     let output = dora.advance();
-    assert!(output.contains(&format!("the refund {refund_id} has no confirmation")), "{output}");
+    assert!(output.contains(&format!("the refund {refund_id} does not have the confirmation depth")), "{output}");
     w.blocks(DEPTH.into());
     let output = dora.advance();
     assert!(output.contains(&format!("the operator paid the money back with {refund_id}")), "{output}");
@@ -435,7 +490,7 @@ fn killed(w: &mut World, dora: &Buyer) {
             program.wait().expect("the program ends");
         };
         w.service.change(|script| script.held = Some(ORDER));
-        stop(w, dora.start(&Buyer::order(name, &currency, &[])), ORDER);
+        stop(w, dora.start(&Buyer::order("buy", name, &currency, &[])), ORDER);
         w.service.go_on();
         w.service.change(|script| script.held = Some(PAYMENT));
         stop(w, dora.start(&["advance"]), PAYMENT);
@@ -486,17 +541,15 @@ fn renewals(w: &mut World, alice: &Buyer, dora: &Buyer) {
         rest.split(',').next().and_then(|text| text.parse().ok()).expect("a height")
     };
     let token = alice.ok(&["names"]).rsplit(' ').next().expect("a token").to_owned();
-    let term = TERM.to_string();
-    let order = ["renew", "alice", "--term", &term, "--currency", BITCOIN];
     for (buyer, more) in [(alice, vec![]), (dora, vec!["--token", &token])] {
         w.next_offer(Word::Yes);
         let old = end(&alice.ok(&["names"]));
         w.service.change(|script| script.old_end = old);
         if !more.is_empty() {
-            let refusal = buyer.run(&order).expect_err("a name of another wallet");
+            let refusal = buyer.run(&Buyer::order("renew", "alice", BITCOIN, &[])).expect_err("another wallet");
             assert!(refusal.contains(&format!("name its token, which is {token}")), "{refusal}");
         }
-        buyer.ok(&[&order[..], &more].concat());
+        buyer.ok(&Buyer::order("renew", "alice", BITCOIN, &more));
         let output = w.enter(buyer);
         assert!(output.contains(&format!("the name works until height {}", old + TERM)), "{output}");
         assert_eq!(end(&alice.ok(&["names"])), old + TERM);
@@ -532,7 +585,7 @@ fn resold(w: &mut World, alice: &Buyer, dora: &Buyer) {
 fn main() {
     let mut world = World::new();
     let w = &mut world;
-    let [alice, bob, carol, dora] = ["alice", "bob", "carol", "dora"].map(|name| w.buyer(name));
+    let [alice, bob, carol, dora, erin] = ["alice", "bob", "carol", "dora", "erin"].map(|name| w.buyer(name));
     w.blocks(1);
     good_purchase(w, &alice);
     renewals(w, &alice, &dora);
@@ -542,12 +595,14 @@ fn main() {
     for buyer in [&carol, &dora] {
         w.give(buyer, &asset, Assignment::Fungible(STOCK));
     }
+    prices(w, &bob);
     other_answers(w, &bob);
     refused_payments(w, &carol);
     sent_anyway(w, &dora);
     no_answer(w, &dora);
     killed(w, &dora);
-    missing_entry(w, &bob);
+    missing_entry(w, &erin);
+    false_refund(w, &bob);
     wrong_entries(w, &bob);
     dropped_entry(w, &bob);
 }

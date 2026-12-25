@@ -11,6 +11,7 @@ use rgb_names::offer::Currency;
 use rgb_names::root::ChainNet;
 use rgb_names_chain::Limits;
 use rgb_names_verify::logs::Says;
+use rgb_names_wallet::report::unit;
 use rgb_names_wallet::{
     Asset, CoreLogin, Kind, NameStatus, News, OrderRequest, OrderStatus, Own, Pause, ReceiveRequest, Report,
     RestoreOrder, SendRequest, SentAsset, Settings, Wallet, WalletError, store::Sent,
@@ -48,6 +49,8 @@ pub enum Command {
     Send(Send),
     /// Take a payment of bitcoin back that has no confirmation: its bitcoin goes to the wallet with a higher fee
     TakeBack(TakeBack),
+    /// Print the price of a name at the operator. It orders nothing and pays nothing
+    Price(Price),
     /// Buy a free name from the operator; the steps that wait for an answer or a block follow with `advance` or `run`
     Buy(Buy),
     /// End an order for a name that is not paid yet
@@ -95,6 +98,7 @@ impl Command {
             Command::Balance(folder) => balance(&folder),
             Command::Send(send) => send.run(),
             Command::TakeBack(back) => back.run(),
+            Command::Price(price) => price.run(),
             Command::Buy(buy) => buy.run(),
             Command::GiveUp(end) => end.run(),
             Command::Renew(renew) => renew.run(),
@@ -404,18 +408,47 @@ struct HigherFee {
     fee_rate: Option<u64>,
 }
 
-/// The wanted blocks and what the wallet pays for them.
+/// The wanted blocks and the currency of the payment.
 #[derive(Args)]
-struct Order {
+struct Term {
     /// Blocks to pay
     #[arg(long, value_name = "BLOCKS")]
     term: u32,
     /// `bitcoin`, or the contract ID of the asset
     #[arg(long, value_name = "bitcoin|ID", value_parser = currency)]
     currency: Currency,
-    /// Pay no more than this amount, in satoshis or in the smallest unit of the asset
+}
+
+#[derive(Args)]
+pub struct Price {
+    #[command(flatten)]
+    folder: Folder,
+    /// The name, without a domain
+    name: String,
+    #[command(flatten)]
+    term: Term,
+    /// The price of more blocks for a name that has a token
+    #[arg(long)]
+    renewal: bool,
+}
+
+impl Price {
+    fn run(self) -> Outcome {
+        let Term { term, currency } = self.term;
+        let price = self.folder.open()?.price(&self.name, term, &currency, self.renewal)?;
+        line(format_args!("price: {price} {}", unit(&currency.to_string())))
+    }
+}
+
+/// The wanted blocks and what the wallet pays for them.
+#[derive(Args)]
+struct Order {
+    #[command(flatten)]
+    term: Term,
+    /// Pay no more than this amount, in satoshis or in the smallest unit of the asset. The network fee comes on top.
+    /// `price` prints the price
     #[arg(long, value_name = "AMOUNT")]
-    at_most: Option<u64>,
+    at_most: u64,
     #[command(flatten)]
     fee: Fee,
 }
@@ -423,7 +456,7 @@ struct Order {
 impl Order {
     fn open(self, folder: &Folder, name: &str, kind: Kind) -> Outcome {
         let mut wallet = folder.open()?;
-        let Order { term, currency, at_most, fee: Fee { fee_rate } } = self;
+        let Order { term: Term { term, currency }, at_most, fee: Fee { fee_rate } } = self;
         wallet.order(&OrderRequest { name, term, currency, kind, fee_rate, at_most }, now()?)?;
         advance(wallet).map(|_| ())
     }

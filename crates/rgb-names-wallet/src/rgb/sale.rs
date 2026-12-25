@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use bitcoin::{Psbt, Transaction, Txid};
+use bitcoin::{Psbt, Script, Transaction, Txid};
 use rgb_lib::wallet::{
     AssetFilter, Invoice, Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline, SyncKeychain, SyncOptions, SyncStrategy,
     TransferKind, TransferScope, WitnessData,
@@ -239,6 +239,17 @@ impl Rgb {
     pub fn height_of(&mut self, txid: Txid) -> Result<Option<u32>, Error> {
         let online = self.online()?;
         self.wallet.get_tx_height(online, txid.to_string())
+    }
+
+    /// The satoshis that a transaction brings to a script of this wallet, and the height of its block. A transaction
+    /// that spends an output of this wallet brings nothing. None: the Electrum server shows no such transaction.
+    pub fn brought(&mut self, to: &Script, txid: Txid) -> Result<Option<(u64, Option<u32>)>, Error> {
+        self.sync_bitcoin()?;
+        let (known, id) = (self.wallet.list_transactions(None, true)?, txid.to_string());
+        let Some(found) = known.into_iter().find(|tx| tx.txid == id) else { return Ok(None) };
+        let outputs = self.transaction(&txid).filter(|_| found.sent == 0).map(|tx| tx.output).unwrap_or_default();
+        let paid = outputs.iter().filter(|output| output.script_pubkey == *to).map(|output| output.value.to_sat());
+        Ok(Some((paid.fold(0, u64::saturating_add), found.confirmation_time.map(|block| block.height))))
     }
 
     /// Asks for every address for bitcoin, also behind the ones that no payment has used. A payment to an old address

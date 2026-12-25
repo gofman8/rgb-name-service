@@ -28,7 +28,7 @@ pub struct Order {
     /// The fee rate that the user set, in sat/vB.
     pub fee_rate: Option<u64>,
     /// The user pays no more than this amount.
-    pub at_most: Option<u64>,
+    pub at_most: u64,
     pub token: Option<Token>,
     pub question: Option<Asked>,
     pub offer: Option<Offered>,
@@ -39,7 +39,7 @@ pub struct Order {
     pub append: Option<Txid>,
     /// The height of the block with the payment, although the answer was no yes.
     pub sent_anyway: Option<u32>,
-    /// The transaction that pays the money back.
+    /// The transaction that the operator names as its refund.
     pub refund: Option<Txid>,
     /// How the order ended.
     pub end: Option<String>,
@@ -159,14 +159,14 @@ pub enum Step {
 }
 
 impl Order {
-    pub fn new(name: &str, term: u32, renewal: bool, currency: Currency) -> Self {
+    pub fn new(name: &str, term: u32, renewal: bool, currency: Currency, at_most: u64) -> Self {
         Order {
             name: name.to_owned(),
             term,
             renewal,
             currency,
             fee_rate: None,
-            at_most: None,
+            at_most,
             token: None,
             question: None,
             offer: None,
@@ -229,7 +229,7 @@ impl fmt::Display for Order {
         }
         self.sent_anyway.iter().try_for_each(|height| write!(f, ", and somebody sent it: it is in block {height}"))?;
         self.append.iter().try_for_each(|txid| write!(f, ", and the append {txid} has its entry"))?;
-        self.refund.iter().try_for_each(|txid| write!(f, ", and the operator paid back with {txid}"))
+        self.refund.iter().try_for_each(|txid| write!(f, ", and the operator names the refund {txid}"))
     }
 }
 
@@ -481,7 +481,7 @@ pub(crate) mod tests {
         let transaction = Transaction { version, lock_time, input: vec![TxIn::default()], output: vec![] };
         let paid_from = PaidFrom::Bitcoin("a PSBT".into());
         let payment = Payment { txid: transaction.compute_txid(), transaction, paid_from };
-        let mut order = Order::new("alice", TERM, false, Currency::Bitcoin);
+        let mut order = Order::new("alice", TERM, false, Currency::Bitcoin, 1);
         let mut steps = vec![order.next()];
         order.offer = Some(Offered(signed));
         steps.push(order.next());

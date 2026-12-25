@@ -64,7 +64,7 @@ fn main() {
     let [seller, buyer] = ["seller", "buyer"].map(|name| zone.wallet(w, name));
     w.blocks(1);
     w.next_offer(Word::Yes);
-    seller.ok(&["buy", NAME, "--term", TERM, "--currency", BITCOIN]);
+    seller.buy(NAME, BITCOIN, &["--term", TERM]).expect("a purchase");
     w.enter(&seller);
     let (token, end) = (w.token(&w.last_order()), w.service.offer().end);
 

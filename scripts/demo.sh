@@ -391,10 +391,14 @@ later 'It has arrived at Carla too.' \
   'rgb-names wallet advance --wallet carla
 rgb-names wallet assets --wallet carla' 'settled 100'
 
-step 'Anna buys the name "bakery" for 33 blocks and pays with test dollars.' \
+step 'Anna asks for the price of the name "bakery" for 33 blocks, in test dollars.' \
+  'rgb-names wallet price bakery --term 33 --currency "$ASSET" --wallet anna' 'price: 60 '
+step 'Anna buys the name and pays not more than this price.' \
   'rgb-names wallet buy bakery --term 33 --currency "$ASSET" --at-most 60 --fee-rate 5 --wallet anna' \
   'the operator accepted the payment'
-step 'Ben buys the name "flowers" and pays with bitcoin.' \
+step 'Ben asks for the price of the name "flowers" in bitcoin.' \
+  'rgb-names wallet price flowers --term 33 --currency bitcoin --wallet ben' 'price: 30000 sat'
+step 'Ben buys the name and pays with bitcoin.' \
   'rgb-names wallet buy flowers --term 33 --currency bitcoin --at-most 30000 --fee-rate 5 --wallet ben' \
   'the operator accepted the payment'
 step 'The operator waits until three blocks have confirmed the payments.' 'mine 3'
@@ -434,7 +438,9 @@ rgb-names wallet assets --wallet anna' "settled $1"
 arrive 50 90
 
 title '5. Ben renews a name'
-step 'Ben pays for 11 more blocks of "flowers".' \
+step 'Ben asks for the price of 11 more blocks of "flowers".' \
+  'rgb-names wallet price flowers --term 11 --currency bitcoin --renewal --wallet ben' 'price: 10000 sat'
+step 'Ben pays for them.' \
   'rgb-names wallet renew flowers --term 11 --currency bitcoin --at-most 10000 --fee-rate 5 --wallet ben' \
   'the operator accepted the payment'
 step 'The payment needs its three blocks.' 'mine 3'

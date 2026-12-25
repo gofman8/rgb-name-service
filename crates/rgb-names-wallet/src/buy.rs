@@ -52,7 +52,7 @@ pub struct OrderRequest<'a> {
     /// In sat/vB.
     pub fee_rate: Option<u64>,
     /// The highest price that the wallet pays, in satoshis or in the smallest unit of the asset.
-    pub at_most: Option<u64>,
+    pub at_most: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +76,24 @@ pub struct OrderStatus {
 enum Stop {
     Wait(Wait),
     End(End),
+}
+
+/// What came of the refund that the operator names.
+enum Back {
+    /// The money is in the wallet, and the order has ended.
+    Here,
+    Waits(Wait),
+    /// The transaction is no refund.
+    Nothing,
+}
+
+impl From<Stop> for WalletError {
+    fn from(stop: Stop) -> Self {
+        WalletError::NotNow(match stop {
+            Stop::Wait(wait) => wait.to_string(),
+            Stop::End(end) => end.to_string(),
+        })
+    }
 }
 
 /// The program of the operator in the settings.
@@ -184,11 +202,8 @@ impl Wallet {
             Kind::Renewal { token } => self.renewed_token(name, token, &fresh.names)?,
         };
         let renewal = kind != Kind::Sale;
-        let order = Order { token, fee_rate, at_most, ..Order::new(name, term, renewal, currency) };
-        judge(&order, &fresh).map_err(|stop| match stop {
-            Stop::Wait(wait) => WalletError::NotNow(wait.to_string()),
-            Stop::End(end) => WalletError::NotNow(end.to_string()),
-        })?;
+        let order = Order { token, fee_rate, ..Order::new(name, term, renewal, currency, at_most) };
+        judge(&order, &fresh)?;
         self.fee_rate(fee_rate)?.ok_or(WalletError::NoFeeRate)?;
         let last = self.orders.last_key_value().map_or(0, |(number, _)| *number);
         let number = open.unwrap_or(last + 1);
@@ -349,7 +364,10 @@ impl Wallet {
             Ok(names) => names,
             Err(stop) => return self.stop(number, stop, news),
         };
-        let price = match self.price(order)? {
+        let price = match self.ask_price(&order.name, order.term, &order.currency, order.renewal)? {
+            Ok(price) if price > order.at_most => {
+                return self.end_order(number, End::Price { price, most: order.at_most }, news);
+            }
             Ok(price) => price,
             Err(stop) => return self.stop(number, stop, news),
         };
@@ -403,25 +421,30 @@ impl Wallet {
         }
     }
 
-    /// Asks for the price in the currency of the order.
-    fn price(&self, order: &Order) -> Result<Result<u64, Stop>, WalletError> {
-        let question = Question { root: &self.settings.root_id, name: &order.name, term: order.term };
-        let amounts = match self.service()?.price(question, order.renewal) {
+    /// The price of a name at the operator, or of more blocks for it. The wallet makes no order and pays nothing.
+    pub fn price(&self, name: &str, term: u32, currency: &Currency, renewal: bool) -> Result<u64, WalletError> {
+        Ok(self.ask_price(name, term, currency, renewal)??)
+    }
+
+    fn ask_price(
+        &self,
+        name: &str,
+        term: u32,
+        currency: &Currency,
+        renewal: bool,
+    ) -> Result<Result<u64, Stop>, WalletError> {
+        let question = Question { root: &self.settings.root_id, name, term };
+        let amounts = match self.service()?.price(question, renewal) {
             Err(why) => return Ok(Err(Stop::Wait(Wait::Operator(why)))),
             Ok(Err(why)) => return Ok(Err(refused(why))),
             Ok(Ok(amounts)) => amounts,
         };
-        let currency = order.currency.to_string();
+        let currency = currency.to_string();
         let Some(price) = amounts.get(&currency) else {
             return Ok(Err(Stop::End(End::NoCurrency(currency))));
         };
-        let Some(price) = price.parse().ok().filter(|price| *price > 0) else {
-            return Ok(Err(Stop::Wait(Wait::Operator(NoAnswer::Form))));
-        };
-        Ok(match order.at_most.filter(|most| price > *most) {
-            Some(most) => Err(Stop::End(End::Price { price, most })),
-            None => Ok(price),
-        })
+        let price = price.parse().ok().filter(|price| *price > 0);
+        Ok(price.ok_or(Stop::Wait(Wait::Operator(NoAnswer::Form))))
     }
 
     /// Fails if the wallet has less than the price. The fee comes on top of it.
@@ -649,15 +672,22 @@ impl Wallet {
                 }
             }
         }
-        let said = self.ask_about(number, order)?;
-        if let Ok(Said { refund: Some(refund), .. }) = &said {
-            return self.take_refund(number, order, refund, news);
-        }
         let names = self.names(now)?;
         let found = entry(&names, &self.logs, offer, order.term, order.append);
         if found.is_right() {
             let append = append_of(&self.logs, offer);
             self.change_order(number, |order| order.append = append.or(order.append))?;
+        }
+        let said = self.ask_about(number, order)?;
+        // the right entry of a sale counts more than a refund, but another payer can have renewed the name to this end
+        if let Ok(Said { refund: Some(refund), .. }) = &said
+            && (order.renewal || !found.is_right())
+        {
+            match self.take_refund(number, order, refund, now, news)? {
+                Back::Here => return Ok(false),
+                Back::Waits(why) if !found.is_right() => return wait(news, why),
+                Back::Waits(_) | Back::Nothing => {}
+            }
         }
         let end = names.now.names.get(offer.label.as_bytes()).map_or(offer.end, |held| held.end);
         match found {
@@ -728,13 +758,13 @@ impl Wallet {
         number: u32,
         order: &Order,
         refund: &Refund,
+        now: u64,
         news: &mut Vec<News>,
-    ) -> Result<bool, WalletError> {
+    ) -> Result<Back, WalletError> {
         let (Some(question), Some(Offered(signed))) = (&order.question, &order.offer) else {
             return Err(WalletError::Psbt);
         };
         let (txid, wanted) = (refund.txid, signed.offer().amount);
-        self.change_order(number, |order| order.refund = Some(txid))?;
         let amount = match (question.receive, &refund.consignment) {
             (Some(receive), Some(file)) => {
                 if self.rgb.status(receive)? == Some(TransferStatus::WaitingCounterparty) {
@@ -743,30 +773,32 @@ impl Wallet {
                 self.rgb.follow()?;
                 self.rgb.received(receive)?
             }
-            (Some(_), None) => return wait(news, Wait::Operator(NoAnswer::Form)),
+            (Some(_), None) => return Ok(Back::Waits(Wait::Operator(NoAnswer::Form))),
             (None, _) => {
-                self.rgb.sync_bitcoin()?;
                 let address: Address<NetworkUnchecked> = question.refund.parse().map_err(|_| WalletError::Address)?;
-                let script = address.assume_checked().script_pubkey();
-                let transaction =
-                    self.rgb.transaction(&txid).filter(|tx| tx.output.iter().any(|o| o.script_pubkey == script));
-                let is_deep = transaction.is_some() && self.rgb.height_of(txid)?.is_some();
-                transaction.filter(|_| is_deep).map(|tx| {
-                    let paid = tx.output.iter().filter(|output| output.script_pubkey == script);
-                    paid.map(|output| output.value.to_sat()).fold(0, u64::saturating_add)
-                })
+                let last = (self.tip(now)?.height + 1).saturating_sub(self.confirmations());
+                match self.rgb.brought(&address.assume_checked().script_pubkey(), txid)? {
+                    // the change of the payment can stand on the address for the refund
+                    Some((0, _)) => return Ok(Back::Nothing),
+                    Some((amount, Some(height))) if u64::from(height) <= last => Some(amount),
+                    _ => None,
+                }
             }
         };
-        match amount {
-            None => wait(news, Wait::Refund(txid)),
-            Some(amount) if amount < wanted => wait(news, Wait::SmallRefund { txid, amount, wanted }),
-            Some(_) => {
-                let deed = Deed::Refunded(txid);
+        self.change_order(number, |order| order.refund = Some(txid))?;
+        Ok(match amount {
+            None => Back::Waits(Wait::Refund(txid)),
+            // the fee of a refund in bitcoin comes from its amount
+            Some(amount) if amount < wanted && question.receive.is_some() => {
+                Back::Waits(Wait::SmallRefund { txid, amount, wanted })
+            }
+            Some(amount) => {
+                let deed = Deed::Refunded { txid, amount, missing: wanted.saturating_sub(amount) };
                 self.change_order(number, |order| order.end = Some(deed.to_string()))?;
                 news.push(News::Did(deed));
-                Ok(false)
+                Back::Here
             }
-        }
+        })
     }
 
     /// Frees the money of a payment that got no yes, and looks for this payment until it can never confirm.
@@ -797,15 +829,18 @@ impl Wallet {
             PaidFrom::Bitcoin(_) => self.rgb.sync_bitcoin()?,
         }
         match self.ask_about(number, order)? {
-            Ok(Said { refund: Some(refund), .. }) => {
-                news.push(News::Waits(Wait::SentAnyway { txid, height: Some(height) }));
-                self.take_refund(number, order, &refund, news)
-            }
             // the operator accepted the payment, and its answer did not arrive
             Ok(Said { no: None, .. }) => {
                 self.change_order(number, |order| (order.answer, order.sent_anyway) = (Some(Answer::Yes), None))?;
                 news.push(News::Did(Deed::Accepted(txid)));
                 Ok(true)
+            }
+            Ok(Said { refund: Some(refund), .. }) => {
+                news.push(News::Waits(Wait::SentAnyway { txid, height: Some(height) }));
+                match self.take_refund(number, order, &refund, now, news)? {
+                    Back::Waits(why) => wait(news, why),
+                    Back::Here | Back::Nothing => Ok(false),
+                }
             }
             _ => wait(news, Wait::SentAnyway { txid, height: Some(height) }),
         }
@@ -881,7 +916,8 @@ mod tests {
 
         fn order(&mut self, name: &str, kind: Kind) -> Result<u32, WalletError> {
             let currency = Currency::Bitcoin;
-            self.wallet.order(&OrderRequest { name, term: TERM, currency, kind, fee_rate: Some(5), at_most: None }, NOW)
+            self.wallet
+                .order(&OrderRequest { name, term: TERM, currency, kind, fee_rate: Some(5), at_most: 1_000 }, NOW)
         }
 
         /// The news of the last step before the payment, for an offer that was good.
@@ -898,7 +934,7 @@ mod tests {
                 amount: 1_000,
                 pay_to: ADDRESS.into(),
                 refund: ADDRESS.into(),
-                pay_until: START + 100,
+                pay_until: START + 99,
                 append_until: START + 100,
             };
             let order = Order {
@@ -906,7 +942,7 @@ mod tests {
                 token: Some(Token { id, first: (!renewal).then_some(First::from(first)) }),
                 question: Some(Asked { price: 1_000, refund: ADDRESS.into(), receive: None, at: START }),
                 offer: Some(Offered(offer.sign(&key_pair(OFFER_KEY)).expect("a signature"))),
-                ..Order::new("alice", TERM, renewal, Currency::Bitcoin)
+                ..Order::new("alice", TERM, renewal, Currency::Bitcoin, 1_000)
             };
             self.wallet.write_order(1, order).expect("a write");
             let mut news = vec![];

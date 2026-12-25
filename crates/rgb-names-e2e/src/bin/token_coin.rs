@@ -181,7 +181,7 @@ fn recipient(invoice: &str, units: u64) -> Recipient {
 fn token_from_the_issue_on(w: &mut World, alice: &Buyer) {
     w.next_offer(Word::Yes);
     w.service.change(|script| script.held = Some(ORDER));
-    let mut program = alice.start(&Buyer::order("anna", BITCOIN, &[]));
+    let mut program = alice.start(&Buyer::order("buy", "anna", BITCOIN, &[]));
     wait("the order arrives", || !w.service.asked(ORDER).is_empty());
     program.kill().expect("the program is killed");
     program.wait().expect("the program ends");

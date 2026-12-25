@@ -18,7 +18,7 @@ use crate::servers::Servers;
 use crate::stack::{PASSWORD, USER, now};
 use crate::test_dns::DOMAINS;
 use crate::test_service::Buyer;
-use crate::test_shop::{CONFIRMATIONS, DEPTH, UNIT};
+use crate::test_shop::{CONFIRMATIONS, DEPTH};
 use crate::{PublisherProgram, TestDns, TestPayer, TestShop};
 
 /// The fee rate of the wallets. The node has no estimate.
@@ -26,8 +26,7 @@ const FEE_RATE: &str = "5";
 
 /// The wallet sends an order to `buy` or `renew` a name. Gives what it printed.
 pub fn trade(wallet: &Buyer, order: &str, name: &str, currency: &str) -> String {
-    let term = UNIT.to_string();
-    wallet.ok(&[order, name, "--term", &term, "--currency", currency, "--fee-rate", FEE_RATE])
+    wallet.ok(&Buyer::order(order, name, currency, &["--fee-rate", FEE_RATE]))
 }
 
 impl TestShop {

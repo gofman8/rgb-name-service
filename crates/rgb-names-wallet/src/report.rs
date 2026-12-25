@@ -49,8 +49,8 @@ pub enum Deed {
     Works { asset_id: String, end: u32 },
     /// The next append has the entry too.
     Final { end: u32 },
-    /// The operator paid the money back.
-    Refunded(Txid),
+    /// The operator paid this amount back. The rest of the payment is missing.
+    Refunded { txid: Txid, amount: u64, missing: u64 },
     /// The wallet has a free coloured output for the next transfer.
     Spare { fee: Option<u64> },
     /// The transaction that took a payment back is confirmed.
@@ -123,9 +123,9 @@ pub enum Wait {
         txid: Txid,
         height: Option<u32>,
     },
-    /// The refund is not in the wallet yet.
+    /// The refund does not have the confirmation depth yet.
     Refund(Txid),
-    /// The operator paid less back than it got.
+    /// The operator paid fewer units back than it got.
     SmallRefund {
         txid: Txid,
         amount: u64,
@@ -181,7 +181,7 @@ impl News {
                     | Deed::Bought { .. }
                     | Deed::Sold { .. }
                     | Deed::Accepted(_)
-                    | Deed::Refunded(_)
+                    | Deed::Refunded { .. }
             )
         )
     }
@@ -326,7 +326,13 @@ impl fmt::Display for Deed {
                 write!(f, "the name works until height {end}, and the wallet holds its token {asset_id}")
             }
             Deed::Final { end } => write!(f, "the term up to height {end} is final"),
-            Deed::Refunded(txid) => write!(f, "the operator paid the money back with {txid}"),
+            Deed::Refunded { txid, missing: 0, .. } => write!(f, "the operator paid the money back with {txid}"),
+            Deed::Refunded { txid, amount, missing } => {
+                write!(
+                    f,
+                    "the operator paid {amount} sat back with {txid}, and {missing} sat of the payment are missing"
+                )
+            }
             Deed::Spare { fee } => {
                 f.write_str("created a free coloured output for the next transfer")?;
                 fee.iter().try_for_each(|fee| write!(f, ", with a fee of {fee} sat"))
@@ -430,7 +436,7 @@ impl fmt::Display for Wait {
                 "somebody sent the refused payment {txid}, which is in block {height}. The wallet asks the operator for \
                  the refund"
             ),
-            Wait::Refund(txid) => write!(f, "the refund {txid} has no confirmation"),
+            Wait::Refund(txid) => write!(f, "the refund {txid} does not have the confirmation depth yet"),
             Wait::SmallRefund { txid, amount, wanted } => write!(
                 f,
                 "the operator broke its promise: its refund {txid} has the amount {amount}, and the payment had {wanted}"
@@ -541,7 +547,7 @@ impl fmt::Display for End {
 }
 
 /// The unit of an amount in this currency.
-fn unit(currency: &str) -> &str {
+pub fn unit(currency: &str) -> &str {
     if currency == "bitcoin" { "sat" } else { "units of the asset" }
 }
 

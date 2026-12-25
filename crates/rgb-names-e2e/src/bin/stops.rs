@@ -116,9 +116,8 @@ fn has_text(file: &[u8], text: &str) -> bool {
 
 impl<'a> Run<'a> {
     fn new(w: &mut World, buyer: &'a Buyer, name: &'a str, currency: &str, renewal: bool) -> Self {
-        let mut command = Buyer::order(name, currency, &[]);
+        let command = Buyer::order(if renewal { "renew" } else { "buy" }, name, currency, &[]);
         if renewal {
-            command[0] = "renew".into();
             let Says::Held(held) = w.names().says(name.as_bytes()) else { panic!("{name} has no holder") };
             w.service.change(|script| script.old_end = held.end);
         }

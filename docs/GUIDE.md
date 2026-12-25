@@ -384,10 +384,20 @@ rgb-names wallet assets --wallet carla
 
 Now Anna buys a name with test dollars, and Ben buys one with bitcoin. `--term` is the time in blocks. A Bitcoin block takes about ten minutes.
 
-First you need the price. This shop takes 20 test dollars or 10000 satoshis for 11 blocks. So 33 blocks cost 60 test dollars or 30000 satoshis. Then buy with this price as the limit: `--at-most` is the most that the wallet pays, in units of the asset or in satoshis. If the shop asks for more, the wallet pays nothing.
+First ask for the price. This orders nothing and pays nothing.
+
+```sh
+rgb-names wallet price bakery --term 33 --currency "$ASSET" --wallet anna
+```
+
+Then buy with this price as the limit: `--at-most` is the most that the wallet pays, in units of the asset or in satoshis. The network fee comes on top. If the shop asks for more, the wallet pays nothing.
 
 ```sh
 rgb-names wallet buy bakery --term 33 --currency "$ASSET" --at-most 60 --fee-rate 5 --wallet anna
+```
+
+```sh
+rgb-names wallet price flowers --term 33 --currency bitcoin --wallet ben
 ```
 
 ```sh
@@ -490,7 +500,11 @@ Take the root from the operator, and not from the DNS or from a publisher. On th
 
 ## Renew a name
 
-Every name ends at a block. `wallet names` shows it. The wallet does not renew by itself. A renewal has a price like a purchase, so give the price as the limit again.
+Every name ends at a block. `wallet names` shows it. The wallet does not renew by itself. A renewal has a price like a purchase, so ask for it and give it as the limit again.
+
+```sh
+rgb-names wallet price flowers --term 11 --currency bitcoin --renewal --wallet ben
+```
 
 ```sh
 rgb-names wallet renew flowers --term 11 --currency bitcoin --at-most 10000 --fee-rate 5 --wallet ben
@@ -649,7 +663,7 @@ rgb-names-operator refill --folder operator --coin "$TRANSACTION:0"
 ### A payment goes wrong
 
 - **The wallet pays only an answer of the shop that it has checked.** If the shop refuses the payment, the wallet says `refused` with a word, and the money is free again. `young-history` means that your units have moved a short time ago: wait for some blocks and buy again. `late` means that the time to pay is over. `taken` means that the name has another buyer.
-- **A payment that comes too late goes back by itself.** The shop sends it to the wallet that paid. From bitcoin it takes the fee of this transaction off. The wallet then says `the operator paid the money back`.
+- **A payment that comes too late goes back by itself.** The shop sends it to the wallet that paid. From bitcoin it takes the fee of this transaction off. The wallet then says how much the shop paid back, and how much of the payment is missing.
 - **Money without an order stays where it is.** Never send money by hand to an address of the shop. Always use `wallet buy` or `wallet renew`.
 - **An order that is not paid** ends with `give-up`. A payment of `wallet send` without a block comes back with `take-back`:
 

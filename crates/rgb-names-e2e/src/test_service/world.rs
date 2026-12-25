@@ -46,6 +46,8 @@ const COINS: [u64; 4] = [60_000; 4];
 pub const ESTIMATE: u64 = 4;
 /// The operations of one answer of a publisher.
 const PART: usize = 1_000;
+/// The limit of an order that names no other one. It is above each price of the scenarios.
+const AT_MOST: &str = "1000000";
 pub const BROKEN: &str = "broke its promise";
 /// The password of each backup file.
 const WORD: &str = "a password for a test";
@@ -224,8 +226,7 @@ impl World {
         self.next_offer(Word::Yes);
         let end = self.names().later.names[name.as_bytes()].end;
         self.service.change(|script| script.old_end = end);
-        let term = TERM.to_string();
-        buyer.ok(&[&["renew", name, "--term", &term, "--currency", currency], more].concat())
+        buyer.ok(&Buyer::order("renew", name, currency, more))
     }
 
     /// The names of the whole log at the newest block.
@@ -469,14 +470,20 @@ impl Buyer {
         Proof::from_json(&fs::read(file).expect("a proof")).expect("a proof")
     }
 
-    pub fn order(name: &str, currency: &str, more: &[&str]) -> Vec<String> {
+    /// The words of the command `buy` or `renew` for a name.
+    pub fn order(command: &str, name: &str, currency: &str, more: &[&str]) -> Vec<String> {
         let term = TERM.to_string();
-        let order = [&["buy", name, "--term", &term, "--currency", currency], more].concat();
+        let mut order = [&[command, name, "--currency", currency], more].concat();
+        for (field, value) in [("--term", &*term), ("--at-most", AT_MOST)] {
+            if !more.contains(&field) {
+                order.extend([field, value]);
+            }
+        }
         order.into_iter().map(str::to_owned).collect()
     }
 
     pub fn buy(&self, name: &str, currency: &str, more: &[&str]) -> Result<String, String> {
-        self.run(&Self::order(name, currency, more))
+        self.run(&Self::order("buy", name, currency, more))
     }
 
     /// Starts a command that the scenario can stop.

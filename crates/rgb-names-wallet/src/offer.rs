@@ -54,6 +54,8 @@ pub enum OfferFault {
     PaymentBlock(u32),
     #[error("the last append block {until} is above {most}")]
     AppendBlock { until: u32, most: u64 },
+    #[error("the last payment block {pay_until} is not below the last append block {append_until}")]
+    BlockOrder { pay_until: u32, append_until: u32 },
     #[error("it names no Bitcoin address of this network")]
     Address,
     #[error("it names no RGB invoice")]
@@ -117,6 +119,9 @@ pub fn check_offer(
     let most = u64::from(newest) + u64::from(MAX_WAIT);
     if u64::from(offer.append_until) > most {
         return Err(OfferFault::AppendBlock { until: offer.append_until, most });
+    }
+    if offer.pay_until >= offer.append_until {
+        return Err(OfferFault::BlockOrder { pay_until: offer.pay_until, append_until: offer.append_until });
     }
     match &offer.currency {
         Currency::Bitcoin => {
@@ -349,6 +354,11 @@ mod tests {
             append(MAX_WAIT + 1),
             "the last append block 1147 is above 1146",
         );
+        let pay = |until: u32| Trade::with(move |trade| trade.offer.pay_until = until);
+        assert_eq!(pay(1_013), Ok(()));
+        for pay_until in [1_014, u32::MAX] {
+            assert_eq!(pay(pay_until), Err(OfferFault::BlockOrder { pay_until, append_until: 1_014 }));
+        }
     }
 
     #[test]

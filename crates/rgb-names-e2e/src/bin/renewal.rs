@@ -49,9 +49,7 @@ fn renewals_of_another_wallet(w: &mut World, alice: &Buyer, bob: &Buyer, carol: 
     let record = read(&file);
     let before = w.verify(&record).expect("a good record");
 
-    let term = TERM.to_string();
-    let order = ["renew", "alice", "--term", &term, "--currency", BITCOIN];
-    let refusal = bob.run(&order).expect_err("a name of another wallet");
+    let refusal = bob.run(&Buyer::order("renew", "alice", BITCOIN, &[])).expect_err("a name of another wallet");
     assert!(refusal.contains(&token), "{refusal}");
     let mut ends = vec![end_of(w, "alice")];
     let (invoice, end, is_final) = ask_invoice(carol, "alice").expect("an invoice");
@@ -103,7 +101,7 @@ fn renewal_in_the_grace_period(w: &mut World, alice: &Buyer, bob: &Buyer, carol:
     w.blocks_until(end + 1);
     let refusal = w.verify(&proof).expect_err("a name that has ended").to_string();
     assert!(refusal.contains("ended"), "{refusal}");
-    w.service.change(|script| script.append_for = script.pay_for);
+    w.service.change(|script| script.append_for = script.pay_for + 1);
     let output = w.renew(bob, "gina", BITCOIN, &["--token", &token]);
     assert!(output.contains("the operator accepted the payment"), "{output}");
     w.enter(bob);
@@ -157,8 +155,7 @@ fn offers(w: &mut World, alice: &Buyer, bob: &Buyer) {
     refuse_offer(w, bob, hugo, "other-token-refused", other, "it is for another token");
     // the user names a token that the log does not give this name
     w.next_offer(Word::Yes);
-    let term = TERM.to_string();
-    let output = bob.run(&["renew", "hugo", "--term", &term, "--currency", BITCOIN, "--token", ida.1]);
+    let output = bob.run(&Buyer::order("renew", "hugo", BITCOIN, &["--token", ida.1]));
     refused("REQ-108", "other-token-refused", output, "the log says held for this name");
     assert!(w.service.asked(ORDER).is_empty());
 
@@ -201,8 +198,7 @@ fn old_logs(w: &mut World, alice: &Buyer, bob: &Buyer) {
     let token = w.token(&w.last_order());
     let order = |w: &World| {
         w.service.forget();
-        let term = TERM.to_string();
-        let output = bob.run(&["renew", "karl", "--term", &term, "--currency", BITCOIN, "--token", &token]);
+        let output = bob.run(&Buyer::order("renew", "karl", BITCOIN, &["--token", &token]));
         assert!(w.service.asked(ORDER).is_empty());
         output
     };
@@ -222,6 +218,24 @@ fn old_logs(w: &mut World, alice: &Buyer, bob: &Buyer) {
     w.enter(bob);
 }
 
+/// Another payer renews a name up to the same end, and the operator pays the units of this wallet back.
+fn refund_of_a_renewal(w: &mut World, alice: &Buyer, bob: &Buyer) {
+    w.sell(alice, "nele", BITCOIN);
+    let token = w.token(&w.last_order());
+    let (units, currency) = (bob.units(&w.asset).0, w.units.clone());
+    w.renew(bob, "nele", &currency, &["--token", &token]);
+    let payment = w.payment();
+    let output = w.enter(bob);
+    assert!(output.contains("nele: waits: the name works until height "), "{output}");
+    let refund = w.pay_units_back(&payment);
+    w.service.change(|script| script.refund = Some(refund));
+    bob.advance();
+    w.blocks(DEPTH.into());
+    let output = bob.advance();
+    assert!(output.contains("nele: the operator paid the money back with "), "{output}");
+    assert_eq!(bob.units(&w.asset).0, units);
+}
+
 /// The operator refuses each renewal of a name, and sells it when it is free again.
 fn refused_renewal(w: &mut World, alice: &Buyer, bob: &Buyer, carol: &Buyer) {
     w.sell(alice, "mona", BITCOIN);
@@ -230,11 +244,9 @@ fn refused_renewal(w: &mut World, alice: &Buyer, bob: &Buyer, carol: &Buyer) {
     let file = w.publish_record(alice, "mona");
     let proof = Proof::from_json(&fs::read(file).expect("a file")).expect("a proof");
     let (end, last) = (end_of(w, "mona"), last_of(w, "mona"));
-    let term = TERM.to_string();
-    let order = ["renew", "mona", "--term", &term, "--currency", BITCOIN];
     let renew = |w: &World| {
         w.service.change(|script| script.refusal = Some("renewal"));
-        let output = alice.ok(&order);
+        let output = alice.ok(&Buyer::order("renew", "mona", BITCOIN, &[]));
         w.service.change(|script| script.refusal = None);
         assert!(w.service.asked(ORDER).is_empty());
         let mut ended = output.lines().filter(|line| line.contains("ended: the operator refuses the order: "));
@@ -289,5 +301,6 @@ fn main() {
     w.service.change(|script| script.append_for = 2 * script.pay_for);
     offers(w, &alice, &bob);
     old_logs(w, &alice, &bob);
+    refund_of_a_renewal(w, &alice, &bob);
     refused_renewal(w, &alice, &bob, &carol);
 }
