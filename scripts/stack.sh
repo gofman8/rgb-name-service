@@ -2,7 +2,7 @@
 # Regtest services of the scenarios. up: start fresh, down: remove, env: print the variables, check: is Docker there.
 # up starts the Bitcoin services, up dns also Knot DNS with the signed zones of tests/knot, up only-dns Knot DNS alone.
 # The second node follows the first one. second prune: start it again as a pruned node without an index,
-# second leave: cut it off, second join: connect it again.
+# second leave: cut it off, second join: connect it again. cli: bitcoin-cli of the first node with these arguments.
 # RNS_RUN (accept, here, faults) and RNS_SLOT (0 to 9) choose the project name and the ports.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -121,5 +121,6 @@ case "${1:-} ${2:-}" in
       [ -z "${!v:-}" ] || printf 'export %s=%q\n' "$v" "${!v}"
     done ;;
   'check ') check ;;
-  *) echo "usage: $0 up [dns|only-dns] | second prune|leave|join | down | env | check" >&2; exit 2 ;;
+  'cli '*) cli "${@:2}" ;;
+  *) echo "usage: $0 up [dns|only-dns] | second prune|leave|join | down | env | check | cli ARGUMENT ..." >&2; exit 2 ;;
 esac

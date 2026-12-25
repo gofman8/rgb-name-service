@@ -43,15 +43,22 @@ Open decisions, verifier rules, the full tables and sources: [Details](DETAILS.m
 
 ## In this repository
 
+This branch holds the design of [`docs/OPERATOR-LOG.md`](docs/OPERATOR-LOG.md), and the text above this section and [`DETAILS.md`](DETAILS.md) describe another design, the one of the branch `main`. Here an operator sells names and writes each sale into a public log.
+
 - `README.md`: the concept note. It prints on two pages; `pdf/` holds the A4 and Letter prints.
-- [`DETAILS.md`](DETAILS.md): the rules for claims and renewals, the verifier rules, the wallet rules, the full tables, the comparisons with ENS, Spaces, BRC-20 and Runes, the registrar alternative, the root for free names, open decisions and sources.
+- [`DETAILS.md`](DETAILS.md): the rules, the tables, the comparisons, the open decisions and the sources behind the concept note.
 - [`figures/architecture.svg`](figures/architecture.svg): the diagram of the concept note.
-- [`spec/operator-v1/RULES.md`](spec/operator-v1/RULES.md) and [`spec/free-v1/RULES.md`](spec/free-v1/RULES.md): the rules of readable names from an operator with a public log, and the rules of free names and of all records, each with test vectors beside it. A root names the hash of its files. [`spec/messages.md`](spec/messages.md): the messages between the programs. `spec/regtest.json` has the numbers of a root for tests, and `spec/recommended.json` those for a real root.
-- [`docs/GUIDE.md`](docs/GUIDE.md): how to run the demo and the programs, and what the owner of a name and an operator have to know.
-- `crates/`: the Rust workspace of the name service. `rgb-names` holds the rules without network access, `rgb-names-chain` reads Bitcoin, `rgb-names-verify` runs the six checks of a name, `rgb-names-wallet` registers, renews, buys and sells names, holds their tokens with rgb-lib and signs their records, `rgb-names-resolver` reads the DNS and in the full mode checks the proof of the name, `rgb-names-publisher` checks proofs, keeps them and serves them over DNS and HTTP, also as a mirror, `rgb-names-cli` is the program `rgb-names`, `rgb-names-operator` is the program of an operator, `rgb-names-e2e` holds the regtest scenarios, and `rgb-names-check` prints the lines of the acceptance cases.
+- `docs/`: [`GUIDE.md`](docs/GUIDE.md) shows how to run each program and what to do if something goes wrong. [`OPERATOR-LOG.md`](docs/OPERATOR-LOG.md) describes the design.
+- `spec/`: the exact rules. [`operator-v1/RULES.md`](spec/operator-v1/RULES.md) has those of the names from an operator, and [`free-v1/RULES.md`](spec/free-v1/RULES.md) those of free names and of all records, each with test vectors beside it. [`messages.md`](spec/messages.md) has the messages between the programs. `regtest.json` has the numbers of a log for tests, and `recommended.json` those for a real one.
+- `model/`: a second reader of the public log in Python. It follows the same rules without the code of the Rust programs, and its answers must be the same.
+- `crates/`: the Rust workspace.
+  - `rgb-names-cli` is the program `rgb-names` for holders of names, payers and publishers, and `rgb-names-operator` is the program of an operator.
+  - `rgb-names` holds the rules without network access, `rgb-names-chain` reads Bitcoin, and `rgb-names-verify` finds the state of a name and runs its six checks.
+  - `rgb-names-wallet` buys, renews and passes on names, holds their tokens with rgb-lib and signs their records. `rgb-names-resolver` finds and checks the record of a name for a payer. `rgb-names-publisher` keeps logs and records and serves them over DNS and HTTP, also as a mirror.
+  - `rgb-names-testkit` has a made-up chain for the tests, `rgb-names-e2e` the regtest scenarios, and `rgb-names-check` prints the lines of the acceptance cases.
 - `vendor/`: the released crates rgb-lib 0.3.0-beta.9 (MIT) and dnssec-prover 0.6.11 (MIT or Apache-2.0), each with one added patch. `patches/` holds these patches.
 - `tests/`: the acceptance list, the commands that check it and the regtest services. `scripts/`: the programs that run them, and the demo. `python3 -I scripts/accept.py --here` runs every check in the checkout, and `.github/` lets GitHub Actions run them after each push.
 
-With Docker, Rust and Python 3, `scripts/demo.sh` registers, publishes, pays and sells a name on a test chain of its own and explains each step.
+`scripts/demo.sh` runs an operator, two publishers and three wallets on a test chain of its own. It sells two names, pays one of them, also without the operator, and explains each step. It needs Docker, Rust, Python 3, `openssl` and `xxd`.
 
 The software runs on Bitcoin regtest only. It has no external audit.

@@ -24,6 +24,8 @@ const OUTPUTS: u8 = 20;
 const OUTPUT_VALUE: u32 = 3_000;
 const FEE_RATE: u64 = 2;
 const HOUR: u64 = 60 * 60;
+/// The file with the seed of a wallet.
+const SEED: &str = "seed";
 const DAY: u64 = 24 * HOUR;
 /// The block of the other chain before which the units of a mint are locked.
 const LOCK_BEFORE: u64 = 1_100;
@@ -32,15 +34,22 @@ pub struct AssetWallet {
     wallet: Wallet,
     online: Online,
     proxy: String,
-    _folder: TempDir,
+    _folder: Option<TempDir>,
 }
 
 impl AssetWallet {
     /// A new wallet with bitcoin and with free outputs.
     pub fn new(stack: &Stack, servers: &Servers) -> Self {
         let folder = tempfile::tempdir().expect("a folder");
+        let wallet = Self::create(stack, servers, folder.path());
+        AssetWallet { _folder: Some(folder), ..wallet }
+    }
+
+    /// The same in a folder that stays, for [`AssetWallet::open`].
+    pub fn create(stack: &Stack, servers: &Servers, folder: &Path) -> Self {
         let mnemonic = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot).mnemonic;
-        let mut wallet = open(folder.path(), &mnemonic);
+        std::fs::write(folder.join(SEED), &mnemonic).expect("the seed");
+        let mut wallet = open(folder, &mnemonic);
         stack.pay(&script(&wallet.get_address().expect("an address")), Amount::from_sat(1_000_000));
         stack.mine(1);
         stack.wait_electrs();
@@ -49,7 +58,14 @@ impl AssetWallet {
         assert_eq!(made.expect("free outputs"), OUTPUTS);
         stack.mine(1);
         stack.wait_electrs();
-        AssetWallet { wallet, online, proxy: endpoint(servers), _folder: folder }
+        AssetWallet { wallet, online, proxy: endpoint(servers), _folder: None }
+    }
+
+    /// The wallet that [`AssetWallet::create`] has made in this folder.
+    pub fn open(servers: &Servers, folder: &Path) -> Self {
+        let mut wallet = open(folder, &std::fs::read_to_string(folder.join(SEED)).expect("the seed"));
+        let online = go_online(&mut wallet, servers);
+        AssetWallet { wallet, online, proxy: endpoint(servers), _folder: None }
     }
 
     /// Issues an asset with one output for each amount, so that transfers do not wait for each other. Gives its ID.
@@ -143,9 +159,18 @@ impl AssetWallet {
 
     /// Offers an asset to an invoice. `refresh` sends the transaction after the receiver has accepted it.
     pub fn send(&mut self, asset_id: &str, assignment: Assignment, invoice: &str) -> Txid {
+        self.transfer(asset_id, assignment, invoice, false)
+    }
+
+    /// Sends units to an invoice over the RGB proxy, and the transaction at once.
+    pub fn send_at_once(&mut self, asset_id: &str, units: u64, invoice: &str) -> Txid {
+        self.transfer(asset_id, Assignment::Fungible(units), invoice, true)
+    }
+
+    fn transfer(&mut self, asset_id: &str, assignment: Assignment, invoice: &str, at_once: bool) -> Txid {
         let to = HashMap::from([(asset_id.to_owned(), vec![recipient(invoice, assignment)])]);
         let proxy = Some(self.proxy.clone());
-        let sent = self.wallet.send(self.online, to, false, FEE_RATE, 1, now() + HOUR, proxy);
+        let sent = self.wallet.send(self.online, to, at_once, FEE_RATE, 1, now() + HOUR, proxy);
         sent.expect("a transfer").txid.parse().expect("an ID")
     }
 

@@ -1,11 +1,14 @@
 //! What each line of a log does, read from files on a made-up chain.
 use std::borrow::Borrow;
 
-use bitcoin::hashes::Hash;
+use bitcoin::hashes::{Hash, sha256};
 use bitcoin::{OutPoint, Txid, XOnlyPublicKey};
 use rgb_names::audit_log::schema::{AUDIT_LOG, ENTRY};
 use rgb_names::audit_log::{FirstCoin, Id, Line, Rules};
+use rgb_names::offer::{Currency, Offer, OfferError};
+use rgb_names::spec;
 use rgb_names_check::{equal, holds, refused};
+use rgb_names_testkit::operator::key_pair;
 use rgb_names_testkit::{
     Form, NETWORK, OFFER_KEY, Operator, RULE_SET, entry, first_coin, public_key, regtest_rules, sale,
 };
@@ -19,6 +22,8 @@ const START: u32 = 1_000;
 const TERM: u32 = 55;
 const GRACE: u32 = 8;
 const DEPTH: u8 = 2;
+/// The address of an offer.
+const PAY_TO: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
 fn operator_with(rules: Rules) -> Operator {
     Operator::new(rules, START - 1)
@@ -77,22 +82,24 @@ fn sold() -> Operator {
 
 #[test]
 fn a_verifier_takes_only_a_root_of_its_rule_set() {
-    let operator = operator();
+    // the programs give the hash of the manifest of their rules
+    let manifest = sha256::Hash::hash(include_bytes!("../../../spec/operator-v1/MANIFEST")).to_byte_array();
+    let operator = operator_with(Rules { rule_set: manifest, ..regtest_rules(DEPTH) });
     let files = operator.files();
     let read_with = |rule_set: &Id| {
         let mut copy = Copy::default();
         let added = copy.add(NETWORK, rule_set, &files.logs[0]);
         (added, read(NETWORK, files.root, rule_set, &copy, None, &Known::default(), &operator.chain))
     };
-    let (added, names) = read_with(&RULE_SET);
+    let (added, names) = read_with(&spec::RULE_SET);
     added.unwrap();
     let is_free = names.unwrap().says(b"alice") == Says::Free;
     holds("REQ-05", "own-rule-set-ok", is_free, "the root with the own hash is read, and a name is free");
-    let (added, names) = read_with(&[0x12; 32]);
+    let (added, names) = read_with(&RULE_SET);
     assert_eq!(names.unwrap_err(), ReadError::NoRoot);
     refused("REQ-05", "other-rule-set-refused", added, "the rules field names another rule set");
     // a log that was read for another rule set is no root either
-    let names = read(NETWORK, files.root, &[0x12; 32], &files.copy(), None, &Known::default(), &operator.chain);
+    let names = read(NETWORK, files.root, &RULE_SET, &files.copy(), None, &Known::default(), &operator.chain);
     assert_eq!(names.unwrap_err(), ReadError::NoRoot);
 }
 
@@ -376,12 +383,26 @@ fn the_offer_key_is_the_last_one_in_the_chain() {
     operator.chain.mine();
     assert_eq!(found(&operator), Some(public_key(25)));
 
+    let offer = Offer {
+        root: operator.root().to_byte_array(),
+        label: "carol".into(),
+        token: [3; 32],
+        end: END,
+        currency: Currency::Bitcoin,
+        amount: 1_000,
+        pay_to: PAY_TO.into(),
+        refund: PAY_TO.into(),
+        pay_until: START + 100,
+        append_until: START + 100,
+    };
+    let offer = offer.sign(&key_pair(26)).unwrap();
     operator.append(&[entry(&[Line::Key([0xff; 32])])]);
-    let none = found(&operator);
+    let none = (found(&operator), offer.verify(&operator.names().key));
     operator.append(&[key(26)]);
-    let found_next = (none, found(&operator));
-    let fact = "no key verifies until the next key line";
-    equal("REQ-27", "key-that-is-no-key-leaves-no-valid-offer", found_next, (None, Some(public_key(26))), fact);
+    let next = (found(&operator), offer.verify(&operator.names().key));
+    let fact = "an offer verifies only behind the next key line";
+    let expected = ((None, Err(OfferError::Key)), (Some(public_key(26)), Ok(())));
+    equal("REQ-27", "key-that-is-no-key-leaves-no-valid-offer", (none, next), expected, fact);
 }
 
 #[test]

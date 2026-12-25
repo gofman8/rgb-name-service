@@ -1,7 +1,7 @@
 //! `rgb-names pay`: pays a name. The payer knows the name, the asset and the amount, and everything else is checked.
 use clap::Args;
 use rgb_names::uri::InvoiceState;
-use rgb_names_wallet::{News, SendRequest, SentAsset, Wait, WalletError};
+use rgb_names_wallet::{Deed, News, SendRequest, SentAsset, Wait, WalletError};
 
 use crate::Outcome;
 use crate::resolve::Query;
@@ -10,6 +10,9 @@ use crate::wallet::{Fee, Folder, ask_for_backup, line, now, sent, work};
 /// The folder in the wallet folder that keeps the logs for the check of a payment. The wallet has its own copy, which
 /// only the program that has the wallet open may change.
 const LOGS: &str = "logs-of-payments";
+/// The first payment can lack the output for the rest of the asset.
+const NEXT_BLOCK: &str = "nothing is paid yet: the wallet has now created the coloured output that a payment needs, so \
+                          start this command again after the next block";
 
 #[derive(Args)]
 pub struct Pay {
@@ -55,8 +58,11 @@ impl Pay {
         line(format_args!("asset: {asset}"))?;
         let SentAsset { txid, fee } = match wallet.send_asset(&request, now()?) {
             Err(error @ WalletError::NoFreeOutput) => {
-                // the work that creates the output says which bitcoin is missing
+                // the work creates the output, or says which bitcoin is missing
                 let (_, reports) = work(wallet)?;
+                if reports.iter().any(|report| matches!(report.news, News::Did(Deed::Spare { .. }))) {
+                    return Err(NEXT_BLOCK.into());
+                }
                 let money = reports.iter().find(|report| matches!(report.news, News::Waits(Wait::SpareMoney { .. })));
                 return Err(money.map_or(error.to_string(), |report| format!("{error}: {}", report.news)).into());
             }

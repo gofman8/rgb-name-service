@@ -84,6 +84,7 @@ fn rgb_takes_the_operations_of_a_log_and_no_other_form() {
         let mut operator = good.clone();
         let (next, log) = (operator.new_log(&regtest_rules(2)), operator.log().clone());
         let link = log.operation(&Step::Link { next: next.id(), takes_append_right });
+        assert_eq!(link.inputs.len(), 1 + usize::from(takes_append_right));
         let coins = [log.link_coin, log.log_coin];
         let tx = operator.commit(
             vec![link],
@@ -292,6 +293,7 @@ fn entries_and_rules_fields_have_the_bytes_of_the_vectors() {
     let written: Vec<_> = values.iter().map(Rules::write).collect();
     let read: Vec<_> = hex.iter().map(|bytes| Rules::read(bytes, &RULE_SET).unwrap()).collect();
     let fact = format!("{} fields, written and read", hex.len());
+    assert!(hex.len() > 1);
     equal("REQ-10", "rules-field-equal", (written, read), (hex, values), fact);
 
     let no_effect = vectors["noEffect"].as_array().unwrap();
