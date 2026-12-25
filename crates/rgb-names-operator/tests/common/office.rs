@@ -7,7 +7,7 @@ use bitcoin::absolute::LockTime;
 use bitcoin::hex::DisplayHex;
 use bitcoin::secp256k1::Secp256k1;
 use bitcoin::transaction::Version;
-use bitcoin::{OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid};
+use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid};
 use rgb_names::audit_log::{Id, Leaf, Line};
 use rgb_names::spec::RULE_SET;
 use rgb_names_operator::journal::{Built, Journal};
@@ -212,6 +212,21 @@ impl Office {
         Journal::open(&self.folder, None).unwrap().operations
     }
 
+    /// The bytes of the journal.
+    pub fn journal_size(&self) -> u64 {
+        fs::metadata(self.folder.join("journal")).unwrap().len()
+    }
+
+    /// The program ended before it wrote the last record of this kind.
+    pub fn cut_journal(&self, kind: &str) {
+        let path = self.folder.join("journal");
+        let bytes = fs::read(&path).unwrap();
+        let word = format!("{{\"{kind}\"");
+        let at = bytes.windows(word.len()).rposition(|part| part == word.as_bytes()).unwrap();
+        // the length stands in front of the record
+        fs::write(&path, &bytes[..at - 4]).unwrap();
+    }
+
     /// The lab gets the operations of the last log that the first publisher has, so it can build on them.
     pub fn sync(&mut self) {
         let log = self.lab.logs.last_mut().unwrap();
@@ -229,7 +244,19 @@ impl Office {
 
     /// The same with a payment that no log shows. It pays its fee from the coin.
     pub fn steal_coin(&self, coin: OutPoint, output: TxOut, to: &ScriptBuf, leaf: Leaf) -> Transaction {
-        let value = output.value.to_sat() - 1_000;
+        let value = output.value - Amount::from_sat(1_000);
+        self.steal_with_fee(coin, output, to, value, leaf)
+    }
+
+    /// The same payment with this value. The rest of the coin is the fee.
+    pub fn steal_with_fee(
+        &self,
+        coin: OutPoint,
+        output: TxOut,
+        to: &ScriptBuf,
+        value: Amount,
+        leaf: Leaf,
+    ) -> Transaction {
         let mut tx = Transaction {
             version: Version::TWO,
             lock_time: LockTime::ZERO,
@@ -238,7 +265,7 @@ impl Office {
                 sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
                 ..Default::default()
             }],
-            output: vec![pays(&ScriptBuf::new_op_return([0; 32]), 0), pays(to, value)],
+            output: vec![pays(&ScriptBuf::new_op_return([0; 32]), 0), pays(to, value.to_sat())],
         };
         self.lab.log().keys.sign(&Secp256k1::new(), &mut tx, &[output], 0, leaf);
         self.lab.core.send(&tx).unwrap();

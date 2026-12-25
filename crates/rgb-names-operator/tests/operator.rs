@@ -209,6 +209,8 @@ fn payments_go_back_after_the_end() {
     office.next_log([7, 8, 9], [VALUE, 4 * VALUE]);
     let link = office.run("link", &["--out", out.to_str().unwrap()]);
     assert!(link.unwrap_err().contains("the log has ended"));
+    let look = office.run("look", &[]).unwrap();
+    assert!(look.contains(" has ended: two unknown transactions"), "{look}");
 }
 
 #[test]

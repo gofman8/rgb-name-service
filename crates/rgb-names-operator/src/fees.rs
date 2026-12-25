@@ -53,12 +53,14 @@ pub struct Rivals {
 }
 
 impl Rivals {
-    /// The lowest fee of a transaction with this size that takes their place.
-    pub fn fee(&self, size: u64) -> u64 {
-        let more = size.saturating_mul(RELAY);
+    /// The lowest fee of a transaction with this size that takes their place. The lines in front of it stay, and Bitcoin
+    /// Core wants no part of the new cluster to pay less than before. So they pay the highest rate together with it.
+    pub fn fee(&self, lines: &[Waiting], size: u64) -> u64 {
+        let sum = |part: fn(&Waiting) -> u64| lines.iter().map(part).fold(0, u64::saturating_add);
+        let all = sum(|line| line.size).saturating_add(size);
         // a rate of the node is above 0 and no number of satoshis reaches 2^53, so the cast is exact enough
-        let by_rate = (self.rate * size as f64).ceil() as u64;
-        self.fees.max(by_rate).saturating_add(more)
+        let by_rate = ((self.rate * all as f64).ceil() as u64).saturating_sub(sum(|line| line.fees));
+        self.fees.max(by_rate).saturating_add(size.saturating_mul(RELAY))
     }
 }
 
@@ -101,10 +103,27 @@ mod tests {
 
     #[test]
     fn a_link_outbids_the_waiting_transactions() {
-        assert_eq!(Rivals::default().fee(322), 322);
+        assert_eq!(Rivals::default().fee(&[], 322), 322);
         // two transactions of 214 vB with 5,000 sat each
-        assert_eq!(Rivals { fees: 10_000, rate: 5_000.0 / 214.0 }.fee(322), 10_322);
+        assert_eq!(Rivals { fees: 10_000, rate: 5_000.0 / 214.0 }.fee(&[], 322), 10_322);
         // one transaction that burns its coin has the higher rate
-        assert_eq!(Rivals { fees: 100_000, rate: 1_000.0 }.fee(322), 322_322);
+        assert_eq!(Rivals { fees: 100_000, rate: 1_000.0 }.fee(&[], 322), 322_322);
+    }
+
+    #[test]
+    fn a_link_lifts_the_lines_in_front_of_it() {
+        let line = Waiting { count: 9, size: 1_926, fees: 3_852 };
+        let (burned, size) = (900_000, 180);
+        let rate = (line.fees + burned) as f64 / (line.size + size) as f64;
+        let rivals = Rivals { fees: burned, rate };
+        for lines in [&[line][..], &[line, line]] {
+            let fee = rivals.fee(lines, 322);
+            let (in_front, paid) = (line.size * lines.len() as u64, line.fees * lines.len() as u64);
+            let new = |fee: u64| (paid + fee) as f64 / (in_front + 322) as f64;
+            // a rate for the size of the link alone is too low
+            assert!(new(fee) >= rate && new(rivals.fee(&[], 322)) < rate);
+        }
+        // the lines alone cost nothing
+        assert_eq!(Rivals::default().fee(&[line], 322), 322);
     }
 }

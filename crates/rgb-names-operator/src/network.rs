@@ -187,7 +187,8 @@ impl Network {
     }
 
     fn view(&mut self) -> Result<View, NetworkError> {
-        let tip = u32::try_from(self.node.newest(now())?.0.height).unwrap_or(u32::MAX);
+        // a node that still loads blocks does not have the blocks of the journal
+        let tip = u32::try_from(self.node.tip(now())?.height).unwrap_or(u32::MAX);
         self.drop_old_places(tip)?;
         let (mut log, mut money) = (self.root, None);
         // each log has another ID, so the links end
@@ -375,9 +376,12 @@ impl Network {
         Ok(Some(Trouble::LinkCoin { tx: tx.compute_txid(), height: Some(height) }))
     }
 
-    /// The transaction in the blocks that spends the coin, with its height. One of somebody else goes into the journal,
-    /// so the next look does not search for it again.
+    /// The transaction in the blocks that spends the coin, with its height. The journal keeps it, so the next look does
+    /// not search for it again.
     fn spender(&mut self, coin: OutPoint, from: u32, to: u32) -> Result<(Transaction, u32), NetworkError> {
+        if let Some((built, place)) = self.journal.placed_spender(coin) {
+            return Ok((built.tx().clone(), place.height()));
+        }
         let known = self.journal.others.iter().find(|(tx, _)| tx.spends(coin));
         if let Some((tx, proof)) = known.and_then(|(tx, _)| Some((tx.tx().clone(), tx.proof.as_ref()?))) {
             return Ok((tx, proof.block_height.get()));
@@ -537,5 +541,30 @@ impl Network {
     pub fn path(&self, log: ContractId) -> Vec<Txid> {
         let txs = self.files.log(log).map(|log| log.txs()).unwrap_or_default();
         txs.iter().map(Tx::id).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rgb_names_testkit::bitcoin_core::TestCore;
+
+    use super::*;
+    use crate::settings::connect;
+
+    /// A node that loads its blocks lacks the last ones of the journal, and no reorganization took them away.
+    #[test]
+    fn a_node_that_loads_blocks() {
+        let (folder, core) = (tempfile::tempdir().unwrap(), TestCore::new(9));
+        let mut journal = Journal::open(folder.path(), None).unwrap();
+        let block = core.block(9);
+        let (tx, place) = (block.txdata[0].compute_txid(), node::place(block.block_hash(), &block, 9, 0).unwrap());
+        journal.add(Entry::Place { tx, place: place.clone() }).unwrap();
+        core.remove(8);
+        core.load_blocks("signet");
+        let node = connect(&core.url, "user:word", bitcoin::Network::Signet).unwrap();
+        let mut network = Network::new(journal, node, ChainNet::BitcoinSignet, ContractId::from([1; 32]));
+        let found = network.look().unwrap_err();
+        assert!(matches!(found, NetworkError::Source(SourceError::InitialDownload)), "{found}");
+        assert_eq!(network.journal.places.get(&tx), Some(&place));
     }
 }

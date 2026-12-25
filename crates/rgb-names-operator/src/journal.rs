@@ -251,6 +251,8 @@ pub enum Entry {
     Asked { origin: Origin, signer: String },
     /// The line of this origin is not written again.
     Closed(Origin),
+    /// The same, and no signer has signed for it: the only one that was asked has no permission.
+    Unsigned(Origin),
 }
 
 /// What the records say.
@@ -263,6 +265,8 @@ pub struct Journal {
     pub logs: Vec<OwnLog>,
     pub operations: Vec<Built>,
     by_id: HashMap<Txid, usize>,
+    /// The numbers of the operations of each origin.
+    by_origin: HashMap<Origin, Vec<usize>>,
     pub places: HashMap<Txid, Place>,
     /// The transactions of others that spent a coin of a log, with their blocks.
     pub others: Vec<(Tx, BlockHash)>,
@@ -288,6 +292,7 @@ impl Journal {
             logs: vec![],
             operations: vec![],
             by_id: HashMap::new(),
+            by_origin: HashMap::new(),
             places: HashMap::new(),
             others: vec![],
             answered: HashMap::new(),
@@ -324,6 +329,9 @@ impl Journal {
             Entry::Operation(form) => {
                 let built = form.read()?;
                 self.by_id.insert(built.id(), self.operations.len());
+                if let Some(origin) = built.origin {
+                    self.by_origin.entry(origin).or_default().push(self.operations.len());
+                }
                 self.operations.push(built);
             }
             Entry::Signed { tx } => {
@@ -332,6 +340,12 @@ impl Journal {
                 self.operations.get_mut(*at)?.witness.tx = tx;
             }
             Entry::Place { tx, place } => {
+                // a stop can hide which one of several versions the buyer has, so the buyer gets this one again
+                if let Some(origin @ Origin::Offer(offer)) = self.operation(&tx).and_then(|built| built.origin)
+                    && self.by_origin.get(&origin).is_some_and(|versions| versions.len() > 1)
+                {
+                    self.answered.remove(&offer);
+                }
                 self.places.insert(tx, place);
             }
             Entry::Other { tx, block } => {
@@ -350,6 +364,10 @@ impl Journal {
                 self.asked.entry(origin).or_default().insert(signer);
             }
             Entry::Closed(origin) => {
+                self.closed.insert(origin);
+            }
+            Entry::Unsigned(origin) => {
+                self.asked.remove(&origin);
                 self.closed.insert(origin);
             }
         }
@@ -416,9 +434,17 @@ impl Journal {
         self.operations.iter().rev().filter(wanted)
     }
 
-    /// The versions of the append on this coin. One that nobody has signed ends with its line.
+    /// The operation that spends the coin and has a place in the chain.
+    pub fn placed_spender(&self, coin: OutPoint) -> Option<(&Built, &Place)> {
+        let spends = |built: &&Built| built.tx().input.iter().any(|input| input.previous_output == coin);
+        self.operations.iter().filter(spends).find_map(|built| Some((built, self.places.get(&built.id())?)))
+    }
+
+    /// The versions of the append on this coin. One without its signatures ends with its line, but a signer that was
+    /// asked for a line of a person can have signed, and then it signs nothing else on this coin.
     pub fn versions(&self, coin: OutPoint) -> impl Iterator<Item = &Built> {
-        let is_open = |built: &Built| built.is_signed() || !built.origin.is_some_and(|own| self.closed.contains(&own));
+        let is_done = |own: Origin| self.closed.contains(&own) && !self.asked.contains_key(&own);
+        let is_open = move |built: &Built| built.is_signed() || !built.origin.is_some_and(is_done);
         let on_coin = move |built: &&Built| built.kind() == Some(APPEND) && built.first_input() == coin;
         self.operations.iter().filter(on_coin).filter(move |built| is_open(built))
     }

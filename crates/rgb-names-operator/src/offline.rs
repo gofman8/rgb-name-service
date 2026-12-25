@@ -1,5 +1,6 @@
 //! What the offline keys do: a link to the next log, or a move of the link right. The operator writes a request, the
 //! offline program shows it in words and signs it, and the operator sends it with two signatures.
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::Path;
 
@@ -12,18 +13,19 @@ use rgb_names::audit_log::schema::{LINK, MOVE};
 use rgb_names::audit_log::writer::{WriteError, link, move_link};
 use rgb_names::audit_log::{Append, Line, Link, Log, LogKeys, read_entry};
 use rgb_names::spec::RULE_SET;
+use rgb_names_chain::SourceError;
 use rgb_names_resolver::logs::id_text;
 use rgb_names_verify::log_files::{LogFiles, LogFilesError, OtherForm};
 use rgbstd::containers::WitnessBundle;
 use rgbstd::{ChainNet, ContractId, Genesis, TransitionType};
 use serde::{Deserialize, Serialize};
 
-use crate::fees::DUST;
+use crate::fees::{DUST, Waiting};
 use crate::journal::{Built, Origin, OwnLog};
 use crate::keys::{KeyError, OwnKey, Way, complete, has_same_offline_keys, signed_size};
 use crate::network::{End, NetworkError, Trouble, View};
 use crate::node;
-use crate::sales::NoSales;
+use crate::sales::{LogState, NoSales};
 use crate::settings::{KeysForm, OfflineForm, SETTINGS, SettingsError, network_of, read, read_secret, root_of};
 use crate::signer::with_value;
 use crate::writer::{FULL, Step, Writer, WriterError, hold};
@@ -125,8 +127,8 @@ impl From<NetworkError> for OfflineError {
     }
 }
 
-impl From<rgb_names_chain::SourceError> for OfflineError {
-    fn from(e: rgb_names_chain::SourceError) -> Self {
+impl From<SourceError> for OfflineError {
+    fn from(e: SourceError) -> Self {
         OfflineError::Writer(e.into())
     }
 }
@@ -168,6 +170,9 @@ impl Writer {
         let _held = hold(&self.folder)?;
         let (view, _) = self.look()?;
         let log = id_text(view.log);
+        if let LogState::Ended(why) = &self.board().status().state {
+            return Ok(format!("the log {log} has ended: {why}"));
+        }
         if let Some(lost) = view.lost {
             return Ok(format!(
                 "the offline keys have signed the operation {lost} of the log {log}, and it is not in the network"
@@ -286,12 +291,11 @@ impl Writer {
         let sum: Amount = spent.iter().map(|output| output.value).sum();
         let size = signed_size(&make(sum)?.tx, spent, link_address);
         let node = &self.network.node;
-        let mut lowest = node::rivals(node, inputs)?.fee(size);
-        for coin in inputs {
-            let line = node::entry(node, coin.txid)?.map(|entry| entry.line).unwrap_or_default();
-            lowest = lowest.max(line.fee(size, self.form.fee_rate));
-        }
-        let fee = fee.unwrap_or(lowest);
+        let lines = inputs.iter().filter_map(|coin| node::entry(node, coin.txid).transpose());
+        let lines = lines.map(|entry| Ok(entry?.line)).collect::<Result<Vec<_>, SourceError>>()?;
+        let own = lines.iter().map(|line| line.fee(size, self.form.fee_rate));
+        let lowest = own.fold(Waiting::default().fee(size, self.form.fee_rate), u64::max);
+        let fee = fee.unwrap_or(lowest.max(node::rivals(node, inputs)?.fee(&lines, size)));
         let rest = sum.checked_sub(Amount::from_sat(fee)).filter(|rest| rest.to_sat() >= DUST);
         Ok((make(rest.ok_or(OfflineError::NoMoney { coins: sum, fee })?)?, fee))
     }
@@ -520,7 +524,7 @@ fn check_next(request: &RequestForm, next: &Log, keys: &LogKeys) -> Result<(Stri
         let tx = txs.iter().find(|tx| tx.compute_txid() == coin.txid)?;
         tx.output.get(usize::try_from(coin.vout).ok()?)
     };
-    let mut text = String::new();
+    let (mut text, mut makers) = (String::new(), BTreeSet::new());
     for (name, coin, address) in
         [("log", next.append_coin(), own.log_address()), ("link", next.link_coin(), own.link_address())]
     {
@@ -528,7 +532,15 @@ fn check_next(request: &RequestForm, next: &Log, keys: &LogKeys) -> Result<(Stri
         if output.script_pubkey != address {
             return Err(OfflineError::CoinElsewhere(name));
         }
+        makers.insert(coin.txid);
         let _ = writeln!(text, "The {name} coin of the next log is {coin} with {} sat.", output.value.to_sat());
+    }
+    for tx in makers {
+        let _ = writeln!(
+            text,
+            "This program cannot see if the transaction {tx}, which makes a coin of the next log, has a block, so look it \
+             up before you sign: without it nobody can write into the next log."
+        );
     }
     let [first, second, third] = own.daily;
     let _ = write!(text, "Its daily keys are {first}, {second} and {third}. ");

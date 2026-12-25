@@ -725,7 +725,7 @@ impl Writer {
             match (ask(address, &request), unsigned) {
                 (Ok(AnswerForm::Signatures(found)), _) => *own = found,
                 (Ok(AnswerForm::No(why)), Some(origin)) if why == NOT_ALLOWED => {
-                    self.network.journal.add(Entry::Closed(origin))?;
+                    self.network.journal.add(Entry::Unsigned(origin))?;
                     let reason = format!(
                         "the signer at {address} has no permission for it, and a person has to order it again behind \
                          both permissions"

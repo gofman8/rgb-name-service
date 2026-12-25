@@ -462,6 +462,70 @@ fn a_person_gives_a_lost_line_again() {
     assert_eq!(names.later.keys.len(), 2);
 }
 
+/// The first signer has signed the line of a person. Then the line is lost, and a reorganization makes it possible again.
+/// This signer signs nothing else on the coin, so the line comes before any other one.
+#[test]
+fn a_closed_line_that_a_signer_has_signed() {
+    let key = rgb_names_testkit::public_key(9).to_string();
+    for (is_cut, is_turned) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut office = Office::usual();
+        let mut sales = TestSales::default();
+        let core = office.lab.core.clone();
+        sales.sell("name", 1);
+        office.sent(&mut sales);
+        let old = core.waiting();
+        office.set_rate(4);
+        office.sent(&mut sales);
+        let new = core.waiting();
+        let signers = [0, 1].map(|n: usize| office.lab.signers[n].folder.to_str().unwrap().to_owned());
+        common::run(&["allow", "--folder", &signers[0], "key", &key]).unwrap();
+        office.run("line", &["key", &key]).unwrap();
+        assert!(waits(&office.step(&mut sales), "only a person can allow"));
+        if is_cut {
+            // the program ended before it asked the second signer
+            office.cut_journal("asked");
+        }
+
+        let height = core.mine_these(&old);
+        let dropped = office.step(&mut sales);
+        assert!(matches!(&dropped, Ok(Step::Dropped { reason }) if reason.contains("order it again")), "{dropped:?}");
+        core.remove(height);
+        core.forget();
+        core.mine_these(&new);
+        if is_turned {
+            office.lab.signers.reverse();
+            office.write_settings();
+        }
+        sales.sell("other", 1);
+        let step = office.step(&mut sales);
+        assert!(waits(&step, "only a person can allow"), "{is_cut} {is_turned}: {step:?}");
+        common::run(&["allow", "--folder", &signers[1], "key", &key]).unwrap();
+        office.sent(&mut sales);
+        office.sent(&mut sales);
+        assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
+        assert_eq!(office.labels(), ["name0", "other0"]);
+    }
+}
+
+/// The program ended behind the answer with the newer version, and a block takes the older one.
+#[test]
+fn a_stop_behind_the_answer() {
+    let mut office = Office::usual();
+    let mut sales = TestSales::default();
+    sales.sell("name", 1);
+    let first = office.sent(&mut sales);
+    let old = office.lab.core.waiting();
+    office.set_rate(4);
+    let second = office.sent(&mut sales);
+    office.cut_journal("answered");
+    let offer = sales.paid[0].offer;
+    assert_eq!(sales.answer_of(&offer), Some(second));
+    office.lab.core.mine_these(&old);
+    assert_eq!((office.step(&mut sales), sales.answer_of(&offer)), (Ok(Step::Nothing), Some(first)));
+    let count = sales.answers.len();
+    assert_eq!((office.step(&mut sales), sales.answers.len()), (Ok(Step::Nothing), count));
+}
+
 /// A person orders a wrong key and gives no permission. The next sale does not wait for it.
 #[test]
 fn a_line_without_a_permission_holds_up_nothing() {

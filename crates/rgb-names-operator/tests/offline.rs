@@ -148,15 +148,22 @@ fn the_offline_program_signs_a_link_and_a_move() {
     let log = next.read();
     let coins = [("log", log.append_coin(), NEXT_VALUES[0]), ("link", log.link_coin(), NEXT_VALUES[1])]
         .map(|(name, coin, value)| format!("The {name} coin of the next log is {} with {value} sat.", coin.unwrap()));
+    // the program cannot check the payment that makes both coins, so the person has to
+    let look_up = format!(
+        "This program cannot see if the transaction {}, which makes a coin of the next log, has a block, so look it up \
+         before you sign: without it nobody can write into the next log.",
+        next.read().link_coin().unwrap().txid
+    );
     let [first, second, third] = next.keys.public().daily;
     let keys = [first.to_string(), format!("{second} and {third}")];
     let shown = lines[1].starts_with("LINK: this log ends for ever and goes on in the log ")
         && lines[2] == "It keeps every append."
         && lines[3..5] == coins
-        && lines[5] == format!("Its daily keys are {}. Its offline keys are the same as now.", keys.join(", "))
-        && lines[6].starts_with("The fee is 644 sat, and 2998928 sat go to the log address of the next log.")
-        && lines[7].starts_with("The transaction is ")
-        && lines[8] == "nothing is signed: --yes with the transaction ID signs it";
+        && lines[5] == look_up
+        && lines[6] == format!("Its daily keys are {}. Its offline keys are the same as now.", keys.join(", "))
+        && lines[7].starts_with("The fee is 644 sat, and 2998928 sat go to the log address of the next log.")
+        && lines[8].starts_with("The transaction is ")
+        && lines[9] == "nothing is signed: --yes with the transaction ID signs it";
     let is_new = fs::read_dir(&desk.folder).unwrap().count() != before;
     holds(
         "REQ-96",
@@ -165,7 +172,7 @@ fn the_offline_program_signs_a_link_and_a_move() {
         lines.join(" / "),
     );
     // the operator has shown the same words
-    assert!(made[1].starts_with(&lines[..8].join("\n")), "{}", made[1]);
+    assert!(made[1].starts_with(&lines[..9].join("\n")), "{}", made[1]);
 
     let sign = |request: &str| [0, 1].map(|n| desk.sign(request, OFFLINE[n]));
     holds("REQ-96", "move-signed", sign(&moved).iter().all(Result::is_ok), made[0].lines().nth(1).unwrap());
@@ -618,6 +625,39 @@ fn a_link_with_a_higher_fee() {
     assert_eq!(office.labels(), ["name0", "name1", "name2", "later0"]);
 }
 
+/// A block takes the older of two versions. The program finds it once, and later steps read no block for it.
+#[test]
+fn the_older_version_gets_the_block() {
+    for command in ["move", "link"] {
+        let (mut office, mut sales) = (Office::usual(), TestSales::default());
+        let desk = Desk::new(&office);
+        let next = office.next_log(NEXT, NEXT_VALUES);
+        desk.carry(&office, command, "first").1.unwrap();
+        let first = office.lab.core.waiting();
+        let path = desk.file("second");
+        office.run(command, &["--fee", "9000", "--out", &path]).unwrap();
+        let files = [0, 1].map(|n| desk.sign(&path, OFFLINE[n]).unwrap());
+        office.run("finish", &["--request", &path, "--signatures", &files[0], &files[1]]).unwrap();
+        office.lab.core.mine_these(&first);
+        if command == "link" {
+            go_on(&mut office, next);
+        }
+        let mut writer = office.writer();
+        for _ in 0..3 {
+            assert_eq!(writer.step(&mut sales).unwrap(), Step::Nothing);
+            let size = office.journal_size();
+            office.lab.core.calls();
+            for _ in 0..3 {
+                assert_eq!(writer.step(&mut sales).unwrap(), Step::Nothing);
+            }
+            let calls = office.lab.core.calls();
+            assert_eq!(calls.iter().filter(|call| *call == "getblock").count(), 0, "{command}");
+            assert_eq!(office.journal_size(), size, "{command}");
+            office.lab.core.mine_to(office.lab.core.height() + 10);
+        }
+    }
+}
+
 /// The money of the old log comes into the next one without a person, and only once.
 #[test]
 fn the_money_of_the_old_log_is_no_refill() {
@@ -733,6 +773,23 @@ fn a_link_in_the_place_of_a_foreign_append() {
     office.steal_coin(OutPoint::new(first.compute_txid(), 1), first.output[1].clone(), &address, Leaf::Daily);
     assert!(matches!(office.step(&mut sales), Ok(Step::Alarm(_))));
     goes_on(&mut office, &mut sales, next, "It keeps every append.", 2, &[]);
+}
+
+/// The link keeps the waiting appends in front of the foreign one, which burns the log coin.
+#[test]
+fn a_link_behind_waiting_appends() {
+    let mut office = Office::usual();
+    let mut sales = TestSales::default();
+    office.next_log(NEXT, NEXT_VALUES);
+    sales.sell("name", 5);
+    let own: Vec<_> = (0..5).map(|_| office.sent(&mut sales)).collect();
+    let (coin, output) = office.coin();
+    let address = office.lab.log().keys.public().log_address();
+    let burned = office.steal_with_fee(coin, output, &address, Amount::from_sat(1_000), Leaf::Daily);
+    let (_, sent) = Desk::new(&office).carry(&office, "link", "link");
+    sent.unwrap();
+    let waiting: Vec<_> = office.lab.core.waiting().iter().map(Transaction::compute_txid).collect();
+    assert!(waiting.starts_with(&own) && waiting.len() == 6 && !waiting.contains(&burned.compute_txid()));
 }
 
 /// The next link coin is too small, a link with a low fee is refused, and a link that the network lost is sent again.

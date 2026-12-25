@@ -43,6 +43,8 @@ struct State {
     is_shut: bool,
     /// The lowest fee rate of a transaction that waits alone. 0 counts as 1 sat/vB.
     rate: u64,
+    /// The chain of a node that loads its blocks.
+    loads: Option<String>,
 }
 
 /// A node. A clone is the same node.
@@ -73,6 +75,24 @@ fn is_spent(tx: &Transaction, spent: &[TxOut]) -> bool {
         bitcoinconsensus::verify(output.script_pubkey.as_bytes(), output.value.to_sat(), &raw, Some(&all), n)
     };
     spent.iter().enumerate().all(|input| verify(input).is_ok())
+}
+
+/// The fees that the best chunks of this size pay together. The last one counts with its part.
+fn best_fees(chunks: &[(u64, u64)], size: u64) -> f64 {
+    let (mut chunks, mut left, mut fees) = (chunks.to_vec(), size, 0.0);
+    chunks.sort_by_key(|(fee, weight)| std::cmp::Reverse(u128::from(*fee) * (1 << 64) / u128::from(*weight)));
+    for (fee, weight) in chunks {
+        let part = weight.min(left);
+        fees += fee as f64 * part as f64 / weight as f64;
+        left -= part;
+    }
+    fees
+}
+
+/// True if a part of the new chunks pays less than a part of the old ones with the same size.
+fn pays_less(new: &[(u64, u64)], old: &[(u64, u64)]) -> bool {
+    let all = |chunks: &[(u64, u64)]| chunks.iter().map(|(_, weight)| weight).sum::<u64>();
+    (1..=all(new).max(all(old))).any(|size| best_fees(new, size) + 0.5 < best_fees(old, size))
 }
 
 fn error(code: i32, message: &str) -> Answer {
@@ -134,8 +154,12 @@ impl State {
     fn chunks(&self, tx: &Transaction) -> Vec<(u64, u64)> {
         let mut line = self.before(tx);
         line.extend(self.behind(tx).into_iter().skip(1));
+        self.chunks_of(&line)
+    }
+
+    fn chunks_of(&self, line: &[Transaction]) -> Vec<(u64, u64)> {
         let mut chunks: Vec<(u64, u64)> = vec![];
-        for tx in &line {
+        for tx in line {
             let mut chunk = (self.fee(tx), tx.weight().to_wu());
             while let Some(last) = chunks.pop_if(|last| chunk.0 * last.1 > last.0 * chunk.1) {
                 chunk = (chunk.0 + last.0, chunk.1 + last.1);
@@ -183,10 +207,14 @@ impl State {
             return Err("min relay fee not met".into());
         }
         let fees: HashMap<_, _> = gone.iter().map(|tx| (tx.compute_txid(), self.fee(tx))).collect();
-        let is_low = |(chunk, weight): &(u64, u64)| fee * weight <= chunk * tx.weight().to_wu();
-        let is_outbid = rivals.iter().any(|rival| self.chunks(rival).iter().any(is_low));
-        if !gone.is_empty() && (fee < fees.values().sum::<u64>() + size || is_outbid) {
+        if !gone.is_empty() && fee < fees.values().sum::<u64>() + size {
             return Err("insufficient fee".into());
+        }
+        // a line with two of the rivals counts once
+        let mut lines: HashMap<_, _> = HashMap::new();
+        lines.extend(rivals.iter().map(|rival| (self.before(rival)[0].compute_txid(), self.chunks(rival))));
+        if pays_less(&self.chunks_of(&self.before(tx)), &lines.into_values().flatten().collect::<Vec<_>>()) {
+            return Err("replacement-failed".into());
         }
         if self.before(tx).len() > CLUSTER {
             return Err("too-large-cluster".into());
@@ -258,8 +286,9 @@ impl State {
         let transaction = |hex: &Value| hex.as_str().and_then(|hex| deserialize_hex::<Transaction>(hex).ok());
         match method {
             "getblockchaininfo" => Ok(json!({
-                "chain": "regtest", "blocks": self.height(), "headers": self.height(), "bestblockhash": tip,
-                "time": START + self.height() * SPACING, "initialblockdownload": false,
+                "chain": self.loads.as_deref().unwrap_or("regtest"), "blocks": self.height(),
+                "headers": self.height(), "bestblockhash": tip, "time": START + self.height() * SPACING,
+                "initialblockdownload": self.loads.is_some(),
             })),
             "getblockhash" => match params[0].as_u64().and_then(|height| self.blocks.get(height as usize)) {
                 Some(block) => Ok(json!(block.block_hash())),
@@ -392,6 +421,11 @@ impl TestCore {
 
     pub fn height(&self) -> u32 {
         self.state().height()
+    }
+
+    /// The node belongs to this chain and says that it still loads the blocks. On regtest this does not matter.
+    pub fn load_blocks(&self, chain: &str) {
+        self.state().loads = Some(chain.into());
     }
 
     /// The methods that programs called since the last call.
