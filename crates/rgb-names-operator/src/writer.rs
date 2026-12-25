@@ -184,6 +184,12 @@ impl Writer {
         done
     }
 
+    /// Reads the log again for the board, without a step.
+    pub fn refresh(&mut self) -> Result<(), WriterError> {
+        let _held = hold(&self.folder)?;
+        self.look().map(|_| ())
+    }
+
     /// Reads the log and shows it on the board.
     pub(crate) fn look(&mut self) -> Result<(View, Names), WriterError> {
         let status = |network: &mut Self| {

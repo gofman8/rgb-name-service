@@ -19,10 +19,11 @@ use rgb_names_operator::new_log::{address, check_keys, coins, genesis};
 use rgb_names_operator::numbers::Numbers;
 use rgb_names_operator::offline::{Made, RequestForm, SignaturesForm};
 use rgb_names_operator::sales::NoSales;
-use rgb_names_operator::settings::{SettingsError, SignerForm, connect, read, read_secret};
+use rgb_names_operator::service_http::Limits;
+use rgb_names_operator::settings::{OperatorForm, SettingsError, SignerForm, connect, network_of, read, read_secret};
 use rgb_names_operator::signer::Signer;
 use rgb_names_operator::writer::{Writer, add_log};
-use rgb_names_operator::{lines, offline, signer_http};
+use rgb_names_operator::{lines, offline, service, service_http, signer_http};
 use rgbstd::Operation;
 
 type Outcome = Result<(), Box<dyn Error>>;
@@ -51,6 +52,12 @@ enum Command {
     Line(LineOf),
     /// Name a payment to the log address, which the next append spends
     Refill(Refill),
+    /// Sell and renew names as long as the program runs
+    Serve(Folder),
+    /// Print the bitcoin of the wallet that takes the payments, and a new address of it
+    Wallet(Folder),
+    /// Fill the folder of the settings from the copy of a lost folder: the journal, the offers and the wallet
+    TakeCopy(Folder),
     /// Write into the log what is possible now, one step after the other
     Step(Folder),
     /// Say what happened to the last log coin
@@ -181,7 +188,7 @@ impl PersonLine {
 /// The public keys behind the addresses of a log.
 #[derive(Args)]
 struct Keys {
-    #[arg(long, value_name = "NAME", value_parser = network_of)]
+    #[arg(long, value_name = "NAME", value_parser = network_name)]
     network: ChainNet,
     /// The three daily keys, x-only: two of them sign each append
     #[arg(long, value_name = "KEY", num_args = 3, required = true)]
@@ -238,7 +245,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(bytes)
 }
 
-fn network_of(name: &str) -> Result<ChainNet, String> {
+fn network_name(name: &str) -> Result<ChainNet, String> {
     network(name).ok_or(format!("there is no network {name}"))
 }
 
@@ -306,6 +313,36 @@ impl Folder {
             println!("the signer of the root {root} with {count} signed appends listens on http://{address}");
             Ok(signer_http::serve(signer, listener).await?)
         })
+    }
+}
+
+impl Folder {
+    /// The seller works in this thread, and the interface has threads of its own.
+    fn serve(&self) -> Outcome {
+        let (front, worker) = service::open(&self.folder, Box::new(|_| false))?;
+        let form = OperatorForm::load(&self.folder)?.sales.ok_or(SettingsError::NoSales)?;
+        let runtime = tokio::runtime::Runtime::new()?;
+        let listener = runtime.block_on(tokio::net::TcpListener::bind(form.listen))?;
+        println!("the service listens on http://{}", listener.local_addr()?);
+        runtime.spawn(service_http::serve(front, Limits::of(&form)?, listener));
+        worker.run();
+        Err("the interface has ended".into())
+    }
+
+    fn take_copy(&self) -> Outcome {
+        service::take_copy(&self.folder)?;
+        println!("the folder has the journal, the offers and the wallet of the copy");
+        Ok(())
+    }
+
+    fn wallet(&self) -> Outcome {
+        let form = OperatorForm::load(&self.folder)?;
+        let sales = form.sales.ok_or(SettingsError::NoSales)?;
+        let mut wallet = service::open_wallet(&self.folder, &sales, network_of(&form.log.network)?.0)?;
+        let balance = wallet.balance()?;
+        println!("free: {} sat, all: {} sat", balance.vanilla.spendable, balance.vanilla.future);
+        println!("address: {}", wallet.address()?);
+        Ok(())
     }
 }
 
@@ -427,6 +464,9 @@ fn main() -> ExitCode {
         Command::Allow(line) => line.allow(),
         Command::Line(line) => line.order(),
         Command::Refill(refill) => refill.run(),
+        Command::Serve(folder) => folder.serve(),
+        Command::Wallet(folder) => folder.wallet(),
+        Command::TakeCopy(folder) => folder.take_copy(),
         Command::Step(folder) => folder.step(),
         Command::Look(folder) => folder.look(),
         Command::Terms(terms) => terms.run(),

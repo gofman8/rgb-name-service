@@ -180,7 +180,7 @@ impl Test {
             copy: None,
         };
         let folder = self.folder.path().join("operator");
-        write(&folder, &OperatorForm { log }, None);
+        write(&folder, &OperatorForm { log, sales: None }, None);
         Writer::open(&folder).expect("the folder of the operator")
     }
 

@@ -18,4 +18,16 @@ publish_ends	15	scripts/e2e.sh publish_ends dns
 publish_two	15	scripts/e2e.sh publish_two dns
 publish_operator	15	scripts/e2e.sh publish_operator
 purchase	25	scripts/e2e.sh purchase
+sell_names	15	scripts/e2e.sh sell_names
+confirm_sales	15	scripts/e2e.sh confirm_sales
+refuse_payments	15	scripts/e2e.sh refuse_payments
+give_back	15	scripts/e2e.sh give_back
+stop_sales	15	scripts/e2e.sh stop_sales
+renew_names	15	scripts/e2e.sh renew_names
+lost_appends	15	scripts/e2e.sh lost_appends
+many_sales	15	scripts/e2e.sh many_sales
+person_lines	15	scripts/e2e.sh person_lines
+foreign_spend	15	scripts/e2e.sh foreign_spend
+kill_operator	15	scripts/e2e.sh kill_operator
+whole_sale	15	scripts/e2e.sh whole_sale
 ci	60	python3 -I scripts/check_ci.py

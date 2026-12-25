@@ -13,8 +13,13 @@ use serde_json::json;
 use crate::fees::{Rivals, Waiting};
 use crate::journal::Place;
 
-/// The error code of Bitcoin Core for a transaction that it does not have.
+/// The error code of Bitcoin Core for a transaction or a block that it does not have.
 const UNKNOWN: i64 = -5;
+/// The error code of Bitcoin Core for a height above its newest block.
+const NO_HEIGHT: i64 = -8;
+/// The answers of Bitcoin Core for a transaction that it has.
+const IN_MEMPOOL: &str = "txn-already-in-mempool";
+const IN_CHAIN: &str = "txn-already-known";
 /// The weight of a virtual byte.
 const WEIGHT: f64 = 4.0;
 /// The person or the settings limit each fee, so the node does not need to.
@@ -87,6 +92,36 @@ struct ChunkForm {
 struct AcceptForm {
     allowed: bool,
     reject_reason: Option<String>,
+    vsize: Option<u64>,
+    fees: Option<BaseForm>,
+}
+
+#[derive(Deserialize)]
+struct BaseForm {
+    #[serde(with = "bitcoin::amount::serde::as_btc")]
+    base: Amount,
+}
+
+#[derive(Deserialize)]
+struct HeightForm {
+    height: u32,
+}
+
+#[derive(Deserialize)]
+struct IdsForm {
+    tx: Vec<Txid>,
+}
+
+/// What the node says to a transaction that it can take.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Judgement {
+    Good {
+        fee: u64,
+        size: u64,
+    },
+    /// The node has it in a block.
+    InChain,
+    Refused(String),
 }
 
 /// None for the error about an unknown transaction.
@@ -134,9 +169,51 @@ pub fn rivals(node: &Core, coins: &[OutPoint]) -> Result<Rivals, SourceError> {
 
 /// Why the node would not take the transaction. None: it would, or it has it.
 pub fn refusal(node: &Core, tx: &Transaction) -> Result<Option<String>, SourceError> {
-    let [answer]: [AcceptForm; 1] = node.call("testmempoolaccept", json!([[serialize_hex(tx)], ANY_FEE]))?;
+    let answer = ask(node, tx)?;
     let reason = answer.reject_reason.unwrap_or_else(|| "no reason".into());
-    Ok((!answer.allowed && reason != "txn-already-in-mempool" && reason != "txn-already-known").then_some(reason))
+    Ok((!answer.allowed && reason != IN_MEMPOOL && reason != IN_CHAIN).then_some(reason))
+}
+
+fn ask(node: &Core, tx: &Transaction) -> Result<AcceptForm, SourceError> {
+    let [answer]: [AcceptForm; 1] = node.call("testmempoolaccept", json!([[serialize_hex(tx)], ANY_FEE]))?;
+    Ok(answer)
+}
+
+/// Asks the node about a payment without sending it.
+pub fn judge(node: &Core, tx: &Transaction) -> Result<Judgement, SourceError> {
+    let answer = ask(node, tx)?;
+    let reason = answer.reject_reason.unwrap_or_else(|| "no reason".into());
+    Ok(match (answer.allowed, answer.fees, answer.vsize) {
+        (true, Some(fees), Some(size)) => Judgement::Good { fee: fees.base.to_sat(), size },
+        _ if reason == IN_MEMPOOL => match entry(node, tx.compute_txid())? {
+            Some(entry) => Judgement::Good { fee: entry.fee, size: entry.size },
+            None => Judgement::InChain,
+        },
+        _ if reason == IN_CHAIN => Judgement::InChain,
+        _ => Judgement::Refused(reason),
+    })
+}
+
+/// The height and the hash of the newest block.
+pub fn newest(node: &Core) -> Result<(u32, BlockHash), SourceError> {
+    let hash: BlockHash = node.call("getbestblockhash", json!([]))?;
+    let header: HeightForm = node.call("getblockheader", json!([hash]))?;
+    Ok((header.height, hash))
+}
+
+/// The hash of the block of the active chain at the height. None: the chain ends below it.
+pub fn hash_at(node: &Core, height: u32) -> Result<Option<BlockHash>, SourceError> {
+    match node.block_hash(height.into()) {
+        Err(SourceError::Refused { code: NO_HEIGHT, .. }) => Ok(None),
+        answer => answer.map(Some),
+    }
+}
+
+/// The hash of the block of the active chain at the height, if it holds the transaction.
+pub fn block_with(node: &Core, height: u32, tx: Txid) -> Result<Option<BlockHash>, SourceError> {
+    let Some(hash) = hash_at(node, height)? else { return Ok(None) };
+    let block: IdsForm = node.call("getblock", json!([hash, 1]))?;
+    Ok(block.tx.contains(&tx).then_some(hash))
 }
 
 /// Gives a transaction to the network.

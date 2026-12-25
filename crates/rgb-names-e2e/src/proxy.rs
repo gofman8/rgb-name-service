@@ -116,7 +116,7 @@ impl Proxy {
         shared.withhold = |_, _| None;
     }
 
-    /// Answers some calls itself from now on. The Electrum server never gets them.
+    /// Answers some calls itself from now on. The Electrum server or the node never gets them.
     pub fn withhold(&self, withhold: Withhold) {
         self.honest();
         lock(&self.shared).withhold = withhold;
@@ -229,14 +229,21 @@ fn serve_electrum(mut client: TcpStream, server: &str, shared: &Mutex<Shared>) -
 fn serve_core(client: TcpStream, server: &str, shared: &Mutex<Shared>) -> io::Result<()> {
     let mut client = BufReader::new(client);
     let (head, body) = read_http(&mut client)?;
-    let mut upstream = TcpStream::connect(server)?;
-    upstream.write_all(head.as_bytes())?;
-    upstream.write_all(&body)?;
-    let (_, answer) = read_http(&mut BufReader::new(upstream))?;
-    let mut answer: Value = serde_json::from_slice(&answer)?;
-    let error = answer["error"].take();
-    let answer = if error.is_null() { Ok(answer["result"].take()) } else { Err(error) };
-    let reply = changed(shared, &serde_json::from_slice(&body)?, answer);
+    let request: Value = serde_json::from_slice(&body)?;
+    let withhold = lock(shared).withhold;
+    let answer = match withhold(request["method"].as_str().unwrap_or_default(), &request["params"]) {
+        Some(answer) => answer,
+        None => {
+            let mut upstream = TcpStream::connect(server)?;
+            upstream.write_all(head.as_bytes())?;
+            upstream.write_all(&body)?;
+            let (_, answer) = read_http(&mut BufReader::new(upstream))?;
+            let mut answer: Value = serde_json::from_slice(&answer)?;
+            let error = answer["error"].take();
+            if error.is_null() { Ok(answer["result"].take()) } else { Err(error) }
+        }
+    };
+    let reply = changed(shared, &request, answer);
     let mut client = client.into_inner();
     if matches!(reply, Reply::Endless(..)) {
         client.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;

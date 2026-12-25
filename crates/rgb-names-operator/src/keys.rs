@@ -4,6 +4,7 @@ use bitcoin::secp256k1::schnorr::Signature;
 use bitcoin::secp256k1::{Keypair, Secp256k1};
 use bitcoin::{ScriptBuf, Transaction, TxOut, Witness, XOnlyPublicKey};
 use rgb_names::audit_log::{Leaf, LogKeys, SpendError};
+use rgb_names::offer::{Offer, OfferError, SignedOffer};
 
 /// The bytes of the script of each leaf.
 const SCRIPT: usize = 104;
@@ -51,6 +52,11 @@ impl OwnKey {
 
     pub fn public(&self) -> XOnlyPublicKey {
         self.0.x_only_public_key().0
+    }
+
+    /// Signs an offer with the offer key.
+    pub fn sign_offer(&self, offer: Offer) -> Result<SignedOffer, OfferError> {
+        offer.sign(&self.0)
     }
 
     /// One signature for each input in their order. `spent` are the outputs that the inputs spend.

@@ -1,10 +1,12 @@
 //! The settings files of the folders. An unknown field is an error. Paths begin at the folder of the file.
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use axum::http::HeaderName;
 use bitcoin::hex::FromHex;
 use bitcoin::{Network, XOnlyPublicKey};
 use rgb_names::audit_log::LogKeys;
@@ -15,6 +17,7 @@ use rgbstd::ContractId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::fees::DUST;
 use crate::new_log::{NewLogError, check_keys};
 
 /// The settings file of a folder.
@@ -38,7 +41,7 @@ pub enum SettingsError {
     Network(String),
     #[error("the root is not a contract ID with 64 hexadecimal digits")]
     Root,
-    #[error("the signer listens on localhost only, and {0} is another address")]
+    #[error("the program listens on localhost only, and {0} is another address")]
     Listen(SocketAddr),
     #[error("a fee rate is at least 1 sat/vB")]
     FeeRate,
@@ -46,6 +49,10 @@ pub enum SettingsError {
     Publishers,
     #[error("the log needs two different signers on this computer")]
     Signers,
+    #[error("the settings have no part for the sale of names")]
+    NoSales,
+    #[error("the value of {0} in the part for the sale of names cannot be used")]
+    Sales(&'static str),
     #[error(transparent)]
     Address(#[from] HttpError),
     #[error(transparent)]
@@ -118,6 +125,9 @@ pub struct OfflineForm {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OperatorForm {
     pub log: LogForm,
+    /// Without it the program writes only the lines of a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sales: Option<SalesForm>,
 }
 
 /// What the writer of the log needs.
@@ -137,6 +147,110 @@ pub struct LogForm {
     /// A folder on another disk that gets each record of the journal too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy: Option<PathBuf>,
+}
+
+/// What the part that sells names needs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SalesForm {
+    /// The address on localhost, for example `127.0.0.1:8360`.
+    pub listen: SocketAddr,
+    /// The header in which the proxy in front names the client. Its last address counts. Only the proxy may reach the
+    /// program then, because a client can send any header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_header: Option<String>,
+    /// The most questions of one client address in a minute.
+    pub questions_per_minute: u32,
+    /// The file with the secret offer key, 64 hexadecimal digits.
+    pub offer_key_file: PathBuf,
+    /// The text whose hash stands in the newest settings line of the log.
+    pub terms_file: PathBuf,
+    /// The names that the operator sells to nobody and renews for nobody.
+    #[serde(default)]
+    pub refused_names: BTreeSet<String>,
+    /// The blocks of the smallest term. Each term is a multiple of it.
+    pub term_unit: u32,
+    /// The satoshis for one unit of the term. Without it the program takes no bitcoin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitcoin: Option<u64>,
+    #[serde(default)]
+    pub assets: Vec<AssetForm>,
+    /// The confirmations that a payment and a first coin need.
+    pub confirmations: u8,
+    /// The blocks from an offer to its last payment block.
+    pub pay_blocks: u32,
+    /// The blocks from an offer to its last append block.
+    pub append_blocks: u32,
+    /// The least satoshis for a virtual byte of a payment.
+    pub lowest_fee_rate: u64,
+    pub wallet: WalletForm,
+    /// The file with the password of the wallet backups in the folder `copy` of the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_password_file: Option<PathBuf>,
+}
+
+/// An RGB asset that pays for names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AssetForm {
+    /// The contract ID, 64 hexadecimal digits.
+    pub id: String,
+    /// The units of the asset for one unit of the term.
+    pub units: u64,
+    pub contract_file: PathBuf,
+    /// The other chain on which the asset is locked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<ChainForm>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainForm {
+    pub id: u64,
+    /// The address of its server.
+    pub server: String,
+}
+
+/// The wallet that takes the payments.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WalletForm {
+    pub folder: PathBuf,
+    /// The file with the words of the seed.
+    pub seed_file: PathBuf,
+    /// `host:port` of the own Electrum server, which follows the node of the log.
+    pub electrum: String,
+}
+
+impl SalesForm {
+    /// Checks what the program cannot use.
+    pub fn check(&self, log: &LogForm) -> Result<(), SettingsError> {
+        if !self.listen.ip().is_loopback() {
+            return Err(SettingsError::Listen(self.listen));
+        }
+        let header = self.client_header.as_ref().is_none_or(|name| HeaderName::try_from(name).is_ok());
+        let ids: BTreeSet<_> = self.assets.iter().map(|asset| &asset.id).collect();
+        let is_id = |id: &String| root_of(id).is_ok() && *id == id.to_lowercase();
+        for (name, is_good) in [
+            ("clientHeader", header),
+            ("questionsPerMinute", self.questions_per_minute > 0),
+            ("termUnit", self.term_unit > 0),
+            ("bitcoin", self.bitcoin.is_none_or(|satoshis| satoshis >= DUST)),
+            ("assets", self.bitcoin.is_some() || !ids.is_empty()),
+            ("assets", ids.len() == self.assets.len() && ids.into_iter().all(is_id)),
+            ("units", self.assets.iter().all(|asset| asset.units > 0)),
+            ("confirmations", self.confirmations > 0),
+            ("payBlocks", self.pay_blocks > 0),
+            // else no payment block stands in front of the last append block
+            ("appendBlocks", self.append_blocks > u32::from(self.confirmations) + 1),
+            ("copyPasswordFile", self.copy_password_file.is_some() == log.copy.is_some()),
+        ] {
+            if !is_good {
+                return Err(SettingsError::Sales(name));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Reads a JSON file.
@@ -252,6 +366,48 @@ mod tests {
         for unknown in [LOG.replace("\"feeRate\"", "\"rate\": 1, \"feeRate\""), LOG.replace("\"log\"", "\"logs\"")] {
             assert!(serde_json::from_str::<OperatorForm>(&unknown).is_err());
         }
+    }
+
+    #[test]
+    fn the_settings_of_a_sale() {
+        let id = "ab".repeat(32);
+        let good = serde_json::json!({
+            "listen": "127.0.0.1:0", "clientHeader": "x-client", "questionsPerMinute": 60, "offerKeyFile": "offer.key",
+            "termsFile": "terms.txt", "refusedNames": ["admin"], "termUnit": 11, "bitcoin": 10_000,
+            "assets": [{"id": id, "units": 20, "contractFile": "asset.rgb", "chain": {"id": 1, "server": "a"}}],
+            "confirmations": 3, "payBlocks": 6, "appendBlocks": 12, "lowestFeeRate": 1,
+            "wallet": {"folder": "wallet", "seedFile": "seed", "electrum": "127.0.0.1:1"},
+        });
+        let log = serde_json::from_str::<OperatorForm>(LOG).unwrap().log;
+        let read = |text: serde_json::Value| serde_json::from_value::<SalesForm>(text).map_err(|e| e.to_string());
+        let check = |field: &str, value: serde_json::Value| {
+            let mut form = good.clone();
+            form[field] = value;
+            read(form).map(|form| form.check(&log).map_err(|e| e.to_string()))
+        };
+        assert_eq!(read(good.clone()).unwrap().check(&log).map_err(|e| e.to_string()), Ok(()));
+        let asset = |id: &str, units: u64| serde_json::json!({"id": id, "units": units, "contractFile": "a"});
+        for (field, value) in [
+            ("clientHeader", "a b".into()),
+            ("questionsPerMinute", 0.into()),
+            ("termUnit", 0.into()),
+            ("bitcoin", (DUST - 1).into()),
+            ("assets", vec![asset(&id, 1), asset(&id, 1)].into()),
+            ("assets", vec![asset(&id.to_uppercase(), 1)].into()),
+            ("confirmations", 0.into()),
+            ("payBlocks", 0.into()),
+            ("appendBlocks", 4.into()),
+            ("copyPasswordFile", "password".into()),
+        ] {
+            let why = format!("the value of {field} in the part for the sale of names cannot be used");
+            assert_eq!(check(field, value), Ok(Err(why)));
+        }
+        assert!(check("assets", vec![asset(&id, 0)].into()).unwrap().is_err());
+        assert!(check("listen", "192.0.2.1:80".into()).unwrap().unwrap_err().contains("localhost only"));
+        assert!(check("rate", 1.into()).unwrap_err().contains("unknown field `rate`"));
+        let mut none = good.clone();
+        (none["bitcoin"], none["assets"]) = (serde_json::Value::Null, serde_json::json!([]));
+        assert!(read(none).unwrap().check(&log).is_err());
     }
 
     #[test]
