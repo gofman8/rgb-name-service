@@ -1,1 +1,242 @@
 # Faults for scripts/check_faults.py. A line with "-" goes and a line with "+" comes; the lines that go stand once in the file.
+
+# A publisher gives a payer the log of another root.
+[any-log-of-the-rule-set-is-the-root]
+area: check 1
+case: REQ-04 changed-genesis-refused
+check: cargo test --locked -p rgb-names-verify --test log_list -- --nocapture --exact a_verifier_takes_only_the_root_that_it_was_given
+file: crates/rgb-names-verify/src/logs.rs
+-    let first = copy.logs.get(&root).ok_or(ReadError::NoRoot)?;
+-    if first.id() != root || first.network() != net || first.rules().rule_set != *rule_set {
++    let first = copy.logs.get(&root).or(copy.logs.values().next()).ok_or(ReadError::NoRoot)?;
++    if first.network() != net || first.rules().rule_set != *rule_set {
+
+# A name can look like the ASCII form of a name with other letters.
+[punycode-is-a-label]
+area: check 2
+case: REQ-08 xn-at-the-start-refused
+check: cargo test --locked -p rgb-names --lib -- --nocapture --exact label::tests::labels_with_the_mark_of_punycode
+file: crates/rgb-names/src/label.rs
+-        l if l.starts_with("xn--") => Err(LabelError::Punycode),
++        l if l.starts_with("xn---") => Err(LabelError::Punycode),
+
+# A publisher shows an append that no block holds.
+[any-block-proof-is-good]
+area: check 3
+case: REQ-17 proof-of-another-transaction-does-not-count
+check: cargo test --locked -p rgb-names-verify --test log_list -- --nocapture --exact a_block_proof_covers_the_appends_before_it
+file: crates/rgb-names-verify/src/logs.rs
+-                .is_some_and(|header| BlockProof::from(proof).check(tx.tx(), &header).is_ok())
++                .is_some_and(|header| BlockProof::from(proof).height > 0 && header.time > 0)
+
+# A payer pays a holder whose term is over.
+[name-resolves-in-the-grace-period]
+area: check 4
+case: REQ-29 not-one-block-later
+check: cargo test --locked -p rgb-names-verify --test log_rules -- --nocapture --exact a_name_resolves_until_its_end
+file: crates/rgb-names-verify/src/logs.rs
+-        let runs = |state: &State| state.names.get(label).filter(|held| held.end >= self.tip).copied();
++        let runs = |state: &State| state.names.get(label).filter(|held| held.last >= self.tip.into()).copied();
+
+# A new holder is paid before a reorganization is unlikely.
+[token-counts-one-block-too-early]
+area: check 5
+case: REQ-112 shallow-transaction-refused
+check: cargo test --locked -p rgb-names-verify --test token_history -- --nocapture --exact every_transaction_of_a_history_needs_the_confirmation_depth
+file: crates/rgb-names-verify/src/history.rs
+-        if confirmations < self.depth {
++        if confirmations + 1 < self.depth {
+
+# The record of one name takes the payments of another name of the same holder.
+[record-counts-for-every-name]
+area: check 6
+case: REQ-116 other-label-refused
+check: cargo test --locked -p rgb-names --test records -- --nocapture --exact texts_for_another_name_are_refused
+file: crates/rgb-names/src/select.rs
+-        if statement.name != self.name {
++        if statement.name.is_empty() {
+
+# A thief puts the next append right on an output of its own.
+[append-right-on-any-output]
+area: reader of the log
+case: REQ-16 right-on-another-output-ends-the-list
+check: cargo test --locked -p rgb-names-verify --test log_list -- --nocapture --exact the_next_append_right_stands_on_output_1_at_the_log_address
+file: crates/rgb-names/src/audit_log/log.rs
+-                    let own = |seal: GraphSeal| seal.txid == TxPtr::WitnessTx && seal.vout.into_u32() == 1;
++                    let own = |seal: GraphSeal| seal.txid == TxPtr::WitnessTx && seal.vout.into_u32() < 2;
+
+# A sale stands before an older one, and a name gets another end.
+[height-can-go-back]
+area: reader of the log
+case: REQ-18 lower-lock-time-keeps-the-height
+check: cargo test --locked -p rgb-names-verify --test log_list -- --nocapture --exact the_height_of_an_append_is_its_lock_time_plus_one
+file: crates/rgb-names/src/audit_log/state.rs
+-        self.height = append.lock.map_or(self.height, |lock| self.height.max(lock.saturating_add(1)));
++        self.height = append.lock.map_or(self.height, |lock| lock.saturating_add(1));
+
+# A payment by the last append counts although a link can still drop it.
+[last-append-counts-without-its-coin]
+area: reader of the log
+case: REQ-32 log-coin-spent-by-an-append-counts
+check: cargo test --locked -p rgb-names-verify --test log_answers -- --nocapture --exact the_last_append_counts_only_if_nothing_can_drop_it
+file: crates/rgb-names-verify/src/logs.rs
+-        if list.is_open && !last.map_or(Ok(false), |last| unspent(last, false))? {
++        if list.is_open && last.is_none() {
+
+# The operator sells a name that has a holder.
+[sale-takes-a-held-name]
+area: sale
+case: REQ-23 sale-in-the-term-no-effect
+check: cargo test --locked -p rgb-names-verify --test log_rules -- --nocapture --exact a_sale_cannot_take_a_name_from_its_holder
+file: crates/rgb-names/src/audit_log/state.rs
+-                if good && u64::from(end) > height && self.is_free(&label, height) {
++                if good && u64::from(end) > height {
+
+# A renewal shortens the term that a holder has paid.
+[renewal-can-shorten-a-term]
+area: renewal
+case: REQ-25 earlier-end-keeps-the-old-end
+check: cargo test --locked -p rgb-names-verify --test log_rules -- --nocapture --exact a_renewal_moves_the_end_only_forwards
+file: crates/rgb-names/src/audit_log/state.rs
+-                    held.end = held.end.max(end);
++                    held.end = end;
+
+# The former holder keeps a name that was sold again.
+[renewal-for-any-token]
+area: renewal
+case: REQ-25 other-token-no-effect
+check: cargo test --locked -p rgb-names-verify --test log_rules -- --nocapture --exact a_renewal_moves_the_end_only_forwards
+file: crates/rgb-names/src/audit_log/state.rs
+-                if !held.is_over(height) && token_id(&label, &held.first) == Some(token) {
++                if !held.is_over(height) && token_id(&label, &held.first).is_some_and(|_| token != [0; 32]) {
+
+# The log goes on behind a link that an append can still replace.
+[link-at-the-log-address]
+area: link
+case: REQ-39 link-that-pays-the-log-address-changes-nothing
+check: cargo test --locked -p rgb-names-verify --test log_links -- --nocapture --exact a_link_that_fits_no_case_changes_nothing
+file: crates/rgb-names-verify/src/logs.rs
+-        if tx.pays(log.address()) {
+-            return None;
+-        }
+-        let mut confirmations = self.confirmed.get(tx.id())?;
++        let mut confirmations = self.confirmed.get(tx.id())?;
+
+# A name keeps the line that a repair has dropped.
+[link-drops-nothing]
+area: link
+case: REQ-37 newest-good-append-dropped
+check: cargo test --locked -p rgb-names-verify --test log_links -- --nocapture --exact a_link_without_the_append_right_drops_one_append
+file: crates/rgb-names-verify/src/logs.rs
+-            if drops {
++            if drops && count == 0 {
+
+# The wallet of the buyer makes another token than the readers compute.
+[token-with-another-ticker]
+area: token
+case: REQ-20 fields-equal-the-rules
+check: cargo test --locked -p rgb-names --lib -- --nocapture --exact token::tests::every_field_of_a_sold_token_is_the_one_of_the_rules
+file: crates/rgb-names/src/token.rs
+-pub const TICKER: &str = "NAME";
++pub const TICKER: &str = "NAMES";
+
+# A server between the wallet and the operator raises the price.
+[offer-above-the-price]
+area: offer
+case: REQ-67 amount-above-the-price-refused
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact offer::tests::an_offer_has_to_equal_the_order
+file: crates/rgb-names-wallet/src/offer.rs
+-    if offer.amount > wanted.price {
++    if offer.amount > wanted.price && wanted.price == 0 {
+
+# The refund of a late payment goes to a stranger.
+[offer-with-another-refund]
+area: offer
+case: REQ-67 other-refund-refused
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact offer::tests::an_offer_has_to_equal_the_order
+file: crates/rgb-names-wallet/src/offer.rs
+-        (offer.refund == wanted.refund, OfferFault::Refund),
++        (!offer.refund.is_empty(), OfferFault::Refund),
+
+# A thief with two daily keys can outbid every link.
+[refill-above-the-link-coin]
+area: operator program
+case: REQ-93 refill-above-the-link-coin-refused
+check: cargo test --locked -p rgb-names-operator --test operator -- --nocapture --exact a_person_names_a_payment_to_the_log_address
+file: crates/rgb-names-operator/src/writer.rs
+-        if log > link {
++        if log > link && link == Amount::ZERO {
+
+# Two appends on one log coin have both signatures.
+[signer-forgets-the-log-coin]
+area: signer program
+case: REQ-90 other-append-on-the-coin-refused
+check: cargo test --locked -p rgb-names-operator --test signer -- --nocapture --exact the_record_binds_the_signer
+file: crates/rgb-names-operator/src/signer.rs
+-        if last.is_some_and(|last| !is_lower(last)) {
++        if last.is_some_and(|last| !is_lower(last) && last.spent.is_empty()) {
+
+# A thief on the computer of the operator names an offer key of its own.
+[key-line-without-a-person]
+area: signer program
+case: REQ-87 key-without-a-person-refused
+check: cargo test --locked -p rgb-names-operator --test signer -- --nocapture --exact a_person_allows_a_key_line_and_a_settings_line
+file: crates/rgb-names-operator/src/lines.rs
+-    matches!(line, Line::Key(_) | Line::Settings { .. })
++    matches!(line, Line::Settings { .. })
+
+# The offline keys sign the end of the root.
+[offline-keys-sign-other-rules]
+area: offline program
+case: REQ-96 next-log-with-other-rules-refused
+check: cargo test --locked -p rgb-names-operator --test offline -- --nocapture --exact the_offline_program_refuses_everything_else
+file: crates/rgb-names-operator/src/offline.rs
+-    if !next.has_rules_of(log) {
++    if next.rules().rule_set != log.rules().rule_set {
+
+# A free name signs the record of a sold name.
+[name-key-signs-for-a-label]
+area: record parser
+case: REQ-56 non-canonical-refused
+check: cargo test --locked -p rgb-names --test records -- --nocapture --exact one_text_for_one_content
+file: crates/rgb-names/src/text.rs
+-            (Signer::NameKey(_), None) => Err(TextError::KeyOfLabel),
++            (Signer::NameKey(_), None) => Ok(()),
+
+# An old invoice takes the payments of the new one.
+[lowest-record-counts]
+area: record parser
+case: REQ-60 highest-record-counts
+check: cargo test --locked -p rgb-names --test records -- --nocapture --exact the_highest_record_counts
+file: crates/rgb-names/src/select.rs
+-    texts.sort_by_key(|(rank, _)| Reverse(*rank));
++    texts.sort_by_key(|(rank, _)| *rank);
+
+# A cache of the DNS still gives an invoice that has ended.
+[record-stays-until-its-end]
+area: publisher
+case: REQ-119 ends-before-invoice
+check: scripts/e2e.sh publish_ends dns
+file: crates/rgb-names-publisher/src/dns.rs
+-    let until = end.checked_sub(u64::from(ttl) + REMOVAL_TIME)?;
++    let until = end.checked_sub(REMOVAL_TIME)?;
+
+# The wrong record of a dishonest zone is paid.
+[zone-decides-in-the-full-mode]
+area: resolver
+case: REQ-126 wrong-dns-record-detected
+check: cargo test --locked -p rgb-names-resolver --test full -- --nocapture --exact a_right_answer_and_a_wrong_record_in_the_zone
+file: crates/rgb-names-resolver/src/full.rs
+-        if *signed != answer.uri {
++        if signed.is_empty() {
+
+# The wallet pays for a name while its source of Bitcoin data is old.
+[payment-with-an-unknown-answer]
+area: purchase by the wallet
+case: REQ-101 no-payment-when-unknown
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact buy::tests::a_source_with_an_old_block_stops_an_order_and_a_payment
+file: crates/rgb-names-wallet/src/buy.rs
+-        Says::Unknown | Says::NotProven => return Err(Stop::Wait(Wait::Log(says))),
+-        Says::Free if !order.renewal => return Ok(()),
++        Says::NotProven => return Err(Stop::Wait(Wait::Log(says))),
++        Says::Free | Says::Unknown if !order.renewal => return Ok(()),

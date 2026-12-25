@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RUN-10: each fault of tests/faults.txt, planted in a copy of the code, is caught by the case that it names.
+"""RUN-14: each fault of tests/faults.txt, planted in a copy of the code, is caught by the case that it names.
 
 usage: check_faults.py [name of a fault]...
 """
@@ -15,9 +15,10 @@ TOP = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOP / "scripts"))
 import cases  # noqa: E402
 
-LEAST = 20
+LEAST = 25
 AREAS = ["check 1", "check 2", "check 3", "check 4", "check 5", "check 6",
-         "replay", "token template", "record parser", "publisher", "resolver", "claim of the wallet"]
+         "reader of the log", "sale", "renewal", "link", "token", "offer", "operator program", "signer program",
+         "offline program", "record parser", "publisher", "resolver", "purchase by the wallet"]
 KEYS = {"area", "case", "check", "file"}
 LINE = re.compile(rb"^CASE ([A-Z]+-\d+ [a-z0-9-]+) (ok|FAIL)\b ?(.*)", re.M)
 
@@ -60,7 +61,8 @@ def build_of(check):
     words = check.split()
     if words[0] == "scripts/e2e.sh":
         build = "cargo build --locked -p"
-        return f"{build} rgb-names-cli --bin rgb-names && {build} rgb-names-e2e --bin {words[1]}"
+        programs = [("cli", "rgb-names"), ("operator", "rgb-names-operator"), ("e2e", words[1])]
+        return " && ".join(f"{build} rgb-names-{crate} --bin {name}" for crate, name in programs)
     assert words[:2] == ["cargo", "test"] and "--" in words, f"no known build: {check}"
     return " ".join(words[:words.index("--")] + ["--no-run"])
 
@@ -133,7 +135,7 @@ def main():
     if sys.argv[1:]:
         sys.exit(1 if missed else 0)
     open_areas = [a for a in AREAS if a not in {f["area"] for f in faults}]
-    cases.equal("RUN-10", "planted-faults-caught", (missed, open_areas, len(faults) >= LEAST), ([], [], True),
+    cases.equal("RUN-14", "planted-faults-caught", (missed, open_areas, len(faults) >= LEAST), ([], [], True),
                 f"{len(faults)} faults in {len({f['area'] for f in faults})} areas, {len(missed)} not caught")
 
 
