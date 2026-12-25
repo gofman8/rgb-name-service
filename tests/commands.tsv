@@ -38,6 +38,10 @@ many_sales	15	scripts/e2e.sh many_sales
 person_lines	15	scripts/e2e.sh person_lines
 foreign_spend	15	scripts/e2e.sh foreign_spend
 next_log	15	scripts/e2e.sh next_log
+outbid_links	15	scripts/e2e.sh outbid_links
+link_lost_keys	15	scripts/e2e.sh link_lost_keys
+link_after_thief	15	scripts/e2e.sh link_after_thief
+stolen_links	15	scripts/e2e.sh stolen_links
 kill_operator	15	scripts/e2e.sh kill_operator
 whole_sale	15	scripts/e2e.sh whole_sale
 ci	60	python3 -I scripts/check_ci.py

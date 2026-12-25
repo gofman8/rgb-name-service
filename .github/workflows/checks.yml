@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
-      - run: python3 -I scripts/accept.py --here dns sources new_log log log_random publish_log publish_name publish_ends publish_two publish_operator
+      - run: python3 -I scripts/accept.py --here dns sources new_log log log_random publish_log publish_name publish_ends publish_two publish_operator outbid_links link_lost_keys link_after_thief stolen_links
       - if: failure()
         run: tail -n 200 ../rgb-name-service-accept/here-logs*/*.log
 
