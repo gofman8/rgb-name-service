@@ -1,17 +1,27 @@
 //! The name token: a UDA whose genesis follows from the root, the label and the first owner.
+use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
-use bitcoin::OutPoint;
+use amplify::confinement::Confined;
+use bitcoin::hashes::Hash;
+use bitcoin::{OutPoint, Txid};
 use rgbstd::containers::ValidContract;
 use rgbstd::contract::{ContractBuilder, IssuerWrapper};
 use rgbstd::stl::Details;
 use rgbstd::validation::SchemaRules;
-use rgbstd::{Allocation, ChainNet, GenesisSeal, Identity, Operation, OwnedFraction};
-use schemata::UniqueDigitalAsset;
+use rgbstd::{
+    Allocation, Assign, ChainNet, Genesis, GenesisSeal, Identity, Operation, OwnedFraction, RevealedData, TokenIndex,
+    TypedAssigns,
+};
+use schemata::{GS_NOMINAL, OS_ASSET, UniqueDigitalAsset};
+use strict_encoding::StrictSerialize;
 
 use crate::label::{LabelError, check_form};
 use crate::root::{PaidRoot, TokenTemplate};
+
+/// The most bytes of one state value.
+const MAX_STATE: usize = 65_535;
 
 static UDA_RULES: LazyLock<SchemaRules> = LazyLock::new(UniqueDigitalAsset::schema_rules);
 
@@ -41,7 +51,7 @@ pub fn name_token_id(root: &PaidRoot, label: &str, owner: OutPoint) -> Result<[u
 }
 
 /// The three values of a sale that make its token, beside the root and the label.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Sale {
     /// The output that holds the token first.
     pub first_coin: OutPoint,
@@ -61,6 +71,34 @@ pub fn sold_token(root: &[u8; 32], network: ChainNet, label: &str, sale: &Sale) 
 pub fn sold_token_id(root: &[u8; 32], network: ChainNet, label: &str, sale: &Sale) -> Result<[u8; 32], TokenError> {
     Ok(sold_token(root, network, label, sale)?.genesis.contract_id().to_byte_array())
 }
+
+/// The genesis of `sold_token`, written field by field: the builder checks the constant parts again for each token.
+pub fn token_genesis(root: &[u8; 32], network: ChainNet, label: &str, sale: &Sale) -> Result<Genesis, TokenError> {
+    let issue = |e: &dyn std::fmt::Display| TokenError::Issue(e.to_string());
+    check_form(label)?;
+    let mut spec = TokenTemplate::of_rule_set(sale.time).spec;
+    spec.details = Some(Details::from_str(&details(root, label)).map_err(|e| issue(&e))?);
+    let spec = spec.to_strict_serialized::<MAX_STATE>().map_err(|e| issue(&e))?;
+    let mut genesis = PATTERN.clone();
+    genesis.globals.remove(&GS_NOMINAL).map_err(|e| issue(&e))?;
+    genesis.globals.add_state(GS_NOMINAL, spec.into()).map_err(|e| issue(&e))?;
+    let seal = GenesisSeal::with_blinding(sale.first_coin.txid, sale.first_coin.vout, sale.random_number);
+    let whole = Allocation::with(TokenIndex::from(0), OwnedFraction::from(1));
+    let whole = whole.to_strict_serialized::<MAX_STATE>().map_err(|e| issue(&e))?;
+    let owned = Confined::<Vec<_>, 1, MAX_STATE>::with(Assign::revealed(seal, RevealedData::from(whole)));
+    let owned = BTreeMap::from([(OS_ASSET, TypedAssigns::Structured(owned.into()))]);
+    genesis.assignments = Confined::try_from(owned).map_err(|e| issue(&e))?.into();
+    (genesis.timestamp, genesis.chain_net) = (sale.time, network);
+    Ok(genesis)
+}
+
+/// The genesis of a token with the constant parts of every token.
+static PATTERN: LazyLock<Genesis> = LazyLock::new(|| {
+    let first_coin = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+    let sale = Sale { first_coin, time: 0, random_number: 0 };
+    let token = sold_token(&[0; 32], ChainNet::BitcoinRegtest, "a", &sale);
+    token.expect("the constant parts give a token").into_consignment().genesis
+});
 
 fn from_template(
     root: &[u8; 32],

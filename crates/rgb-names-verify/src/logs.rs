@@ -1,1 +1,455 @@
-//! The logs of a root, read with a source of Bitcoin data.
+//! The logs of a root, read with a source of Bitcoin data: root ID, copy and chain in, the state of the names out.
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
+use std::sync::Mutex;
+
+use bitcoin::block::Header;
+use bitcoin::{BlockHash, OutPoint, Txid};
+use rgb_names::audit_log::{Append, FirstCoin, Id, Link, Log, LogError, OfferKey, Rules, State, Tx, read_entry};
+use rgb_names::label::label_ok;
+use rgb_names::token::{TokenError, token_genesis};
+use rgb_names_chain::SourceError;
+use rgb_names_chain::chain::Chain;
+use rgb_names_chain::proof::{check_branch, check_size};
+use rgbstd::containers::Transfer;
+use rgbstd::{ChainNet, ContractId, Operation};
+
+pub use rgb_names::audit_log::Held;
+
+/// The waiting appends of a log that a reader looks at, the first ones.
+pub const MAX_WAITING: usize = 100;
+/// The heights of the block proofs of a copy that a reader looks at, the highest ones.
+pub const MAX_HEIGHTS: usize = 1_000;
+/// How often a read starts again before the new blocks count as a failure.
+const READS: usize = 10;
+
+/// What a reader has. All of it can come from anybody.
+#[derive(Clone, Debug, Default)]
+pub struct Copy {
+    pub logs: HashMap<ContractId, Log>,
+    /// Transactions that spent a log coin and that no log shows, with their block proofs.
+    pub others: Vec<Tx>,
+}
+
+impl Copy {
+    /// Takes the file of a log. The first file with an ID counts, and a further one gives nothing.
+    pub fn add(&mut self, net: ChainNet, rule_set: &Id, file: &Transfer) -> Result<(), LogError> {
+        if !self.logs.contains_key(&file.genesis.contract_id()) {
+            let log = Log::read(net, rule_set, file)?;
+            self.logs.insert(log.id(), log);
+        }
+        Ok(())
+    }
+}
+
+/// Why a read gives no state of the names.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ReadError {
+    #[error("the copy does not hold a log of the network and the rule set with the root ID")]
+    NoRoot,
+    #[error(transparent)]
+    Source(#[from] SourceError),
+}
+
+/// The root, the label and the three values that make a token.
+type Sold = (ContractId, Vec<u8>, FirstCoin);
+
+/// The token IDs that a program has computed.
+#[derive(Debug, Default)]
+pub struct Known(Mutex<HashMap<Sold, Id>>);
+
+impl Known {
+    fn token(&self, net: ChainNet, root: ContractId, label: &[u8], first: &FirstCoin) -> Option<Id> {
+        let place = (root, label.to_vec(), *first);
+        let mut known = self.0.lock().unwrap_or_else(|lock| lock.into_inner());
+        if let Some(id) = known.get(&place) {
+            return Some(*id);
+        }
+        let id = token_id(net, root, label, first).ok()?.to_byte_array();
+        known.insert(place, id);
+        Some(id)
+    }
+}
+
+/// The contract ID of the token of a sale.
+fn token_id(net: ChainNet, root: ContractId, label: &[u8], first: &FirstCoin) -> Result<ContractId, TokenError> {
+    let genesis = token_genesis(&root.to_byte_array(), net, &String::from_utf8_lossy(label), first)?;
+    Ok(genesis.contract_id())
+}
+
+/// The confirmations of the transactions that stand in the chain. The count stops at the confirmation depth, because
+/// no rule asks for more.
+struct Confirmed(HashMap<Txid, u32>);
+
+impl Confirmed {
+    fn read(txs: &[&Tx], depth: u8, chain: &impl Chain) -> Result<Self, SourceError> {
+        let known: HashMap<Txid, &Tx> = txs.iter().map(|tx| (tx.id(), *tx)).collect();
+        let proofs = txs.iter().filter_map(|tx| Some((*tx, tx.proof.as_ref()?)));
+        let proofs: Vec<_> = proofs.filter(|(_, proof)| proof.block_height.get() <= chain.tip()).collect();
+        let heights: BTreeSet<u32> = proofs.iter().map(|(_, proof)| proof.block_height.get()).collect();
+        let lowest = heights.iter().rev().nth(MAX_HEIGHTS - 1).copied().unwrap_or_default();
+        let confirmations = |height: u32| (chain.tip() - height).saturating_add(1).min(depth.into());
+        // the most confirmations first, and of these the newest: one good proof covers all appends before it
+        let mut proofs: Vec<_> = proofs.into_iter().filter(|(_, proof)| proof.block_height.get() >= lowest).collect();
+        proofs.sort_by_key(|(_, proof)| {
+            let height = proof.block_height.get();
+            (Reverse(confirmations(height)), Reverse(height))
+        });
+        let mut found = Confirmed(HashMap::new());
+        let mut headers: HashMap<u32, Option<Header>> = HashMap::new();
+        for (tx, proof) in proofs {
+            let (height, confirmations) = (proof.block_height.get(), confirmations(proof.block_height.get()));
+            if found.get(tx.id()) >= Some(confirmations) || check_size(tx.tx()).is_err() {
+                continue;
+            }
+            let header = match headers.get(&height) {
+                Some(header) => *header,
+                None => *headers.entry(height).or_insert(chain.header(height)?),
+            };
+            let good = |header: Header| check_branch(&tx.id(), proof.pos, &proof.merkle, &header.merkle_root).is_ok();
+            if header.is_some_and(good) {
+                found.spread(tx.id(), confirmations, &known);
+            }
+        }
+        Ok(found)
+    }
+
+    fn get(&self, tx: Txid) -> Option<u32> {
+        self.0.get(&tx).copied()
+    }
+
+    /// A transaction gives its confirmations to those whose outputs it spends.
+    fn spread(&mut self, start: Txid, confirmations: u32, known: &HashMap<Txid, &Tx>) {
+        let mut next = vec![start];
+        while let Some(id) = next.pop() {
+            let Some(tx) = known.get(&id) else { continue };
+            if self.get(id) < Some(confirmations) {
+                self.0.insert(id, confirmations);
+                next.extend(tx.inputs().map(|input| input.txid));
+            }
+        }
+    }
+}
+
+/// The list of a copy.
+struct List<'a> {
+    /// The appends in the chain, each with the confirmations that count for it.
+    appends: Vec<(&'a Append, u32)>,
+    /// The appends behind them that do not stand in the chain.
+    waiting: &'a [Append],
+    /// The log that goes on, and its last log coin. None: the list has ended.
+    end: Option<(&'a Log, Option<OutPoint>)>,
+    /// The last append counts only while its log coin is unspent.
+    is_open: bool,
+    links: usize,
+    /// So many appends have a link or another transaction of their log behind them that has the confirmation depth.
+    settled: usize,
+}
+
+struct Reader<'a> {
+    logs: HashMap<ContractId, &'a Log>,
+    confirmed: Confirmed,
+    /// The transactions of the copy that spend an output.
+    spenders: HashMap<OutPoint, Vec<&'a Tx>>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(copy: &'a Copy, root: &Log, chain: &impl Chain) -> Result<Self, SourceError> {
+        // a log of another network or rule set gives nothing, also no transactions
+        let logs = copy
+            .logs
+            .values()
+            .filter(|log| log.network() == root.network() && log.rules().rule_set == root.rules().rule_set);
+        let logs: HashMap<_, _> = logs.map(|log| (log.id(), log)).collect();
+        let txs: Vec<&Tx> = logs.values().flat_map(|log| log.txs()).chain(&copy.others).collect();
+        let mut spenders: HashMap<OutPoint, Vec<&Tx>> = HashMap::new();
+        for tx in &txs {
+            for input in tx.inputs() {
+                spenders.entry(input).or_default().push(tx);
+            }
+        }
+        Ok(Reader { confirmed: Confirmed::read(&txs, root.rules().depth, chain)?, logs, spenders })
+    }
+
+    fn spending(&self, coin: OutPoint) -> impl Iterator<Item = &'a Tx> {
+        self.spenders.get(&coin).into_iter().flatten().copied()
+    }
+
+    /// The confirmations that a link gives to the appends behind it, and true if it drops the last append. None: it
+    /// does not count. `appends`: so many appends of the log stand in the chain.
+    fn count(&self, log: &Log, link: &Link, appends: usize) -> Option<(u32, bool)> {
+        let tx = log.txs().get(link.at)?;
+        if tx.pays(log.address()) {
+            return None;
+        }
+        let mut confirmations = self.confirmed.get(tx.id())?;
+        for moved in log.moves() {
+            confirmations = confirmations.min(self.confirmed.get(*moved)?);
+        }
+        let (right, coin) = log.last(appends);
+        // the link keeps the last append
+        if link.takes == Some(right) {
+            return Some((confirmations, false));
+        }
+        let coin = coin?;
+        if link.takes.is_none() {
+            // the link drops the last append
+            if appends > 0 && tx.spends(coin) {
+                return Some((confirmations, true));
+            }
+            // the link drops a transaction behind it that looks like an append
+            let mut alike = self.spending(coin).filter(|other| other.pays(log.address()));
+            if alike.any(|other| tx.spends(OutPoint::new(other.id(), 1))) {
+                return Some((confirmations, false));
+            }
+        }
+        // a wrong payment ended the log
+        let mut wrong = self.spending(coin).filter(|other| other.id() != tx.id() && !other.pays(log.address()));
+        let paid = wrong.find_map(|other| self.confirmed.get(other.id()))?;
+        Some((confirmations.min(paid), false))
+    }
+
+    fn list(&self, root: &'a Log) -> List<'a> {
+        let depth = u32::from(root.rules().depth);
+        let mut list = List { appends: vec![], waiting: &[], end: None, is_open: false, links: 0, settled: 0 };
+        let (mut log, mut least, mut seen) = (root, u32::MAX, HashSet::from([root.id()]));
+        loop {
+            let in_chain = log.appends().iter().map_while(|append| Some((append, self.confirmed.get(append.tx)?)));
+            let before = list.appends.len();
+            for (append, confirmations) in in_chain {
+                least = least.min(confirmations);
+                if least >= depth {
+                    list.settled = list.appends.len();
+                }
+                list.appends.push((append, least));
+            }
+            let count = list.appends.len() - before;
+            let link = log.link().and_then(|link| Some((link, self.count(log, link, count)?)));
+            let Some((link, (confirmations, drops))) = link else {
+                let (_, coin) = log.last(count);
+                let looks_alike = |tx: &Tx| tx.pays(log.address()) && self.confirmed.get(tx.id()).is_some();
+                let is_spent = coin.is_some_and(|coin| self.spending(coin).any(looks_alike));
+                list.is_open = count > 0 && !is_spent;
+                (list.waiting, list.end) = (log.appends().get(count..).unwrap_or_default(), Some((log, coin)));
+                return list;
+            };
+            if drops {
+                list.appends.pop();
+            }
+            list.links += 1;
+            least = least.min(confirmations);
+            if least >= depth {
+                list.settled = list.appends.len();
+            }
+            let next = self.logs.get(&link.next_log).filter(|next| next.has_rules_of(root));
+            match next.filter(|next| seen.insert(next.id())) {
+                Some(next) => log = next,
+                None => return list,
+            }
+        }
+    }
+}
+
+/// What the log says about a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Says {
+    /// This token has the name. The history of the token and its output are the next question.
+    Held(Held),
+    Pending,
+    Free,
+    Ended,
+    NotProven,
+    /// The newest block does not count.
+    Unknown,
+}
+
+impl fmt::Display for Says {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Says::Held(_) => "held",
+            Says::Pending => "pending",
+            Says::Free => "free",
+            Says::Ended => "ended",
+            Says::NotProven => "not proven",
+            Says::Unknown => "unknown",
+        })
+    }
+}
+
+/// The names of one root at one newest block.
+#[derive(Clone, Debug)]
+pub struct Names {
+    net: ChainNet,
+    pub root: ContractId,
+    /// The height of the newest block.
+    pub tip: u32,
+    /// The newest block does not count.
+    pub old: bool,
+    pub rules: Rules,
+    /// The state behind the appends with the confirmation depth.
+    pub now: State,
+    /// The state behind the longer list.
+    pub later: State,
+    /// The offer key: the last one of the appends in the chain. It can be no valid key.
+    pub key: Id,
+    /// Each offer key that the list ever had. The last one is `key`.
+    pub keys: Vec<OfferKey>,
+    /// The log that goes on. None: the list has ended.
+    pub log: Option<ContractId>,
+    /// Its last log coin, if nothing spends it.
+    pub coin: Option<OutPoint>,
+    /// The numbers of appends with the confirmation depth and in the chain, and of links.
+    pub deep: usize,
+    pub all: usize,
+    pub links: usize,
+    settled: usize,
+    /// The only name that the read looked at.
+    only: Option<Vec<u8>>,
+}
+
+/// Reads the logs of a root. `only`: the answer is wanted for this name alone. The read then asks for a log coin only
+/// if the answer needs it, and no field but the answer of `says` for this name counts.
+pub fn read(
+    net: ChainNet,
+    root: ContractId,
+    rule_set: &Id,
+    copy: &Copy,
+    only: Option<&[u8]>,
+    known: &Known,
+    chain: &impl Chain,
+) -> Result<Names, ReadError> {
+    let first = copy.logs.get(&root).ok_or(ReadError::NoRoot)?;
+    if first.id() != root || first.network() != net || first.rules().rule_set != *rule_set {
+        return Err(ReadError::NoRoot);
+    }
+    let rules = *first.rules();
+    let mut list = Reader::new(copy, first, chain)?.list(first);
+
+    let token = |label: &[u8], first: &FirstCoin| known.token(net, root, label, first);
+    let apply = |state: &mut State, append: &Append| state.apply(append, &rules, only, &token);
+    let deep_state = |appends: &[(&Append, u32)]| {
+        let mut state = State::new(&rules);
+        let deep = appends.iter().take_while(|(_, confirmations)| *confirmations >= rules.depth.into());
+        deep.for_each(|(append, _)| apply(&mut state, append));
+        state
+    };
+
+    // a held name whose newest line stands in an older append needs no log coin
+    let held_without_a_coin = only.is_some_and(|name| {
+        let undecided = list.appends.last().filter(|_| list.is_open);
+        !undecided.is_some_and(|(append, _)| has_line_of(append, name))
+            && deep_state(&list.appends).names.get(name).is_some_and(|held| held.end >= chain.tip())
+    });
+    let (mut lost, mut coin, mut waiting) = (None, None, 0);
+    if !held_without_a_coin {
+        let last = list.end.and_then(|(_, coin)| coin);
+        if list.is_open && !last.map_or(Ok(false), |last| chain.unspent(last, false))? {
+            lost = list.appends.pop();
+        }
+        for (n, append) in list.waiting.iter().take(MAX_WAITING).enumerate().rev() {
+            if chain.unspent(append.coin(), true)? {
+                (coin, waiting) = (Some(append.coin()), n + 1);
+                break;
+            }
+        }
+        if let (0, None, Some(last)) = (waiting, lost, last) {
+            coin = chain.unspent(last, true)?.then_some(last);
+        }
+    }
+
+    let now = deep_state(&list.appends);
+    let mut state = now.clone();
+    list.appends.iter().skip(now.appends).for_each(|(append, _)| apply(&mut state, append));
+    let keys = state.keys.clone();
+    if waiting > 0 {
+        lost.iter().for_each(|(append, _)| apply(&mut state, append));
+        list.waiting.iter().take(waiting).for_each(|append| apply(&mut state, append));
+    }
+    Ok(Names {
+        net,
+        root,
+        tip: chain.tip(),
+        old: chain.old(),
+        rules,
+        deep: now.appends,
+        now,
+        later: state,
+        key: keys.last().map_or(rules.offer_key.serialize(), |offer| offer.key),
+        keys,
+        log: list.end.map(|(log, _)| log.id()),
+        coin,
+        all: list.appends.len(),
+        links: list.links,
+        settled: list.settled,
+        only: only.map(<[u8]>::to_vec),
+    })
+}
+
+/// The append holds a sale or a renewal of this name, with or without an effect.
+fn has_line_of(append: &Append, name: &[u8]) -> bool {
+    let mut lines = append.entries.iter().filter_map(|entry| read_entry(entry)).flatten();
+    lines.any(|line| line.label() == Some(name))
+}
+
+impl Names {
+    /// The answer for a label. A read of another name alone proves nothing about it.
+    pub fn says(&self, label: &[u8]) -> Says {
+        if self.old {
+            return Says::Unknown;
+        }
+        if self.only.as_ref().is_some_and(|only| only != label) {
+            return Says::NotProven;
+        }
+        let next = u64::from(self.tip) + 1;
+        let runs = |state: &State| state.names.get(label).filter(|held| held.end >= self.tip).copied();
+        if let Some(held) = runs(&self.now) {
+            return Says::Held(held);
+        }
+        if runs(&self.later).is_some() {
+            return Says::Pending;
+        }
+        let is_label = label_ok(label, self.rules.smallest_label, self.rules.largest_label);
+        match (self.coin, self.now.is_free(label, next), self.later.is_free(label, next)) {
+            (Some(_), true, true) if is_label => Says::Free,
+            (Some(_), false, false) => Says::Ended,
+            _ => Says::NotProven,
+        }
+    }
+
+    /// The contract ID of the token that has the name.
+    pub fn token(&self, label: &[u8], held: &Held) -> Result<ContractId, TokenError> {
+        token_id(self.net, self.root, label, &held.first)
+    }
+
+    /// No link can take back the term that `now` gives this name: another append or a link stands behind its newest
+    /// line with the confirmation depth.
+    pub fn is_final(&self, label: &[u8]) -> bool {
+        self.now.names.get(label).is_some_and(|held| held.append < self.settled)
+    }
+}
+
+/// The newest block of a view, by its height and its hash.
+fn newest(chain: &impl Chain) -> Result<(u32, Option<BlockHash>), SourceError> {
+    Ok((chain.tip(), chain.header(chain.tip())?.map(|header| header.block_hash())))
+}
+
+/// Runs a read again until the newest block is the same before and after it. `open` gives a view of the chain at the
+/// newest block. An error counts only with an unchanged block.
+pub fn at_one_block<C: Chain, T, E: From<SourceError>>(
+    mut open: impl FnMut() -> Result<C, SourceError>,
+    mut read: impl FnMut(&C) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut chain = open()?;
+    let mut block = newest(&chain)?;
+    for _ in 0..READS {
+        let result = read(&chain);
+        chain = open()?;
+        let after = newest(&chain)?;
+        if after == block {
+            return result;
+        }
+        block = after;
+    }
+    Err(SourceError::NewBlocks.into())
+}

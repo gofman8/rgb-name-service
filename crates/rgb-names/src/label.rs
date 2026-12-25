@@ -56,6 +56,11 @@ pub fn check(label: &str, min: u8, max: u8, reserved: &[String]) -> Result<(), L
     }
 }
 
+/// The label rule for the bytes of an entry. The rules field of the log gives the two lengths.
+pub fn label_ok(label: &[u8], smallest: u8, largest: u8) -> bool {
+    std::str::from_utf8(label).is_ok_and(|label| check(label, smallest, largest, &[]).is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +101,18 @@ mod tests {
             let fact = format!("{label} with the lengths 3 to 8 and 1 to 63: {found:?}");
             equal("REQ-07", case, found, (Err(reason), Ok(())), fact);
         }
+    }
+
+    #[test]
+    fn the_bytes_of_an_entry_follow_the_same_rule() {
+        let long = "a".repeat(64);
+        for label in ["", "a", "-a-", "ab", "abc", "abcdefgh", "abcdefghi", "Alice", "a.b", "xn--a", "alicé", &long] {
+            for (smallest, largest) in [(1, 63), (3, 8)] {
+                let good = check(label, smallest, largest, &[]).is_ok();
+                assert_eq!(label_ok(label.as_bytes(), smallest, largest), good, "{label}");
+            }
+        }
+        assert!(!label_ok(&[0xff], 1, 63) && label_ok(b"alice", 1, 63));
     }
 
     #[test]

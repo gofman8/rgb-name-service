@@ -1,0 +1,74 @@
+//! What the checks of several crates share: a made-up chain, an operator on it with test keys, false forms of an
+//! append, and the export of a copy for a reader in another language. It ends the check at the first surprise.
+pub mod chain;
+pub mod dice;
+pub mod export;
+pub mod files;
+pub mod forge;
+pub mod operator;
+
+pub use chain::{Question, TestChain};
+pub use dice::Dice;
+pub use export::export;
+pub use files::Files;
+pub use forge::Forger;
+pub use operator::{Form, Next, Operator, OwnLog, Takes, TestKeys};
+
+use bitcoin::hashes::{Hash, sha256};
+use bitcoin::{OutPoint, Txid, XOnlyPublicKey};
+use rgb_names::audit_log::{FirstCoin, Id, Limits, Line, Rules, write_entry};
+use rgbstd::ChainNet;
+
+pub const NETWORK: ChainNet = ChainNet::BitcoinRegtest;
+/// The made-up rule-set hash of the vectors.
+pub const RULE_SET: Id = [0x11; 32];
+/// The secret key of the first offer key: this byte 32 times.
+pub const OFFER_KEY: u8 = 7;
+
+/// The public key of the secret key that repeats this byte.
+pub fn public_key(byte: u8) -> XOnlyPublicKey {
+    operator::key_pair(byte).x_only_public_key().0
+}
+
+/// The rules field with the numbers of a regtest root and this confirmation depth.
+pub fn regtest_rules(depth: u8) -> Rules {
+    Rules {
+        rule_set: RULE_SET,
+        depth,
+        smallest_label: 1,
+        largest_label: 63,
+        term: Limits { first: 55, smallest: 11, largest: 110 },
+        grace: Limits { first: 8, smallest: 4, largest: 26 },
+        offer_key: public_key(OFFER_KEY),
+    }
+}
+
+/// The rules field with the recommended numbers and this confirmation depth.
+pub fn recommended_rules(depth: u8) -> Rules {
+    Rules {
+        term: Limits { first: 262_800, smallest: 52_560, largest: 525_600 },
+        grace: Limits { first: 4_032, smallest: 2_016, largest: 12_960 },
+        ..regtest_rules(depth)
+    }
+}
+
+/// 32 bytes that follow from a number.
+pub fn hash(n: u64) -> [u8; 32] {
+    sha256::Hash::hash(&n.to_le_bytes()).to_byte_array()
+}
+
+/// The three values of the made-up token with this number. No log asks if the coin exists.
+pub fn first_coin(n: u64) -> FirstCoin {
+    let first_coin = OutPoint::new(Txid::from_byte_array(hash(n)), 1);
+    FirstCoin { first_coin, time: 1_800_000_000, random_number: n }
+}
+
+/// The sale of a label to the token with this number.
+pub fn sale(label: &str, token: u64, end: u32) -> Line {
+    Line::Sale { label: label.into(), first: first_coin(token), end }
+}
+
+/// The entry with these lines.
+pub fn entry(lines: &[Line]) -> Vec<u8> {
+    write_entry(lines).expect("lines of one kind")
+}

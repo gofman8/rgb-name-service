@@ -1,0 +1,17 @@
+[package]
+name = "rgb-names-testkit"
+description = "A made-up chain and an operator with test keys, for the checks of the other crates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+amplify.workspace = true
+bitcoin.workspace = true
+rgb-consensus.workspace = true
+rgb-names.workspace = true
+rgb-names-chain.workspace = true
+rgb-names-verify.workspace = true
+rgb-ops.workspace = true
+serde_json.workspace = true

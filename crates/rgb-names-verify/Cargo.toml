@@ -20,5 +20,6 @@ thiserror.workspace = true
 [dev-dependencies]
 amplify.workspace = true
 rgb-names-check.workspace = true
+rgb-names-testkit.workspace = true
 rgb-schemas.workspace = true
 rgb-strict-encoding.workspace = true

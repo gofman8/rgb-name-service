@@ -1,5 +1,6 @@
 //! Reads payments, headers and Merkle proofs from Bitcoin Core or an Electrum server.
 mod answer;
+pub mod chain;
 pub mod checkpoint;
 pub mod electrum;
 pub mod headers;

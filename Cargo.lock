@@ -3445,6 +3445,7 @@ dependencies = [
  "rgb-consensus",
  "rgb-invoicing",
  "rgb-names-check",
+ "rgb-names-testkit",
  "rgb-ops",
  "rgb-schemas",
  "rgb-strict-encoding",
@@ -3553,6 +3554,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rgb-names-testkit"
+version = "0.1.0"
+dependencies = [
+ "amplify",
+ "bitcoin",
+ "rgb-consensus",
+ "rgb-names",
+ "rgb-names-chain",
+ "rgb-names-verify",
+ "rgb-ops",
+ "serde_json",
+]
+
+[[package]]
 name = "rgb-names-verify"
 version = "0.1.0"
 dependencies = [
@@ -3562,6 +3577,7 @@ dependencies = [
  "rgb-names",
  "rgb-names-chain",
  "rgb-names-check",
+ "rgb-names-testkit",
  "rgb-ops",
  "rgb-schemas",
  "rgb-strict-encoding",

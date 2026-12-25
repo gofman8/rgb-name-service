@@ -15,6 +15,7 @@ rgb-names-chain = { path = "crates/rgb-names-chain" }
 rgb-names-check = { path = "crates/rgb-names-check" }
 rgb-names-publisher = { path = "crates/rgb-names-publisher" }
 rgb-names-resolver = { path = "crates/rgb-names-resolver" }
+rgb-names-testkit = { path = "crates/rgb-names-testkit" }
 rgb-names-verify = { path = "crates/rgb-names-verify" }
 rgb-names-wallet = { path = "crates/rgb-names-wallet" }
 
