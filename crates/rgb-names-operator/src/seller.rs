@@ -433,7 +433,7 @@ impl Seller {
         }
     }
 
-    /// Reads the transfer file of a payment. None: it is not valid, or it also pays another offer.
+    /// Reads the transfer file of a payment. None: it is not valid, or the payment also goes to another offer.
     fn read_file(
         &self,
         deal: &Deal,
@@ -447,28 +447,54 @@ impl Seller {
         match self.check.read(kept.path(), asset, tx, &deal.script) {
             Err(e) if is_wrong_file(&e) => Ok(None),
             Err(e) => Err(e.into()),
-            Ok(found) => Ok((!self.pays_another(deal, file)?).then_some(found)),
+            Ok(found) => Ok((!self.pays_another(deal, tx)?).then_some(found)),
         }
     }
 
-    /// The wallet would end the open receive of another offer with this file too. Only the payment of that offer itself
-    /// can stand in the history.
-    fn pays_another(&self, deal: &Deal, file: &[u8]) -> Result<bool, SellerError> {
-        let all = self.desk.shelf.all();
-        let scripts: HashMap<_, _> =
-            all.iter().filter(|other| other.id != deal.id).map(|other| (&other.script, &other.entry)).collect();
-        for tx in transactions_in(file)? {
-            let txid = Some(tx.compute_txid());
-            for other in tx.output.iter().filter_map(|output| scripts.get(&output.script_pubkey)) {
-                if let Some(receive) = other.receive
-                    && other.payment.as_ref().map(|payment| payment.txid) != txid
-                    && self.desk.rgb.status(receive)? == Some(TransferStatus::WaitingCounterparty)
-                {
-                    return Ok(true);
-                }
+    /// The payment also goes to another offer whose receive is still open, and that offer has another payment.
+    fn pays_another(&self, deal: &Deal, tx: &Transaction) -> Result<bool, SellerError> {
+        let txid = Some(tx.compute_txid());
+        for other in self.also_paid(deal, std::slice::from_ref(tx))? {
+            if other.entry.payment.as_ref().map(|payment| payment.txid) != txid {
+                return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// The other offers that these transactions pay and whose receive is still open.
+    fn also_paid(&self, deal: &Deal, txs: &[Transaction]) -> Result<Vec<Arc<Deal>>, SellerError> {
+        let scripts: BTreeSet<_> = txs.iter().flat_map(|tx| &tx.output).map(|output| &output.script_pubkey).collect();
+        let mut found = vec![];
+        for other in self.desk.shelf.all() {
+            if other.id != deal.id
+                && scripts.contains(&other.script)
+                && let Some(receive) = other.entry.receive
+                && self.desk.rgb.status(receive)? == Some(TransferStatus::WaitingCounterparty)
+            {
+                found.push(other);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Transfer files with their receives that the wallet has to take before this one. It ends each other open receive that
+    /// the history of a file pays, so a payment that can still go back comes first, and one with a shorter history before
+    /// a longer one. An offer without a good payment in a block loses its receive.
+    fn earlier(&self, deal: &Deal, file: &[u8]) -> Result<Vec<(Vec<u8>, i32)>, SellerError> {
+        let mut found = vec![];
+        for other in self.also_paid(deal, &transactions_in(file)?)? {
+            let (Some(receive), Some(asset), Some(tx)) = (other.entry.receive, other.asset(), other.payment()) else {
+                continue;
+            };
+            let Ok(kept) = self.desk.shelf.transfer(&other.id) else { continue };
+            let has_block = self.place(&tx.compute_txid()).is_some();
+            if has_block && self.read_file(&other, &asset, &tx, &kept)?.is_some_and(|found| found.units > 0) {
+                found.push((transactions_in(&kept)?.len(), kept, receive));
+            }
+        }
+        found.sort_by_key(|(length, ..)| *length);
+        Ok(found.into_iter().map(|(_, kept, receive)| (kept, receive)).collect())
     }
 
     /// The wallet knows the transaction as its own. It never pays for an offer.
@@ -539,6 +565,12 @@ impl Seller {
         let mut found = self.desk.rgb.receive_of(receive)?;
         if waits(&found) {
             let file = self.desk.shelf.transfer(&deal.id)?;
+            for (kept, receive) in self.earlier(deal, &file)? {
+                // the file before this one can be the file of this receive too
+                if waits(&self.desk.rgb.receive_of(receive)?) {
+                    self.desk.take(&kept, receive)?;
+                }
+            }
             self.desk.take(&file, receive)?;
             found = self.desk.rgb.receive_of(receive)?;
         }

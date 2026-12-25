@@ -17,8 +17,8 @@ use bitcoin::hex::DisplayHex;
 use bitcoin::{Address, Network, Psbt, ScriptBuf, Transaction, Txid, WPubkeyHash};
 use rgb_lib::keys::{WitnessVersion, generate_keys, restore_keys};
 use rgb_lib::wallet::{
-    DatabaseType, IndexerConfig, Invoice, Online, OnlineOptions, Recipient, RgbWalletOpsOffline, SinglesigKeys, Wallet,
-    WalletData, WitnessData,
+    DatabaseType, IndexerConfig, Invoice, Online, OnlineOptions, Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline,
+    SinglesigKeys, Wallet, WalletData, WitnessData,
 };
 use rgb_lib::{AssetSchema, Assignment, BitcoinNetwork, ReceiveAmountPolicy};
 use rgb_names::clock::now;
@@ -170,6 +170,14 @@ impl Stand {
     #[track_caller]
     pub fn told(&self, text: &str) -> String {
         wait(&format!("a line with: {text}"), || self.lines().into_iter().find(|line| line.contains(text)))
+    }
+
+    /// Waits until the program tells this text once more behind an action.
+    pub fn told_again(&self, text: &str, action: impl FnOnce()) {
+        let count = || self.lines().iter().filter(|line| line.contains(text)).count();
+        let before = count();
+        action();
+        wait(text, || (count() > before).then_some(()));
     }
 
     /// The answer, or the status of the error.
@@ -324,6 +332,7 @@ pub struct Payer {
 }
 
 /// What a payment gives to an invoice.
+#[derive(Clone, Copy)]
 pub struct Part<'a> {
     pub invoice: &'a str,
     pub units: u64,
@@ -389,8 +398,24 @@ impl Payer {
         self.wallet.witness_receive(None, asset, units, policy, end, vec![], 1, None, None, None).unwrap().invoice
     }
 
+    /// The wallet looks at the chain.
+    pub fn follow(&mut self) {
+        self.wallet.refresh(self.online, None, vec![], false).unwrap();
+    }
+
     /// One signed transaction with units for these invoices. Nobody else has it, and each one spends other coins.
     pub fn give(&mut self, to: &[Part<'_>]) -> Paying {
+        self.sign(to, false)
+    }
+
+    /// The same, and the wallet counts it as sent. Its change is all that is left, enough for one name.
+    pub fn send(&mut self, to: &[Part<'_>]) -> Paying {
+        let (own, all) = (self.invoice(), self.wallet.get_asset_balance(self.asset.clone()).unwrap().spendable);
+        let rest = all - to.iter().map(|part| part.units).sum::<u64>() - UNITS;
+        self.sign(&[to, &[Part { invoice: &own, units: rest, is_other: false }]].concat(), true)
+    }
+
+    fn sign(&mut self, to: &[Part<'_>], is_sent: bool) -> Paying {
         let recipients = to.iter().map(|part| {
             let data = Invoice::new(part.invoice.to_owned()).unwrap().invoice_data();
             Recipient {
@@ -404,7 +429,7 @@ impl Payer {
             }
         });
         let all = HashMap::from([(self.asset.clone(), recipients.collect())]);
-        let begun = self.wallet.send_begin(self.online, all, false, 2, 1, now() + 3_600, None, false).unwrap();
+        let begun = self.wallet.send_begin(self.online, all, is_sent, 2, 1, now() + 3_600, None, false).unwrap();
         let signed = self.wallet.sign_psbt(begun.psbt, None).unwrap();
         let sent = self.wallet.send_end(self.online, signed.clone()).unwrap();
         let file = fs::read(self.wallet.get_send_consignment_path(&self.asset, &sent.txid)).unwrap();
