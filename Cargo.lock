@@ -3581,6 +3581,8 @@ dependencies = [
  "rgb-names-chain",
  "rgb-names-verify",
  "rgb-ops",
+ "rgb-schemas",
+ "rgb-strict-encoding",
  "serde_json",
 ]
 

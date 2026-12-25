@@ -9,6 +9,8 @@ pub mod forge;
 pub mod operator;
 pub mod publisher;
 pub mod server;
+pub mod source;
+pub mod token;
 
 pub use chain::{Question, TestChain};
 pub use dice::Dice;
@@ -17,6 +19,8 @@ pub use files::Files;
 pub use forge::Forger;
 pub use operator::{Form, Next, Operator, OwnLog, Takes, TestKeys};
 pub use publisher::TestPublisher;
+pub use source::{Asked, TestSource};
+pub use token::{Owner, SoldName, Token};
 
 use amplify::ByteArray;
 use bitcoin::hashes::{Hash, sha256};

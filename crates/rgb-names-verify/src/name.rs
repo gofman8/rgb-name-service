@@ -1,11 +1,10 @@
 //! The checks 2 to 4: the label, the payments and the replay.
-use bitcoin::Network;
-use rgb_lib::BitcoinNetwork;
 use rgb_names::replay::{Holder, NameState};
-use rgb_names::root::{ChainNet, PaidRoot};
+use rgb_names::root::PaidRoot;
 use rgb_names::token::name_token_id;
-use rgb_names_chain::{Reading, Source, SourceError, Unknown};
+use rgb_names_chain::{Reading, Source, Unknown};
 
+use crate::history::check_network;
 use crate::{Reason, Refusal, check};
 
 /// A name in the state `held` at one chain tip.
@@ -16,12 +15,6 @@ pub struct Held {
     pub holder: Holder,
     /// The contract ID of the name token.
     pub token: [u8; 32],
-}
-
-/// The chain of another network says nothing about a name of this root.
-pub(crate) fn check_network(source: &dyn Source, root: ChainNet) -> Result<(), SourceError> {
-    let network = BitcoinNetwork::try_from(root).map(Network::from);
-    if network.is_ok_and(|network| network == source.network()) { Ok(()) } else { Err(SourceError::Network) }
 }
 
 /// The state of a name whose label the root accepts.

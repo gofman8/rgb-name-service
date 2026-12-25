@@ -7,7 +7,7 @@ use rgb_names::text::MAX_SIGNED;
 use serde::de::{Error, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::token::MAX_CONSIGNMENT;
+use crate::history::MAX_CONSIGNMENT;
 
 /// The most texts of a proof. One record and one delegation are enough for a name.
 pub const MAX_TEXTS: usize = 1_000;

@@ -1,8 +1,11 @@
 //! The state of a name and the six checks. Only the given source reaches the network.
+mod history;
+mod holder;
 pub mod log_files;
 pub mod logs;
 mod name;
 mod proof;
+pub mod readable;
 mod reason;
 mod record;
 #[cfg(test)]
@@ -15,20 +18,24 @@ use rgb_names::select::{Context, Selected};
 use rgb_names::spec::free_root_id;
 use rgb_names_chain::{Source, SourceError, Unknown, Unspent};
 
+pub use history::{MAX_CONSIGNMENT, TokenFault};
 pub use name::{Held, check_name, read_name, read_state};
 pub use proof::{MAX_PROOF, MAX_TEXTS, Proof, ProofFormError};
 pub use reason::{Reason, Refusal};
 pub use record::{NoRecord, TextFault, check_record};
-pub use token::{MAX_CONSIGNMENT, TokenFault, check_token};
+pub use token::check_token;
 
 /// The numbers of the six checks, in the order in which they run.
 pub mod check {
     pub const ROOT: u8 = 1;
     pub const LABEL: u8 = 2;
-    pub const PAYMENTS: u8 = 3;
-    pub const REPLAY: u8 = 4;
+    pub const LOG: u8 = 3;
+    pub const HELD: u8 = 4;
     pub const TOKEN: u8 = 5;
     pub const RECORD: u8 = 6;
+    /// The numbers 3 and 4 for the payments to a name.
+    pub const PAYMENTS: u8 = LOG;
+    pub const REPLAY: u8 = HELD;
 }
 
 /// How often the checks start again after a new block between two of them.

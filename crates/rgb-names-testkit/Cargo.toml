@@ -14,4 +14,6 @@ rgb-names.workspace = true
 rgb-names-chain.workspace = true
 rgb-names-verify.workspace = true
 rgb-ops.workspace = true
+rgb-schemas.workspace = true
+rgb-strict-encoding.workspace = true
 serde_json.workspace = true

@@ -7,8 +7,9 @@ use rgb_names::token::TokenError;
 use rgb_names_chain::{Source, SourceError, Unknown};
 
 use crate::check;
+use crate::history::TokenFault;
+use crate::logs::Says;
 use crate::record::NoRecord;
-use crate::token::TokenFault;
 
 /// The first check that fails and its reason.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -35,6 +36,15 @@ impl Refusal {
     pub fn is_unknown(&self) -> bool {
         matches!(self.reason, Reason::Unknown(_) | Reason::Unproven(_) | Reason::NoFile(_))
     }
+
+    /// The answer for a payer. None if the root, the label or the record is the fault.
+    pub fn says(&self) -> Option<Says> {
+        match &self.reason {
+            Reason::Log(says) => Some(**says),
+            Reason::NoLog | Reason::Token(_) | Reason::Issue(_) => Some(Says::NotProven),
+            _ => self.is_unknown().then_some(Says::Unknown),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -52,6 +62,10 @@ pub enum Reason {
     Unproven(TokenFault),
     #[error("the name is not held: {}", state(*.0))]
     NotHeld(NameState),
+    #[error("the copy of the logs does not hold the log of the root")]
+    NoLog,
+    #[error("the name is not held: the log says {0}")]
+    Log(Box<Says>),
     #[error(transparent)]
     Issue(#[from] TokenError),
     /// A failure of this program, for example no space for a temporary file. It says nothing about the proof.
@@ -77,8 +91,8 @@ fn name_of(number: u8) -> &'static str {
     match number {
         check::ROOT => "root",
         check::LABEL => "label",
-        check::PAYMENTS => "payments",
-        check::REPLAY => "replay",
+        check::LOG => "log",
+        check::HELD => "held",
         check::TOKEN => "token",
         check::RECORD => "record",
         _ => "other",
