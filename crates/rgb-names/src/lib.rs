@@ -1,6 +1,7 @@
 //! Rules, addresses, replay, roots, name token, records and signatures of the RGB Name Service; no network.
 pub mod address;
 pub mod alias;
+pub mod audit_log;
 pub mod bip322;
 pub mod clock;
 pub mod commit;

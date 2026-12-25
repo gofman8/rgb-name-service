@@ -33,7 +33,7 @@ fn the_alias_is_the_text_of_the_name_key() {
     let expected: Vec<&str> = entries.iter().map(|e| e["alias"].as_str().unwrap()).collect();
     for (entry, alias) in entries.iter().zip(&expected) {
         let key: XOnlyPublicKey = entry["key"].as_str().unwrap().parse().unwrap();
-        equal("REQ-65", "golden-alias", alias::encode(&key).as_str(), alias, format!("{alias} of the key {key}"));
+        equal("REQ-62", "golden-alias", alias::encode(&key).as_str(), alias, format!("{alias} of the key {key}"));
         assert_eq!(alias::decode(alias), Ok(key));
         assert!(alias.len() == 60 && alias.starts_with("k1") && *alias == alias.to_lowercase());
     }
@@ -41,7 +41,7 @@ fn the_alias_is_the_text_of_the_name_key() {
     let (first, second): (Vec<String>, Vec<String>) = (restored(), restored());
     assert_eq!(first, second);
     let fact = format!("{} from the mnemonic alone, {} of {} aliases", first[0], first.len(), expected.len());
-    equal("REQ-65", "restored-from-seed", first.iter().map(String::as_str).collect(), expected, fact);
+    equal("REQ-62", "restored-from-seed", first.iter().map(String::as_str).collect(), expected, fact);
 }
 
 #[test]
@@ -86,7 +86,7 @@ fn the_decoder_refuses_every_wrong_text() {
         ("not-a-key-refused", "no BIP 340 key: 5 is no x coordinate", AliasError::Key),
         ("mixed-case-refused", "mixed case", AliasError::Case),
     ] {
-        refused("REQ-66", case, decode(wrong(why)), &reason.to_string());
+        refused("REQ-127", case, decode(wrong(why)), &reason.to_string());
     }
     assert_eq!(alias::decode(wrong("padding bits that are not zero")), Err(AliasError::Canonical));
     assert_eq!(alias::decode(wrong("upper case")), Err(AliasError::Case));
@@ -109,5 +109,5 @@ fn the_decoder_refuses_every_wrong_text() {
         swaps += usize::from(text == good || alias::decode(&text).is_err());
     }
     let fact = format!("by the decoder of an alias: {changes} changes of one character, {swaps} swaps");
-    holds("REQ-66", "bad-checksum-refused", (changes, swaps) == (60 * 36, 60), fact);
+    holds("REQ-127", "bad-checksum-refused", (changes, swaps) == (60 * 36, 60), fact);
 }

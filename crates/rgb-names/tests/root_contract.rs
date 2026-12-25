@@ -9,7 +9,7 @@ use rgb_names::root::{
     ChainNet, FreeRoot, Header, NETWORKS, PaidRoot, Parameters, RootError, TokenTemplate, free_root_file,
 };
 use rgb_names::spec::free_root_id;
-use rgb_names_check::{equal, holds};
+use rgb_names_check::holds;
 use rgbstd::containers::{Contract, FileContent, ValidContract};
 use rgbstd::validation::{SchemaDefinition, SchemaRules, ValidationConfig, ValidationError, Validity};
 use rgbstd::{Operation, RevealedData};
@@ -58,19 +58,13 @@ fn beyond_genesis(contract: &Contract, schema: &SchemaDefinition) -> (usize, usi
 fn the_paid_root_is_a_genesis_only() {
     let (root, file) = PaidRoot::issue(&parameters(), NETWORK).unwrap();
     let contract = Contract::load(&file[..]).unwrap();
-    let id = root.contract_id().to_lower_hex_string();
     let valid = validate(contract.clone(), &layout::PAID_RULES).map(|valid| {
         let status = valid.validation_status();
         (valid.genesis.contract_id().to_byte_array(), status.validity(), status.warnings.len())
     });
-    equal("REQ-01", "accepted", valid.ok(), Some((root.contract_id(), Validity::Valid, 0)), format!("contract {id}"));
-
-    let schema = &layout::PAID;
-    assert_eq!(contract.genesis.schema_id, schema.schema_id());
-    let (assigned, owned, transitions, bundles) = beyond_genesis(&contract, schema);
-    let fact = format!("schema {}", schema.schema_id().to_byte_array().as_hex());
-    equal("REQ-01", "no-owned-state", (assigned, owned), (0, 0), format!("{assigned} assignments, {fact}"));
-    equal("REQ-01", "no-transition", (transitions, bundles), (0, 0), format!("{transitions} transitions, {fact}"));
+    assert_eq!(valid.ok(), Some((root.contract_id(), Validity::Valid, 0)));
+    assert_eq!(contract.genesis.schema_id, layout::PAID.schema_id());
+    assert_eq!(beyond_genesis(&contract, &layout::PAID), (0, 0, 0, 0));
 
     let mut broken = contract;
     broken.genesis.globals.remove(&layout::NUMBERS).unwrap();
@@ -91,7 +85,7 @@ fn the_free_root_is_a_genesis_only() {
         accepted.push((good && id == root.contract_id(), format!("{name} {}", id.as_hex())));
     }
     let ids: Vec<_> = accepted.iter().map(|(_, id)| id.as_str()).collect();
-    holds("REQ-68", "free-root-accepted", accepted.iter().all(|(good, _)| *good), ids.join(", "));
+    holds("REQ-55", "free-root-accepted", accepted.iter().all(|(good, _)| *good), ids.join(", "));
 }
 
 #[test]
@@ -134,14 +128,13 @@ fn a_root_sells_the_labels_of_its_range_that_are_not_reserved() {
         assert_eq!(narrow.check_label(label), Ok(()), "{label}");
     }
     // the wide root sells each label that the narrow one refuses
-    for (id, case, label, reason) in [
-        ("REQ-06", "below-root-minimum-refused", "ab", LabelError::BelowMinimum),
-        ("REQ-06", "above-root-maximum-refused", "abcdefghi", LabelError::AboveMaximum),
-        ("REQ-07", "reserved-refused", "admin", LabelError::Reserved),
-        ("REQ-07", "reserved-refused", "root", LabelError::Reserved),
+    for (label, reason) in [
+        ("ab", LabelError::BelowMinimum),
+        ("abcdefghi", LabelError::AboveMaximum),
+        ("admin", LabelError::Reserved),
+        ("root", LabelError::Reserved),
     ] {
-        let found = (narrow.check_label(label), wide.check_label(label));
-        equal(id, case, found, (Err(reason), Ok(())), format!("{label} under two roots: {found:?}"));
+        assert_eq!((narrow.check_label(label), wide.check_label(label)), (Err(reason), Ok(())), "{label}");
     }
 }
 

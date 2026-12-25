@@ -60,6 +60,10 @@ debug = "line-tables-only"
 opt-level = 3
 [profile.dev.package.secp256k1-sys]
 opt-level = 3
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
 [profile.dev.package.ed25519-dalek]
 opt-level = 3
 [profile.dev.package.curve25519-dalek]

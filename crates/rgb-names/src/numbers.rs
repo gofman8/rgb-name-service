@@ -101,7 +101,6 @@ impl Numbers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rgb_names_check::{equal, holds};
 
     fn prices(numbers: &Numbers, lengths: impl IntoIterator<Item = usize>) -> Vec<u64> {
         lengths.into_iter().map(|n| numbers.price(&"a".repeat(n))).collect()
@@ -111,15 +110,11 @@ mod tests {
     fn the_price_follows_the_length() {
         let regtest = Numbers::regtest();
         let short = prices(&regtest, 1..=5);
-        equal("REQ-19", "price-by-length", &short, &vec![4_000, 4_000, 3_000, 2_000, 1_000], format!("{short:?}"));
-        let long = prices(&regtest, 6..=63);
-        let fact = format!("lengths 6 to {}: {} sat", long.len() + 5, long[0]);
-        holds("REQ-19", "last-price-for-longer-labels", long.iter().all(|p| *p == 1_000), fact);
+        assert_eq!(short, [4_000, 4_000, 3_000, 2_000, 1_000]);
+        assert_eq!(prices(&regtest, 6..=63), [1_000; 58]);
 
         let from_three = Numbers { min_label: 3, prices: vec![900, 800, 700], ..regtest };
-        let found = prices(&from_three, [3, 4, 5, 6, 63]);
-        let fact = format!("lengths 3, 4, 5, 6, 63: {found:?}");
-        equal("REQ-19", "root-that-starts-at-length-3", found, vec![900, 800, 700, 700, 700], fact);
+        assert_eq!(prices(&from_three, [3, 4, 5, 6, 63]), [900, 800, 700, 700, 700]);
     }
 
     /// The premium by the words of the rule: one halving for each full interval.
@@ -132,31 +127,24 @@ mod tests {
     fn the_premium_falls_in_steps() {
         let regtest = Numbers::regtest();
         let steps: Vec<_> = (0..16).map(|d| regtest.premium_after(d)).collect();
-        let expected = [[4_000; 4], [2_000; 4], [1_000; 4], [500; 4]].concat();
-        let sets = [regtest, Numbers::signet(200_000), Numbers::unit_tests()];
-        let (mut count, mut wrong) = (0, vec![]);
-        for set in &sets {
-            count += set.premium_window;
-            wrong.extend((0..set.premium_window).filter(|d| set.premium_after(*d) != halved(set, *d)));
+        assert_eq!(steps, [[4_000; 4], [2_000; 4], [1_000; 4], [500; 4]].concat());
+        for set in [regtest, Numbers::signet(200_000), Numbers::unit_tests()] {
+            assert!(set.premium_window > 0);
+            (0..set.premium_window).for_each(|d| assert_eq!(set.premium_after(d), halved(&set, d), "{d}"));
         }
-        let fact = format!("{count} heights of {} roots, differences {wrong:?}", sets.len());
-        equal("REQ-26", "steps-equal-rules", (steps, count > 0, wrong), (expected, true, vec![]), fact);
     }
 
     #[test]
     fn the_premium_ends_with_the_window() {
         // an interval as long as the window keeps the full amount until the last block
         let flat = Numbers { premium_half: 100, ..Numbers::unit_tests() };
-        let found = [99, 100, 101, u64::MAX].map(|d| flat.premium_after(d));
-        let fact = format!("{} sat after 99 blocks, {} sat after 100 blocks", found[0], found[1]);
-        equal("REQ-26", "zero-from-window", found, [5_001, 0, 0, 0], fact);
+        assert_eq!([99, 100, 101, u64::MAX].map(|d| flat.premium_after(d)), [5_001, 0, 0, 0]);
     }
 
     #[test]
     fn a_premium_of_64_halvings_is_zero() {
         let found = [12, 13, 63, 64, 65, 99].map(|d| Numbers::unit_tests().premium_after(d));
-        let fact = format!("after 12, 13, 63, 64, 65 and 99 halvings: {found:?}");
-        equal("REQ-26", "shift-of-64-gives-0", found, [1, 0, 0, 0, 0, 0], fact);
+        assert_eq!(found, [1, 0, 0, 0, 0, 0]);
     }
 
     #[test]

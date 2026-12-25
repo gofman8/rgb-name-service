@@ -184,7 +184,7 @@ fn texts_of_the_rule_set() {
         written += 1;
     }
     equal(
-        "REQ-44",
+        "REQ-56",
         "golden-texts-equal",
         (written, different, golden["now"].as_u64()),
         (40, vec![], Some(NOW)),
@@ -289,7 +289,7 @@ fn one_text_for_one_content() {
     let fact =
         format!("{} texts; of all changes of one byte {taken} are written the same, {left} are refused", texts.len());
     let found = (different.first(), texts.len(), taken > 0 && left > taken);
-    equal("REQ-44", "parse-and-write-equal", found, (None, 40, true), fact);
+    equal("REQ-56", "parse-and-write-equal", found, (None, 40, true), fact);
 
     let refusals = golden["refused"].as_object().unwrap();
     let answer = |(why, signed): (&String, &Value)| (why.clone(), Signed::parse(signed.as_str().unwrap()).err());
@@ -303,7 +303,7 @@ fn one_text_for_one_content() {
     assert_eq!(Signed::parse(zero), Err(TextError::Number));
     assert!(Signed::parse(&zero.replace("seq:01", "seq:1")).is_ok());
     let fact = format!("{} other forms, each refused for its own reason of {}", found.len(), REFUSALS.len());
-    equal("REQ-44", "non-canonical-refused", (found.len(), differences), (68, vec![]), fact);
+    equal("REQ-56", "non-canonical-refused", (found.len(), differences), (68, vec![]), fact);
 }
 
 #[test]
@@ -341,7 +341,7 @@ fn record_keys_sign_records() {
         let forged = party.delegated(&delegation, 1, "a", &party.holder);
         assert!(party.gives_none(&[&delegation, &forged], NoAnswer::NoRecord));
         let fact = format!("record {} under delegation {}", digest(&record), digest(&delegation));
-        holds("REQ-46", "bip340-record-key-ok", party.wins(&record, &[&delegation, &record]), fact);
+        holds("REQ-58", "bip340-record-key-ok", party.wins(&record, &[&delegation, &record]), fact);
 
         let body = Body::Delegation { record_key: RecordKey::Ed25519(second.verifying_key().to_bytes()) };
         let next = party.sign(party.statement(party.context.signer(), 2, LATER, body));
@@ -353,7 +353,7 @@ fn record_keys_sign_records() {
         let forged = statement(3, "d").sign_ed25519(&SigningKey::from_bytes(&[6; 32])).unwrap();
         let fact = format!("record {} under delegation {}", digest(&by_ed25519), digest(&next));
         let wins = party.wins(&by_ed25519, &[&next, &by_ed25519, &forged]);
-        holds("REQ-46", "ed25519-record-key-ok", wins, fact);
+        holds("REQ-58", "ed25519-record-key-ok", wins, fact);
 
         // the same holder in the same context: no output moves for the new record key and the new record
         let rotated = statement(2, "c").sign_ed25519(&second).unwrap();
@@ -370,7 +370,7 @@ fn record_keys_sign_records() {
             digest(&rotated),
             next.statement().signer
         );
-        equal("REQ-46", "rotation-without-transaction", steps, [true; 3], fact);
+        equal("REQ-58", "rotation-without-transaction", steps, [true; 3], fact);
     }
 }
 
@@ -407,7 +407,7 @@ fn the_highest_delegation_counts() {
         let unsigned = party.delegation(3, LATER, &first).statement().clone();
         let forged = Signed::new(unsigned, d2.signature().into()).unwrap();
         holds(
-            "REQ-47",
+            "REQ-59",
             "highest-delegation-counts",
             party.wins(&r2, &[&d1, &r1, &d2, &r2, &forged]),
             format!("seq 2 of 1, 2 and a forged 3: record {} with seq 1 counts", short(r2.statement().digest())),
@@ -417,7 +417,7 @@ fn the_highest_delegation_counts() {
         assert!(party.wins(&last, &[&d1, &last]));
         assert!(party.gives_none(&[&d1, &d2, &last], NoAnswer::NoRecord));
         refused(
-            "REQ-47",
+            "REQ-59",
             "record-under-replaced-delegation-refused",
             party.context.check_record(Some(&d2), &last),
             "delegation that is not in force",
@@ -428,7 +428,7 @@ fn the_highest_delegation_counts() {
         assert!(party.context.delegation_in_force([&d1, &ended], NOW - 1) == Some(&ended));
         assert!(party.context.delegation_in_force([&d1, &ended], NOW).is_none());
         equal(
-            "REQ-47",
+            "REQ-59",
             "expired-highest-leaves-none",
             (party.select(&[&d1, &r1]).is_ok(), party.select(&[&d1, &r1, &ended, &under])),
             (true, Err(NoAnswer::NoRecord)),
@@ -436,7 +436,7 @@ fn the_highest_delegation_counts() {
         );
         let own = party.record(1, LATER, "own");
         holds(
-            "REQ-47",
+            "REQ-59",
             "own-record-counts-after-delegation-expired",
             party.wins(&own, &[&d1, &r1, &ended, &under, &own]),
             format!("record {} of the holder with seq 1 counts", short(own.statement().digest())),
@@ -450,7 +450,7 @@ fn the_highest_delegation_counts() {
         let digests = [low, high].map(|d| short(d.statement().digest()));
         let fact = format!("{} before {}", digests[0], digests[1]);
         holds(
-            "REQ-47",
+            "REQ-59",
             "equal-delegations-lower-digest-wins",
             digests[0] < digests[1] && party.wins(&a, &[low, high, &a, &b]),
             fact,
@@ -472,18 +472,18 @@ fn the_highest_record_counts() {
         let forged = Signed::new(party.record(3, LATER, "c").statement().clone(), r2.signature().into()).unwrap();
         let found = [&[&r1][..], &[&r1, &r2], &[&r2, &r1], &[&r1, &r2, &forged]].map(|texts| sequence(texts, NOW));
         let fact = format!("of 1; of 1 and 2 in both orders; of 1, 2 and a forged 3: {found:?}");
-        equal("REQ-48", "highest-record-counts", found, [1, 2, 2, 2].map(|seq| Ok((seq, true))), fact);
+        equal("REQ-60", "highest-record-counts", found, [1, 2, 2, 2].map(|seq| Ok((seq, true))), fact);
         let ended = party.record(3, NOW, "c");
         let found = [NOW - 1, NOW].map(|now| sequence(&[&r1, &r2, &ended], now));
         let fact = format!("record 3 with the expiry {NOW}, one second before and then: {found:?}");
-        equal("REQ-48", "expired-highest-leaves-none", found, [Ok((3, true)), Err(NoAnswer::Expired)], fact);
+        equal("REQ-60", "expired-highest-leaves-none", found, [Ok((3, true)), Err(NoAnswer::Expired)], fact);
         let mut equals = [r2, party.record(2, LATER, "d")];
         equals.sort_by_key(|r| r.statement().digest());
         let [low, high] = &equals;
         let digests = [low, high].map(|d| short(d.statement().digest()));
         let wins = party.wins(low, &[&r1, high, low]) && party.wins(high, &[&r1, high]);
         let fact = format!("{} before {}", digests[0], digests[1]);
-        holds("REQ-48", "equal-sequence-lower-digest-wins", digests[0] < digests[1] && wins, fact);
+        holds("REQ-60", "equal-sequence-lower-digest-wins", digests[0] < digests[1] && wins, fact);
     }
 }
 
@@ -513,7 +513,9 @@ fn texts_for_another_name_are_refused() {
     let (party, key) = (paid(), keys().record(1).unwrap());
     let (record, delegation) = (party.record(1, LATER, "a"), party.delegation(1, LATER, &key));
     let check = |context: &Context| (context.check_record(None, &record), context.check_delegation(&delegation));
-    assert_eq!(check(&party.context), (Ok(()), Ok(())));
+    let digests = [&record, &delegation].map(|text| short(text.statement().digest()));
+    let fact = format!("record {} and delegation {} for {}", digests[0], digests[1], party.context.signer());
+    equal("REQ-116", "own-texts-ok", check(&party.context), (Ok(()), Ok(())), fact);
     let paid = |root: u8, label: &str, vout: u32, holder: &Keypair| {
         Context::paid([root; 32], ChainNet::BitcoinRegtest, label, output(9, vout), script(holder))
     };
@@ -524,8 +526,8 @@ fn texts_for_another_name_are_refused() {
         ("other-output-refused", paid(1, "alice", 2, &party.holder), Refused::OtherHolder),
     ] {
         let (of_record, of_delegation) = check(&context);
-        equal("REQ-49", case, of_delegation, Err(why), format!("delegation refused: {why}"));
-        refused("REQ-49", case, of_record, &why.to_string());
+        equal("REQ-116", case, of_delegation, Err(why), format!("delegation refused: {why}"));
+        refused("REQ-116", case, of_record, &why.to_string());
         let selected = context.select(&[record.encode(), delegation.encode()], NOW);
         assert_eq!(selected, Err(NoAnswer::NoRecord));
     }
@@ -569,7 +571,7 @@ fn a_changed_byte_is_refused() {
         let fact =
             format!("each byte of 3 texts: {parse} refused by the parser, {verify} by the signature or the name");
         let found = (accepted.first(), parse > 0 && verify > 300);
-        equal("REQ-49", "changed-byte-refused", found, (None, true), fact);
+        equal("REQ-116", "changed-byte-refused", found, (None, true), fact);
     }
 }
 
@@ -587,12 +589,12 @@ fn a_text_of_one_kind_is_no_other_kind() {
     assert_eq!(paid.context.check_record(None, &of_free), Err(Refused::OtherRoot));
     let relabeled = Statement { name: "alice".into(), root: [1; 32], ..of_free.statement().clone() };
     assert_eq!(relabeled.sign_bip340(&free.holder), Err(TextError::KeyOfLabel));
-    refused("REQ-70", "free-record-as-paid-refused", as_paid.check_record(None, &of_free), "names another holder");
+    refused("REQ-61", "free-record-as-paid-refused", as_paid.check_record(None, &of_free), "names another holder");
 
     assert_eq!(free.context.check_record(None, &of_paid), Err(Refused::OtherRoot));
     let as_free = Statement { signer: output_signer, ..of_free.statement().clone() };
     let signed = format!("{}\nsig:{}", as_free.text(), of_paid.signature());
-    refused("REQ-70", "paid-record-as-free-refused", Signed::parse(&signed), "the signer of a free name is an output");
+    refused("REQ-61", "paid-record-as-free-refused", Signed::parse(&signed), "the signer of a free name is an output");
 
     for party in [&paid, &free] {
         let delegation = party.delegation(1, LATER, &key);
@@ -604,7 +606,7 @@ fn a_text_of_one_kind_is_no_other_kind() {
         let mixed = Signed::new(record, delegation.signature().into()).unwrap();
         assert!(matches!(party.context.check_record(None, &mixed), Err(Refused::Signature(_))));
         let found = party.context.check_record(None, &delegation);
-        refused("REQ-70", "delegation-as-record-refused", found, "not a record");
+        refused("REQ-61", "delegation-as-record-refused", found, "not a record");
     }
 }
 
@@ -697,7 +699,7 @@ fn a_thief_of_a_record_key_is_shut_out() {
             let is_stolen = stolen.iter().any(|key| record_key == RecordKey::Bip340(key.x_only_public_key().0));
             let (theft, delegation) = (round + 1, round as u64 + 2);
             equal(
-                "REQ-47",
+                "REQ-59",
                 "stolen-key-shut-out",
                 (numbers, is_stolen, digest(&wallet.selected())),
                 (vec![delegation, 1], false, digest(&record)),
@@ -708,7 +710,7 @@ fn a_thief_of_a_record_key_is_shut_out() {
             }
             assert_eq!(wallet.next().unwrap().seq, 2);
             let fact = format!("record 1 also counts after {} later thefts with {MAX_NUMBER}", 2 * theft);
-            equal("REQ-47", "stolen-key-shut-out", digest(&wallet.selected()), digest(&record), fact);
+            equal("REQ-59", "stolen-key-shut-out", digest(&wallet.selected()), digest(&record), fact);
         }
         // with the same record key the thief wins again
         let same = party.delegation(9, LATER, &stolen[0]);

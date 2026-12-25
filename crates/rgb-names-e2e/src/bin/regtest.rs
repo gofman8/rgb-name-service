@@ -4,7 +4,7 @@ use std::process::Command;
 use std::{env, thread};
 
 use rgb_lib::Assignment::Fungible;
-use rgb_names_e2e::home::script;
+use rgb_names_e2e::servers::script;
 use rgb_names_e2e::{AssetWallet, DnsProxy, Servers, Stack};
 
 fn wallet(folder: &str, command: &[&str]) -> String {

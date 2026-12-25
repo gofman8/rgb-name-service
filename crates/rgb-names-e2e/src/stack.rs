@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bitcoin::consensus::encode::serialize_hex;
-use bitcoin::{Address, Amount, BlockHash, Network, Script, Transaction, Txid};
+use bitcoin::block::Header;
+use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
+use bitcoin::{Address, Amount, BlockHash, Network, OutPoint, Script, Transaction, Txid};
 use rgb_names_chain::{Core, Electrum, Limits};
 use serde_json::{Value, json};
 
@@ -122,8 +123,28 @@ impl Stack {
     pub fn pay(&self, script: &Script, value: Amount) -> Transaction {
         let sent = self.miner.call("sendtoaddress", json!([address(script).to_string(), value.to_btc()]));
         let txid: Txid = sent.expect("the miner pays");
-        let raw: String = self.core.call("getrawtransaction", json!([txid, 0])).expect("the payment");
-        bitcoin::consensus::encode::deserialize_hex(&raw).expect("a transaction")
+        self.transaction(&txid)
+    }
+
+    /// A transaction that the node knows.
+    pub fn transaction(&self, txid: &Txid) -> Transaction {
+        let raw = self.rpc("getrawtransaction", json!([txid, 0]));
+        deserialize_hex(raw.as_str().expect("a transaction")).expect("a transaction")
+    }
+
+    /// The IDs in the mempool of the node.
+    pub fn mempool(&self) -> Vec<Txid> {
+        serde_json::from_value(self.rpc("getrawmempool", json!([]))).expect("IDs")
+    }
+
+    /// True if no transaction of the chain or the mempool spends the output.
+    pub fn is_unspent(&self, outpoint: &OutPoint) -> bool {
+        !self.rpc("gettxout", json!([outpoint.txid, outpoint.vout, true])).is_null()
+    }
+
+    /// The number of confirmations, which is 0 in the mempool.
+    pub fn confirmations(&self, txid: &Txid) -> u64 {
+        self.rpc("getrawtransaction", json!([txid, 1]))["confirmations"].as_u64().unwrap_or(0)
     }
 
     /// Waits until the Electrum server has the best block of the node.
@@ -133,8 +154,7 @@ impl Stack {
         wait("the Electrum server reaches the node", || {
             let open = line.get_or_insert_with(|| ElectrumLine::open(&self.electrs).expect("a connection"));
             let tip = open.call("blockchain.headers.subscribe", &json!([])).expect("the tip");
-            let header: bitcoin::block::Header =
-                bitcoin::consensus::encode::deserialize_hex(tip["hex"].as_str().expect("a header")).expect("a header");
+            let header: Header = deserialize_hex(tip["hex"].as_str().expect("a header")).expect("a header");
             header.block_hash().to_string() == best
         });
     }

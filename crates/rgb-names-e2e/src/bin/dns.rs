@@ -257,7 +257,7 @@ fn secure_answers(test: &Test, alice: &str, other: &str) {
         ("own@wild.cases.example", marked("own")),
     ];
     let names = rows.each_ref().map(|(name, _)| *name);
-    table("REQ-56", "secure-answer-ok", rows.map(|(name, expected)| (name, test.both(name), expected)));
+    table("REQ-125", "secure-answer-ok", rows.map(|(name, expected)| (name, test.both(name), expected)));
     for name in names {
         // the proof shows the same without a server
         let answer = test.resolve(name).unwrap();
@@ -397,7 +397,7 @@ fn unsigned_answers(test: &Test, alice: &str) {
     let (from, until) = signed_time(test, long);
     assert!(from < now() && now() < until, "{from} to {until}");
     table(
-        "REQ-56",
+        "REQ-125",
         "unsigned-refused",
         [
             ("a zone without signatures", zone, invalid()),
@@ -477,7 +477,7 @@ fn changed_answers(test: &Test, alice: &str) {
     // most changes hit a byte that counts
     let sharp = bytes.refused > bytes.same && messages.refused > messages.same;
     let found = (found, whole, wrong, sharp);
-    equal("REQ-56", "changed-signature-refused", found, (expected, Ok(alice.to_owned()), [0; 4], true), fact);
+    equal("REQ-125", "changed-signature-refused", found, (expected, Ok(alice.to_owned()), [0; 4], true), fact);
 }
 
 /// Changes single bytes of the proof.
@@ -546,7 +546,7 @@ fn changed_messages(test: &Test, name: &str, uri: &str, seed: u64) -> Outcomes {
 fn several_records(test: &Test) {
     let several = || refusal(ProofError::SeveralUris);
     table(
-        "REQ-56",
+        "REQ-125",
         "two-bitcoin-records-refused",
         [
             ("two records with bitcoin:", test.both("two@cases.example"), several()),
@@ -571,7 +571,7 @@ fn other_anchors(test: &Test, alice: &str) {
     let digest = agree(with(&[&changed]), test.program(name, Some(&changed), &[]));
     let invalid = || refusal(ProofError::Signature);
     table(
-        "REQ-56",
+        "REQ-125",
         "other-trust-anchor-refused",
         [
             ("the keys of the public root", public, invalid()),
@@ -604,7 +604,7 @@ fn other_names(test: &Test, alice: &str) {
     };
     let other = || refusal(ProofError::OtherName);
     table(
-        "REQ-56",
+        "REQ-125",
         "proof-for-other-name-refused",
         [
             ("the answer for bob instead of alice", name, other()),
@@ -677,7 +677,7 @@ fn aliases(test: &Test) {
         );
         let why = || refusal(InputError::from(why));
         let expected = ([why(), why()], (0, 0), [Ok(uri.clone()), Ok(uri.clone())], true);
-        equal("REQ-66", case, ([found, confirmed], (connections, queries), accepted, sent > 0), expected, fact);
+        equal("REQ-127", case, ([found, confirmed], (connections, queries), accepted, sent > 0), expected, fact);
     }
     zone.remove(right.split('@').next().unwrap()).unwrap();
 }

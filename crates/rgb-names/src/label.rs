@@ -68,23 +68,41 @@ mod tests {
     #[test]
     fn labels_that_the_rule_takes_and_refuses() {
         let single: String = (0..=0x7f_u8).map(char::from).filter(|c| rule(&c.to_string()).is_ok()).collect();
-        equal("REQ-06", "length-1-ok", single.as_str(), "-0123456789abcdefghijklmnopqrstuvwxyz", &single);
+        equal("REQ-07", "length-1-ok", single.as_str(), "-0123456789abcdefghijklmnopqrstuvwxyz", &single);
         let (longest, too_long) = ("a".repeat(63), "a".repeat(64));
-        equal("REQ-06", "length-63-ok", rule(&longest), Ok(()), format!("{} bytes", longest.len()));
+        equal("REQ-07", "length-63-ok", rule(&longest), Ok(()), format!("{} bytes", longest.len()));
         let hyphens: Vec<_> = ["-a-", "-", "a--b", "---"].into_iter().filter(|l| rule(l).is_ok()).collect();
-        equal("REQ-06", "hyphen-at-both-ends-ok", hyphens.len(), 4, hyphens.join(" "));
-        refused("REQ-06", "empty-refused", rule(""), "is empty");
-        refused("REQ-06", "length-64-refused", rule(&too_long), "more than 63 bytes");
-        refused("REQ-06", "uppercase-refused", rule("Alice"), "a-z, 0-9 and hyphen");
-        refused("REQ-06", "underscore-refused", rule("al_ice"), "a-z, 0-9 and hyphen");
-        refused("REQ-06", "non-ascii-refused", rule("alicé"), "a-z, 0-9 and hyphen");
+        equal("REQ-07", "hyphen-at-both-ends-ok", hyphens.len(), 4, hyphens.join(" "));
+        refused("REQ-07", "empty-refused", rule(""), "is empty");
+        refused("REQ-07", "length-64-refused", rule(&too_long), "more than 63 bytes");
+        refused("REQ-07", "uppercase-refused", rule("Alice"), "a-z, 0-9 and hyphen");
+        refused("REQ-07", "underscore-refused", rule("al_ice"), "a-z, 0-9 and hyphen");
+        refused("REQ-07", "non-ascii-refused", rule("alicé"), "a-z, 0-9 and hyphen");
+        let dots: Vec<_> = ["al.ice", ".alice", "alice.", "."].into_iter().map(rule).collect();
+        let fact = format!("al.ice, .alice, alice. and a dot alone: {}", LabelError::Character);
+        equal("REQ-07", "dot-refused", dots, vec![Err(LabelError::Character); 4], fact);
         assert_eq!(rule("alice"), Ok(()));
     }
 
     #[test]
+    fn a_root_takes_the_labels_of_its_range() {
+        let narrow = |label: &str| check(label, 3, 8, &[]);
+        assert_eq!((narrow("abc"), narrow("abcdefgh")), (Ok(()), Ok(())));
+        for (case, label, reason) in [
+            ("below-root-minimum-refused", "ab", LabelError::BelowMinimum),
+            ("above-root-maximum-refused", "abcdefghi", LabelError::AboveMaximum),
+        ] {
+            let found = (narrow(label), rule(label));
+            let fact = format!("{label} with the lengths 3 to 8 and 1 to 63: {found:?}");
+            equal("REQ-07", case, found, (Err(reason), Ok(())), fact);
+        }
+    }
+
+    #[test]
     fn labels_with_the_mark_of_punycode() {
-        assert_eq!((rule("xn-"), rule("axn--b")), (Ok(()), Ok(())));
-        refused("REQ-07", "xn-refused", rule("xn--bcher-kva"), "starts with xn--");
+        let others: Vec<_> = ["axn--b", "bcher-xn--", "xn-", "-xn--"].into_iter().filter(|l| rule(l).is_ok()).collect();
+        equal("REQ-08", "xn-at-another-place-ok", others.len(), 4, others.join(" "));
+        refused("REQ-08", "xn-at-the-start-refused", rule("xn--bcher-kva"), "starts with xn--");
     }
 
     #[test]
@@ -92,11 +110,11 @@ mod tests {
         let alias = "k1wa9w07zc49q3uhh5y34hp3j643tynxqtuhqh3ydmastcjhdqpr9sunz4z2";
         let broken = alias.replace("z4z2", "z4z3");
         assert!(crate::alias::decode(alias).is_ok() && crate::alias::decode(&broken).is_err());
-        refused("REQ-08", "valid-alias-refused", rule(alias), "form of an alias");
+        refused("REQ-09", "valid-alias-refused", rule(alias), "form of an alias");
         for text in [broken, format!("k1{}", "b".repeat(58)), format!("k1{}", "-".repeat(58))] {
-            refused("REQ-08", "bad-checksum-refused", rule(&text), "form of an alias");
+            refused("REQ-09", "bad-checksum-refused", rule(&text), "form of an alias");
         }
-        equal("REQ-08", "length-59-ok", (alias[..59].len(), rule(&alias[..59])), (59, Ok(())), &alias[..59]);
+        equal("REQ-09", "length-59-ok", (alias[..59].len(), rule(&alias[..59])), (59, Ok(())), &alias[..59]);
         assert_eq!(rule(&format!("{alias}a")), Ok(()));
     }
 }

@@ -1,11 +1,9 @@
-//! A wallet of rgb-lib that knows no names. It issues another asset, buys and sells tokens, and can act for the folder
-//! of a closed wallet of the program.
+//! A wallet of rgb-lib that knows no names. It issues another asset, and buys and sells tokens.
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 use std::str::FromStr;
 
-use bitcoin::{Amount, Psbt, Script, Transaction, Txid};
+use bitcoin::{Amount, Psbt, Script, Txid};
 use rgb_lib::keys::{WitnessVersion, generate_keys, restore_keys};
 use rgb_lib::no_wallet::script_buf_from_recipient_id;
 use rgb_lib::wallet::{
@@ -17,7 +15,7 @@ use rgb_names::bip322;
 use rgb_names::text::{Signed, Statement};
 use tempfile::TempDir;
 
-use crate::home::{Home, Servers, script};
+use crate::servers::{Servers, script};
 use crate::stack::{Stack, now};
 
 /// The outputs that can take an asset, and their value in satoshis.
@@ -31,7 +29,7 @@ pub struct AssetWallet {
     wallet: Wallet,
     online: Online,
     proxy: String,
-    _folder: Option<TempDir>,
+    _folder: TempDir,
 }
 
 impl AssetWallet {
@@ -48,15 +46,7 @@ impl AssetWallet {
         assert_eq!(made.expect("free outputs"), OUTPUTS);
         stack.mine(1);
         stack.wait_electrs();
-        AssetWallet { wallet, online, proxy: endpoint(servers), _folder: Some(folder) }
-    }
-
-    /// The rgb-lib wallet in the folder of a wallet that no program has open.
-    pub fn of(home: &Home, servers: &Servers) -> Self {
-        let seed = fs::read_to_string(home.folder().join("seed")).expect("a seed");
-        let mut wallet = open(&home.folder().join("rgb-lib"), seed.trim());
-        let online = go_online(&mut wallet, servers);
-        AssetWallet { wallet, online, proxy: endpoint(servers), _folder: None }
+        AssetWallet { wallet, online, proxy: endpoint(servers), _folder: folder }
     }
 
     /// Issues an asset with one output for each amount, so that transfers do not wait for each other. Gives its ID.
@@ -138,62 +128,6 @@ impl AssetWallet {
     /// The settled units of an asset.
     pub fn balance(&self, asset_id: &str) -> u64 {
         self.wallet.get_asset_balance(asset_id.into()).expect("a balance").settled
-    }
-}
-
-impl Home {
-    /// Another wallet pays this one, and gives the transaction, which waits in the mempool. The program answers.
-    pub fn take_from(&self, stack: &Stack, payer: &mut AssetWallet, asset_id: &str, what: Assignment) -> Transaction {
-        let invoice = self.call("receive", &[]).expect("an invoice");
-        let txid = payer.send(asset_id, what, &invoice);
-        self.call("advance", &[]).expect("the wallet accepts the transfer");
-        payer.refresh();
-        assert!(stack.mempool().contains(&txid), "{txid} is not in the mempool");
-        stack.transaction(&txid)
-    }
-
-    /// Receives an asset in one block.
-    pub fn receive(&self, stack: &Stack, payer: &mut AssetWallet, asset_id: &str, what: Assignment) {
-        self.take_from(stack, payer, asset_id, what);
-        stack.mine(1);
-        self.settle(stack, payer);
-    }
-
-    /// Orders a payment of units to another wallet. Gives the transaction or the refusal of the program.
-    pub fn order(&self, to: &mut AssetWallet, asset_id: &str, units: u64) -> Result<Txid, String> {
-        let (invoice, units) = (to.invoice(), units.to_string());
-        let printed =
-            self.call("send-asset", &[&invoice, "--asset", asset_id, "--amount", &units, "--fee-rate", "2"])?;
-        Ok(printed.lines().next().expect("a line").parse().expect("an ID"))
-    }
-
-    /// Finishes a payment in one block after the receiver has accepted it.
-    pub fn finish(&self, stack: &Stack, to: &mut AssetWallet, txid: &Txid) {
-        to.refresh();
-        self.call("advance", &[]).expect("the wallet sends the transaction");
-        assert!(stack.mempool().contains(txid), "{txid} is not in the mempool");
-        stack.mine(1);
-        self.settle(stack, to);
-    }
-
-    /// Both wallets see the block with the transfer.
-    pub fn settle(&self, stack: &Stack, other: &mut AssetWallet) {
-        stack.wait_electrs();
-        let printed = self.call("advance", &[]).expect("the wallet sees the block");
-        assert!(printed.contains(" is complete"), "{printed}");
-        other.refresh();
-    }
-
-    /// Sells the token of a name to the other wallet in one block.
-    pub fn sell(&self, stack: &Stack, servers: &Servers, asset_id: &str, to: &mut AssetWallet) {
-        let invoice = to.invoice();
-        AssetWallet::of(self, servers).send(asset_id, Assignment::NonFungible, &invoice);
-        to.refresh();
-        AssetWallet::of(self, servers).refresh();
-        stack.mine(1);
-        stack.wait_electrs();
-        to.refresh();
-        AssetWallet::of(self, servers).refresh();
     }
 }
 

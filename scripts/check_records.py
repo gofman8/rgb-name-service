@@ -727,8 +727,8 @@ def main():
         return
     texts = records["texts"]
     fact = f"{len(texts)} texts, {len(records['selection'])} selections, {len(records['refused'])} refusals, in Python"
-    cases.holds("REQ-44", "golden-texts-equal", len({t["digest"] for t in texts}) == len(texts), fact)
-    cases.holds("REQ-65", "golden-alias", len(aliases["aliases"]) == 4,
+    cases.holds("REQ-56", "golden-texts-equal", len({t["digest"] for t in texts}) == len(texts), fact)
+    cases.holds("REQ-62", "golden-alias", len(aliases["aliases"]) == 4,
                 f"{aliases['aliases'][0]['alias']} at {aliases['aliases'][0]['path']} computed in Python")
 
 

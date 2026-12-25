@@ -80,10 +80,6 @@ pub struct RootFile {
 }
 
 impl RootFile {
-    pub fn read(&self) -> Result<PaidRoot, Box<dyn Error>> {
-        Ok(self.read_with_bytes()?.0)
-    }
-
     /// The root and the content of its file.
     pub fn read_with_bytes(&self) -> Result<(PaidRoot, Vec<u8>), Box<dyn Error>> {
         let file = contract_file(&self.file)?;

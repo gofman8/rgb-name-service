@@ -273,7 +273,7 @@ mod tests {
     use rgb_lib::no_wallet::ValidationWarning;
     use rgb_names_chain::Unknown;
     use rgb_names_chain::proof::ProofError;
-    use rgb_names_check::equal;
+    use rgb_names_check::{equal, holds};
     use rgbstd::containers::{FileContent, Transfer, WitnessBundle};
     use rgbstd::contract::IssuerWrapper;
     use rgbstd::{BuilderSeal, GraphSeal, Opout};
@@ -335,7 +335,9 @@ mod tests {
     fn each_transaction_of_the_history_is_read_from_the_source() {
         let name = moved(3);
         let output = check(&name, &name.consignment()).unwrap();
-        assert_eq!((output.outpoint, output.output.script_pubkey), (name.output, Key::new(5).1));
+        let found = (output.outpoint, output.output.script_pubkey);
+        let fact = format!("3 moves from {} to {}, each with the depth", name.owner, name.output);
+        equal("REQ-112", "moved-token-ok", found, (name.output, Key::new(5).1), fact);
         let history: BTreeSet<Txid> = name.bundles.iter().map(WitnessBundle::witness_id).collect();
         assert_eq!(history.len(), 3);
         for call in [Call::Transaction, Call::Place] {
@@ -386,7 +388,7 @@ mod tests {
             ([shallow, outpoint(&name, &name.consignment())], [Err(fault.into()), Ok(name.output)])
         });
         let fact = format!("the second transaction, read first and read last: {:?}", [&first.0, &last.0]);
-        equal("REQ-41", "shallow-transaction-refused", [first.0, last.0], [first.1, last.1], fact);
+        equal("REQ-112", "shallow-transaction-refused", [first.0, last.0], [first.1, last.1], fact);
     }
 
     #[test]
@@ -558,7 +560,7 @@ mod tests {
         let found = [height, height - 1].map(|safe_height| accepted(validate(safe_height)));
         let expected = [Ok(()), Err(TokenFault::Warning(format!("{warning:?}")).into())];
         let fact = format!("safe heights {height} and {}: {found:?}", height - 1);
-        equal("REQ-41", "invalid-consignment-refused", found, expected, fact);
+        equal("REQ-112", "invalid-consignment-refused", found, expected, fact);
     }
 
     #[test]
@@ -715,7 +717,13 @@ mod tests {
         );
         let refused = |reason: &str, change: &dyn Fn(&mut Vec<WitnessBundle>)| {
             let refused = changed(change).unwrap_err();
-            assert!(matches!(&refused, Reason::Token(TokenFault::Invalid(e)) if e.contains(reason)), "{refused}");
+            let is_invalid = matches!(&refused, Reason::Token(TokenFault::Invalid(e)) if e.contains(reason));
+            holds(
+                "REQ-112",
+                "invalid-consignment-refused",
+                is_invalid,
+                format!("a changed history of 3 moves: {refused}"),
+            );
         };
         refused("references previous state", &|bundles| drop(bundles.remove(0)));
         refused("references previous state", &|bundles| drop(bundles.remove(1)));

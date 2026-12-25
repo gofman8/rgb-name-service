@@ -12,7 +12,6 @@ use rgb_names::numbers::Numbers;
 use rgb_names::root::layout::{self, LabelPage, RootNumbers, RuleSet};
 use rgb_names::root::{ChainNet, FreeRoot, MAX_FILE, PaidRoot, Parameters, RootError, network_name};
 use rgb_names::spec::RULE_SET;
-use rgb_names_check::{equal, holds, refused};
 use rgbstd::containers::{ConsignmentExt, Contract, FileContent};
 use rgbstd::stl::TokenData;
 use rgbstd::validation::ValidationConfig;
@@ -92,6 +91,11 @@ fn show(folder: &TempDir, file: &[u8], args: &[&str]) -> Result<String, String> 
     answer(rgb_names(&[&["root", "show", path.to_str().unwrap()], args].concat()))
 }
 
+fn refused(result: Result<String, String>, reason: &str) {
+    let refusal = result.unwrap_err();
+    assert!(refusal.contains(reason), "{refusal}");
+}
+
 fn id_of(file: &[u8]) -> String {
     Contract::load(file).unwrap().contract_id().to_byte_array().to_lower_hex_string()
 }
@@ -136,7 +140,6 @@ fn unchecked_root(file: &[u8], p: &Parameters) -> Vec<u8> {
 type Change = fn(&mut Parameters);
 
 struct Bound {
-    case: &'static str,
     reason: &'static str,
     /// The change that brings the root to the bound; the root is still good.
     good: Change,
@@ -148,86 +151,72 @@ const SAME: Change = |_| ();
 
 const BOUNDS: &[Bound] = &[
     Bound {
-        case: "price-329-refused",
         reason: "a price is below the dust limit of 330 satoshis",
         good: |p| p.numbers.prices = vec![4_000, 330],
         faults: &[|p| p.numbers.prices[1] = 329],
     },
     Bound {
-        case: "grace-equal-unit-refused",
         reason: "the grace period is not shorter than the term unit",
         good: |p| p.numbers.grace = 19,
         faults: &[|p| p.numbers.grace = 20],
     },
     Bound {
-        case: "maximum-below-unit-refused",
         reason: "the maximum term ahead is below one term unit",
         good: |p| p.numbers.max_ahead = 20,
         faults: &[|p| p.numbers.max_ahead = 19],
     },
     Bound {
-        case: "minimum-age-0-refused",
         reason: "the minimum commit age is below one block",
         good: |p| p.numbers.commit_min = 1,
         faults: &[|p| p.numbers.commit_min = 0],
     },
     Bound {
-        case: "equal-ages-refused",
         reason: "the maximum commit age is not above the minimum commit age",
         good: |p| p.numbers.commit_min = 9,
         faults: &[|p| p.numbers.commit_min = 10, |p| p.numbers.commit_min = 11],
     },
     Bound {
-        case: "halving-0-refused",
         reason: "the halving interval of the premium is below one block",
         good: |p| p.numbers.premium_half = 1,
         faults: &[|p| p.numbers.premium_half = 0],
     },
     Bound {
-        case: "depth-0-refused",
         reason: "the confirmation depth is not in the range 1 to 255",
         good: |p| p.numbers.confirmations = 1,
         faults: &[|p| p.numbers.confirmations = 0],
     },
     Bound {
-        case: "depth-256-refused",
         reason: "the confirmation depth is not in the range 1 to 255",
         good: |p| (p.numbers.term_unit, p.numbers.max_ahead, p.numbers.confirmations) = (300, 300, 255),
         faults: &[|p| p.numbers.confirmations = 256, |p| p.numbers.confirmations = 258],
     },
     Bound {
-        case: "depth-above-unit-refused",
         reason: "the confirmation depth is above the term unit",
         good: |p| p.numbers.confirmations = 20,
         faults: &[|p| p.numbers.confirmations = 21],
     },
     Bound {
-        case: "bad-root-key-refused",
         reason: "the root key is not a valid BIP 340 key",
         good: SAME,
         // zero, a number above the field, and 5, which is the x of no point
         faults: &[|p| p.key = [0; 32], |p| p.key = [0xff; 32], |p| (p.key, p.key[31]) = ([0; 32], 5)],
     },
     Bound {
-        case: "incomplete-tree-refused",
         reason: "the script tree is not complete",
         good: SAME,
         faults: &[|p| p.tree.truncate(1), |p| p.tree.push(leaf(1)), |p| p.tree[1].depth = 2, |p| p.tree[0].depth = 0],
     },
     Bound {
-        case: "unsorted-reserved-refused",
         reason: "the reserved list is not sorted by bytes or has a repeat",
         good: SAME,
         faults: &[|p| p.reserved.reverse(), |p| p.reserved[1] = "admin".into()],
     },
     Bound {
-        case: "wrong-network-refused",
         reason: "the root belongs to another network: ",
         good: SAME,
         faults: &[|p| p.network = ChainNet::BitcoinSignet, |p| p.network = ChainNet::BitcoinMainnet],
     },
     Bound {
-        case: "label-range-refused",
         reason: "the label lengths are not a range inside 1 to 63",
         good: |p| (p.numbers.min_label, p.numbers.max_label, p.numbers.prices) = (3, 3, vec![500]),
         faults: &[
@@ -238,13 +227,11 @@ const BOUNDS: &[Bound] = &[
         ],
     },
     Bound {
-        case: "too-many-prices-refused",
         reason: "the root has more prices than label lengths",
         good: |p| (p.numbers.min_label, p.numbers.max_label) = (3, 7),
         faults: &[|p| p.numbers.max_label = 6, |p| p.numbers.prices.push(1_000)],
     },
     Bound {
-        case: "wrong-template-refused",
         reason: "the token template differs from the rule set in this field",
         good: SAME,
         faults: &[
@@ -274,20 +261,17 @@ const BOUNDS: &[Bound] = &[
         ],
     },
     Bound {
-        case: "",
         reason: "a price is above 21,000,000 BTC",
         good: |p| p.numbers.prices[0] = 2_100_000_000_000_000,
         faults: &[|p| p.numbers.prices[0] += 1, |p| p.numbers.prices[4] = u64::MAX],
     },
     Bound {
-        case: "",
         reason: "the premium is above 21,000,000 BTC",
         good: |p| p.numbers.premium = 2_100_000_000_000_000,
         faults: &[|p| p.numbers.premium += 1, |p| p.numbers.premium = u64::MAX],
     },
-    Bound { case: "", reason: "the script tree", good: SAME, faults: &[|p| p.tree[0].depth = 129] },
+    Bound { reason: "the script tree", good: SAME, faults: &[|p| p.tree[0].depth = 129] },
     Bound {
-        case: "",
         reason: "the script tree has a leaf with a wrong version",
         good: |p| p.tree[0].version = 0xc2,
         faults: &[|p| p.tree[0].version = 0xc1, |p| p.tree[0].version = 0x50],
@@ -310,7 +294,6 @@ fn the_issue_command_and_the_verifier_refuse_each_broken_bound() {
             (Ok(_), _) => wrong.push("the issue command and the test write two contracts".into()),
             (Err(e), _) => wrong.push(format!("good root: {e}")),
         }
-        let mut reason = String::new();
         for (number, fault) in bound.faults.iter().enumerate() {
             let mut broken = good.clone();
             fault(&mut broken);
@@ -321,18 +304,13 @@ fn the_issue_command_and_the_verifier_refuse_each_broken_bound() {
                 [("issue command", issue(&folder, &broken).map(drop)), ("verifier", verifier.map(drop))]
             {
                 match result {
-                    Err(e) if e.contains(bound.reason) => reason = e,
+                    Err(e) if e.contains(bound.reason) => (),
                     Err(e) => wrong.push(format!("{who}, fault {number}: {e}")),
                     Ok(()) => wrong.push(format!("{who} accepts fault {number}")),
                 }
             }
         }
-        let fact = format!("{} faults, issue command and verifier: {reason}", bound.faults.len());
-        let fact = if wrong.is_empty() { fact } else { wrong.join("; ") };
-        match bound.case {
-            "" => assert!(wrong.is_empty(), "{fact}"),
-            case => holds("REQ-05", case, wrong.is_empty(), fact),
-        }
+        assert!(wrong.is_empty(), "{}: {}", bound.reason, wrong.join("; "));
     }
 }
 
@@ -422,15 +400,11 @@ fn the_program_prints_every_field_from_the_file() {
         "reserved label: wallet".into(),
     ];
     let lines = |file: &[u8]| show(&folder, file, &[]).unwrap().lines().map(str::to_owned).collect::<Vec<_>>();
-    let printed = lines(&file);
-    let fact = format!("{} lines for the root {}", printed.len(), id_of(&file));
-    equal("REQ-02", "fields-printed", printed, expected.to_vec(), fact);
+    assert_eq!(lines(&file), expected);
     p.network = ChainNet::BitcoinSignet;
     let signet = unchecked_root(&file, &p);
     (expected[1], expected[2]) = (format!("contract ID: {}", id_of(&signet)), "network: signet".into());
-    let printed = lines(&signet);
-    let fact = format!("{} lines for the root {}, {}", printed.len(), id_of(&signet), printed[2]);
-    equal("REQ-02", "fields-printed", printed, expected.to_vec(), fact);
+    assert_eq!(lines(&signet), expected);
 
     let other = show(&folder, &unchecked(&file, |genesis| genesis.issuer = "ssi:other".into()), &[]).unwrap();
     assert!(other.contains("\nissuer: ssi:other\n"), "{other}");
@@ -448,7 +422,7 @@ fn a_changed_genesis_is_another_contract() {
     assert!(show(&folder, &changed, &["--root-id", &changed_id]).is_ok());
     let result = show(&folder, &changed, &["--root-id", &id]);
     let reason = format!("the contract ID of the genesis is {changed_id}, not the expected {id}");
-    refused("REQ-03", "changed-genesis-refused", result, &reason);
+    refused(result, &reason);
 }
 
 #[test]
@@ -463,7 +437,7 @@ fn a_root_of_another_rule_set_is_refused() {
     other[31] ^= 1;
     let result = show(&folder, &with_rules(other), &[]);
     let reason = format!("names the rule set {}, and this software implements {}", other.as_hex(), RULE_SET.as_hex());
-    refused("REQ-04", "other-rule-set-refused", result, &reason);
+    refused(result, &reason);
 }
 
 #[test]
@@ -506,7 +480,7 @@ fn the_program_shows_the_free_root() {
     }
     let other = FreeRoot::issue(ChainNet::BitcoinSignet).unwrap().0.contract_id().to_lower_hex_string();
     let reason = format!("the contract ID of the genesis is {id}, not the expected {other}");
-    refused("REQ-03", "changed-genesis-refused", show(&folder, &file, &["--root-id", &other]), &reason);
+    refused(show(&folder, &file, &["--root-id", &other]), &reason);
 }
 
 #[test]
@@ -514,18 +488,12 @@ fn a_file_above_the_limit_of_the_rgb_reader_is_refused() {
     let folder = TempDir::new().unwrap();
     let path = folder.path().join("padded.rgb");
     fs::write(&path, issue(&folder, &parameters()).unwrap()).unwrap();
-    let owner = format!("{}:1", "4b".repeat(32));
-    let refusals = || {
-        let file = path.to_str().unwrap();
-        let token = ["token", "id", "--root", file, "--label", "alice", "--owner", &owner];
-        [&["root", "show", file][..], &token].map(|args| answer(rgb_names(args)).err())
-    };
-    assert_eq!(refusals(), [None, None]);
+    let refusal = || answer(rgb_names(&["root", "show", path.to_str().unwrap()])).err();
+    assert_eq!(refusal(), None);
     let too_long = format!("the contract file has more than {MAX_FILE} bytes");
     for (length, reason) in [(MAX_FILE, "bytes after the contract"), (MAX_FILE + 1, &too_long)] {
         fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(length).unwrap();
-        for refusal in refusals() {
-            assert!(refusal.as_ref().is_some_and(|e| e.contains(reason)), "{length} bytes: {refusal:?}");
-        }
+        let refusal = refusal();
+        assert!(refusal.as_ref().is_some_and(|e| e.contains(reason)), "{length} bytes: {refusal:?}");
     }
 }

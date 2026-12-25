@@ -1,0 +1,130 @@
+# Offers, messages and files
+
+This file says how the programs of an operator, a wallet and a publisher talk to each other. It is no part of a rule set: it can change without a new root. `messages.json` has one example of each question and of each answer.
+
+All bodies of the operator and of the signers are JSON. A program refuses an unknown field. A contract ID has 64 hexadecimal digits in lower case in the order of RGB, never the form `rgb:...`. A transaction ID has the usual 64 digits. Amounts and random numbers are decimal texts, because a JSON number does not hold 64 bits everywhere. Heights, output numbers, terms and times are JSON numbers. Files are Base64 text with padding.
+
+## 1. The offer
+
+An offer is an ASCII text of eleven lines, with one line feed between two lines and none at the end:
+
+```
+rgb-names/1/offer
+root:<contract ID>
+name:<label>
+token:<contract ID>
+end:<height>
+currency:<bitcoin, or the contract ID of the asset>
+amount:<satoshis or units>
+pay-to:<Bitcoin address or RGB invoice>
+refund:<Bitcoin address or RGB invoice of the order>
+pay-until:<height>
+append-until:<height>
+```
+
+- A number is decimal without a leading zero. A parser writes the text again from the fields and refuses a text that differs in one byte.
+- The digest is the tagged hash of the whole text, as in BIP 340, with the first line as the tag.
+- The signed form adds a line feed and the line `sig:<128 hexadecimal digits>`. This is a BIP 340 signature of the digest with the offer key that the log names.
+- `end` is the end of the line that the operator writes into the log. For a sale it is the newest block of the operator + 1 + the term. For a renewal it is the present end + the term.
+- `pay-until` is the last payment block. A payment is in time if its block is not above it.
+- `append-until` is the last append block. An entry is in time if the height `r` of its append is not above it.
+- An RGB invoice is a witness invoice without a transport endpoint. For the payment it names the asset and the amount.
+
+The offer promises an entry in the log with this name, this token and this end, or a refund.
+
+## 2. The service of the operator
+
+The wallet always begins. It can send each question again. A refusal is `200 {"no": "<reason>"}`. A wrong form is 400, a body above the limit is 413, too many questions of one client address are 429. 503 means that the program cannot answer now. A question for a price and an order have at most 64 KiB, a payment at most 2 MiB.
+
+### `POST /v1/price`
+
+| Field | Content |
+| --- | --- |
+| `root` | the root ID |
+| `name` | the label |
+| `term` | blocks, a multiple of the unit of the operator |
+| `renewal` | `true` for a renewal, `false` for a sale |
+
+The answer is `{"amounts": {"bitcoin": "<satoshis>", "<contract ID>": "<units>"}}` with one amount for each currency of the operator, or a no.
+
+### `POST /v1/order`
+
+| Field | Content |
+| --- | --- |
+| `root`, `name`, `term` | as above |
+| `currency` | `bitcoin` or a contract ID |
+| `refund` | the Bitcoin address or the RGB witness invoice of the wallet for a refund |
+| `first` | only for a sale: `txid`, `vout`, `time` and `random` of the token |
+| `token` | only for a renewal: the token ID of the name |
+
+The answer is `{"offer": "<signed offer>"}` or a no. The same order gets the same offer until this offer has ended, and then a new one. An offer has ended if its last payment block has passed without an accepted payment, or if its append or its refund has a block.
+
+### `POST /v1/payment`
+
+| Field | Content |
+| --- | --- |
+| `offer` | the digest of the offer, 64 hexadecimal digits |
+| `transaction` | the signed transaction in hexadecimal digits |
+| `consignment` | only for an asset: the transfer file |
+
+The answer is `{"yes": true}` or `{"no": "<reason>"}`. The wallet asks the same question again to learn more. Beside the yes stands later `"append": {"txid": "<transaction ID>", "file": "<file of section 4>"}`. Beside a yes or a no stands later `"refund": {"txid": "<transaction ID>", "consignment": "<transfer file, only for an asset>"}`.
+
+### Reasons of a no
+
+| Reason | Meaning |
+| --- | --- |
+| `other-root` | The operator does not sell names of this root |
+| `label` | The label breaks the label rules |
+| `refused-name` | The name is on the list of names that the operator refuses |
+| `taken` | The name is not free, or another accepted payment holds it |
+| `not-held` | A renewal of a name that no token has |
+| `other-token` | A renewal for another token than the one that has the name |
+| `term-unit <blocks>` | The term is no multiple of this unit |
+| `term-maximum` | The rules would cut the end |
+| `too-late` | The append could come after the last grace block |
+| `currency` | The operator does not take this currency |
+| `refund` | The refund address or invoice is not for this currency and network |
+| `first-coin` | The first coin does not exist, is spent, or is the null output |
+| `log-coin` | The log coin cannot pay for another append |
+| `stopped` | The operator writes nothing into the log at the moment |
+| `no-offer` | The operator has no offer with this digest |
+| `late` | The last payment block has come |
+| `paid` | The offer has another payment |
+| `line` | The line of the offer would not do what it says any more |
+| `amount` | No output pays exactly this amount to the address or the invoice of the offer |
+| `transaction <reason of the node>` | The Bitcoin Core node of the operator refuses the transaction |
+| `low-fee` | The fee rate of the payment is too low |
+| `coin` | Another accepted payment spends a coin of this one |
+| `consignment` | The transfer file is not valid for this transaction and asset |
+| `young-history` | A transaction in the history of the units has too few confirmations |
+
+## 3. The signer
+
+`POST /v1/sign` on the local interface of the computer:
+
+| Field | Content |
+| --- | --- |
+| `logs` | the files of section 4, complete, in the order of the links. The new append is the last operation of the last file |
+| `others` | as in `GET /v1/root` of section 5 |
+
+The answer is `{"signatures": ["<128 hexadecimal digits>", ...]}` with one BIP 340 signature for each input in their order, `{"no": "<reason>"}`, or `{"later": "<reason>"}` if the node of the signer does not have the newest block of the append yet.
+
+## 4. The file of a log
+
+The file is an RGB `Transfer` file with the genesis of one log and its operations in their order, each with its transaction. The block proof of a transaction stands in the field `spv_proof` of its bundle. A publisher writes the proofs of each link, of each move, and of the last 100 appends that have a block. One of them proves all appends before it.
+
+A part of a log is a file with the genesis and the operations behind a transaction.
+
+## 5. The interface of a publisher for the log
+
+| Request | Answer |
+| --- | --- |
+| `GET /v1/root` | JSON: `root`, `network`, `logs` (contract IDs in the order of the links), `others` (a list with `tx` in hexadecimal digits and `proof` with `height`, `pos` and `merkle`), `tip` (`height` and `hash`) |
+| `GET /v1/logs/{id}?after={txid}` | A part of the log with at most 1,000 operations behind this transaction. Without `after` it starts at the first one. 404 `no-place` if the log does not hold this transaction |
+| `POST /v1/logs/{id}` | The body is a part of the log with the new operations, at most 1 MiB. `200 {"taken": <number>}`, 409 `no-place`, 409 `refused-by-node` with the reason of the node, 409 `refused` if RGB or the rules refuse an operation, 404 `no-log`, 413, 429 or 503 |
+| `GET /v1/names/{name}` | JSON: `root`, `name`, `consignment`, `texts`. `consignment` is `null` for a token that never moved |
+
+- `others` holds the transactions that spent a log coin and that no file of the log shows.
+- A hash of `merkle` has 64 hexadecimal digits in the order of the double SHA-256 hash, from the leaf to the root.
+- A client asks behind the last transaction of its copy that has the confirmation depth, cuts its copy there and adds what comes. 1,000 operations mean that there can be more.
+- Anybody can upload an operation. The Bitcoin Core node of the publisher refuses a transaction without the signatures of the keys, and an append that waits has no effect on a name that is held.

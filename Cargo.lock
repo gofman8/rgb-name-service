@@ -3507,14 +3507,14 @@ dependencies = [
  "rgb-names-check",
  "rgb-names-publisher",
  "rgb-names-resolver",
- "rgb-names-verify",
  "rgb-names-wallet",
- "rgb-ops",
- "rgb-schemas",
  "serde_json",
  "tempfile",
- "ureq",
 ]
+
+[[package]]
+name = "rgb-names-operator"
+version = "0.1.0"
 
 [[package]]
 name = "rgb-names-publisher"

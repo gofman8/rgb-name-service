@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(next(&mut headers, after(&last, 1, bits(0x1f0f_ffff))), Ok(()));
         assert_eq!(headers.height(), INTERVAL);
         let fact = format!("target {LIMIT:x} after a fast period: {refused:?}");
-        equal("REQ-32", "forged-header-refused", refused, Err(HeaderError::Target(INTERVAL)), fact);
+        equal("REQ-49", "forged-header-refused", refused, Err(HeaderError::Target(INTERVAL)), fact);
 
         // a slow period makes the target at most four times easier
         grow(&mut headers, INTERVAL - 1, 100);
@@ -256,7 +256,9 @@ mod tests {
             (no_work, HeaderError::Work(21)),
             (old, HeaderError::Time(21)),
         ] {
-            assert_eq!(next(&mut headers, header), Err(error));
+            let refused = next(&mut headers, header);
+            let fact = format!("a header at the height 21: {refused:?}");
+            equal("REQ-49", "forged-header-refused", refused, Err(error), fact);
         }
         assert_eq!(next(&mut headers, good), Ok(()));
         assert_eq!(next(&mut headers, good), Err(HeaderError::Link(22)));

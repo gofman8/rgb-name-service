@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RUN-11: the workflow ran the checks of this commit with success, and GitHub verified the signature of the commit."""
+"""RUN-15: the workflow ran the checks of this commit with success, and GitHub verified the signature of the commit."""
 import json
 import re
 import shutil
@@ -63,6 +63,7 @@ def wait(path, login, ready):
 def check_jobs():
     """Every command except ci and blocked runs in a job of the workflow. Gives their number and the jobs."""
     text = (TOP / ".github/workflows" / WORKFLOW).read_text("utf-8")
+    text = re.sub(r"(?m)^ *#.*\n?", "", text)
     names = [line.split("\t")[0] for line in (TOP / "tests/commands.tsv").read_text("utf-8").splitlines()
              if line.strip() and not line.startswith("#")]
     names = [n for n in names if n not in ("ci", "blocked")]
@@ -103,11 +104,11 @@ def main():
     ran = wait(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", login, lambda a: a["jobs"])
     found = {job["name"]: [job["conclusion"]] + [step["conclusion"] for step in job["steps"]
                                                  if "accept.py --here" in step["name"]] for job in ran}
-    cases.equal("RUN-11", "ci-success", (run["conclusion"], found), ("success", dict.fromkeys(jobs, ["success"] * 2)),
+    cases.equal("RUN-15", "ci-success", (run["conclusion"], found), ("success", dict.fromkeys(jobs, ["success"] * 2)),
                 f"run {run['id']} of commit {commit[:12]}, {count} commands, jobs with success: {', '.join(found)}")
     seen = wait(f"repos/{repo}/commits/{commit}", login, lambda a: a if a["sha"] == commit else None)
     check = seen["commit"]["verification"]
-    cases.equal("RUN-11", "commit-verified", check["verified"], True, f"commit {commit[:12]}, reason {check['reason']}")
+    cases.equal("RUN-15", "commit-verified", check["verified"], True, f"commit {commit[:12]}, reason {check['reason']}")
 
 
 if __name__ == "__main__":

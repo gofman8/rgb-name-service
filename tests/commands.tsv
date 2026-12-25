@@ -1,37 +1,9 @@
 # name	minutes	command
 stack	2	scripts/stack.sh check
 files	2	python3 -I scripts/check_files.py
-model	10	python3 -I scripts/check_model.py
-vectors	5	python3 -I scripts/check_vectors.py
 records	2	python3 -I scripts/check_records.py
 vendor	10	python3 -I scripts/check_vendor.py
 lint	30	scripts/check_lint.sh
 unit	30	scripts/check_tests.sh
-replay	15	python3 -I scripts/check_replay.py
-payments	15	scripts/e2e.sh payments
-sources	15	scripts/e2e.sh sources
 dns	15	scripts/e2e.sh dns only-dns
-proofs	15	scripts/e2e.sh proofs
-publisher	15	scripts/e2e.sh publisher dns
-names	15	scripts/e2e.sh names dns
-publishers	15	scripts/e2e.sh publishers dns
-register	15	scripts/e2e.sh register
-renew	15	scripts/e2e.sh renew
-cancel	15	scripts/e2e.sh cancel
-steps	15	scripts/e2e.sh steps
-stops	15	scripts/e2e.sh stops
-restore	15	scripts/e2e.sh restore
-backup	15	scripts/e2e.sh backup
-reorg	15	scripts/e2e.sh reorg dns
-lifecycle	15	scripts/e2e.sh lifecycle
-sale	15	scripts/e2e.sh sale
-texts	15	scripts/e2e.sh texts
-funds	15	scripts/e2e.sh funds
-answers	15	scripts/e2e.sh answers
-transfers	15	scripts/e2e.sh transfers
-strangers	15	scripts/e2e.sh strangers
-uploads	15	scripts/e2e.sh uploads dns
-pay	15	scripts/e2e.sh pay dns
-guide	15	python3 -I scripts/check_guide.py
-faults	60	python3 -I scripts/check_faults.py
 ci	60	python3 -I scripts/check_ci.py

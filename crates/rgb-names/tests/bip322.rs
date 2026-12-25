@@ -164,7 +164,7 @@ fn a_proof_of_funds_is_refused() {
     let answers = [encoded("ful", &one), encoded("ful", &two), funds].map(|text| verify(&script, MESSAGE, &text));
     let (other, funds) = (Bip322Error::OtherTransaction, Bip322Error::ProofOfFunds);
     let fact = format!("a signature with {} inputs, as ful: {other}; as pof: {funds}", two.input.len());
-    equal("REQ-45", "proof-of-funds-refused", answers, [Ok(()), Err(other), Err(funds)], fact);
+    equal("REQ-57", "proof-of-funds-refused", answers, [Ok(()), Err(other), Err(funds)], fact);
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn signatures_in_both_formats_for_both_scripts() {
         let core = core_accepts(&script, &transaction(&script, MESSAGE, &simple));
         let fact =
             format!("{} characters for the script {script:x}, also valid in Bitcoin Core's interpreter", simple.len());
-        equal("REQ-45", case, (verify(&script, MESSAGE, &simple), core), (Ok(()), true), fact);
+        equal("REQ-57", case, (verify(&script, MESSAGE, &simple), core), (Ok(()), true), fact);
         assert_eq!(verify(&script, b"other", &simple), Err(Bip322Error::Signature));
 
         let text = sign_full(&script, MESSAGE, &key()).unwrap();
@@ -187,7 +187,7 @@ fn signatures_in_both_formats_for_both_scripts() {
     let second = signed_after(TapSighashType::Default, |tx| tx.version = Version(2));
     assert_eq!(verify(&taproot(), MESSAGE, &encoded("ful", &second)), Ok(()));
     full += usize::from(core_accepts(&taproot(), &second));
-    equal("REQ-45", "full-ok", full, 3, format!("{full} full signatures: Taproot, P2WPKH and Taproot with version 2"));
+    equal("REQ-57", "full-ok", full, 3, format!("{full} full signatures: Taproot, P2WPKH and Taproot with version 2"));
 
     let all = signed_after(TapSighashType::All, |_| ());
     assert_eq!(verify(&taproot(), MESSAGE, &encoded("smp", &all.input[0].witness)), Ok(()));
@@ -209,15 +209,15 @@ fn every_other_form_is_refused() {
         check(&encoded("ful", &tx))
     };
     let late = changed(|tx| tx.lock_time = LockTime::from_consensus(1));
-    refused("REQ-45", "lock-time-refused", late, "lock time of the signed transaction is not 0");
+    refused("REQ-57", "lock-time-refused", late, "lock time of the signed transaction is not 0");
     let relative = changed(|tx| tx.input[0].sequence = Sequence(1));
-    refused("REQ-45", "sequence-refused", relative, "sequence of the signed transaction is not 0");
+    refused("REQ-57", "sequence-refused", relative, "sequence of the signed transaction is not 0");
     assert_eq!(changed(|tx| tx.version = Version(1)), Err(Bip322Error::Version));
     assert_eq!(changed(|tx| tx.output.push(tx.output[0].clone())), Err(Bip322Error::OtherTransaction));
     assert_eq!(changed(|tx| tx.output[0].value = Amount::from_sat(1)), Err(Bip322Error::OtherTransaction));
     assert_eq!(changed(|tx| tx.input[0].previous_output.vout = 1), Err(Bip322Error::OtherTransaction));
 
-    refused("REQ-45", "missing-prefix-refused", check(&good[3..]), "does not start with smp or ful");
+    refused("REQ-57", "missing-prefix-refused", check(&good[3..]), "does not start with smp or ful");
     assert_eq!(check(&good.replacen("smp", "SMP", 1)), Err(Bip322Error::Prefix));
     assert_eq!(check(&good.replacen("smp", "ful", 1)), Err(Bip322Error::Encoding));
     assert_eq!(check(""), Err(Bip322Error::Prefix));
@@ -226,7 +226,7 @@ fn every_other_form_is_refused() {
     let with = |byte: u8| [&signature[..], &[byte]].concat();
     let zero = Witness::from_slice(&[with(0)]);
     assert!(!core_accepts(&script, &with_witness(unchanged.clone(), zero.clone())));
-    refused("REQ-45", "hash-type-00-refused", check(&encoded("smp", &zero)), "the hash type of the signature");
+    refused("REQ-57", "hash-type-00-refused", check(&encoded("smp", &zero)), "the hash type of the signature");
     for byte in [0x02, 0x03, 0x81, 0x82, 0x83] {
         let tx = signed_after(TapSighashType::from_consensus_u8(byte).unwrap(), |_| ());
         assert!(core_accepts(&script, &tx));
@@ -237,7 +237,7 @@ fn every_other_form_is_refused() {
 
     for (prefix, raw) in [("smp", serialize(&unchanged.input[0].witness)), ("ful", serialize(&unchanged))] {
         let longer = format!("{prefix}{}", STANDARD.encode([&raw[..], &[0]].concat()));
-        refused("REQ-45", "trailing-bytes-refused", check(&longer), "not exactly one witness (smp) or one transaction");
+        refused("REQ-57", "trailing-bytes-refused", check(&longer), "not exactly one witness (smp) or one transaction");
     }
     for text in [format!("{good}="), format!("{good}\n"), format!("{good} "), good[..good.len() - 1].into()] {
         assert_eq!(check(&text), Err(Bip322Error::Base64));
@@ -263,7 +263,7 @@ fn other_scripts_and_other_forms_of_p2wpkh_are_refused() {
     ];
     let answers: Vec<_> = others.iter().map(|(_, script)| verify(script, MESSAGE, &good)).collect();
     let fact = others.map(|(name, _)| name).join(", ") + &format!(": {}", Bip322Error::Script);
-    equal("REQ-45", "other-script-refused", answers, vec![Err(Bip322Error::Script); 5], fact);
+    equal("REQ-57", "other-script-refused", answers, vec![Err(Bip322Error::Script); 5], fact);
     // a signature by the key of another output
     let other_key = SecretKey::from_slice(&[4; 32]).unwrap();
     assert_eq!(sign_simple(&p2wpkh(), MESSAGE, &other_key), Err(Bip322Error::PublicKey));
