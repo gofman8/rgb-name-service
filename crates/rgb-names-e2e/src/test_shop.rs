@@ -472,9 +472,12 @@ impl TestShop {
             secret_file(folder.join("key"), &format!("{key:02x}").repeat(32));
             let settings = json!({ "network": "regtest", "root": id_text(self.root), "keyFile": "key" });
             fs::write(folder.join("settings.json"), settings.to_string()).expect("a file");
-            let words =
-                ["offline", "--folder", text(&folder), "--request", text(&request), "--yes", "--out", text(&out)];
-            run(&words).expect("the person signs");
+            let words = ["offline", "--folder", text(&folder), "--request", text(&request)];
+            // the person says yes to the transaction that the program shows
+            let shown = run(&words).expect("the text for the person");
+            let (_, rest) = shown.split_once("The transaction is ").expect("the transaction");
+            let id: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
+            run(&[&words[..], &["--yes", &id, "--out", text(&out)]].concat()).expect("the person signs");
             out
         });
         let [first, second] = signatures.each_ref().map(|path| text(path));

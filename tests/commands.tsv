@@ -37,6 +37,7 @@ lost_appends	15	scripts/e2e.sh lost_appends
 many_sales	15	scripts/e2e.sh many_sales
 person_lines	15	scripts/e2e.sh person_lines
 foreign_spend	15	scripts/e2e.sh foreign_spend
+next_log	15	scripts/e2e.sh next_log
 kill_operator	15	scripts/e2e.sh kill_operator
 whole_sale	15	scripts/e2e.sh whole_sale
 ci	60	python3 -I scripts/check_ci.py

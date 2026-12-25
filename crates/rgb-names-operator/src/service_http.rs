@@ -188,3 +188,30 @@ async fn payment(State(front): State<Front>, body: Bytes) -> Response {
     let Some(paying) = read::<PaymentForm>(&body).and_then(PaymentForm::read) else { return answer(None) };
     answer(Some(in_time(front.pay(paying)).await))
 }
+
+#[cfg(test)]
+mod tests {
+    use rgb_names_resolver::http::{Address, Client, HttpError};
+    use tokio::runtime::Runtime;
+
+    use super::*;
+
+    /// Each client sends its whole body and gets the answer, also when the body is above the limit.
+    #[test]
+    fn a_body_above_the_limit_gets_an_answer() {
+        let runtime = Runtime::new().unwrap();
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let address: Address = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        let size = |body: Bytes| async move { body.len().to_string() };
+        let router = Router::new().route("/", post(size)).layer(from_fn_with_state(MAX_PAYMENT, receive));
+        runtime.spawn(axum::serve(listener, router.layer(DefaultBodyLimit::disable())).into_future());
+        let ask = |size: usize| Client::new(PATIENCE).post(&address, "/", &"a".repeat(size), 100);
+        for _ in 0..50 {
+            assert_eq!(ask(MAX_PAYMENT), Ok(MAX_PAYMENT.to_string().into_bytes()));
+            for size in [MAX_PAYMENT + 1, 3 << 20, THROWN_AWAY] {
+                let answer = ask(size);
+                assert!(matches!(answer, Err(HttpError::Status { status: 413, .. })), "{size}: {answer:?}");
+            }
+        }
+    }
+}

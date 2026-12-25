@@ -47,6 +47,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
-      - run: python3 -I scripts/accept.py --here sell_names confirm_sales refuse_payments give_back stop_sales renew_names lost_appends many_sales person_lines foreign_spend kill_operator whole_sale
+      - run: python3 -I scripts/accept.py --here sell_names confirm_sales refuse_payments give_back stop_sales renew_names lost_appends many_sales person_lines foreign_spend next_log kill_operator whole_sale
       - if: failure()
         run: tail -n 200 ../rgb-name-service-accept/here-logs*/*.log
