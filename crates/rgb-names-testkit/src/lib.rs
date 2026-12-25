@@ -1,11 +1,13 @@
 //! What the checks of several crates share: a made-up chain, an operator on it with test keys, false forms of an
-//! append, and the export of a copy for a reader in another language. It ends the check at the first surprise.
+//! append, the export of a copy for a reader in another language, and servers that answer as a check wants. It ends the
+//! check at the first surprise.
 pub mod chain;
 pub mod dice;
 pub mod export;
 pub mod files;
 pub mod forge;
 pub mod operator;
+pub mod server;
 
 pub use chain::{Question, TestChain};
 pub use dice::Dice;

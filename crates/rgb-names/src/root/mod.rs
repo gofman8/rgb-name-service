@@ -1,7 +1,7 @@
 //! The paid root and the free root: RGB contracts with a genesis only.
 use amplify::Wrapper;
 use amplify::confinement::{Confined, SmallBlob};
-use bitcoin::{ScriptBuf, XOnlyPublicKey};
+use bitcoin::{Network, ScriptBuf, XOnlyPublicKey};
 pub use rgbstd::ChainNet;
 use rgbstd::containers::{Contract, FileContent, ValidContract};
 use rgbstd::contract::ContractBuilder;
@@ -39,6 +39,18 @@ pub const NETWORKS: [(ChainNet, &str); 5] = [
     (ChainNet::BitcoinSignet, "signet"),
     (ChainNet::BitcoinRegtest, "regtest"),
 ];
+
+/// The network of a root as the Bitcoin library names it.
+pub fn bitcoin_network(network: ChainNet) -> Option<Network> {
+    match network {
+        ChainNet::BitcoinMainnet => Some(Network::Bitcoin),
+        ChainNet::BitcoinTestnet3 => Some(Network::Testnet),
+        ChainNet::BitcoinTestnet4 => Some(Network::Testnet4),
+        ChainNet::BitcoinSignet => Some(Network::Signet),
+        ChainNet::BitcoinRegtest => Some(Network::Regtest),
+        _ => None,
+    }
+}
 
 /// The name of a network, if a root can belong to it.
 pub fn network_name(network: ChainNet) -> Option<&'static str> {

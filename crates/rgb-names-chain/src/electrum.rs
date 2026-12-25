@@ -732,11 +732,11 @@ mod tests {
 
     use bitcoin::blockdata::constants::genesis_block;
     use bitcoin::{Amount, TxIn};
+    use rgb_names_testkit::server::{self, Answer, unknown_transaction};
 
     use super::*;
     use crate::headers::HeaderError;
     use crate::source::{MAX_TIP_AGE, MAX_TIP_LEAD};
-    use crate::test_server::{self, Answer, unknown_transaction};
 
     /// The transaction that a new connection asks for.
     fn first() -> Txid {
@@ -809,7 +809,7 @@ mod tests {
     fn the_block_of_a_server_needs_no_rule_of_the_network() {
         let header = genesis_block(Network::Testnet).header;
         let (tip, hash) = (2, header.block_hash());
-        let address = test_server::electrum(move |method, _| {
+        let address = server::electrum(move |method, _| {
             Ok(match method {
                 "blockchain.headers.subscribe" => json!({ "height": tip, "hex": serialize_hex(&header) }),
                 _ => json!(serialize_hex(&header)),
@@ -845,7 +845,7 @@ mod tests {
         let connect = |headers: Arc<Vec<Header>>, checkpoint| {
             calls.lock().expect("no panic").clear();
             let calls = calls.clone();
-            let address = test_server::electrum(move |method, params| {
+            let address = server::electrum(move |method, params| {
                 if method == "blockchain.block.headers" {
                     calls.lock().expect("no panic").push(params.clone());
                 }
@@ -936,7 +936,7 @@ mod tests {
             let (lists, known, verbose) = (lists.clone(), known.clone(), verbose.clone());
             let (headers, asked, loaded) = (chain(2), AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
             let count = loaded.clone();
-            let address = test_server::electrum(move |method, params| {
+            let address = server::electrum(move |method, params| {
                 let list = |n: usize| &lists[n.min(lists.len() - 1)];
                 match method {
                     "blockchain.scripthash.listunspent" => Ok(list(asked.fetch_add(1, Ordering::SeqCst)).0.clone()),
@@ -1038,7 +1038,7 @@ mod tests {
         assert_eq!(found, [Err(SourceError::NoTransaction(spend.compute_txid())), Ok(false)]);
 
         let headers = chain(2);
-        let address = test_server::electrum(move |method, params| headers_of(&headers, method, params));
+        let address = server::electrum(move |method, params| headers_of(&headers, method, params));
         let server = regtest(&address, false).expect("a server");
         let tip = server.tip(0).expect("a tip");
         for waiting in [false, true] {
@@ -1050,7 +1050,7 @@ mod tests {
     #[test]
     fn the_age_of_the_tip_of_a_server() {
         let header = genesis_block(Network::Signet).header;
-        let address = test_server::electrum(move |method, params| headers_of(&[header], method, params));
+        let address = server::electrum(move |method, params| headers_of(&[header], method, params));
         let server = Electrum::connect(&address, true, Network::Signet, Limits::default()).expect("a server");
         let time = u64::from(header.time);
         for (now, fault) in [

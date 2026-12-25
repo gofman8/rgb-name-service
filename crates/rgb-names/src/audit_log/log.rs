@@ -149,6 +149,7 @@ struct Before {
 pub struct Log {
     id: ContractId,
     network: ChainNet,
+    name: String,
     /// The states `format` and `rules`, byte for byte.
     fixed: [Vec<u8>; 2],
     rules: Rules,
@@ -237,7 +238,7 @@ impl Log {
             let content = value.and_then(|value| value.as_unconfined().get(length..));
             content.map(<[u8]>::to_vec).ok_or_else(|| LogError::Genesis("a state is missing".into()))
         };
-        let format = field(schema::FORMAT, LENGTH_OF_FORMAT)?;
+        let (name, format) = (field(schema::NAME, LENGTH_OF_FORMAT)?, field(schema::FORMAT, LENGTH_OF_FORMAT)?);
         let (rules, address) = (field(schema::RULES, LENGTH_OF_BYTES)?, field(ADDRESS, LENGTH_OF_BYTES)?);
         if format != FORMAT.as_bytes() {
             return Err(LogError::Format);
@@ -248,6 +249,7 @@ impl Log {
         Ok(Log {
             id,
             network,
+            name: String::from_utf8_lossy(&name).into_owned(),
             rules: Rules::read(&rules, rule_set)?,
             fixed: [format, rules],
             address: ScriptBuf::from_bytes(address),
@@ -342,6 +344,11 @@ impl Log {
 
     pub fn network(&self) -> ChainNet {
         self.network
+    }
+
+    /// The state `name`, which no rule reads.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn rules(&self) -> &Rules {

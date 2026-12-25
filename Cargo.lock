@@ -3465,6 +3465,7 @@ dependencies = [
  "rgb-consensus",
  "rgb-names",
  "rgb-names-check",
+ "rgb-names-testkit",
  "serde",
  "serde_json",
  "thiserror 2.0.22",
@@ -3479,7 +3480,6 @@ version = "0.1.0"
 name = "rgb-names-cli"
 version = "0.1.0"
 dependencies = [
- "amplify",
  "bitcoin",
  "clap",
  "rgb-names",
@@ -3487,9 +3487,9 @@ dependencies = [
  "rgb-names-check",
  "rgb-names-publisher",
  "rgb-names-resolver",
+ "rgb-names-testkit",
  "rgb-names-wallet",
  "rgb-ops",
- "rgb-strict-encoding",
  "serde",
  "serde_json",
  "tempfile",
@@ -3518,6 +3518,19 @@ dependencies = [
 [[package]]
 name = "rgb-names-operator"
 version = "0.1.0"
+dependencies = [
+ "bitcoin",
+ "clap",
+ "rgb-names",
+ "rgb-names-chain",
+ "rgb-names-check",
+ "rgb-names-testkit",
+ "rgb-ops",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.22",
+]
 
 [[package]]
 name = "rgb-names-publisher"

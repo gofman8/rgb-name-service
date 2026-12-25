@@ -14,15 +14,14 @@ rgb-names-chain.workspace = true
 rgb-names-publisher.workspace = true
 rgb-names-resolver.workspace = true
 rgb-names-wallet.workspace = true
+rgb-ops.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-amplify.workspace = true
 rgb-names-check.workspace = true
-rgb-ops.workspace = true
-rgb-strict-encoding.workspace = true
+rgb-names-testkit.workspace = true
 tempfile.workspace = true
 
 [[bin]]

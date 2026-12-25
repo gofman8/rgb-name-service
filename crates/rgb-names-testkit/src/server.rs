@@ -1,4 +1,4 @@
-//! Servers of the unit tests. A function gives the answer to a method and its parameters: a result or an error object.
+//! Servers of Bitcoin data on this computer. A function gives the answer to a method and its parameters: a result or an error object.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;

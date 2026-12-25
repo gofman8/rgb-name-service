@@ -18,3 +18,4 @@ ureq.workspace = true
 [dev-dependencies]
 amplify.workspace = true
 rgb-names-check.workspace = true
+rgb-names-testkit.workspace = true

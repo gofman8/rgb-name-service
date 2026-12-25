@@ -115,11 +115,12 @@ mod tests {
     use bitcoin::consensus::encode::serialize_hex;
     use bitcoin::hashes::Hash;
     use bitcoin::{BlockHash, Network, Txid};
+    use rgb_names_testkit::server;
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::Core;
     use crate::source::{Limits, MAX_TIP_AGE, MAX_TIP_LEAD, at_one_tip};
-    use crate::{Core, test_server};
 
     const TIME: u64 = 1_800_000_000;
 
@@ -139,7 +140,7 @@ mod tests {
     /// answer about an output. An output is unspent at each even height.
     fn node(network: Network, height: u32, blocks: u32, state: Value) -> Core {
         let (height, left) = (AtomicU32::new(height), AtomicU32::new(blocks));
-        let url = test_server::node(move |method, _| {
+        let url = server::node(move |method, _| {
             let now = height.load(Ordering::SeqCst);
             Ok(match method {
                 "getblockchaininfo" => {

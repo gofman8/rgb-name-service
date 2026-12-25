@@ -3,11 +3,10 @@ use std::error::Error;
 use std::io::{StdoutLock, Write, stdout};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::SystemTime;
 
 use bitcoin::hex::DisplayHex;
 use clap::Args;
-use rgb_names::clock::UnixTime;
+use rgb_names::clock::{UnixTime, now};
 use rgb_names::root::{ChainNet, network_name};
 use rgb_names_publisher::config::SourceConfig;
 use rgb_names_publisher::open_source;
@@ -73,11 +72,6 @@ impl Source {
         let trusted = self.trust_electrum;
         core.or(self.electrum.map(|address| SourceConfig::Electrum { address, trusted }))
     }
-}
-
-/// The clock in Unix seconds. Before 1970 no signature is valid yet.
-fn now() -> u64 {
-    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |time| time.as_secs())
 }
 
 impl Resolve {

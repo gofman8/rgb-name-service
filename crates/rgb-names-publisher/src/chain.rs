@@ -9,7 +9,7 @@ use bitcoin::block::Header;
 use bitcoin::consensus::encode::deserialize_hex;
 use bitcoin::{Block, BlockHash, Network, OutPoint, ScriptBuf};
 use rgb_names::replay::NameState;
-use rgb_names::root::{ChainNet, PaidRoot, RootError};
+use rgb_names::root::{ChainNet, PaidRoot, RootError, bitcoin_network};
 use rgb_names::token::name_token_id;
 use rgb_names_chain::electrum::script_hash;
 use rgb_names_chain::source::{MAX_TIP_AGE, MAX_TIP_LEAD};
@@ -148,14 +148,7 @@ impl Open {
 
 /// The network in the form of a source.
 fn chain_network(network: ChainNet) -> Result<Network, RootError> {
-    match network {
-        ChainNet::BitcoinMainnet => Ok(Network::Bitcoin),
-        ChainNet::BitcoinTestnet3 => Ok(Network::Testnet),
-        ChainNet::BitcoinTestnet4 => Ok(Network::Testnet4),
-        ChainNet::BitcoinSignet => Ok(Network::Signet),
-        ChainNet::BitcoinRegtest => Ok(Network::Regtest),
-        other => Err(RootError::UnknownNetwork(other)),
-    }
+    bitcoin_network(network).ok_or(RootError::UnknownNetwork(network))
 }
 
 fn open_core(url: &str, login_file: &Path, network: Network, limits: Limits) -> Result<Core, SourceError> {

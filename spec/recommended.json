@@ -1,0 +1,7 @@
+{
+  "confirmationDepth": 3,
+  "smallestLabel": 1,
+  "largestLabel": 63,
+  "maximumTerm": { "first": 262800, "smallest": 52560, "largest": 525600 },
+  "gracePeriod": { "first": 4032, "smallest": 2016, "largest": 12960 }
+}

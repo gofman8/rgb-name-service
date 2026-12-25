@@ -8,8 +8,6 @@ pub mod name;
 pub mod node;
 pub mod proof;
 pub mod source;
-#[cfg(test)]
-mod test_server;
 
 pub use chain::{Chain, ChainAt, at_newest_block, at_one_block};
 pub use checkpoint::Checkpoint;

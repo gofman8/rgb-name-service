@@ -1,7 +1,13 @@
 //! Times for people.
 use std::fmt;
+use std::time::SystemTime;
 
 use time::OffsetDateTime;
+
+/// The clock of this computer in Unix seconds.
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |time| time.as_secs())
+}
 
 /// A time in Unix seconds. It prints the number and the same time in UTC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
