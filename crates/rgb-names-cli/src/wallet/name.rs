@@ -4,7 +4,7 @@ use std::io::{Write, stderr};
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
-use rgb_names_wallet::{PurchaseRequest, store::Purchase};
+use rgb_names_wallet::{PurchaseRequest, TokenInvoice};
 
 use super::{Fee, Folder, advance, line, now, seconds, sent_asset, stage};
 use crate::Outcome;
@@ -52,7 +52,7 @@ impl Invoice {
     fn run(self) -> Outcome {
         let mut wallet = self.folder.open()?;
         let request = PurchaseRequest { hidden: self.blind, valid: seconds(self.hours)?, fee_rate: self.fee.fee_rate };
-        let Purchase { token, end, is_final, invoice, .. } = wallet.token_invoice(&self.name, &request, now()?)?;
+        let TokenInvoice { token, end, is_final, invoice } = wallet.token_invoice(&self.name, &request, now()?)?;
         let left = u64::from(end).saturating_sub(wallet.tip(now()?)?.height);
         writeln!(
             stderr(),

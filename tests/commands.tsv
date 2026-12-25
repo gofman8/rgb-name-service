@@ -18,6 +18,15 @@ publish_ends	15	scripts/e2e.sh publish_ends dns
 publish_two	15	scripts/e2e.sh publish_two dns
 publish_operator	15	scripts/e2e.sh publish_operator
 purchase	25	scripts/e2e.sh purchase
+token_coin	15	scripts/e2e.sh token_coin
+renewal	15	scripts/e2e.sh renewal
+record_key	15	scripts/e2e.sh record_key
+payment_proof	15	scripts/e2e.sh payment_proof
+restored	15	scripts/e2e.sh restored
+stops	15	scripts/e2e.sh stops
+pay_names	15	scripts/e2e.sh pay_names dns
+used_name	15	scripts/e2e.sh used_name dns
+lapsed_name	15	scripts/e2e.sh lapsed_name
 sell_names	15	scripts/e2e.sh sell_names
 confirm_sales	15	scripts/e2e.sh confirm_sales
 refuse_payments	15	scripts/e2e.sh refuse_payments

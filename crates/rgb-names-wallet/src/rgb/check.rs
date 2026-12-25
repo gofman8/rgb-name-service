@@ -10,6 +10,7 @@ use rgb_lib::no_wallet::{
 };
 use rgb_lib::wallet::{IndexerConfig, Invoice};
 use rgb_lib::{Assignment, BitcoinNetwork, ContractId, Error};
+use rgbstd::containers::{FileContent, Transfer};
 
 /// The contract ID of an asset in the form of rgb-lib.
 pub fn asset_id(contract: &[u8; 32]) -> String {
@@ -87,19 +88,47 @@ impl TransferCheck {
         is_sent: bool,
     ) -> Result<CheckedTransfer, Error> {
         let txid = payment.compute_txid().to_string();
-        let options = ValidationOptions {
-            bitcoin_network: self.network,
-            offchain_txid: (!is_sent).then(|| txid.clone()),
-            expected_asset_id: Some(asset_id(contract)),
-            inspect: Some(BundleFilter::Witness(txid.clone())),
-        };
-        let server = IndexerConfig::Electrum { url: format!("tcp://{}", self.electrum) };
-        let file = file.to_string_lossy();
-        let checked = validate_consignment(&file, &server, &self.chains, Some(self.confirmations), &options)?;
+        let offchain = (!is_sent).then(|| txid.clone());
+        let checked = self.validate(file, contract, offchain, BundleFilter::Witness(txid.clone()))?;
         let mut young: Vec<String> = checked.warnings.iter().flat_map(young_history).collect();
         let count = young.len();
         young.retain(|young| *young != txid);
         Ok(CheckedTransfer { units: units(&checked, payment, script), is_young: young.len() < count, young })
+    }
+
+    /// Looks at the last transfers of a file, whose transactions the Electrum server knows, for one that pays exactly
+    /// these units to the script. The history of the file can hold older payments, which do not count. Gives also the
+    /// transactions with too few confirmations.
+    pub fn payment(
+        &self,
+        file: &Path,
+        contract: &[u8; 32],
+        script: &Script,
+        amount: u64,
+    ) -> Result<(Option<Txid>, Vec<String>), Error> {
+        let checked = self.validate(file, contract, None, BundleFilter::Terminals)?;
+        let content = Transfer::load_file(file).map_err(|e| Error::IO { details: e.to_string() })?;
+        let paid = content.bundles.iter().find(|bundle| units(&checked, &bundle.tx, script) == amount);
+        let young = checked.warnings.iter().flat_map(young_history).collect();
+        Ok((paid.map(|bundle| bundle.tx.compute_txid()), young))
+    }
+
+    fn validate(
+        &self,
+        file: &Path,
+        contract: &[u8; 32],
+        offchain_txid: Option<String>,
+        inspect: BundleFilter,
+    ) -> Result<ConsignmentValidation, Error> {
+        let options = ValidationOptions {
+            bitcoin_network: self.network,
+            offchain_txid,
+            expected_asset_id: Some(asset_id(contract)),
+            inspect: Some(inspect),
+        };
+        let server = IndexerConfig::Electrum { url: format!("tcp://{}", self.electrum) };
+        let file = file.to_string_lossy();
+        validate_consignment(&file, &server, &self.chains, Some(self.confirmations), &options)
     }
 }
 

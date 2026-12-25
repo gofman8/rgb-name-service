@@ -107,6 +107,9 @@ fn answer(method: &str, path: &str, body: &[u8], files: &mut LogFiles, most: usi
     if path == "/v1/root" {
         return (200, root(files).to_string().into_bytes());
     }
+    if path.starts_with("/v1/names/") {
+        return problem(404, "no-name");
+    }
     let (path, after) = path.split_once("?after=").map_or((path, None), |(path, after)| (path, Some(after)));
     let id = path.strip_prefix("/v1/logs/").and_then(|id| <[u8; 32]>::from_hex(id).ok()).map(ContractId::from);
     let Some(id) = id.filter(|id| files.file(*id).is_some()) else { return problem(404, "no-log") };

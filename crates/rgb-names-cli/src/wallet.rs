@@ -21,6 +21,7 @@ use crate::Outcome;
 use crate::root::{hex32, network};
 
 mod name;
+mod payment;
 mod publishers;
 mod record;
 
@@ -53,6 +54,9 @@ pub enum Command {
     GiveUp(GiveUp),
     /// Pay the operator for more blocks of a name, also of the name of another wallet
     Renew(Renew),
+    /// The proof of a payment for a third person
+    #[command(subcommand)]
+    Payment(payment::Command),
     /// The purchase from another wallet, the sale and the proof of a name
     #[command(subcommand)]
     Name(name::Command),
@@ -94,6 +98,7 @@ impl Command {
             Command::Buy(buy) => buy.run(),
             Command::GiveUp(end) => end.run(),
             Command::Renew(renew) => renew.run(),
+            Command::Payment(command) => command.run(),
             Command::Name(command) => command.run(),
             Command::Alias(alias) => line(alias.folder.open()?.alias(alias.index)?),
             Command::Record(command) => command.run(),

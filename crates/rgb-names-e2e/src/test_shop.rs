@@ -4,7 +4,6 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::ops::Deref;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -38,7 +37,7 @@ use crate::asset_wallet::AssetWallet;
 use crate::program;
 use crate::proxy::Proxy;
 use crate::servers::{Servers, script};
-use crate::stack::{Node, PASSWORD, Stack, USER, now, wait};
+use crate::stack::{Node, PASSWORD, Stack, USER, now, secret_file, wait};
 use crate::test_operator::paid;
 
 /// The coins of a new log in satoshis.
@@ -113,12 +112,6 @@ impl Running {
     pub fn says(&self, text: &str) -> bool {
         self.lines().iter().any(|line| line.contains(text))
     }
-}
-
-/// A file that only its owner can read.
-fn secret_file(path: &Path, text: &str) {
-    fs::write(path, text).expect("a file");
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("a mode");
 }
 
 fn text(path: &Path) -> &str {
@@ -274,7 +267,7 @@ impl TestShop {
         let node = Proxy::core(stack.port(), stack.core_url().trim_start_matches("http://"));
         let home = folder.path().join("operator");
         fs::create_dir_all(&home).expect("a folder");
-        secret_file(&home.join("login"), &format!("{USER}:{PASSWORD}"));
+        secret_file(home.join("login"), &format!("{USER}:{PASSWORD}"));
         let root = new_log(&stack, folder.path(), 0, LINK_COIN);
         stack.wait_same_tip();
 
@@ -284,9 +277,9 @@ impl TestShop {
         let contract = issuer.contract(&asset, folder.path());
         let ports: [u16; 5] = std::array::from_fn(|_| stack.port());
         let address = |port: u16| format!("http://127.0.0.1:{port}");
-        secret_file(&home.join("offer.key"), &format!("{OFFER_KEY:02x}").repeat(32));
-        secret_file(&home.join("seed"), &new_mnemonic(BitcoinNetwork::Regtest));
-        secret_file(&home.join("password"), "the password of a test");
+        secret_file(home.join("offer.key"), &format!("{OFFER_KEY:02x}").repeat(32));
+        secret_file(home.join("seed"), &new_mnemonic(BitcoinNetwork::Regtest));
+        secret_file(home.join("password"), "the password of a test");
         fs::write(home.join("terms.txt"), "The terms of a test.\n").expect("a file");
         let mut settings = json!({
             "log": {
@@ -369,8 +362,8 @@ impl TestShop {
         let folder = self.path(&format!("signer-{n}"));
         fs::create_dir_all(&folder).expect("a folder");
         let public = keys_of(log).public();
-        secret_file(&folder.join("login"), &format!("{USER}:{PASSWORD}"));
-        secret_file(&folder.join("key"), &format!("{:02x}", 10 * usize::from(log) + n + 1).repeat(32));
+        secret_file(folder.join("login"), &format!("{USER}:{PASSWORD}"));
+        secret_file(folder.join("key"), &format!("{:02x}", 10 * usize::from(log) + n + 1).repeat(32));
         let settings = json!({
             "network": "regtest", "root": id_text(self.root), "keyFile": "key", "highestFeeRate": HIGHEST_RATE,
             "node": { "url": self.node_of(n).core_url(), "loginFile": "login" }, "listen": format!("127.0.0.1:{port}"),
@@ -476,7 +469,7 @@ impl TestShop {
         let signatures = [OFFLINE_KEYS[0], OFFLINE_KEYS[1]].map(|key| {
             let (folder, out) = (self.path(&format!("offline-{key}")), self.path(&format!("link.{key}")));
             fs::create_dir_all(&folder).expect("a folder");
-            secret_file(&folder.join("key"), &format!("{key:02x}").repeat(32));
+            secret_file(folder.join("key"), &format!("{key:02x}").repeat(32));
             let settings = json!({ "network": "regtest", "root": id_text(self.root), "keyFile": "key" });
             fs::write(folder.join("settings.json"), settings.to_string()).expect("a file");
             let words =

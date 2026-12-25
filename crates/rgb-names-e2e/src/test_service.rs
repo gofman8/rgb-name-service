@@ -20,12 +20,13 @@ use serde_json::{Value, json};
 
 use crate::proxy::read_http;
 
+pub mod world;
+
+pub use world::{Buyer, World};
+
 pub const PRICE: &str = "/v1/price";
 pub const ORDER: &str = "/v1/order";
 pub const PAYMENT: &str = "/v1/payment";
-/// An offer takes a payment before this many blocks, and promises the append up to that many.
-const PAY: u32 = 6;
-const APPEND: u32 = 12;
 
 /// The answer to a payment.
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +47,15 @@ pub struct Script {
     pub pay_to: BTreeMap<String, String>,
     /// The end of the name before a renewal.
     pub old_end: u32,
+    /// The blocks from the newest one to the last payment block and to the last append block of an offer.
+    pub pay_for: u32,
+    pub append_for: u32,
+    /// Changes each new offer before the signature.
+    pub fault: Box<dyn Fn(&mut Offer) + Send>,
+    /// The number of the offer key.
+    pub key: u8,
+    /// The refusal of each price and of each order.
+    pub refusal: Option<&'static str>,
     pub word: Word,
     /// The append beside a yes, with its part of the log.
     pub append: Option<(Txid, Vec<u8>)>,
@@ -108,6 +118,11 @@ impl TestService {
             prices: BTreeMap::new(),
             pay_to: BTreeMap::new(),
             old_end: 0,
+            pay_for: 6,
+            append_for: 12,
+            fault: Box::new(|_| {}),
+            key: OFFER_KEY,
+            refusal: None,
             word: Word::Yes,
             append: None,
             refund: None,
@@ -188,19 +203,20 @@ impl Shared {
     fn answer(&mut self, asked: &Asked, newest: u32) -> std::io::Result<(u16, Value)> {
         Ok((
             200,
-            match asked.path.as_str() {
-                PRICE => {
+            match (asked.path.as_str(), self.script.refusal) {
+                (PRICE | ORDER, Some(why)) => json!({ "no": why }),
+                (PRICE, None) => {
                     let amounts = self.script.prices.iter().map(|(currency, amount)| (currency, amount.to_string()));
                     json!({ "amounts": amounts.collect::<BTreeMap<_, _>>() })
                 }
-                ORDER => {
+                (ORDER, None) => {
                     let known =
                         self.last.as_ref().filter(|(body, offer)| *body == asked.body && newest < offer.pay_until);
                     let offer = known.map_or_else(|| self.script.offer(asked, newest), |(_, offer)| offer.clone());
                     self.last = Some((asked.body.clone(), offer.clone()));
-                    json!({ "offer": offer.sign(&key_pair(OFFER_KEY)).expect("a good offer").write() })
+                    json!({ "offer": offer.sign(&key_pair(self.script.key)).expect("a good offer").write() })
                 }
-                PAYMENT => match self.script.payment() {
+                (PAYMENT, _) => match self.script.payment() {
                     Some(answer) => answer,
                     None if matches!(self.script.word, Word::Busy) => {
                         return Ok((503, json!({ "error": "busy", "reason": "a test" })));
@@ -226,7 +242,7 @@ impl Script {
             }
         };
         let currency = text("currency");
-        Offer {
+        let mut offer = Offer {
             root,
             label,
             token,
@@ -235,9 +251,11 @@ impl Script {
             amount: self.prices[&currency],
             pay_to: self.pay_to[&currency].clone(),
             refund: text("refund"),
-            pay_until: newest + PAY,
-            append_until: newest + APPEND,
-        }
+            pay_until: newest + self.pay_for,
+            append_until: newest + self.append_for,
+        };
+        (self.fault)(&mut offer);
+        offer
     }
 
     fn payment(&self) -> Option<Value> {

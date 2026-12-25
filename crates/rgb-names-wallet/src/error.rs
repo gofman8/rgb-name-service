@@ -84,6 +84,10 @@ pub enum WalletError {
     OrderRuns(u32),
     #[error("the wallet has no order for this name that is not paid yet")]
     NoOrder,
+    #[error("the wallet has no payment for this name that the operator accepted")]
+    NotPaid,
+    #[error("the Electrum server shows no block with the payment {0} yet")]
+    NoBlock(Txid),
     #[error("the address is damaged or belongs to another network")]
     Address,
     #[error("the nodes refuse an output of this address below {0} sat")]
@@ -158,6 +162,11 @@ pub enum WalletError {
     SaleRuns,
     #[error("the purchase of the name is not finished: advance the work of the wallet first")]
     PurchaseRuns,
+    #[error(
+        "the log gives the name to another token now, which is {0}. The invoice of this wallet is for the earlier one, so \
+         do not pay it: ask for a new invoice"
+    )]
+    NewToken(String),
     #[error("the output with the token reaches the confirmation depth at height {at}")]
     Shallow { at: u64 },
     #[error("the alias belongs to none of the first {0} name keys of the seed")]

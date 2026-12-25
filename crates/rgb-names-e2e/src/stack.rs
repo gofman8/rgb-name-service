@@ -1,10 +1,12 @@
 //! The regtest services that `scripts/stack.sh` starts.
-use std::env;
 use std::ops::Deref;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{env, fs};
 
 use bitcoin::block::Header;
 use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
@@ -274,6 +276,12 @@ pub fn reaches(mut condition: impl FnMut() -> bool) -> bool {
         thread::sleep(POLL);
     }
     true
+}
+
+/// Writes a file that only its owner can read.
+pub fn secret_file(path: impl AsRef<Path>, text: &str) {
+    fs::write(&path, text).expect("a file");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("a private file");
 }
 
 /// The clock in Unix seconds.

@@ -1,382 +1,30 @@
-//! The purchase of names from an operator on regtest, with the real program `rgb-names` and its files. A scripted
-//! operator sells the names, an operator with test keys writes the log, and two publishers have it.
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+//! The purchase of names from an operator on regtest, with the real program `rgb-names` and its files.
+use std::process::Child;
 
-use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::hex::DisplayHex;
 use bitcoin::{Amount, Transaction, Txid};
-use rgb_lib::{Assignment, BitcoinNetwork, ReceiveAmountPolicy, TransferStatus};
-use rgb_names::audit_log::{Line, file};
-use rgb_names::offer::Offer;
-use rgb_names::spec::RULE_SET;
-use rgb_names::token::{details, sold_token_id};
+use rgb_lib::{Assignment, ReceiveAmountPolicy};
+use rgb_names::audit_log::Line;
+use rgb_names::token::details;
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_e2e::asset_wallet::{endpoint, recipient};
 use rgb_names_e2e::servers::script;
-use rgb_names_e2e::stack::{PASSWORD, USER, now, wait};
+use rgb_names_e2e::stack::{now, wait};
 use rgb_names_e2e::test_operator::test_keys;
-use rgb_names_e2e::test_service::{Asked, ORDER, PAYMENT, PRICE, Word, currency_of};
-use rgb_names_e2e::{AssetWallet, Proxy, Reply, Servers, Stack, TestOperator, TestService, program};
-use rgb_names_testkit::{NETWORK, TestPublisher, entry, regtest_rules, sale};
+use rgb_names_e2e::test_service::world::{
+    BITCOIN, BROKEN, Buyer, DEPTH, ESTIMATE, SATS, STOCK, TERM, UNITS, World, faults,
+};
+use rgb_names_e2e::test_service::{ORDER, PAYMENT, PRICE, Word};
+use rgb_names_testkit::{entry, regtest_rules, sale};
 use rgb_names_verify::log_files::LogFiles;
-use rgb_names_wallet::rgb::check::{SaleInvoice, asset_id};
-use rgb_names_wallet::rgb::sale::{PaymentOrder, transaction_of};
-use rgb_names_wallet::rgb::{ReceiveOrder, Rgb, Target, new_mnemonic};
-use rgbstd::containers::Transfer;
+use rgb_names_wallet::rgb::check::SaleInvoice;
+use rgb_names_wallet::rgb::sale::transaction_of;
+use rgb_names_wallet::rgb::{ReceiveOrder, Target};
 use serde_json::{Value, json};
-use tempfile::TempDir;
 
-const DEPTH: u8 = 2;
-const BITCOIN: &str = "bitcoin";
-/// The prices of the operator.
-const SATS: u64 = 10_000;
-const UNITS: u64 = 20;
-/// The units of a wallet at the start.
-const STOCK: u64 = 100;
-const TERM: u32 = 11;
-/// The coins of a wallet at the start, in satoshis.
-const COINS: [u64; 4] = [60_000; 4];
-/// The estimate of the node and the rate that a user sets, in sat/vB.
-const ESTIMATE: u64 = 4;
+/// The fee rate that a user sets, in sat/vB.
 const SET_RATE: u64 = 7;
 const HOUR: u64 = 60 * 60;
-/// The operations of one answer of a publisher.
-const PART: usize = 1_000;
-const BROKEN: &str = "broke its promise";
-
-/// Everything beside the wallets of the buyers.
-struct World {
-    stack: Stack,
-    servers: Servers,
-    folder: TempDir,
-    operator: TestOperator,
-    publishers: [TestPublisher; 2],
-    service: TestService,
-    /// Between the wallets and their node.
-    node: Proxy,
-    /// The wallet that takes the payments of the operator.
-    till: Rgb,
-    /// The receive of its last invoice.
-    receive: i32,
-    issuer: AssetWallet,
-    asset: String,
-    /// The asset in the messages of the operator.
-    units: String,
-}
-
-impl World {
-    fn new() -> Self {
-        let stack = Stack::from_env();
-        let folder = tempfile::tempdir().expect("a folder");
-        let rules = rgb_names::audit_log::Rules { rule_set: RULE_SET, ..regtest_rules(DEPTH) };
-        let operator = TestOperator::new(&stack, rules, test_keys(0));
-        let node = Proxy::core(stack.port(), stack.core_url().trim_start_matches("http://"));
-        let servers = Servers { core: Some(node.address()), ..Servers::of(&stack) };
-        let issuer = AssetWallet::new(&stack, &servers);
-        let asset = issuer.issue(&[1_000; 6]);
-        let till_folder = folder.path().join("till");
-        fs::create_dir(&till_folder).expect("a folder");
-        let network = BitcoinNetwork::Regtest;
-        let mut till = Rgb::open(&till_folder, network, &new_mnemonic(network), stack.electrs()).expect("a wallet");
-        till.import_contract(&issuer.contract(&asset, folder.path())).expect("the asset");
-        stack.pay(&script(&till.address().expect("an address")), Amount::from_sat(300_000));
-        stack.mine(1);
-        stack.wait_same_tip();
-        till.add_outputs(3, 3_000, false, 2).expect("free outputs");
-        let service = TestService::new(stack.core());
-        let units = currency_of(&asset);
-        service.change(|script| script.prices = [(BITCOIN.into(), SATS), (units.clone(), UNITS)].into());
-        let publishers = [(); 2].map(|_| TestPublisher::new(operator.files.clone(), PART));
-        let world = World {
-            stack,
-            servers,
-            folder,
-            operator,
-            publishers,
-            service,
-            node,
-            till,
-            receive: 0,
-            issuer,
-            asset,
-            units,
-        };
-        world.estimate(Some(ESTIMATE));
-        world
-    }
-
-    /// The node behind the proxy has this estimate for the next block, or none.
-    fn estimate(&self, rate: Option<u64>) {
-        self.node.change(move |method, _, answer| match (method, rate) {
-            ("estimatesmartfee", None) => Reply::Result(json!({ "errors": ["Insufficient data"], "blocks": 2 })),
-            ("estimatesmartfee", Some(rate)) => {
-                Reply::Result(json!({ "feerate": Amount::from_sat(rate * 1_000).to_btc(), "blocks": 2 }))
-            }
-            _ => answer.into(),
-        });
-    }
-
-    fn newest(&self) -> u32 {
-        self.stack.height() as u32
-    }
-
-    fn mine(&self, blocks: u64) {
-        self.stack.mine(blocks);
-        self.stack.wait_same_tip();
-    }
-
-    /// Gives both publishers the whole log with its block proofs.
-    fn publish(&mut self) {
-        self.operator.prove(&self.stack);
-        for publisher in &self.publishers {
-            *publisher.files() = self.operator.files.clone();
-        }
-    }
-
-    fn blocks(&mut self, blocks: u64) {
-        self.mine(blocks);
-        self.publish();
-    }
-
-    /// Mines until this block is the newest one.
-    fn blocks_until(&mut self, height: u32) {
-        let blocks = height.checked_sub(self.newest()).expect("a later block");
-        self.blocks(blocks.into());
-    }
-
-    /// Sends an append with these lines. No publisher has it yet.
-    fn send(&mut self, lines: &[Line]) -> Transaction {
-        let tx = self.operator.append(&[entry(lines)], self.newest());
-        self.stack.send(&tx);
-        tx
-    }
-
-    /// Sends an append with these lines and gives it to the publishers.
-    fn write(&mut self, lines: &[Line]) -> Transaction {
-        let tx = self.send(lines);
-        self.publish();
-        tx
-    }
-
-    /// The last transaction of the log as the operator shows it.
-    fn last_part(&self) -> Vec<u8> {
-        let log = self.operator.files.file(self.operator.log().id()).expect("a log");
-        let before = self.operator.log().txs().iter().rev().nth(1).map(rgb_names::audit_log::Tx::id);
-        let part: Transfer = file::part(log, before, 1).expect("the last transaction");
-        file::save(&part).expect("a short file")
-    }
-
-    /// The operator answers the next offer in this way, with a new address and a new invoice.
-    fn next_offer(&mut self, word: Word) {
-        let address = self.till.address().expect("an address");
-        let (invoice, receive) = self.till.sale_invoice(&self.asset, UNITS, DEPTH, now()).expect("an invoice");
-        self.receive = receive;
-        let pay_to = [(BITCOIN.into(), address), (self.units.clone(), invoice)].into();
-        self.service.change(|script| {
-            (script.word, script.pay_to, script.append, script.refund) = (word, pay_to, None, None);
-        });
-        self.service.forget();
-    }
-
-    /// The line that the last offer promises, for a new token.
-    fn line(&self) -> Line {
-        let (asked, offer) = (self.service.asked(ORDER), self.service.offer());
-        let first = asked.last().expect("an order").first();
-        Line::Sale { label: offer.label.into_bytes(), first, end: offer.end }
-    }
-
-    /// The newest payment that the operator has seen.
-    fn payment(&self) -> Asked {
-        self.service.asked(PAYMENT).pop().expect("a payment")
-    }
-
-    /// The fee rate of a transaction that the node would take or has.
-    fn rate(&self, tx: &Transaction) -> f64 {
-        let txid = tx.compute_txid();
-        let known = if self.stack.mempool().contains(&txid) {
-            self.stack.rpc("getmempoolentry", json!([txid]))
-        } else {
-            self.stack.rpc("testmempoolaccept", json!([[serialize_hex(tx)]]))[0].clone()
-        };
-        let [fee, size] = [&known["fees"]["base"], &known["vsize"]].map(|value| value.as_f64().expect("a number"));
-        fee * 100_000_000.0 / size
-    }
-
-    /// The satoshis that a transaction pays to the address of an offer.
-    fn paid(tx: &Transaction, offer: &Offer) -> u64 {
-        let script = script(&offer.pay_to);
-        tx.output.iter().filter(|output| output.script_pubkey == script).map(|output| output.value.to_sat()).sum()
-    }
-
-    /// The satoshis at the address of an offer in the chain and in the mempool.
-    fn received(&self, offer: &Offer) -> u64 {
-        let found = self.stack.rpc("scantxoutset", json!(["start", [format!("addr({})", offer.pay_to)]]));
-        let found = found["total_amount"].as_f64().and_then(|value| Amount::from_btc(value).ok()).expect("an amount");
-        let waits =
-            self.stack.mempool().iter().map(|txid| Self::paid(&self.stack.transaction(txid), offer)).sum::<u64>();
-        found.to_sat() + waits
-    }
-
-    fn root(&self) -> [u8; 32] {
-        self.operator.root().to_byte_array()
-    }
-
-    /// The asset ID of the token of an order.
-    fn token(&self, asked: &Asked) -> String {
-        let label = asked.body["name"].as_str().expect("a name");
-        asset_id(&sold_token_id(&self.root(), NETWORK, label, &asked.first()).expect("a token"))
-    }
-
-    /// A new wallet of the program with bitcoin.
-    fn buyer(&self, name: &str) -> Buyer {
-        let buyer = Buyer { folder: self.folder.path().join(name), electrum: self.stack.electrs().to_owned() };
-        buyer.ok(&[vec!["create".into()], self.settings()].concat());
-        self.fund(&buyer);
-        buyer
-    }
-
-    /// The root and the servers for `create` and `restore`.
-    fn settings(&self) -> Vec<String> {
-        let login = self.folder.path().join("login");
-        fs::write(&login, format!("{USER}:{PASSWORD}")).expect("a file");
-        let [first, second] = self.publishers.each_ref().map(|publisher| publisher.address.clone());
-        let settings = [
-            ("--network", "regtest".into()),
-            ("--root-id", currency_of(&asset_id(&self.root()))),
-            ("--electrum", self.servers.electrum.clone()),
-            ("--core", format!("http://{}", self.node.address())),
-            ("--core-login", login.to_str().expect("a path in UTF-8").to_owned()),
-            ("--operator", self.service.address.clone()),
-            ("--rgb-proxy", endpoint(&self.servers)),
-            ("--publisher", first),
-            ("--publisher", second),
-        ];
-        settings.into_iter().flat_map(|(name, value)| [name.to_owned(), value]).collect()
-    }
-
-    /// Pays the coins for the start to a wallet. The next block has them.
-    fn fund(&self, buyer: &Buyer) {
-        for value in COINS {
-            self.stack.pay(&script(&buyer.ok(&["address"])), Amount::from_sat(value));
-        }
-    }
-
-    /// Sends an asset to a wallet of the program through the RGB proxy.
-    fn give(&mut self, buyer: &Buyer, asset: &str, what: Assignment) {
-        let invoice = buyer.ok(&["receive", "--fee-rate", "2"]);
-        self.issuer.send(asset, what, &invoice);
-        buyer.advance();
-        self.issuer.refresh();
-        for _ in 0..2 {
-            self.blocks(1);
-            buyer.advance();
-        }
-        self.issuer.refresh();
-    }
-
-    /// The operator takes the units of a payment that is in the chain, and pays them back. Gives the refund.
-    fn pay_units_back(&mut self, asked: &Asked) -> (Txid, Option<Vec<u8>>) {
-        let offer = self.service.offer();
-        let receive = self.receive;
-        self.till.take_transfer(&asked.consignment(), receive).expect("a good transfer file");
-        wait("the operator has the units", || {
-            self.till.follow().expect("a refresh");
-            self.till.status(receive).expect("a receive") == Some(TransferStatus::Settled)
-        });
-        let order = PaymentOrder {
-            asset_id: &self.asset,
-            units: UNITS,
-            invoice: &offer.refund,
-            confirmations: DEPTH,
-            fee_rate: 2,
-            at_once: true,
-        };
-        let signed = self.till.begin_payment(&order, now()).expect("a refund");
-        self.till.end_payment(&signed).expect("a refund");
-        let to = SaleInvoice::parse(&offer.refund).expect("an invoice").recipient_id;
-        let sent = self.till.payment_to(&to).expect("the payments").expect("the refund");
-        let files = self.till.payment_files(&self.asset, &sent).expect("the refund");
-        (transaction_of(&signed).expect("a transaction").compute_txid(), Some(files.consignment))
-    }
-}
-
-/// A wallet of the program `rgb-names`.
-struct Buyer {
-    folder: PathBuf,
-    electrum: String,
-}
-
-impl Buyer {
-    fn run<T: AsRef<str>>(&self, arguments: &[T]) -> Result<String, String> {
-        let folder = self.folder.to_str().expect("a path in UTF-8");
-        let arguments = arguments.iter().map(AsRef::as_ref);
-        program::run(&["wallet"].into_iter().chain(arguments).chain(["--wallet", folder]).collect::<Vec<_>>())
-    }
-
-    fn ok<T: AsRef<str>>(&self, arguments: &[T]) -> String {
-        let command = arguments.first().map(AsRef::as_ref).unwrap_or_default().to_owned();
-        self.run(arguments).unwrap_or_else(|e| panic!("{command}: {e}"))
-    }
-
-    fn advance(&self) -> String {
-        self.ok(&["advance"])
-    }
-
-    fn order(name: &str, currency: &str, more: &[&str]) -> Vec<String> {
-        let term = TERM.to_string();
-        let order = [&["buy", name, "--term", &term, "--currency", currency], more].concat();
-        order.into_iter().map(str::to_owned).collect()
-    }
-
-    fn buy(&self, name: &str, currency: &str, more: &[&str]) -> Result<String, String> {
-        self.run(&Self::order(name, currency, more))
-    }
-
-    /// Starts a purchase that the scenario can stop.
-    fn start(&self, name: &str, currency: &str) -> Child {
-        let mut command = Command::new(program::path());
-        command.arg("wallet").args(Self::order(name, currency, &[])).arg("--wallet").arg(&self.folder);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("the program starts")
-    }
-
-    /// The settled units of an asset and those that the wallet can send.
-    fn units(&self, asset: &str) -> (u64, u64) {
-        let known = self.ok(&["assets"]);
-        let line = known.lines().find(|line| line.starts_with(asset)).expect("the asset");
-        let number = |word: &str| {
-            let (_, rest) = line.split_once(word).expect("a number");
-            rest.split(',').next().and_then(|text| text.trim().parse().ok()).expect("a number")
-        };
-        (number("settled "), number("spendable "))
-    }
-
-    fn satoshis(&self) -> u64 {
-        let balance = self.ok(&["balance"]);
-        let confirmed = program::field(&balance, "confirmed").and_then(|text| text.strip_suffix(" sat"));
-        confirmed.and_then(|text| text.parse().ok()).expect("satoshis")
-    }
-
-    /// The wallet of rgb-lib in the folder, while the program does not run.
-    fn rgb(&self) -> Rgb {
-        let seed = fs::read_to_string(self.folder.join("seed")).expect("a seed");
-        Rgb::open(&self.folder.join("rgb-lib"), BitcoinNetwork::Regtest, seed.trim(), &self.electrum).expect("a wallet")
-    }
-
-    /// The line of the status about an order for a name.
-    fn order_line(&self, name: &str) -> String {
-        let status = self.ok(&["status"]);
-        let mut lines = status.lines().filter(|line| line.starts_with(&format!("{name}: order ")));
-        lines.next_back().unwrap_or_default().to_owned()
-    }
-}
-
-/// The lines of an output that report a broken promise.
-fn faults(output: &str) -> Vec<&str> {
-    output.lines().filter(|line| line.contains(BROKEN)).collect()
-}
 
 /// A free name, its price, its entry and the next append.
 fn good_purchase(w: &mut World, alice: &Buyer) {
@@ -475,7 +123,7 @@ fn other_answers(w: &mut World, bob: &Buyer) {
     };
     passes(w);
     // one publisher is too few
-    let few = Buyer { folder: w.folder.path().join("few"), electrum: bob.electrum.clone() };
+    let few = Buyer { folder: w.path("few").into(), electrum: bob.electrum.clone() };
     let mut settings = w.settings();
     settings.truncate(settings.len() - 2);
     few.ok(&[vec!["create".into()], settings].concat());
@@ -500,7 +148,7 @@ fn other_answers(w: &mut World, bob: &Buyer) {
     // the operator holds its answer until the log has another sale of the name
     w.next_offer(Word::Yes);
     w.service.change(|script| script.held = Some(ORDER));
-    let program = bob.start("bruno", BITCOIN);
+    let program = bob.start(&Buyer::order("bruno", BITCOIN, &[]));
     wait("the order arrives", || !w.service.asked(ORDER).is_empty());
     w.write(&[sale("bruno", 4, w.newest() + 40)]);
     w.blocks(DEPTH.into());
@@ -787,12 +435,10 @@ fn killed(w: &mut World, dora: &Buyer) {
             program.wait().expect("the program ends");
         };
         w.service.change(|script| script.held = Some(ORDER));
-        stop(w, dora.start(name, &currency), ORDER);
+        stop(w, dora.start(&Buyer::order(name, &currency, &[])), ORDER);
         w.service.go_on();
         w.service.change(|script| script.held = Some(PAYMENT));
-        let mut advance = Command::new(program::path());
-        advance.args(["wallet", "advance", "--wallet"]).arg(&dora.folder).stdout(Stdio::null());
-        stop(w, advance.spawn().expect("the program starts"), PAYMENT);
+        stop(w, dora.start(&["advance"]), PAYMENT);
         let orders = w.service.asked(ORDER);
         assert!(orders.len() == 2 && orders[0].body == orders[1].body, "{orders:?}");
         w.service.go_on();
@@ -851,11 +497,7 @@ fn renewals(w: &mut World, alice: &Buyer, dora: &Buyer) {
             assert!(refusal.contains(&format!("name its token, which is {token}")), "{refusal}");
         }
         buyer.ok(&[&order[..], &more].concat());
-        let offer = w.service.offer();
-        let line = Line::Renewal { label: b"alice".into(), token: offer.token, end: offer.end };
-        w.write(&[line]);
-        w.blocks(DEPTH.into());
-        let output = buyer.advance();
+        let output = w.enter(buyer);
         assert!(output.contains(&format!("the name works until height {}", old + TERM)), "{output}");
         assert_eq!(end(&alice.ok(&["names"])), old + TERM);
     }
@@ -863,9 +505,8 @@ fn renewals(w: &mut World, alice: &Buyer, dora: &Buyer) {
 
 /// The seed alone brings a bought name back.
 fn restored(w: &World, alice: &Buyer) {
-    let again = Buyer { folder: w.folder.path().join("restored"), electrum: alice.electrum.clone() };
-    let seed = alice.folder.join("seed").to_str().expect("a path in UTF-8").to_owned();
-    let output = again.ok(&[vec!["restore".into(), "--seed".into(), seed], w.settings()].concat());
+    let (again, output) = w.restore(alice, "restored", None);
+    let output = output.expect("a restored wallet");
     assert!(output.contains("the wallet has the token"), "{output}");
     assert_eq!(again.ok(&["names"]), alice.ok(&["names"]));
 }
@@ -873,17 +514,7 @@ fn restored(w: &World, alice: &Buyer) {
 /// The token of a used name moves to a buyer. A backup file brings the bought name back.
 fn resold(w: &mut World, alice: &Buyer, dora: &Buyer) {
     let held = alice.ok(&["names"]);
-    let invoice = dora.ok(&["name", "invoice", "alice", "--fee-rate", "2"]);
-    alice.ok(&["name", "sell", "alice", &invoice, "--fee-rate", "2"]);
-    assert!(!dora.ok(&["names"]).contains("alice: "));
-    dora.advance();
-    alice.advance();
-    for _ in 0..DEPTH {
-        w.blocks(1);
-        dora.advance();
-        alice.advance();
-    }
-    dora.ok(&["name", "accept", "alice"]);
+    w.resell(alice, dora, "alice");
     let bought = dora.ok(&["names"]);
     assert_eq!(
         bought,
@@ -891,15 +522,9 @@ fn resold(w: &mut World, alice: &Buyer, dora: &Buyer) {
     );
     assert!(!alice.ok(&["names"]).contains("alice: "));
 
-    let path = |name: &str| w.folder.path().join(name).to_str().expect("a path in UTF-8").to_owned();
-    let (file, password) = (path("backup"), path("password"));
-    fs::write(&password, "a password for a test").expect("a file");
-    fs::set_permissions(&password, fs::Permissions::from_mode(0o600)).expect("a private file");
-    dora.ok(&["backup", "--out", &file, "--password-file", &password]);
-    let again = Buyer { folder: w.folder.path().join("from-backup"), electrum: dora.electrum.clone() };
-    let seed = dora.folder.join("seed").to_str().expect("a path in UTF-8").to_owned();
-    let from = ["restore", "--seed", &seed, "--backup", &file, "--password-file", &password].map(str::to_owned);
-    again.ok(&[from.to_vec(), w.settings()].concat());
+    let file = w.backup(dora, "backup");
+    let (again, output) = w.restore(dora, "from-backup", Some(&file));
+    output.expect("a restored wallet");
     let restored = again.ok(&["names"]);
     assert_eq!(restored.lines().next(), Some(&*held), "{restored}");
 }

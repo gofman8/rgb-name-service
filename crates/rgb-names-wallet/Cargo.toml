@@ -13,6 +13,7 @@ rgb-names.workspace = true
 rgb-names-chain.workspace = true
 rgb-names-resolver.workspace = true
 rgb-names-verify.workspace = true
+rgb-ops = { workspace = true, features = ["electrum_blocking"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
@@ -22,4 +23,3 @@ thiserror.workspace = true
 rgb-invoicing.workspace = true
 rgb-names-check.workspace = true
 rgb-names-testkit.workspace = true
-rgb-ops.workspace = true

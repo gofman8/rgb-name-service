@@ -13,6 +13,16 @@ use crate::rgb::{Moving, ReceiveOrder, SPARE_VALUE, Target};
 use crate::store::{Invoice, Purchase, Record};
 use crate::wallet::Wallet;
 
+/// An invoice for the token of a name, with what the log says about the name now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenInvoice {
+    pub token: String,
+    pub invoice: Invoice,
+    pub end: u32,
+    /// The entry of the seller is final.
+    pub is_final: bool,
+}
+
 /// What the buyer of a name wants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PurchaseRequest {
@@ -26,25 +36,40 @@ pub struct PurchaseRequest {
 
 impl Wallet {
     /// Gives an invoice for the token of a name that another wallet holds now. [`Wallet::advance`] takes the token and
-    /// checks the name again. A second call gives the same invoice while it is valid.
-    pub fn token_invoice(&mut self, label: &str, request: &PurchaseRequest, now: u64) -> Result<Purchase, WalletError> {
+    /// checks the name again. A second call reads the log again and gives the same invoice while it is valid. It gives
+    /// none if the name has another token since then.
+    pub fn token_invoice(
+        &mut self,
+        label: &str,
+        request: &PurchaseRequest,
+        now: u64,
+    ) -> Result<TokenInvoice, WalletError> {
         Self::check_fee_rate(request.fee_rate)?;
         let proxy = self.settings.rgb_proxy.clone().ok_or(WalletError::NoProxy)?;
         self.check()?;
+        let is_final = self.fresh_names(now)?.names.is_final(label.as_bytes());
         let (held, token) = self.holder(label, now)?;
-        let is_final = self.names(now)?.is_final(label.as_bytes());
         if self.token_output(&token)?.is_some() {
             return Err(WalletError::Known);
         }
         let name = self.state.names.get(label).cloned().unwrap_or_default();
-        if let Some(purchase) = name.purchase.filter(|purchase| purchase.token == token) {
+        if let Some(purchase) = name.purchase {
             // nobody can pay the invoice of a failed receive any more
             let open = self.payment(&purchase)?.filter(|payment| payment.status != TransferStatus::Failed);
-            if open.as_ref().is_some_and(|payment| payment.txid.is_some()) {
+            let is_paid = open.as_ref().is_some_and(|payment| payment.txid.is_some());
+            let is_open = open.is_some() && now < purchase.invoice.expires;
+            if purchase.token != token && (is_paid || is_open) {
+                // a paid purchase ends when its token arrives
+                if !is_paid {
+                    self.end_purchase(label, End::OldInvoice(token.clone()))?;
+                }
+                return Err(WalletError::NewToken(token));
+            }
+            if is_paid {
                 return Err(WalletError::PurchaseRuns);
             }
-            if open.is_some() && now < purchase.invoice.expires {
-                return Ok(purchase);
+            if is_open {
+                return Ok(TokenInvoice { token, invoice: purchase.invoice, end: held.end, is_final });
             }
         }
         if request.valid < INVOICE_MARGIN + LEAST_TIME {
@@ -76,9 +101,10 @@ impl Wallet {
         };
         let received = self.rgb.receive(order, target);
         let (text, receive) = self.with_free_output(received, request.fee_rate, SPARE_VALUE)?;
-        let purchase = Purchase { token, invoice: Invoice { text, expires }, end: held.end, is_final, receive };
-        self.change_name(label, |name| (name.purchase, name.end) = (Some(purchase.clone()), None))?;
-        Ok(purchase)
+        let invoice = Invoice { text, expires };
+        let purchase = Purchase { token: token.clone(), invoice: invoice.clone(), receive };
+        self.change_name(label, |name| (name.purchase, name.end) = (Some(purchase), None))?;
+        Ok(TokenInvoice { token, invoice, end: held.end, is_final })
     }
 
     /// Sends the token of an own name to an invoice that names exactly this token. The transaction follows when the

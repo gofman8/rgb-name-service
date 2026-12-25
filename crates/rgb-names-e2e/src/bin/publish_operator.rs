@@ -1,8 +1,7 @@
 //! The writer of the operator program with its signers and offline keys gives each operation to two publisher programs,
 //! which have a node each.
-use std::fs::{self, Permissions};
+use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -15,7 +14,7 @@ use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
 use rgb_names::audit_log::writer::{SEQUENCE, append};
 use rgb_names::audit_log::{Id, Leaf, Rules};
 use rgb_names::spec::RULE_SET;
-use rgb_names_e2e::stack::{Node, PASSWORD, USER, now};
+use rgb_names_e2e::stack::{Node, PASSWORD, USER, now, secret_file};
 use rgb_names_e2e::test_operator::test_keys;
 use rgb_names_e2e::{PublisherProgram, Stack};
 use rgb_names_operator::journal::OwnLog;
@@ -93,18 +92,13 @@ fn main() {
     test.publishers.iter_mut().for_each(PublisherProgram::stop);
 }
 
-/// A file that only its owner can read.
-fn secret(path: PathBuf, text: &str) {
-    fs::write(&path, text).and_then(|()| fs::set_permissions(path, Permissions::from_mode(0o600))).expect("a file");
-}
-
 /// Writes the settings and the secrets of a program of the operator.
 fn write(folder: &Path, settings: &impl Serialize, key: Option<u8>) {
     fs::create_dir_all(folder).expect("a folder");
     fs::write(folder.join(SETTINGS), serde_json::to_vec(settings).expect("JSON")).expect("the settings");
-    secret(folder.join(LOGIN), &format!("{USER}:{PASSWORD}"));
+    secret_file(folder.join(LOGIN), &format!("{USER}:{PASSWORD}"));
     if let Some(byte) = key {
-        secret(folder.join(KEY), &format!("{byte:02x}").repeat(32));
+        secret_file(folder.join(KEY), &format!("{byte:02x}").repeat(32));
     }
 }
 

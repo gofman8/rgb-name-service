@@ -27,7 +27,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
-      - run: python3 -I scripts/accept.py --here dns sources new_log log log_random publish_log publish_name publish_ends publish_two publish_operator purchase
+      - run: python3 -I scripts/accept.py --here dns sources new_log log log_random publish_log publish_name publish_ends publish_two publish_operator
+      - if: failure()
+        run: tail -n 200 ../rgb-name-service-accept/here-logs*/*.log
+
+  wallets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 -I scripts/accept.py --here purchase token_coin renewal record_key payment_proof restored stops pay_names used_name lapsed_name
       - if: failure()
         run: tail -n 200 ../rgb-name-service-accept/here-logs*/*.log
 

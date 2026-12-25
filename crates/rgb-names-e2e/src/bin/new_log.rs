@@ -23,7 +23,7 @@ use rgb_names::token::{NAME, TICKER, details, sale_of, sold_token};
 use rgb_names_chain::at_newest_block;
 use rgb_names_check::{equal, refused};
 use rgb_names_e2e::servers::script;
-use rgb_names_e2e::stack::{Node, PASSWORD, USER, now};
+use rgb_names_e2e::stack::{Node, PASSWORD, USER, now, secret_file};
 use rgb_names_e2e::{Stack, program};
 use rgb_names_testkit::operator::key_pair;
 use rgb_names_testkit::{NETWORK, OFFER_KEY, TestKeys, public_key};
@@ -91,7 +91,7 @@ impl<'a> Maker<'a> {
         let key = public_key(OFFER_KEY).to_string();
         let rules = program::operator(&["rules", "--numbers", numbers, "--offer-key", &key]).expect("a rules field");
         let folder = tempfile::tempdir().expect("a folder");
-        fs::write(folder.path().join("login"), format!("{USER}:{PASSWORD}")).expect("a file");
+        secret_file(folder.path().join("login"), &format!("{USER}:{PASSWORD}"));
         let [log, link] = printed.map(script);
         Maker { stack, folder, rules, log, link }
     }

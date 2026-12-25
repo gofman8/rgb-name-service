@@ -271,6 +271,8 @@ pub enum End {
     BoughtLate(Says),
     /// The token arrived, but the log gives the name to this one.
     NewToken(String),
+    /// Nobody paid the invoice for the token before the log gave the name to this one.
+    OldInvoice(String),
     /// The token arrived with a history that a verifier refuses.
     NoProof(String),
     Number(NoNumber),
@@ -519,6 +521,9 @@ impl fmt::Display for End {
             }
             End::NewToken(token) => {
                 write!(f, "the token of the name arrived, but it is worthless: the log gives the name to {token}")
+            }
+            End::OldInvoice(token) => {
+                write!(f, "the log gives the name to {token} now, so the invoice for the earlier token buys nothing")
             }
             End::BoughtLate(says) => {
                 write!(f, "the token of the name arrived, but it is worthless: the log says {says} for this name")

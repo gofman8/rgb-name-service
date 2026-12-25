@@ -1,6 +1,7 @@
 //! What the regtest scenarios share. A scenario ends with a panic at the first wrong value.
 pub mod asset_wallet;
 pub mod dns_proxy;
+pub mod name_zone;
 pub mod program;
 pub mod proxy;
 pub mod publisher_program;
@@ -17,6 +18,7 @@ pub mod test_shop;
 
 pub use asset_wallet::AssetWallet;
 pub use dns_proxy::{DnsProxy, DnsReply};
+pub use name_zone::NameZone;
 pub use proxy::{Proxy, Reply};
 pub use publisher_program::PublisherProgram;
 pub use readers::Readers;

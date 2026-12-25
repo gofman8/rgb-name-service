@@ -244,10 +244,6 @@ pub struct Purchase {
     /// The asset ID of the token that the log gives the name.
     pub token: String,
     pub invoice: Invoice,
-    /// The end of the name when the wallet made the invoice.
-    pub end: u32,
-    /// The entry of the seller was final then.
-    pub is_final: bool,
     /// The receive of rgb-lib for the invoice.
     pub receive: i32,
 }
