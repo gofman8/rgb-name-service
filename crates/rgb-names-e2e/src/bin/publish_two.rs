@@ -5,6 +5,7 @@ use rgb_names::spec::{RULE_SET, free_root_id};
 use rgb_names::text::{Body, Signed, Signer, Statement};
 use rgb_names_chain::{SourceError, at_newest_block};
 use rgb_names_check::equal;
+use rgb_names_e2e::program::field;
 use rgb_names_e2e::stack::{now, reaches, wait};
 use rgb_names_e2e::test_dns::{DOMAINS, invoice_uri};
 use rgb_names_e2e::test_operator::test_keys;
@@ -283,6 +284,15 @@ fn log_of(test: &Test, files: &LogFiles, name: &str) -> (Vec<bitcoin::Txid>, Str
     (ids, read.unwrap().unwrap().says(name.as_bytes()).to_string())
 }
 
+/// The end of a name and its URI, which the program of the wallet finds with the log and the proof of this publisher.
+fn wallet(test: &Test, name: &str, from: &PublisherProgram) -> (String, String) {
+    let output = test.payer.program(name, &test.publishers[0], from).expect("an answer");
+    let field = |name| field(&output, name).unwrap_or_else(|| panic!("no {name}: {output}")).to_owned();
+    assert_eq!(field("mode"), "full");
+    let end = field("end of the name");
+    (end.split([' ', ';']).nth(1).expect("a block").to_owned(), field("URI"))
+}
+
 /// The answer of a publisher without a proof, and with a record that somebody changed.
 fn proof_of(test: &Test, publisher: &PublisherProgram, name: &str) -> (Result<String, String>, Option<u8>) {
     let files = publisher.logs(&LogFiles::new(NETWORK, RULE_SET, test.operator.root()));
@@ -306,16 +316,18 @@ fn proof_of(test: &Test, publisher: &PublisherProgram, name: &str) -> (Result<St
 fn fetched(test: &Test) {
     let first = &test.publishers[0];
     let empty = LogFiles::new(NETWORK, RULE_SET, test.operator.root());
-    let found = (empty.file(empty.root()).is_none(), log_of(test, &first.logs(&empty), ALICE));
-    let expected = (true, log_of(test, &test.operator.files, ALICE));
-    let fact = format!("{} operations, and the client says that {ALICE} is {}", found.1.0.len(), found.1.1);
+    let of_wallet = wallet(test, ALICE, first);
+    let found = (empty.file(empty.root()).is_none(), log_of(test, &first.logs(&empty), ALICE), of_wallet.0);
+    let expected = (true, log_of(test, &test.operator.files, ALICE), test.end.to_string());
+    let fact = format!("{} operations, and the wallet says that {ALICE} is held until {}", found.1.0.len(), found.2);
     equal("REQ-124", "log-fetched", found, expected, fact);
 
-    let found = (proof_of(test, first, ALICE), proof_of(test, first, BOB), test.pay(ALICE, first).map(|(uri, _)| uri));
+    let of_bob = wallet(test, BOB, first).1;
+    let found = (proof_of(test, first, ALICE), proof_of(test, first, BOB), [of_wallet.1, of_bob]);
     let good = |uri: String| (Ok(uri), Some(check::RECORD));
-    let expected = (good(test.uri(20)), good(test.uri(21)), Ok(test.uri(20)));
-    let fact = "the proofs of a token at its first coin and of one that moved pass the six checks, and a changed record \
-                fails the check 6";
+    let expected = (good(test.uri(20)), good(test.uri(21)), [20, 21].map(|n| test.uri(n)));
+    let fact =
+        format!("the wallet gets {:?}, and changed records fail the checks {:?}", found.2, [found.0.1, found.1.1]);
     equal("REQ-124", "proof-fetched", found, expected, fact);
 }
 
@@ -340,15 +352,17 @@ fn served_by_the_mirror(test: &mut Test, mirror: &PublisherProgram) {
 
     test.operator.prove(&test.stack);
     let empty = LogFiles::new(NETWORK, RULE_SET, test.operator.root());
-    let found = log_of(test, &mirror.logs(&empty), ALICE);
-    let fact = format!("{} operations without the publisher, and {ALICE} is {}", found.0.len(), found.1);
-    equal("REQ-124", "mirror-serves-log", found, log_of(test, &test.operator.files, ALICE), fact);
+    let of_wallet = wallet(test, ALICE, mirror);
+    let found = (log_of(test, &mirror.logs(&empty), ALICE), of_wallet.0);
+    let fact = format!("{} operations without the publisher, and {ALICE} is held until {}", found.0.0.len(), found.1);
+    let expected = (log_of(test, &test.operator.files, ALICE), renewed.to_string());
+    equal("REQ-124", "mirror-serves-log", found, expected, fact);
 
     let alone = [&test.publishers[0], mirror].map(|from| test.pay(ALICE, from));
     let good = || Ok((test.uri(25), test.operator.root().to_byte_array()));
     let stopped = alone[0].as_ref().err().cloned().unwrap_or_default();
-    let found = (both, alone[0].is_err(), alone[1].clone(), proof_of(test, mirror, BOB));
-    let expected = ([good(), good()], true, good(), (Ok(test.uri(21)), Some(check::RECORD)));
+    let found = (both, alone[0].is_err(), alone[1].clone(), of_wallet.1, proof_of(test, mirror, BOB));
+    let expected = ([good(), good()], true, good(), test.uri(25), (Ok(test.uri(21)), Some(check::RECORD)));
     let fact = format!("the publisher and the mirror give the proof; after its stop the publisher gives: {stopped}");
     equal("REQ-124", "mirror-serves-proof", found, expected, fact);
 

@@ -159,7 +159,7 @@ fn six_checks(test: &Test) {
     wait("the publishers read the chain", || {
         test.both(|publisher| publisher.get("/v1/status").1["block"].is_u64()) == [true; 2]
     });
-    refused("check-3-refused", check::LOG, 503, &good, "the publisher does not have the log of its root yet");
+    refused("check-3-refused", 3, 503, &good, "the publisher does not have the log of its root yet");
     for publisher in &test.publishers {
         assert_eq!(publisher.add_logs(&test.operator.files), 1);
     }
@@ -174,19 +174,19 @@ fn six_checks(test: &Test) {
     test.mine(1);
 
     let other_root = with(&|proof| proof.root = [0x55; 32]);
-    refused("check-1-refused", check::ROOT, 422, &other_root, "the publisher does not serve this root");
+    refused("check-1-refused", 1, 422, &other_root, "the publisher does not serve this root");
     let label = with(&|proof| proof.name = "alice!".into());
-    refused("check-2-refused", check::LABEL, 422, &label, &LabelError::Character.to_string());
+    refused("check-2-refused", 2, 422, &label, &LabelError::Character.to_string());
     let nobody = with(&|proof| proof.name = "nobody".into());
-    refused("check-4-refused", check::HELD, 422, &nobody, "the name is not held: the log says free");
+    refused("check-4-refused", 4, 422, &nobody, "the name is not held: the log says free");
     let other_token = with(&|proof| proof.consignment = bob.consignment.clone());
     let reason = answer(test.publishers[0].add_proof(&other_token)).2;
     assert!(reason.contains("contract"), "{reason}");
-    refused("check-5-refused", check::TOKEN, 422, &other_token, &reason);
+    refused("check-5-refused", 5, 422, &other_token, &reason);
     let other_signature = with(&|proof| proof.texts = vec![foreign.clone()]);
     let reason = Refused::Signature(Bip322Error::Signature.into());
     let reason = format!("no record verifies for this root, name and holder; text 0: {reason}");
-    refused("check-6-refused", check::RECORD, 422, &other_signature, &reason);
+    refused("check-6-refused", 6, 422, &other_signature, &reason);
 
     assert_eq!(test.both(|publisher| publisher.get("/v1/names/alice").0), [404; 2]);
     let statuses = test.both(|publisher| publisher.add_proof(&good).0);

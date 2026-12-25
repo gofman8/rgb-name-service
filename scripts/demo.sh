@@ -79,14 +79,17 @@ show() {
 # True if the result holds the text.
 has() { grep -qF -- "$1" "$folder/result"; }
 
-# Runs a command in this shell. Its result must hold the text.
+# Runs commands in this shell. Each of them has to work, and the result must hold the text.
 step() {
+  local is_wrong=
   say "$1" "$2"
-  if ! eval "$2" >"$folder/result" 2>&1; then
-    show
-    fail 'this command has failed'
-  fi
+  set +e
+  trap 'is_wrong=1' ERR
+  eval "$2" >"$folder/result" 2>&1
+  trap - ERR
+  set -e
   show
+  [ -z "$is_wrong" ] || fail 'this command has failed'
   [ -z "${3:-}" ] || has "$3" || fail "the expected result is: $3"
 }
 

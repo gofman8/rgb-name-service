@@ -1,15 +1,20 @@
 //! A program that pays names: it knows the key of the DNS root and the root ID, and has an own node.
+use std::fs;
+
 use bitcoin::Network;
 use rgb_names_chain::{Limits, Source, SourceError};
+use rgb_names_resolver::logs::id_text;
 use rgb_names_resolver::{Domains, Entry, Full, FullAnswer, Resolver};
 use rgb_names_testkit::NETWORK;
 use rgbstd::ContractId;
 
-use crate::stack::{core_at, now};
-use crate::{DnsProxy, PublisherProgram, Stack, TestDns};
+use crate::stack::{PASSWORD, USER, core_at, now};
+use crate::{DnsProxy, PublisherProgram, Stack, TestDns, program};
 
 pub struct TestPayer {
     dns: DnsProxy,
+    /// The key of the DNS root.
+    anchor: String,
     pub resolver: Resolver,
     root: ContractId,
     /// The RPC interface of the own node.
@@ -20,7 +25,7 @@ impl TestPayer {
     pub fn new(stack: &Stack, dns: &TestDns, root: ContractId) -> Self {
         let proxy = DnsProxy::recursive(stack.port(), dns.server);
         let resolver = Resolver::new(proxy.address()).with_anchors(vec![dns.anchor.clone()]);
-        TestPayer { dns: proxy, resolver, root, node: stack.core_url().into() }
+        TestPayer { dns: proxy, anchor: dns.anchor.to_string(), resolver, root, node: stack.core_url().into() }
     }
 
     /// A resolver that asks the same server.
@@ -37,5 +42,18 @@ impl TestPayer {
         };
         let name = format!("{name}@{}", zone.domain());
         full.resolve(&name, false, NETWORK, Some(&open), now).map_err(|e| e.to_string())
+    }
+
+    /// The same with the program `rgb-names`.
+    pub fn program(&self, name: &str, zone: &PublisherProgram, from: &PublisherProgram) -> Result<String, String> {
+        let folder = tempfile::tempdir().expect("a folder");
+        let login = folder.path().join("login");
+        fs::write(&login, format!("{USER}:{PASSWORD}")).expect("a file");
+        let (name, server) = (format!("{name}@{}", zone.domain()), self.dns.address().to_string());
+        let words = ["resolve", &name, "--network", "regtest", "--server", &server, "--anchor", &self.anchor];
+        let (root, from, login) =
+            (id_text(self.root), from.address().to_string(), login.to_str().expect("a path in UTF-8"));
+        let full = ["--root-id", &root, "--publisher", &from, "--core", &self.node, "--core-login", login];
+        program::run(&[&words[..], &full].concat())
     }
 }

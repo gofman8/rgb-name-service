@@ -4,13 +4,14 @@ use std::process::Command;
 
 use bitcoin::block::Header;
 use bitcoin::consensus::encode::serialize_hex;
+use bitcoin::hex::DisplayHex;
 use bitcoin::{BlockHash, OutPoint};
 use rgb_names::audit_log::Rules;
 use rgb_names::clock::now;
 use rgb_names::spec::RULE_SET;
 use rgb_names::text::Body;
 use rgb_names_chain::{OutputState, Source};
-use rgb_names_check::equal;
+use rgb_names_check::{equal, refused};
 use rgb_names_resolver::ResolveError;
 use rgb_names_testkit::free_name::marked_uri;
 use rgb_names_testkit::server::{Answer, node, unknown_transaction};
@@ -210,6 +211,82 @@ fn the_output_says_what_was_checked_and_whom_it_trusts() {
     let error = resolve(&zone, "alice@names.example", &by_arguments).unwrap_err();
     assert_eq!(error, "error: a readable name needs a source of Bitcoin data\n");
     assert!(full(&name, &[]).unwrap_err().contains("required"));
+}
+
+/// The holder of a sold name publishes a payment instruction, as a publisher gives it.
+fn publisher_of(name: &SoldName, uri: &str) -> TestPublisher {
+    let mut statement = name.statement(1, Body::Record { uri: uri.into() });
+    statement.expires = now() + HOUR;
+    let publisher = TestPublisher::new(name.operator.log_files(), MAX_PART);
+    publisher.set_proof(&Proof { texts: vec![name.owner.sign(statement).encode()], ..name.proof() });
+    publisher
+}
+
+#[test]
+fn the_full_mode_against_a_false_zone_a_false_root_and_an_old_log() {
+    let sold = |operator, owner| SoldName::new(operator, "alice", Owner::new(owner), 1_050);
+    let rules = |depth| Rules { rule_set: RULE_SET, ..regtest_rules(depth) };
+    let mut name = sold(Operator::new(rules(2), 1_000), 21);
+    let [first, wrong, next] = ["first", "wrong", "next"].map(|text| marked_uri(text, None));
+    let (zone, old) = (TestZone::new(now()), publisher_of(&name, &first));
+    let set = |uri: &str| {
+        ["names.example", "other.example"].iter().for_each(|domain| {
+            zone.set(&format!("alice@{domain}"), uri);
+        })
+    };
+    set(&first);
+    let folder = tempfile::tempdir().unwrap();
+    let path = |name: &str| folder.path().join(name).to_str().unwrap().to_owned();
+    fs::write(path("login"), "user:password").unwrap();
+    let root = name.operator.root().to_byte_array().to_lower_hex_string();
+    let ask = |chain: &TestChain, at: &str, more: &[&str]| {
+        let (node, login) = (node_with(chain), path("login"));
+        resolve(&zone, at, &[&["--core", &node, "--core-login", &login], more].concat())
+    };
+    let by_root = |chain: &TestChain, root: &str, from: &TestPublisher| {
+        ask(chain, "alice@names.example", &["--root-id", root, "--publisher", &from.address])
+    };
+    let answer = |output: &str| ["URI", "holder", "root"].map(|name| field(output, name).to_owned());
+    let holder = |name: &SoldName| format!("utxo:{}", name.token.coin);
+
+    let output = by_root(&name.operator.chain, &root, &old).unwrap();
+    let expected = [first.clone(), holder(&name), root.clone()];
+    equal("REQ-126", "full-check-ok", answer(&output), expected.clone(), field(&output, "holder"));
+    set(&wrong);
+    let detected = by_root(&name.operator.chain, &root, &old);
+    refused("REQ-126", "wrong-dns-record-detected", detected, &format!("gives {first}; pay to neither"));
+    set(&first);
+
+    // the file names the root of one domain, and nothing says which root the other one serves
+    let entry = json!({ "root": root, "publishers": [old.address] });
+    fs::write(path("domains.json"), json!({ "domains": { "names.example": entry } }).to_string()).unwrap();
+    let by_file = |at| ask(&name.operator.chain, at, &["--full", &path("domains.json")]);
+    let output = by_file("alice@names.example").unwrap();
+    let error = by_file("alice@other.example").unwrap_err();
+    assert!(error.contains("other.example"), "{error}");
+    let fact = format!("root {}, and for another domain: {}", field(&output, "root"), error.trim_end());
+    equal("REQ-126", "root-from-local-file", answer(&output), expected.clone(), fact);
+
+    // the domain serves the root of another operator, who sold the name too
+    let other = sold(Operator::new(rules(3), 1_000), 31);
+    let served = publisher_of(&other, &first);
+    let other_root = other.operator.root().to_byte_array().to_lower_hex_string();
+    let output = by_root(&other.operator.chain, &other_root, &served).unwrap();
+    assert_eq!(answer(&output), [first.clone(), holder(&other), other_root]);
+    let refusal = by_root(&other.operator.chain, &root, &served);
+    let reason = format!("the domain names.example serves another root than {root}, which the user names");
+    refused("REQ-126", "other-root-of-domain-refused", refusal, &reason);
+
+    // the holder sells the name on, and one publisher does not say so
+    name.move_to(Owner::new(22));
+    name.settle();
+    let new = publisher_of(&name, &next);
+    let of_old = by_root(&name.operator.chain, &root, &old).unwrap_err();
+    set(&next);
+    let output = by_root(&name.operator.chain, &root, &new).unwrap();
+    let fact = format!("the old log gives: {}; the new one {}", of_old.trim_end(), field(&output, "holder"));
+    let found = (of_old.contains("not proven"), answer(&output));
+    equal("REQ-126", "old-log-of-a-publisher-names-no-other-holder", found, (true, [next, holder(&name), root]), fact);
 }
 
 #[test]

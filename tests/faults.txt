@@ -131,7 +131,7 @@ file: crates/rgb-names-verify/src/logs.rs
 -            if drops {
 +            if drops && count == 0 {
 
-# The wallet of the buyer makes another token than the readers compute.
+# The token of a sale has another ticker than the rules say.
 [token-with-another-ticker]
 area: token
 case: REQ-20 fields-equal-the-rules
