@@ -346,7 +346,7 @@ impl TestShop {
 
     /// Writes a file of the operator that only its owner can read.
     pub fn write_secret(&self, name: &str, text: &str) {
-        secret_file(&self.home().join(name), text);
+        secret_file(self.home().join(name), text);
     }
 
     fn write_settings(&self) {
