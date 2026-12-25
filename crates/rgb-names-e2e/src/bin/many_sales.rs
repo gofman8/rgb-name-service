@@ -4,11 +4,11 @@ use rgb_names::audit_log::{Line, read_entry};
 use rgb_names_check::equal;
 use rgb_names_e2e::test_shop::{CONFIRMATIONS, UNIT, old_coin};
 use rgb_names_e2e::{TestBuyer, TestShop};
-use rgb_names_operator::fees::MAX_WAITING;
 use serde_json::json;
 
 /// The appends that wait at most, and two more sales.
-const SALES: usize = MAX_WAITING as usize + 2;
+const MOST: usize = 64;
+const SALES: usize = MOST + 2;
 
 fn main() {
     let mut shop = TestShop::new(|_| {});
@@ -27,15 +27,14 @@ fn main() {
     shop.block(&payments.iter().collect::<Vec<&Transaction>>());
     (1..CONFIRMATIONS).for_each(|_| assert!(shop.block(&[]) > 0));
 
-    let most = MAX_WAITING as usize;
     let service = shop.service.as_ref().expect("the service runs");
     let first = shop.waiting();
     let text = format!("{} appends wait for a block, and {} sales are paid", first.len(), SALES);
-    equal("REQ-84", "sixty-four-appends-wait", (first.len(), service.says("wait for a block")), (most, true), text);
+    equal("REQ-84", "sixty-four-appends-wait", (first.len(), service.says("wait for a block")), (MOST, true), text);
     shop.mine(1);
     let rest = shop.waiting();
     let text = format!("{} appends follow behind the block {}", rest.len(), shop.stack.height());
-    equal("REQ-84", "next-append-after-the-next-block", rest.len(), SALES - most, text);
+    equal("REQ-84", "next-append-after-the-next-block", rest.len(), SALES - MOST, text);
     shop.mine(2);
 
     let log = shop.log();

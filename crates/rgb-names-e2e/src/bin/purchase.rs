@@ -6,6 +6,7 @@ use bitcoin::hex::DisplayHex;
 use bitcoin::{Amount, Transaction, Txid};
 use rgb_lib::{Assignment, ReceiveAmountPolicy};
 use rgb_names::audit_log::Line;
+use rgb_names::offer::Offer;
 use rgb_names::token::details;
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_e2e::asset_wallet::{endpoint, recipient};
@@ -26,6 +27,9 @@ use serde_json::{Value, json};
 /// The fee rate that a user sets, in sat/vB.
 const SET_RATE: u64 = 7;
 const HOUR: u64 = 60 * 60;
+
+/// Changes an offer before the signature.
+type Fault = Box<dyn Fn(&mut Offer) + Send>;
 
 /// A free name, its price, its entry and the next append.
 fn good_purchase(w: &mut World, alice: &Buyer) {
@@ -296,6 +300,38 @@ fn refused_payments(w: &mut World, carol: &Buyer) {
     let new = w.token(&w.service.asked(ORDER)[0]);
     let fact = format!("{other} moved from {first} to {moved}, and the next order has {new}");
     holds("REQ-73", "moved-token-not-used-again", new != other, fact);
+}
+
+/// An offer with one fault gets no payment. The same order passes without the fault.
+fn false_offers(w: &mut World, dora: &Buyer) {
+    let (asset, units) = (w.asset.clone(), w.units.clone());
+    let more = w.till.sale_invoice(&asset, UNITS + 1, DEPTH, now()).expect("an invoice").0;
+    let with_proxy = w.issuer.invoice_for(&asset, UNITS, HOUR);
+    let pay_to = |invoice: String| move |offer: &mut Offer| offer.pay_to.clone_from(&invoice);
+    let offers: [(_, &str, _, Fault, _); 3] = [
+        ("dilan", BITCOIN, "amount-above-the-price-refused", Box::new(|offer| offer.amount += 1), "is above the price"),
+        ("dina", &units, "invoice-of-another-amount-refused", Box::new(pay_to(more)), "is for another amount"),
+        ("dolf", &units, "invoice-with-a-proxy-refused", Box::new(pay_to(with_proxy)), "names an RGB proxy"),
+    ];
+    for (name, currency, case, fault, says) in offers {
+        let mut order = |fault| {
+            w.next_offer(Word::Yes);
+            w.service.change(|script| script.fault = fault);
+            let output = dora.buy(name, currency, &[]).expect("an order");
+            assert_eq!(w.service.asked(ORDER).len(), 1, "{output}");
+            // the last line about this order
+            let said =
+                output.lines().rfind(|line| line.starts_with(&format!("{name}: "))).unwrap_or(&output).to_owned();
+            if w.payments().is_empty() { Err(said) } else { Ok(output) }
+        };
+        let before = dora.units(&asset);
+        refused("REQ-67", case, order(fault), says);
+        assert_eq!(dora.units(&asset), before);
+        let good = order(Box::new(|_| {}));
+        assert!(good.as_ref().is_ok_and(|output| output.contains("the operator accepted the payment ")), "{good:?}");
+        w.blocks(DEPTH.into());
+        dora.advance();
+    }
 }
 
 /// Entries that are not what the offer promises, for payments in bitcoin.
@@ -610,6 +646,7 @@ fn main() {
     sent_anyway(w, &dora);
     no_answer(w, &dora);
     killed(w, &dora);
+    false_offers(w, &dora);
     missing_entry(w, &erin);
     false_refund(w, &bob);
     wrong_entries(w, &bob);

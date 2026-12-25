@@ -266,7 +266,7 @@ impl Seller {
         let offer = signed.write().lines().map(str::to_owned).collect();
         let (payment, append, goes_back, refund) = Default::default();
         let entry = Entry { number, order: order.clone(), offer, receive, payment, append, goes_back, refund };
-        self.desk.write("a new offer", entry).map_err(later)?;
+        self.desk.write(entry).map_err(later)?;
         Ok(signed.write())
     }
 
@@ -354,7 +354,7 @@ impl Seller {
         self.keep_file(&deal, file).map_err(later)?;
         let payment = Some(Payment { txid, transaction: serialize_hex(tx), answer });
         let entry = Entry { payment, ..deal.entry.clone() };
-        let deal = self.desk.write("the answer to a payment", entry).map_err(later)?;
+        let deal = self.desk.write(entry).map_err(later)?;
         self.find(txid).map_err(later)?;
         if is_yes { self.send(&deal).map_err(later) } else { Ok(deal) }
     }
@@ -586,7 +586,7 @@ impl Seller {
         if let Some(payment) = &mut entry.payment {
             payment.answer = answer;
         }
-        self.desk.write("the answer to a sent payment", entry)
+        self.desk.write(entry)
     }
 
     /// Does the next thing for each offer that the seller can do alone. Gives a line for the person about each, and an
@@ -594,7 +594,7 @@ impl Seller {
     pub fn turn(&mut self) -> Vec<Result<String, String>> {
         let (status, mut lines) = (self.board.status(), vec![]);
         for deal in self.desk.shelf.all() {
-            if self.desk.is_stopped() || self.is_done(&deal) || self.resting.contains(&deal.id) {
+            if self.is_done(&deal) || self.resting.contains(&deal.id) {
                 continue;
             }
             let name = format!("{} ({})", deal.offer().label, deal.id.as_hex());
@@ -649,14 +649,14 @@ impl Seller {
             && self.is_own(payment.txid)?
         {
             let entry = Entry { payment: None, goes_back: None, ..deal.entry.clone() };
-            self.desk.write("a transaction of the wallet is no payment", entry)?;
+            self.desk.write(entry)?;
             return Ok(Some(format!("{} is a transaction of the wallet itself, so nothing goes back", payment.txid)));
         }
         let mut deal = deal.clone();
         let is_new = deal.entry.goes_back.is_none();
         if is_new {
             let entry = Entry { goes_back: Some(why.into()), ..deal.entry.clone() };
-            deal = self.desk.write("the decision for a refund", entry)?;
+            deal = self.desk.write(entry)?;
         }
         let refund = match known {
             Some(refund) if deal.asset().is_some() || self.is_known(&refund.txid) => refund,
@@ -677,7 +677,7 @@ impl Seller {
                     Some(known) => known,
                     None => {
                         let entry = Entry { refund: Some(refund.clone()), ..deal.entry.clone() };
-                        deal = self.desk.write("a signed refund", entry)?;
+                        deal = self.desk.write(entry)?;
                         refund
                     }
                 }
@@ -692,14 +692,14 @@ impl Seller {
                     let line = format!("the node refuses the refund {}: {reason}", refund.txid);
                     return Err(SellerError::NextBlock(line));
                 }
-                self.desk.end_bitcoin(&transaction_of(&refund.signed)?)?;
+                self.desk.send(&transaction_of(&refund.signed)?)?;
             }
         }
         if refund.is_sent {
             return Ok(None);
         }
         let entry = Entry { refund: Some(Refund { is_sent: true, ..refund.clone() }), ..deal.entry.clone() };
-        self.desk.write("a sent refund", entry)?;
+        self.desk.write(entry)?;
         let why = deal.entry.goes_back.clone().unwrap_or_default();
         Ok(Some(format!("the payment goes back with {}: {why}", refund.txid)))
     }
@@ -873,7 +873,7 @@ impl Sales for Seller {
         let deal = self.deal(offer)?;
         let append = AppendForm { txid: append.txid, file: BASE64_STANDARD.encode(&append.file) };
         if deal.entry.append.as_ref() != Some(&append) {
-            self.desk.write("the append for the buyer", Entry { append: Some(append), ..deal.entry.clone() })?;
+            self.desk.write(Entry { append: Some(append), ..deal.entry.clone() })?;
         }
         Ok(())
     }
@@ -882,7 +882,7 @@ impl Sales for Seller {
         let deal = self.deal(offer)?;
         if deal.entry.goes_back.is_none() {
             let entry = Entry { goes_back: Some(reason.into()), ..deal.entry.clone() };
-            self.desk.write("the decision for a refund", entry)?;
+            self.desk.write(entry)?;
         }
         Ok(())
     }

@@ -7,16 +7,18 @@ use bitcoin::key::TweakedPublicKey;
 use bitcoin::secp256k1::Secp256k1;
 use bitcoin::secp256k1::schnorr::Signature;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, Txid};
-use rgb_names::audit_log::{Leaf, Line, file, read_entry};
+use rgb_names::audit_log::{Leaf, file};
 use rgb_names::offer::Currency;
-use rgb_names::token::{Sale, sold_token_id};
+use rgb_names::token::Sale;
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_e2e::stack::{now, reaches, wait};
 use rgb_names_e2e::test_buyer::first_of;
 use rgb_names_e2e::test_operator::{paid, test_keys};
-use rgb_names_e2e::test_shop::{APPEND_BLOCKS, CONFIRMATIONS, FEE_RATE, PAY_BLOCKS, SATOSHIS, UNIT, UNITS, asset_text};
+use rgb_names_e2e::test_shop::{
+    APPEND_BLOCKS, CONFIRMATIONS, DEPTH, FEE_RATE, PAY_BLOCKS, SATOSHIS, UNIT, UNITS, asset_text,
+};
 use rgb_names_e2e::{TestBuyer, TestShop};
-use rgb_names_testkit::{NETWORK, OFFER_KEY, public_key};
+use rgb_names_testkit::{OFFER_KEY, public_key};
 use serde_json::{Value, json};
 
 /// The longest term of the root.
@@ -42,8 +44,10 @@ fn main() {
     let first = sale_in_an_asset(&mut shop, &mut buyer, &order);
     let second = sale_in_bitcoin(&mut shop, &mut buyer);
     let third = silent_signer(&mut shop, &mut buyer);
-    appends(&shop, &[("alice", first), ("bob", second), ("carol", third)]);
-    held_names(&mut shop);
+    let fourth = renewal(&shop, &mut buyer);
+    let written = [("sale", "alice", first), ("sale", "bob", second), ("sale", "carol", third)];
+    appends(&shop, &[&written[..], &[("renewal", "carol", fourth)]].concat());
+    held_names(&mut shop, &mut buyer);
 }
 
 fn amounts(shop: &TestShop, units_of_the_term: u64) -> Value {
@@ -73,12 +77,12 @@ fn prices(shop: &TestShop) {
 
 /// The answers to orders. Gives the order for the first sale, whose offer has ended.
 fn orders(shop: &TestShop, buyer: &mut TestBuyer) -> Value {
-    let token = buyer.token("alice");
+    let (id, token) = buyer.token_with_id("alice");
     let order = buyer.order_with("alice", LONGEST, true, &token);
     let signed = shop.offer(&order).expect("an offer");
     let (offer, height) = (signed.offer().clone(), shop.stack.height() as u32);
     signed.verify(&public_key(OFFER_KEY).serialize()).expect("the signature of the offer key");
-    let id = asset_text(&shop.asset);
+    let currency = asset_text(&shop.asset);
     let found = (offer.label.as_str(), offer.end, offer.currency.to_string(), offer.amount, offer.refund.as_str());
     let refund = order["refund"].as_str().expect("a text");
     let blocks = (offer.pay_until, offer.append_until);
@@ -86,12 +90,12 @@ fn orders(shop: &TestShop, buyer: &mut TestBuyer) -> Value {
         "REQ-66",
         "order-ok",
         (found, blocks),
-        (("alice", height + 1 + LONGEST, id, UNITS * 5, refund), (height + PAY_BLOCKS, height + APPEND_BLOCKS)),
+        (("alice", height + 1 + LONGEST, currency, UNITS * 5, refund), (height + PAY_BLOCKS, height + APPEND_BLOCKS)),
         format!("{} units until block {}, the append until block {}", offer.amount, blocks.0, blocks.1),
     );
-    let root = shop.root.to_byte_array();
-    let expected = sold_token_id(&root, NETWORK, "alice", &token).expect("a token");
-    equal("REQ-66", "token-id-computed", offer.token, expected, asset_name(&offer.token));
+    let named = asset_name(&offer.token);
+    let text = format!("the offer names {named}, and rgb-lib made {id}");
+    equal("REQ-66", "token-id-computed", named, id, text);
 
     let with = |token: Sale| {
         let mut order = order.clone();
@@ -200,9 +204,9 @@ fn sale_in_an_asset(shop: &mut TestShop, buyer: &mut TestBuyer, order: &Value) -
 /// The operator and the wallet send the payment. One publisher is silent when the append could go. Gives the newest
 /// block when the operator wrote.
 fn sale_in_bitcoin(shop: &mut TestShop, buyer: &mut TestBuyer) -> u32 {
-    let order = buyer.order("bob", UNIT, false);
+    let order = buyer.order("bob", 2 * UNIT, false);
     let offer = shop.offer(&order).expect("an offer");
-    assert_eq!((&offer.offer().currency, offer.offer().amount), (&Currency::Bitcoin, SATOSHIS));
+    assert_eq!((&offer.offer().currency, offer.offer().amount), (&Currency::Bitcoin, 2 * SATOSHIS));
     let paying = buyer.pay(&offer);
     assert_eq!(shop.hand_in(&paying), Ok(json!({ "yes": true })));
     let again = shop.stack.try_rpc("sendrawtransaction", json!([paying.question()["transaction"]]));
@@ -267,20 +271,43 @@ fn silent_signer(shop: &mut TestShop, buyer: &mut TestBuyer) -> u32 {
     height
 }
 
-/// The form of all appends in the log.
-fn appends(shop: &TestShop, sales: &[(&str, u32)]) {
+/// The holder pays for a longer term, and behind the append the same order gets the next term. Gives the newest block
+/// when the operator wrote.
+fn renewal(shop: &TestShop, buyer: &mut TestBuyer) -> u32 {
+    shop.mine(DEPTH);
+    let token = hex(&shop.deals("carol")[0].offer().token);
+    let order = buyer.renewal("carol", UNIT, false, &token);
+    let signed = shop.offer(&order).expect("an offer");
+    assert_eq!(shop.hand_in(&buyer.pay(&signed)), Ok(json!({ "yes": true })));
+    shop.mine(CONFIRMATIONS);
+    let height = shop.stack.height() as u32;
+    let (offer, append) = (signed.offer(), shop.waiting()[0]);
+    shop.mine(offer.pay_until - height);
+    let new = shop.offer(&order).expect("an offer");
+    let blocks = shop.stack.confirmations(&append);
+    let text = format!(
+        "the append {append} has {blocks} blocks, and the end of the same order goes from {} to {}",
+        offer.end,
+        new.offer().end,
+    );
+    let is_next = blocks > 0 && new.offer().end == offer.end + UNIT;
+    holds("REQ-66", "same-order-after-the-last-payment-block-new-offer", is_next, text);
+    height
+}
+
+/// The form of all appends in the log: the kind of each line, its name and the newest block when the operator wrote.
+fn appends(shop: &TestShop, written: &[(&str, &str, u32)]) {
     let (files, log) = (shop.published(0), shop.log());
     let keys = test_keys(0).public();
     let secp = Secp256k1::new();
     let mut before = log.appends().first().map(|_| log_start(shop)).expect("an append");
-    let (mut lines, mut signed, mut coins, mut fees) = (vec![], vec![], vec![], vec![]);
-    for append in log.appends() {
+    let (mut locks, mut signed, mut coins, mut fees, mut readable) = (vec![], vec![], vec![], vec![], vec![]);
+    let has = |bytes: &[u8], name: &str| bytes.windows(name.len()).any(|part| part == name.as_bytes());
+    for (append, (_, name, _)) in log.appends().iter().zip(written) {
+        readable.push(has(&append.entries.concat(), name));
         let tx = shop.stack.transaction(&append.tx);
         let spent = shop.stack.transaction(&before.txid).output[before.vout as usize].clone();
-        let entries: Vec<_> = append.entries.iter().map(|entry| read_entry(entry).expect("lines")).collect();
-        let [entry] = &entries[..] else { panic!("one entry") };
-        let [Line::Sale { label, .. }] = &entry[..] else { panic!("one sale") };
-        lines.push((String::from_utf8(label.clone()).expect("a label"), append.lock.expect("a height")));
+        locks.push(append.lock.expect("a height"));
         let hash = keys.signature_hash(&tx, std::slice::from_ref(&spent), 0, Leaf::Daily).expect("a hash");
         let signatures = tx.input[0].witness.iter().filter_map(|item| Signature::from_slice(item).ok());
         let signatures: Vec<_> = signatures.collect();
@@ -291,26 +318,28 @@ fn appends(shop: &TestShop, sales: &[(&str, u32)]) {
         fees.push((tx.input.len(), tx.input[0].previous_output == before, fee, tx.vsize() as u64));
         before = append.coin();
     }
-    let names: Vec<_> = sales.iter().map(|(name, _)| (*name).to_owned()).collect();
-    let found: Vec<_> = lines.iter().map(|(name, _)| name.clone()).collect();
-    let text = format!("{} appends for {}", lines.len(), found.join(", "));
-    equal("REQ-68", "one-line-in-one-append", found, names.clone(), text);
-    let locks: Vec<_> = lines.iter().map(|(_, lock)| *lock).collect();
+    let found = shop.lines();
+    let text = format!("{} appends: {}", found.len(), found.join(", "));
+    let lines = written.iter().map(|(kind, name, _)| format!("{kind} of {name}")).collect();
+    equal("REQ-68", "one-line-in-one-append", found, lines, text);
     let text = format!("the lock times are {locks:?}");
-    equal("REQ-68", "lock-time-is-the-newest-block", locks, sales.iter().map(|(_, block)| *block).collect(), text);
-    let text = "the commitment at output 0, the log address at output 1, and no other output";
-    equal("REQ-68", "next-log-coin-at-output-1", coins, vec![true; sales.len()], text);
+    equal("REQ-68", "lock-time-is-the-newest-block", locks, written.iter().map(|(.., block)| *block).collect(), text);
+    let good = coins.iter().filter(|is_good| **is_good).count();
+    let text = format!("{good} appends have only the commitment at output 0 and the log address at output 1");
+    equal("REQ-68", "next-log-coin-at-output-1", coins, vec![true; written.len()], text);
     let is_paid = |(inputs, is_next, fee, size): &(usize, bool, u64, u64)| {
         *inputs == 1 && *is_next && *fee >= FEE_RATE * size && *fee < 2 * FEE_RATE * size
     };
     let text = fees.iter().map(|(_, _, fee, size)| format!("{fee} sat for {size} vB")).collect::<Vec<_>>().join(", ");
     holds("REQ-68", "log-coin-pays-the-fee", fees.iter().all(is_paid), text);
     let bytes = file::save(files.file(shop.root).expect("the log")).expect("a file");
-    let is_there = |name: &String| bytes.windows(name.len()).any(|part| part == name.as_bytes());
-    let text = format!("the file of the log holds the words {}", names.join(", "));
-    holds("REQ-68", "label-readable-in-the-log", names.iter().all(is_there) && !is_there(&"dave".into()), text);
+    let found = ["alice", "bob", "carol", "dave"].map(|name| (name, has(&bytes, name)));
+    let count = readable.iter().filter(|is_there| **is_there).count();
+    let text = format!("{count} entries hold their label, and the file of the log holds the words {found:?}");
+    let expected = [("alice", true), ("bob", true), ("carol", true), ("dave", false)];
+    equal("REQ-68", "label-readable-in-the-log", (found, readable), (expected, vec![true; written.len()]), text);
     let text = format!("{} appends with a signature of each signer", signed.len());
-    equal("REQ-70", "both-signatures-in-each-append", signed, vec![[true, true]; sales.len()], text);
+    equal("REQ-70", "both-signatures-in-each-append", signed, vec![[true, true]; written.len()], text);
 }
 
 /// The first log coin.
@@ -320,7 +349,7 @@ fn log_start(shop: &TestShop) -> OutPoint {
 }
 
 /// The answers about names that somebody has, and those of an operator whose log coin is too small.
-fn held_names(shop: &mut TestShop) {
+fn held_names(shop: &mut TestShop, buyer: &mut TestBuyer) {
     refused("REQ-65", "taken-name-refused", shop.price("alice", UNIT, false), "taken");
     // the end of the longest term is some blocks nearer now
     let height = shop.stack.height() as u32;
@@ -330,6 +359,7 @@ fn held_names(shop: &mut TestShop) {
     equal("REQ-65", "price-for-a-renewal", renewal, Ok(amounts(shop, 1)), text);
     assert_eq!(shop.price("dave", UNIT, true), Err("not-held".into()));
 
+    let order = buyer.order("dave", UNIT, false);
     let usual = shop.settings["log"]["feeRate"].clone();
     shop.restart(|shop| shop.change(|settings| settings["log"]["feeRate"] = RATE_ABOVE_THE_COIN.into()));
     let mut answer = Err(String::new());
@@ -337,9 +367,14 @@ fn held_names(shop: &mut TestShop) {
         answer = shop.price("dave", UNIT, false);
         answer != Err("503".into())
     });
-    refused("REQ-65", "empty-log-coin-no-offer", answer, "log-coin");
-    shop.restart(|shop| shop.change(|settings| settings["log"]["feeRate"] = usual));
+    let offer = |shop: &TestShop| shop.offer(&order).map(|signed| signed.offer().label.clone());
+    let at_the_high_rate = (answer, offer(shop));
+    shop.restart(|shop| shop.change(|settings| settings["log"]["feeRate"] = usual.clone()));
     wait("the operator reads its log", || shop.price("dave", UNIT, false).is_ok());
+    let found = (at_the_high_rate, offer(shop));
+    let text = format!("the price and the offer at {RATE_ABOVE_THE_COIN} sat/vB, and the offer at {usual}: {found:?}");
+    let no = || "log-coin".to_owned();
+    equal("REQ-65", "empty-log-coin-no-offer", found, ((Err(no()), Err(no())), Ok("dave".into())), text);
 
     // a payment needs its confirmations and one block more before the last grace block
     let grace = 8;

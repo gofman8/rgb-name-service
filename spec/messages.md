@@ -53,7 +53,7 @@ The answer is `{"amounts": {"bitcoin": "<satoshis>", "<contract ID>": "<units>"}
 | --- | --- |
 | `root`, `name`, `term` | as above |
 | `currency` | `bitcoin` or a contract ID |
-| `refund` | the Bitcoin address or the RGB witness invoice of the wallet for a refund |
+| `refund` | the Bitcoin address or the RGB witness invoice of the wallet for a refund. An invoice is valid for 30 more days or longer |
 | `first` | only for a sale: `txid`, `vout`, `time` and `random` of the token |
 | `token` | only for a renewal: the token ID of the name |
 
@@ -83,11 +83,11 @@ The answer is `{"yes": true}` or `{"no": "<reason>"}`. The wallet asks the same 
 | `term-maximum` | The rules would cut the end |
 | `too-late` | The append could come after the last grace block |
 | `currency` | The operator does not take this currency |
-| `refund` | The refund address or invoice is not for this currency and network |
+| `refund` | The refund address or invoice is not for this currency and network, or the invoice is valid for less than 30 days |
 | `first-coin` | The first coin does not exist, is spent, or is the null output |
 | `log-coin` | The log coin cannot pay for another append |
 | `stopped` | The operator writes nothing into the log at the moment |
-| `no-offer` | The operator has no offer with this digest |
+| `no-offer` | The operator has no offer with this digest, or its wallet does not have the invoice of the offer |
 | `late` | The last payment block has come |
 | `paid` | The offer has another payment |
 | `line` | The line of the offer would not do what it says any more |

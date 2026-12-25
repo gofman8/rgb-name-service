@@ -1,15 +1,18 @@
 //! An asset of the schema BFA pays for names with the real programs. A small server stands in the place of the chain on
 //! which its units are locked, and the operator asks it through a proxy.
+use std::iter;
+
 use rgb_names_check::{equal, holds};
 use rgb_names_e2e::other_chain::CHAIN;
 use rgb_names_e2e::shop_wallets::trade;
+use rgb_names_e2e::test_service::world::BITCOIN;
 use rgb_names_e2e::test_shop::{CONFIRMATIONS, DEPTH, UNITS, asset_text};
 use rgb_names_e2e::{AssetWallet, OtherChain, Proxy, Reply, Servers, TestShop};
 use serde_json::json;
 
 /// The units of the wallet at the start.
 const STOCK: u64 = 100;
-/// The most calls of the wallet until the operator answers again.
+/// The most calls of a wallet until the operator answers it.
 const TRIES: usize = 5;
 
 fn main() {
@@ -35,6 +38,7 @@ fn main() {
     shop.restart(|shop| shop.change(|settings| settings["sales"]["assets"] = json!([form])));
     shop.settle();
     let wallet = shop.wallet("wallet", &["--chain", &format!("{CHAIN}={direct}")]);
+    let other = shop.wallet("other", &[]);
     shop.mine(1);
     shop.give(&wallet, STOCK);
 
@@ -46,16 +50,20 @@ fn main() {
 
     proxy.change(|_, _, _| Reply::Silence);
     let said = trade(&wallet, "buy", "second", &id);
+    // the operator answers one question after the other, so the yes to a payment in bitcoin comes behind this one
+    let first = iter::once_with(|| trade(&other, "buy", "third", BITCOIN));
+    let mut tries = first.chain(iter::repeat_with(|| other.advance())).take(TRIES);
+    assert!(tries.any(|output| output.contains("third: the operator accepted the payment ")));
     let (asked, start) = (proxy.calls().len(), shop.stack.height());
-    let is_paid = said.contains("accepted") || !shop.payments(start, "second").is_empty();
+    let is_kept = shop.deals("second").iter().any(|deal| deal.entry.payment.is_some());
+    let is_paid = said.contains("accepted") || is_kept || !shop.payments(start, "second").is_empty();
     let last = said.lines().last().unwrap_or_default();
     let fact = format!("{asked} question to the silent server, and the wallet says: {last}");
     holds("REQ-106", "silent-chain-server-nothing-accepted", asked > 0 && !is_paid, fact);
     proxy.honest();
-    // the operator still waits for the answer to its old question, and the wallet waits as long as the operator lets it
-    let is_yes = |line: &&str| line.starts_with("second: the operator accepted the payment ");
-    let mut tries = (0..TRIES).map(|_| wallet.advance());
-    let yes = tries.find_map(|output| output.lines().find(is_yes).map(str::to_owned)).expect("a yes");
+    let output = wallet.advance();
+    let yes = output.lines().find(|line| line.starts_with("second: the operator accepted the payment "));
+    let yes = yes.unwrap_or_else(|| panic!("no yes: {output}"));
     shop.mine(CONFIRMATIONS + DEPTH);
     wallet.advance();
     let (paid, sold) = (shop.payments(start, "second").len(), shop.sales_of("second").len());

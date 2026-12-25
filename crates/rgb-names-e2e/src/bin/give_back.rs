@@ -1,5 +1,4 @@
 //! The payments that the operator sends back, and those that it does not.
-use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
 use bitcoin::{ScriptBuf, Txid};
 use rgb_names::offer::SignedOffer;
 use rgb_names::token::Sale;
@@ -85,10 +84,10 @@ fn returned(shop: &TestShop, buyer: &mut TestBuyer, other: &mut TestBuyer) {
     let text = format!("no refund at {} confirmations, and {at_three:?} at {CONFIRMATIONS}", CONFIRMATIONS - 1);
     let found = (early, at_three.map(|refund| refund.is_some()));
     equal("REQ-83", "no-refund-before-the-confirmations", found, ([None, None], [true, true]), text);
-    let units = take_units(shop, buyer, &after_no);
+    let units = buyer.units_back(shop, &after_no);
     let text = format!("{units} units come back, all that the refused payment had");
     equal("REQ-83", "payment-after-a-no-returned", units, less, text);
-    let (units, sales) = (take_units(shop, buyer, &burnt), shop.sales_of("burnt").len());
+    let (units, sales) = (buyer.units_back(shop, &burnt), shop.sales_of("burnt").len());
     let text = format!("{units} units come back, and the log has {sales} sale of the name");
     equal("REQ-83", "spent-first-coin-returned", (units, sales), (burnt.offer.offer().amount, 0), text);
 
@@ -113,7 +112,7 @@ fn returned(shop: &TestShop, buyer: &mut TestBuyer, other: &mut TestBuyer) {
     let text = format!("a question with another address gives {unknown_field:?}, and {back} pays it {to_another} sat");
     let found = (unknown_field, to_another);
     equal("REQ-83", "other-refund-address-not-used", found, (Err("400".into()), 0), text);
-    let units = take_units(shop, buyer, &late);
+    let units = buyer.units_back(shop, &late);
     let text = format!("{units} units come back, {} blocks behind the last payment block", at - start - PAY_BLOCKS);
     let found = (units, shop.sales_of("late").len());
     equal("REQ-83", "late-asset-payment-returned", found, (late.offer.offer().amount, 0), text);
@@ -126,7 +125,7 @@ fn returned(shop: &TestShop, buyer: &mut TestBuyer, other: &mut TestBuyer) {
         shop.block(&[]);
     }
     let after = refund(shop, &bare);
-    let units = take_units(shop, buyer, &bare);
+    let units = buyer.units_back(shop, &bare);
     let found = (before, after.is_some(), units, shop.sales_of("bare").len());
     let text = format!("{units} units come back at the last append block {last}");
     let expected = (None, true, bare.offer.offer().amount, 0);
@@ -136,31 +135,35 @@ fn returned(shop: &TestShop, buyer: &mut TestBuyer, other: &mut TestBuyer) {
     equal("REQ-83", "replaced-late-payment-gives-no-refund", found, (None, 0), text);
 }
 
-/// The buyer takes the units of a refund, which gets a block. Gives how many more it has then.
-fn take_units(shop: &TestShop, buyer: &mut TestBuyer, paying: &Paying) -> u64 {
-    let answer = shop.ask_as("192.0.2.1", "payment", &paying.question()).1;
-    let file = answer["refund"]["consignment"].as_str().expect("a transfer file");
-    let id: Txid = answer["refund"]["txid"].as_str().expect("an ID").parse().expect("an ID");
-    let before = buyer.units();
-    let file = BASE64_STANDARD.decode(file).expect("Base64");
-    buyer.take_refund(&paying.offer.offer().refund, &file);
-    shop.block(&[&shop.stack.transaction(&id)]);
-    buyer.units() - before
+/// The offer that the operator gives for the same order again.
+fn again(shop: &TestShop, order: &Value) -> Result<String, String> {
+    shop.offer(order).map(|signed| signed.write())
 }
 
 /// The program does not run from the payment until the last append block.
 fn passed(shop: &mut TestShop, buyer: &mut TestBuyer) {
     shop.mine(1);
     let coin = old_coin(&shop.stack);
-    let offer = offer(shop, buyer, "passed", true, &coin);
+    let order = buyer.order_with("passed", UNIT, true, &coin);
+    let offer = shop.offer(&order).expect("an offer");
     let paying = buyer.pay(&offer);
     assert_eq!(shop.hand_in(&paying), yes());
     shop.restart(|shop| shop.stack.mine(APPEND_BLOCKS.into()));
     shop.settle();
-    let units = take_units(shop, buyer, &paying);
+    let tip = shop.stack.height();
+    let back = refund(shop, &paying).expect("a refund");
+    let text =
+        format!("one offer until the refund {back} has a block, also at block {tip} behind the last payment block");
+    equal("REQ-66", "same-order-same-offer", again(shop, &order), Ok(offer.write()), text);
+    let units = buyer.units_back(shop, &paying);
     let text = format!("{units} units come back behind the last append block {}", paying.offer.offer().append_until);
     let found = (units, shop.sales_of("passed").len());
     equal("REQ-83", "last-append-block-passed-returned", found, (paying.offer.offer().amount, 0), text);
+    let new = shop.offer(&order).expect("an offer");
+    let (tip, blocks, until) = (shop.stack.height() as u32, shop.stack.confirmations(&back), new.offer().pay_until);
+    let text = format!("the refund {back} has {blocks} block, and the same order gets an offer until block {until}");
+    let is_new = until == tip + PAY_BLOCKS && new.offer().pay_to != offer.offer().pay_to;
+    holds("REQ-66", "same-order-after-the-last-payment-block-new-offer", is_new && blocks > 0, text);
 }
 
 /// A signer is silent from the confirmations until the last append block.
@@ -169,10 +172,14 @@ fn begun(shop: &mut TestShop, buyer: &mut TestBuyer) {
     shop.mine(CONFIRMATIONS);
     let coin = old_coin(&shop.stack);
     let order = buyer.order_with("begun", LONG, true, &coin);
-    let paying = buyer.pay(&shop.offer(&order).expect("an offer"));
+    let offer = shop.offer(&order).expect("an offer");
+    let paying = buyer.pay(&offer);
     assert_eq!(shop.hand_in(&paying), yes());
     shop.signers[1] = None;
     shop.mine(APPEND_BLOCKS + 1);
+    let behind = shop.stack.height() as u32 - offer.offer().pay_until;
+    let text = format!("an accepted payment keeps its offer {behind} blocks behind the last payment block");
+    equal("REQ-66", "same-order-same-offer", again(shop, &order), Ok(offer.write()), text);
     let before = (refund(shop, &paying), shop.sales_of("begun").len());
     shop.start_signer(1);
     wait("the append of the sale", || !shop.stack.mempool().is_empty());
@@ -183,4 +190,5 @@ fn begun(shop: &mut TestShop, buyer: &mut TestBuyer) {
         shop.stack.height() as u32 - CONFIRMATIONS - paying.offer.offer().append_until,
     );
     equal("REQ-83", "begun-append-not-returned", (before, after), ((None, 0), (None, 1)), text);
+    assert_eq!(again(shop, &order), Err("taken".into()), "the offer has ended with the block of its append");
 }

@@ -23,7 +23,7 @@ use rgb_names_wallet::rgb::check::{TransferCheck, asset_id};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use crate::desk::{BACKUP, Copy, Desk, SellerError, Stop};
+use crate::desk::{BACKUP, Copy, Desk, SellerError};
 use crate::journal::JOURNAL;
 use crate::keys::{KeyError, OwnKey};
 use crate::node;
@@ -199,7 +199,7 @@ pub struct Worker {
 }
 
 /// Opens the program in its folder. The worker runs in one thread, and the front answers in all others.
-pub fn open(folder: &Path, stop: Stop) -> Result<(Front, Worker), ServiceError> {
+pub fn open(folder: &Path) -> Result<(Front, Worker), ServiceError> {
     let form = OperatorForm::load(folder)?;
     let (log, form) = (form.log, form.sales.ok_or(SettingsError::NoSales)?);
     form.check(&log)?;
@@ -246,7 +246,7 @@ pub fn open(folder: &Path, stop: Stop) -> Result<(Front, Worker), ServiceError> 
         lowest_fee_rate: form.lowest_fee_rate,
     };
     let node = log.node.connect(folder, network)?;
-    let desk = Desk::new(rgb, node, shelf.clone(), copy, stop);
+    let desk = Desk::new(rgb, node, shelf.clone(), copy);
     let seller = Seller::new(shop.clone(), ways, key, check, desk, writer.board());
     let (questions, waiting) = sync_channel(QUEUE);
     let front = Front { shop, board: writer.board(), held: seller.held(), shelf, questions };
@@ -279,13 +279,10 @@ fn say(line: &str) {
 }
 
 impl Worker {
-    /// Works until a test stops the program or nobody can ask any more.
+    /// Works until nobody can ask any more.
     pub fn run(mut self) {
         loop {
             let goes_on = self.work();
-            if self.seller.desk.is_stopped() {
-                return;
-            }
             // the next step comes at its time, also if questions wait
             let end = Instant::now() + if goes_on { Duration::ZERO } else { PAUSE };
             loop {
@@ -430,9 +427,9 @@ impl Worker {
             });
             self.tell(line);
         }
-        if is_new && self.sells_for_assets && !self.seller.desk.is_stopped() {
+        if is_new && self.sells_for_assets {
             match self.seller.keep_outputs() {
-                Ok(0) | Err(SellerError::Stopped(_)) => {}
+                Ok(0) => {}
                 Ok(count) => self.tell(format!("the wallet makes {count} outputs for refunds")),
                 Err(e) => self.tell(format!("the wallet has no outputs for refunds: {e}")),
             }

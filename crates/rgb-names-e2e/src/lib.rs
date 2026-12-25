@@ -8,6 +8,7 @@ pub mod proxy;
 pub mod publisher_program;
 pub mod readers;
 pub mod servers;
+pub mod shop_stops;
 pub mod shop_wallets;
 pub mod stack;
 pub mod test_buyer;

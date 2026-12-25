@@ -3,10 +3,11 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use bitcoin::Txid;
 use rgb_lib::Assignment::Fungible;
 use rgb_names::token::details;
 use rgb_names_check::holds;
@@ -28,6 +29,8 @@ const DATABASE: &str = "rgb_lib_db";
 /// The files of rgb-lib with a payment that began and with its transfer file.
 const BEGUN: &str = "unsigned.psbt";
 const TRANSFER: &str = "consignment_out.rgb";
+/// The time of the first run of the program to a pipe. Each next run has twice the time.
+const TO_THE_PIPE: Duration = Duration::from_millis(100);
 /// The most runs of the program for one stop.
 const TRIES: u32 = 10;
 
@@ -59,6 +62,9 @@ enum Did {
     RgbLib(&'static str),
     /// It wrote the transfer file of the payment.
     Transfer,
+    /// rgb-lib holds the coins of the payment in bitcoin, and a pipe in the place of the new order file keeps the
+    /// program there.
+    Held,
     /// It wrote the bought name to its state.
     State,
 }
@@ -74,12 +80,13 @@ const BEFORE_THE_ORDER: [Stop; 6] = [
     (Stage::Question, Did::Order),
     (Stage::Question, Did::Ask(ORDER)),
 ];
-const BEFORE_THE_PAYMENT: [Stop; 7] = [
+const BEFORE_THE_PAYMENT: [Stop; 8] = [
     (Stage::Offer, Did::Order),
     (Stage::Offer, Did::Send),
     (Stage::Offer, Did::RgbLib(BEGUN)),
     (Stage::Offer, Did::RgbLib(TRANSFER)),
     (Stage::Offer, Did::Transfer),
+    (Stage::Offer, Did::Held),
     (Stage::Payment, Did::Order),
     (Stage::Payment, Did::Ask(PAYMENT)),
 ];
@@ -148,6 +155,11 @@ impl<'a> Run<'a> {
         self.buyer.rgb().tokens_with(&details(&w.root(), self.name)).expect("the tokens")
     }
 
+    /// The payments in bitcoin whose coins rgb-lib holds.
+    fn held(&self) -> Vec<Txid> {
+        self.buyer.rgb().open_bitcoin().expect("the open payments")
+    }
+
     /// True if the state of the wallet has the token of the name.
     fn has_name(&self) -> bool {
         let state = fs::read(self.buyer.folder.join("state.json")).expect("the state");
@@ -170,13 +182,19 @@ impl<'a> Run<'a> {
                 |path: &PathBuf| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(DATABASE));
             files(&folder).into_iter().filter(is_part)
         };
-        for _ in 0..TRIES {
+        let new = self.file.with_extension("new");
+        for run in 0..TRIES {
             match did {
                 Did::Ask(path) => w.service.change(|script| script.held = Some(path)),
                 Did::Send => electrum.change(|method, _, answer| match method {
                     BROADCAST => Reply::Silence,
                     _ => answer.into(),
                 }),
+                Did::Held => {
+                    // a kill can leave the new file behind
+                    fs::remove_file(&new).ok();
+                    assert!(Command::new("mkfifo").arg(&new).status().expect("mkfifo starts").success());
+                }
                 _ => {}
             }
             let start = SystemTime::now();
@@ -190,6 +208,7 @@ impl<'a> Run<'a> {
                 Did::Send => electrum.calls().iter().any(|(method, _)| method == BROADCAST),
                 Did::Token => database().any(|path| fs::read(path).is_ok_and(|file| has_text(&file, &token))),
                 Did::RgbLib(name) => files(&folder).iter().any(|path| path.ends_with(name) && is_new(path)),
+                Did::Held => start.elapsed().is_ok_and(|time| time > TO_THE_PIPE * 2_u32.pow(run)),
                 Did::Transfer => self.file.with_extension("transfer").exists(),
                 Did::State => self.has_name(),
             };
@@ -208,10 +227,16 @@ impl<'a> Run<'a> {
             program.kill().expect("the program is killed");
             program.wait().expect("the program ends");
             w.service.go_on();
-            let is_there =
-                is_there && self.stage() == stage && (!matches!(did, Did::Token) || self.tokens(w).len() == 1);
-            if matches!(did, Did::Send) {
-                electrum.honest();
+            let is_right = || match did {
+                Did::Token => self.tokens(w).len() == 1,
+                Did::Held => self.held().len() == 1,
+                _ => true,
+            };
+            let is_there = is_there && self.stage() == stage && is_right();
+            match did {
+                Did::Send => electrum.honest(),
+                Did::Held => fs::remove_file(&new).expect("the pipe"),
+                _ => {}
             }
             if is_there || self.stage() > stage {
                 return is_there;
@@ -233,8 +258,8 @@ impl<'a> Run<'a> {
         w.blocks(DEPTH.into());
     }
 
-    /// True if the order is final, and the wallet has one token and the name and has paid once. Gives also what it
-    /// measured. No other order of the wallet is open.
+    /// True if the order is final, and the wallet has one token and the name, has paid once and holds no coins for
+    /// another payment. Gives also what it measured. No other order of the wallet is open.
     fn check(&self, w: &World) -> (bool, String) {
         let tokens = self.tokens(w);
         let place = tokens.first().map(|token| self.buyer.rgb().token_output(token).expect("the outputs"));
@@ -248,10 +273,13 @@ impl<'a> Run<'a> {
         };
         let names = self.buyer.ok(&["names"]);
         let line = names.lines().find(|line| line.starts_with(&format!("{}: until height {}", self.name, self.end)));
-        let is_good = tokens.len() == 1 && is_here && payments.len() == 1 && paid == price && line.is_some();
+        let held = self.held().iter().filter(|txid| !payments.contains(*txid)).count();
+        let is_good =
+            tokens.len() == 1 && is_here && payments.len() == 1 && paid == price && held == 0 && line.is_some();
         let kind = if self.currency == BITCOIN { "sat" } else { "units" };
         let line = line.unwrap_or("no name");
-        let fact = format!("{} token, {} payment of {paid} {kind}, {line}", tokens.len(), payments.len());
+        let (tokens, payments) = (tokens.len(), payments.len());
+        let fact = format!("{tokens} token, {payments} payment of {paid} {kind}, {held} other with held coins, {line}");
         (is_good && self.stage() == Stage::End, fact)
     }
 }
@@ -279,6 +307,7 @@ fn stops_of(stops: &[Stop], currency: &str, is_renewal: bool) -> Vec<Stop> {
     let is_bitcoin = currency == BITCOIN;
     let has = |(stage, did): &Stop| match (stage, did) {
         (_, Did::RgbLib(_) | Did::Transfer) => !is_bitcoin,
+        (_, Did::Held) => is_bitcoin,
         (_, Did::Token | Did::State) => !is_renewal,
         (Stage::Order, Did::Send) => !is_renewal && is_bitcoin,
         (Stage::Offer, Did::Send) => !is_renewal && !is_bitcoin,

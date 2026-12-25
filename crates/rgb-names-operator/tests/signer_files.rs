@@ -6,14 +6,16 @@ use std::thread;
 use bitcoin::Transaction;
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
 use common::{DAILY, FEE, Lab, Program, body, pays};
-use rgb_names_check::{equal, holds, refused};
+use rgb_names_check::{holds, refused};
 use rgb_names_operator::keys::{OwnKey, Way};
 use rgb_names_operator::signer::Request;
 use rgb_names_testkit::{Dice, TestKeys, entry, sale};
 
 /// The threads, each with a signer of its own, and the changed requests of each one.
 const THREADS: u64 = 4;
-const REQUESTS: usize = 2_600;
+const REQUESTS: usize = 2_900;
+/// All threads together send at least so many requests with changed bytes.
+const LEAST: usize = 10_000;
 /// So many of them come before the signer has to have signed anything on the log coin. Each of these can ask the node.
 const BEFORE: usize = REQUESTS / 8;
 
@@ -102,16 +104,18 @@ fn changed(dice: &mut Dice, good: &[u8], file: &[u8], start: usize) -> Vec<u8> {
             bytes.extend(end);
         }
     }
-    if json != good {
-        return json;
-    }
-    format!(r#"{{"logs":["{}"],"others":[]}}"#, BASE64_STANDARD.encode(bytes)).into_bytes()
+    if json != good { json } else { with_file(&bytes) }
 }
 
-/// Sends changed requests to a signer. Gives the number of answers with a signature. All of them have to belong to one
-/// append of the good line, whose output 1 can only fall, which is a higher fee. Before the first signature a request
-/// can also change the lock time.
-fn damage(seed: u64) -> usize {
+/// The body of a request with this file.
+fn with_file(file: &[u8]) -> Vec<u8> {
+    format!(r#"{{"logs":["{}"],"others":[]}}"#, BASE64_STANDARD.encode(file)).into_bytes()
+}
+
+/// Sends changed requests to a signer. Gives the number of requests whose bytes are not the good ones, and the number of
+/// answers with a signature. All of them have to belong to one append of the good line, whose output 1 can only fall,
+/// which is a higher fee. Before the first signature a request can also change the lock time.
+fn damage(seed: u64) -> (usize, usize) {
     let mut dice = Dice(seed);
     let mut lab = Lab::new(100, 2);
     lab.start_signer(1, DAILY[0]);
@@ -121,6 +125,7 @@ fn damage(seed: u64) -> usize {
     let good = lab.append(&[entry(&[sale("bob", 2, 130)])], &[], FEE);
     let request = lab.request(&good);
     let (json, start) = (body(&request), lab.log().file(None).len());
+    assert_eq!(with_file(&request.logs[0]), json);
     let keys = TestKeys::new(DAILY, common::OFFLINE).public();
     let key = OwnKey::read(&common::key_text(DAILY[0])).unwrap();
     let sign = |tx: &Transaction| key.sign(&keys, tx, std::slice::from_ref(&output), Way::Daily).unwrap();
@@ -142,7 +147,7 @@ fn damage(seed: u64) -> usize {
         found
     };
 
-    let mut signed = 0;
+    let (mut differ, mut signed) = (0, 0);
     for n in 0..REQUESTS {
         if n == BEFORE && versions(&lab).is_empty() {
             assert_eq!(lab.signers[0].sign(&json), Ok(sign(&good.tx)));
@@ -154,7 +159,9 @@ fn damage(seed: u64) -> usize {
             let new = lab.special(&entries, &[coin], pays(&output.script_pubkey, value), good.tx.lock_time);
             common::body(&lab.request(&new))
         } else {
-            changed(&mut dice, &json, &request.logs[0], start)
+            let body = changed(&mut dice, &json, &request.logs[0], start);
+            differ += usize::from(body != json);
+            body
         };
         if let Ok(signatures) = lab.signers[0].sign(&body) {
             assert!(versions(&lab).iter().any(|built| sign(built.tx()) == signatures), "seed {seed}, request {n}");
@@ -165,7 +172,7 @@ fn damage(seed: u64) -> usize {
     let last = versions(&lab).pop().unwrap();
     let again = lab.signers[0].sign(&common::body(&lab.request(&last.witness)));
     assert_eq!(again, Ok(sign(last.tx())), "seed {seed}");
-    signed
+    (differ, signed)
 }
 
 /// A record that the program cannot read is no record that it may forget.
@@ -201,9 +208,11 @@ fn a_damaged_record_starts_no_signer() {
 fn changed_bytes_give_no_new_signature() {
     let seed = Dice::seed();
     let threads: Vec<_> = (0..THREADS).map(|n| thread::spawn(move || damage(seed.wrapping_add(n)))).collect();
-    let signed: Vec<_> = threads.into_iter().map(|thread| thread.join().map_err(|_| "the check ended")).collect();
-    let count = THREADS as usize * REQUESTS;
-    let fact = format!("{count} changed requests, {signed:?} with a signature of the same append, seed {seed}");
-    let ended = signed.iter().all(Result::is_ok);
-    equal("REQ-89", "changed-requests-get-no-new-signature", (ended, count >= 10_000), (true, true), fact);
+    let ended: Result<Vec<_>, _> =
+        threads.into_iter().map(|thread| thread.join().map_err(|_| "a check ended")).collect();
+    let counts = ended.as_deref().unwrap_or_default();
+    let count = counts.iter().map(|(differ, _)| differ).sum::<usize>();
+    let signed: Vec<_> = counts.iter().map(|(_, signed)| signed).collect();
+    let fact = format!("{count} requests with changed bytes, {signed:?} answers sign the same append, seed {seed}");
+    holds("REQ-89", "changed-requests-get-no-new-signature", ended.is_ok() && count >= LEAST, fact);
 }

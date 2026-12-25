@@ -12,14 +12,16 @@ use rgb_lib_released::wallet::{
     SinglesigKeys, Wallet, WalletData, WitnessData,
 };
 use rgb_lib_released::{AssetSchema, Assignment, BitcoinNetwork, ReceiveAmountPolicy};
-use rgb_names::offer::Currency;
+use rgb_names::offer::{Currency, SignedOffer};
 use rgb_names::token::{self, Sale, details, sale_of, sold_token};
 use rgb_names_check::{equal, holds};
 use rgb_names_e2e::asset_wallet::endpoint;
 use rgb_names_e2e::servers::script;
-use rgb_names_e2e::stack::{now, wait};
-use rgb_names_e2e::test_service::world::{BITCOIN, Buyer, DEPTH, SATS, STOCK, TERM, UNITS, World};
+use rgb_names_e2e::stack::{Stack, now, wait};
+use rgb_names_e2e::test_service::world::{BITCOIN, Buyer, DEPTH, SATS, STOCK, UNITS, World};
 use rgb_names_e2e::test_service::{ORDER, Word};
+use rgb_names_e2e::test_shop::{self, CONFIRMATIONS, asset_text};
+use rgb_names_e2e::{Servers, TestShop};
 use rgb_names_testkit::NETWORK;
 use rgb_names_wallet::rgb::sale::transaction_of;
 use rgb_names_wallet::service::{Question, Said, Service, Token};
@@ -27,6 +29,8 @@ use rgbstd::containers::FileContent;
 use tempfile::TempDir;
 
 const DAY: u64 = 24 * 60 * 60;
+/// How long an invoice for a refund is valid. The operator asks for 30 days.
+const REFUND_TIME: u64 = 60 * DAY;
 /// The value of a free output, and the satoshis on an output that takes units.
 const OUTPUT: u32 = 3_000;
 const DUST: u64 = 600;
@@ -46,7 +50,7 @@ struct Released {
 
 impl Released {
     /// A new wallet with bitcoin and so many free outputs. One output takes so many assets.
-    fn new(w: &mut World, outputs: u8, assets: u32) -> Self {
+    fn new(stack: &Stack, servers: &Servers, outputs: u8, assets: u32) -> Self {
         let folder = tempfile::tempdir().expect("a folder");
         let data = WalletData {
             data_dir: folder.path().to_str().expect("a path in UTF-8").into(),
@@ -60,10 +64,11 @@ impl Released {
         };
         let keys = generate_keys(BitcoinNetwork::Regtest, WitnessVersion::Taproot);
         let mut wallet = Wallet::new(data, SinglesigKeys::from_keys(&keys, None)).expect("a wallet");
-        w.stack.pay(&script(&wallet.get_address().expect("an address")), Amount::from_sat(100_000));
-        w.blocks(1);
+        stack.pay(&script(&wallet.get_address().expect("an address")), Amount::from_sat(100_000));
+        stack.mine(1);
+        stack.wait_same_tip();
         let options = OnlineOptions {
-            indexer_config: IndexerConfig::Electrum { url: format!("tcp://{}", w.servers.electrum) },
+            indexer_config: IndexerConfig::Electrum { url: format!("tcp://{}", servers.electrum) },
             skip_consistency_check: false,
             vanilla_sync_lookback: 20,
             failed_witness_receive_grace_secs: 3_600,
@@ -73,8 +78,9 @@ impl Released {
         let online = wallet.go_online(options).expect("the consistency check passes");
         let made = wallet.create_utxos(online, false, Some(outputs), Some(OUTPUT), RATE, false);
         assert_eq!(made.expect("free outputs"), outputs);
-        w.blocks(1);
-        Released { wallet, online, proxy: endpoint(&w.servers), folder }
+        stack.mine(1);
+        stack.wait_same_tip();
+        Released { wallet, online, proxy: endpoint(servers), folder }
     }
 
     fn refresh(&mut self) {
@@ -132,26 +138,26 @@ impl Released {
         (transaction_of(&signed).expect("a transaction"), file)
     }
 
-    /// Buys a name for units. Gives its first coin.
-    fn buy(&mut self, w: &mut World, name: &str) -> OutPoint {
-        let root = w.root();
+    /// Orders a name for units and makes the payment, which nobody has yet.
+    fn order(&mut self, shop: &TestShop, operator: &Service, name: &str) -> Ordered {
+        let root = shop.root.to_byte_array();
         let (_, sale) = self.make_token(&details(&root, name));
-        let (asset, policy) = (Some(w.asset.clone()), ReceiveAmountPolicy::Whatever);
-        let (units, end) = (Assignment::Fungible(UNITS), now() + DAY);
+        let (asset, policy) = (Some(shop.asset.clone()), ReceiveAmountPolicy::Whatever);
+        let (units, end) = (Assignment::Fungible(test_shop::UNITS), now() + REFUND_TIME);
         let refund = self.wallet.witness_receive(None, asset, units, policy, end, vec![], DEPTH, None, None, None);
         let refund = refund.expect("an invoice").invoice;
-        w.next_offer(Word::Yes);
-        let operator = Service::new(w.service.address.parse().expect("an address"));
-        let question = Question { root: &root, name, term: TERM };
-        let currency = Currency::parse(&w.units).expect("a currency");
+        let question = Question { root: &root, name, term: test_shop::UNIT };
+        let currency = Currency::parse(&asset_text(&shop.asset)).expect("a currency");
         let offer = operator.order(question, currency, &refund, Token::New(&sale)).expect("an answer");
         let offer = offer.expect("an offer");
-        let (transaction, file) = self.payment(&w.asset, UNITS, &offer.offer().pay_to);
-        let said = operator.pay(&offer.offer().digest(), &transaction, Some(&file));
-        assert_eq!(said, Ok(Said { no: None, append: None, refund: None }));
-        let to = recipient(&offer.offer().pay_to, UNITS).recipient_id;
+        let (transaction, file) = self.payment(&shop.asset, test_shop::UNITS, &offer.offer().pay_to);
+        Ordered { first: sale.first_coin, offer, transaction, file }
+    }
+
+    /// The operator has accepted the payment.
+    fn accepted(&mut self, ordered: &Ordered) {
+        let to = recipient(&ordered.offer.offer().pay_to, test_shop::UNITS).recipient_id;
         self.wallet.provide_out_of_band_ack(self.online, to).expect("a sent payment");
-        sale.first_coin
     }
 
     /// Takes the transfer file of a refund.
@@ -161,6 +167,14 @@ impl Released {
         let path = path.to_str().expect("a path in UTF-8").to_owned();
         self.wallet.provide_out_of_band_consignment(self.online, path, vec![]).expect("a good transfer file");
     }
+}
+
+/// An order with its payment.
+struct Ordered {
+    first: OutPoint,
+    offer: SignedOffer,
+    transaction: Transaction,
+    file: Vec<u8>,
 }
 
 fn recipient(invoice: &str, units: u64) -> Recipient {
@@ -208,7 +222,8 @@ fn token_from_the_issue_on(w: &mut World, alice: &Buyer) {
     sold_token(&w.root(), NETWORK, "anna", &first).expect("a token").save(&mut contract).expect("a contract");
     let file = w.path("anna.rgb");
     fs::write(&file, contract).expect("a file");
-    let mut buyer = Released::new(w, 1, 1);
+    let mut buyer = Released::new(&w.stack, &w.servers, 1, 1);
+    w.publish();
     let invoice = buyer.invoice_for_token(&file, &token);
     let sent = alice.ok(&["name", "sell", "anna", &invoice, "--fee-rate", "2"]);
     for _ in 0..=DEPTH {
@@ -315,44 +330,51 @@ fn first_send_after_a_restore(w: &mut World, bob: &Buyer, coins: &[(String, OutP
     stays(w, &again, "send-after-restore-leaves-token", coins, &fact);
 }
 
-/// Another wallet program puts the units and the token on one coin. With two coins the same program gets its name.
-fn two_assets_on_a_coin(w: &mut World) {
-    let asset = w.asset.clone();
-    let mut facts = vec![];
+/// Another wallet program puts the units and the token on one coin and buys from the real operator. With two coins the
+/// same program gets its name.
+fn two_assets_on_a_coin(stack: Stack) {
+    let mut shop = TestShop::on(stack, |_| {});
+    let servers = Servers::of(&shop.stack);
+    let operator = Service::new(shop.doors.service.parse().expect("an address"));
+    let asset = shop.asset.clone();
+    let (mut found, mut facts) = (vec![], vec![]);
     for (name, outputs, assets) in [("clara", 2, 1), ("cora", 1, 2)] {
-        let mut wallet = Released::new(w, outputs, assets);
+        let mut wallet = Released::new(&shop.stack, &servers, outputs, assets);
         let invoice = wallet.hidden_invoice();
-        w.issuer.send(&asset, Units::Fungible(UNITS), &invoice);
-        for _ in 0..DEPTH {
+        shop.issuer.send(&asset, Units::Fungible(test_shop::UNITS), &invoice);
+        for _ in 0..CONFIRMATIONS {
             wallet.refresh();
-            w.issuer.refresh();
-            w.blocks(1);
+            shop.issuer.refresh();
+            shop.mine(1);
         }
         wallet.refresh();
-        w.issuer.refresh();
-        assert_eq!(wallet.settled(&asset), UNITS);
+        shop.issuer.refresh();
+        assert_eq!(wallet.settled(&asset), test_shop::UNITS);
         let units = wallet.outputs_of(&asset);
-        let first = wallet.buy(w, name);
-        assert_eq!(units.contains(&first), assets == 2);
-        w.blocks(DEPTH.into());
-        // an operator writes no entry for a token whose first coin is spent
-        let (length, is_unspent) = (w.operator.log().txs().len(), w.stack.is_unspent(&first));
-        if is_unspent {
-            w.write(&[w.line()]);
-        } else {
-            let (_, file) = w.pay_units_back(&w.payment());
-            wallet.take(&file.expect("a transfer file"));
+        let ordered = wallet.order(&shop, &operator, name);
+        assert_eq!(units.contains(&ordered.first), assets == 2);
+        let digest = ordered.offer.offer().digest();
+        let ask = || operator.pay(&digest, &ordered.transaction, Some(&ordered.file)).expect("an answer");
+
+        let is_yes = ask() == Said { no: None, append: None, refund: None };
+        wallet.accepted(&ordered);
+        shop.mine(CONFIRMATIONS + test_shop::DEPTH);
+        let said = ask();
+        let is_unspent = shop.stack.is_unspent(&ordered.first);
+        if let Some(file) = said.refund.and_then(|refund| refund.consignment) {
+            wallet.take(&file);
         }
-        w.blocks(DEPTH.into());
+        shop.mine(test_shop::DEPTH);
         wallet.refresh();
-        facts.push((is_unspent, w.operator.log().txs().len() - length, wallet.settled(&asset)));
+        let (lines, back) = (shop.sales_of(name).len(), wallet.settled(&asset));
+        let coin = if is_unspent { "unspent" } else { "spent" };
+        facts.push(format!(
+            "the first coin of {name} is {coin}: {lines} line in the log and {back} units in the wallet"
+        ));
+        found.push((is_yes, is_unspent, said.append.is_some(), lines, back));
     }
-    let fact = format!(
-        "units on another coin: {} append and {} units left; units on the first coin: {} appends and {} units back",
-        facts[0].1, facts[0].2, facts[1].1, facts[1].2
-    );
-    let wanted = vec![(true, 1, 0), (false, 0, UNITS)];
-    equal("REQ-102", "two-assets-on-a-coin-give-a-refund", facts, wanted, fact);
+    let wanted = vec![(true, true, true, 1, 0), (true, false, false, 0, test_shop::UNITS)];
+    equal("REQ-102", "two-assets-on-a-coin-give-a-refund", found, wanted, facts.join("; "));
 }
 
 fn main() {
@@ -363,5 +385,5 @@ fn main() {
     token_from_the_issue_on(w, &alice);
     let coins = payments(w, &bob);
     first_send_after_a_restore(w, &bob, &coins);
-    two_assets_on_a_coin(w);
+    two_assets_on_a_coin(world.stack);
 }

@@ -109,7 +109,7 @@ pub async fn serve(front: Front, limits: Limits, listener: TcpListener) -> io::R
     axum::serve(gate, router.into_make_service_with_connect_info::<Peer>()).await
 }
 
-/// Counts a question before its body is read.
+/// Counts a question before its body is read, and keeps nothing of the body of a refused one.
 async fn count(
     State(limits): State<Arc<Limits>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
@@ -118,18 +118,29 @@ async fn count(
 ) -> Response {
     match limits.questions.count(limits.client(peer, request.headers())) {
         Ok(()) => next.run(request).await,
-        Err(wait) => (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, wait.to_string())]).into_response(),
+        Err(wait) => match read_body(request.into_body(), 0).await {
+            Ok(_) => (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, wait.to_string())]).into_response(),
+            Err(status) => status.into_response(),
+        },
     }
 }
 
-/// Reads the body up to a limit. A client reads no answer while it still sends, so the rest of a longer body is thrown
-/// away before the answer.
+/// Reads the body of a question up to a limit.
 async fn receive(State(limit): State<usize>, request: Request, next: Next) -> Response {
-    let (head, mut body) = request.into_parts();
+    let (head, body) = request.into_parts();
+    match read_body(body, limit).await {
+        Ok(Some(bytes)) => next.run(Request::from_parts(head, Body::from(bytes))).await,
+        Ok(None) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+/// None: the body is longer than the limit. A client reads no answer while it still sends, so the rest of such a body is
+/// read too and thrown away.
+async fn read_body(mut body: Body, limit: usize) -> Result<Option<Vec<u8>>, StatusCode> {
     let (mut bytes, mut size) = (vec![], 0);
     while let Some(frame) = poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await {
-        let Ok(frame) = frame else { return StatusCode::BAD_REQUEST.into_response() };
-        let part = frame.into_data().unwrap_or_default();
+        let part = frame.map_err(|_| StatusCode::BAD_REQUEST)?.into_data().unwrap_or_default();
         size += part.len();
         if size <= limit {
             bytes.extend_from_slice(&part);
@@ -137,10 +148,7 @@ async fn receive(State(limit): State<usize>, request: Request, next: Next) -> Re
             break;
         }
     }
-    if size > limit {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-    }
-    next.run(Request::from_parts(head, Body::from(bytes))).await
+    Ok((size <= limit).then_some(bytes))
 }
 
 /// None: the body has a wrong form.
@@ -191,6 +199,9 @@ async fn payment(State(front): State<Front>, body: Bytes) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::TcpStream;
+
     use rgb_names_resolver::http::{Address, Client, HttpError};
     use tokio::runtime::Runtime;
 
@@ -213,5 +224,30 @@ mod tests {
                 assert!(matches!(answer, Err(HttpError::Status { status: 413, .. })), "{size}: {answer:?}");
             }
         }
+    }
+
+    /// A client that is above its limit sends its body later than the head. An answer before the body can get lost.
+    #[test]
+    fn a_client_above_its_limit_gets_the_answer_behind_its_body() {
+        const WAIT: Duration = Duration::from_millis(200);
+        let runtime = Runtime::new().unwrap();
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let address = listener.local_addr().unwrap();
+        let limits = Arc::new(Limits { client_header: None, questions: Rate::new(MINUTE, 0) });
+        let router = Router::new().route("/", post(|| async {})).layer(from_fn_with_state(limits, count));
+        runtime.spawn(async move {
+            let gate = Gate::new(listener, CONNECTIONS, FOR_EACH, Times::new(PATIENCE, PATIENCE));
+            axum::serve(gate, router.into_make_service_with_connect_info::<Peer>()).await
+        });
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 4\r\n\r\n").unwrap();
+        let early = stream.read(&mut [0]).map_err(|e| e.kind());
+        assert!(matches!(early, Err(ErrorKind::WouldBlock | ErrorKind::TimedOut)), "{early:?}");
+        stream.write_all(b"body").unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 429 "), "{answer}");
     }
 }

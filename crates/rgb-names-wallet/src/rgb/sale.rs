@@ -11,7 +11,7 @@ use bitcoin::transaction::Version;
 use bitcoin::{Amount, FeeRate, OutPoint, Psbt, Script, ScriptBuf, Transaction, TxIn, TxOut, Txid};
 use rgb_lib::wallet::{
     AssetFilter, Invoice, Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline, SyncKeychain, SyncOptions, SyncStrategy,
-    TransferKind, TransferScope, WitnessData,
+    Transfer, TransferKind, TransferScope, WitnessData,
 };
 use rgb_lib::{AssetSchema, Assignment, Error, ReceiveAmountPolicy, TransferStatus};
 use rgb_names::token::{self, Sale};
@@ -206,16 +206,22 @@ impl Rgb {
         Ok(self.status(receive)?)
     }
 
+    /// The transfer with this number. None: the wallet does not have it.
+    fn transfer(&self, batch: i32) -> Result<Option<Transfer>, Error> {
+        match self.wallet.list_transfers(AssetFilter::AnyOrNone, TransferScope::BatchTransfer(batch)) {
+            Err(Error::BatchTransferNotFound { .. }) => Ok(None),
+            found => Ok(found?.into_iter().next()),
+        }
+    }
+
     /// The state of the transfer with this number. None: the wallet does not have it.
     pub fn status(&self, batch: i32) -> Result<Option<TransferStatus>, Error> {
-        let found = self.wallet.list_transfers(AssetFilter::AnyOrNone, TransferScope::BatchTransfer(batch))?;
-        Ok(found.first().map(|transfer| transfer.status))
+        Ok(self.transfer(batch)?.map(|transfer| transfer.status))
     }
 
     /// What a receive has taken. None: the wallet does not have it.
     pub fn receive_of(&self, batch: i32) -> Result<Option<Received>, Error> {
-        let found = self.wallet.list_transfers(AssetFilter::AnyOrNone, TransferScope::BatchTransfer(batch))?;
-        Ok(found.into_iter().next().map(|transfer| Received {
+        Ok(self.transfer(batch)?.map(|transfer| Received {
             status: transfer.status,
             txid: transfer.txid.and_then(|txid| txid.parse().ok()),
             units: units_of(&transfer.assignments),

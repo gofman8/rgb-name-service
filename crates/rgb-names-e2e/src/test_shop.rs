@@ -87,8 +87,8 @@ impl Drop for Running {
 }
 
 impl Running {
-    /// Starts a program and waits for the line with this text.
-    fn start(name: &str, command: &mut Command, ready: &str) -> Self {
+    /// Starts a program and does not wait for it.
+    fn spawn(name: &str, command: &mut Command) -> Self {
         let mut child = command.stdout(Stdio::piped()).spawn().expect("the program starts");
         let output = BufReader::new(child.stdout.take().expect("a pipe"));
         let lines = Arc::<Mutex<Vec<String>>>::default();
@@ -99,12 +99,22 @@ impl Running {
                 kept.lock().unwrap_or_else(PoisonError::into_inner).push(line);
             }
         });
-        let mut running = Running { child, lines };
+        Running { child, lines }
+    }
+
+    /// Starts a program and waits for the line with this text.
+    fn start(name: &str, command: &mut Command, ready: &str) -> Self {
+        let mut running = Running::spawn(name, command);
         wait(ready, || {
-            assert_eq!(running.child.try_wait().expect("a state"), None, "the program ended before: {ready}");
+            assert!(running.is_running(), "the program ended before: {ready}");
             running.says(ready)
         });
         running
+    }
+
+    /// False: the program ended by itself.
+    pub fn is_running(&mut self) -> bool {
+        self.child.try_wait().expect("a state").is_none()
     }
 
     /// The lines of its standard output.
@@ -121,10 +131,21 @@ fn text(path: &Path) -> &str {
     path.to_str().expect("a path in UTF-8")
 }
 
+/// The command for the service of the operator in this folder.
+fn service(home: &Path) -> Command {
+    let mut command = Command::new(operator());
+    command.arg("serve").arg("--folder").arg(home);
+    command
+}
+
 /// Starts the service of the operator in this folder.
 pub fn serve(home: &Path) -> Running {
-    let mut command = Command::new(operator());
-    Running::start("operator", command.arg("serve").arg("--folder").arg(home), "the service listens on")
+    Running::start("operator", &mut service(home), "the service listens on")
+}
+
+/// The same without waiting until it listens.
+pub fn launch(home: &Path) -> Running {
+    Running::spawn("operator", &mut service(home))
 }
 
 /// The file of the program, which `scripts/e2e.sh` builds beside the scenario.
@@ -251,6 +272,23 @@ impl Doors {
             .collect()
     }
 
+    /// The text of each append in the first log, like `sale of alice`. Only an append with one line in one entry has such
+    /// a text.
+    pub fn lines(&self) -> Vec<String> {
+        let of_line = |line: Line| match &line {
+            Line::Sale { label, .. } => format!("sale of {}", String::from_utf8_lossy(label)),
+            Line::Renewal { label, .. } => format!("renewal of {}", String::from_utf8_lossy(label)),
+            _ => format!("{line:?}"),
+        };
+        let of_entry = |entry: &Vec<u8>| {
+            let lines = read_entry(entry).unwrap_or_default();
+            lines.into_iter().map(of_line).collect::<Vec<_>>().join(", ")
+        };
+        let log = self.log();
+        let entries = log.appends().iter().map(|append| append.entries.iter().map(of_entry).collect::<Vec<_>>());
+        entries.map(|texts| texts.join(" | ")).collect()
+    }
+
     /// The first log with everything that a publisher has.
     pub fn log(&self) -> Log {
         self.log_with(self.root)
@@ -265,7 +303,11 @@ impl Doors {
 impl TestShop {
     /// Everything runs, and the log has no append. `change` gets the settings of the operator.
     pub fn new(change: impl FnOnce(&mut Value)) -> Self {
-        let stack = Stack::from_env();
+        Self::on(Stack::from_env(), change)
+    }
+
+    /// The same on a stack that the scenario has already used.
+    pub fn on(stack: Stack, change: impl FnOnce(&mut Value)) -> Self {
         let folder = tempfile::tempdir().expect("a folder");
         let node = Proxy::core(stack.port(), stack.core_url().trim_start_matches("http://"));
         let home = folder.path().join("operator");

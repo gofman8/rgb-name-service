@@ -112,8 +112,14 @@ impl TestBuyer {
 
     /// Makes a token for the name.
     pub fn token(&self, name: &str) -> Sale {
+        self.token_with_id(name).1
+    }
+
+    /// The same with the asset ID that rgb-lib gives to the token.
+    pub fn token_with_id(&self, name: &str) -> (String, Sale) {
         let id = self.rgb.make_token(&details(&self.root, name)).expect("a token");
-        self.rgb.token_values(&id).expect("the values of the token")
+        let values = self.rgb.token_values(&id).expect("the values of the token");
+        (id, values)
     }
 
     /// An address or an invoice for a refund of this many units.
@@ -223,6 +229,20 @@ impl TestBuyer {
     pub fn take_refund(&mut self, invoice: &str, file: &[u8]) -> Option<TransferStatus> {
         let receive = *self.receives.get(invoice).expect("an invoice of this wallet");
         self.rgb.take_transfer(file, receive).expect("the wallet takes the refund")
+    }
+
+    /// Takes the units of the refund in the answer about a payment. A refund without a block gets one. Gives how many
+    /// more settled units the wallet has then.
+    pub fn units_back(&mut self, shop: &TestShop, paying: &Paying) -> u64 {
+        let refund = shop.ask_as("192.0.2.1", "payment", &paying.question()).1["refund"].clone();
+        let file = BASE64_STANDARD.decode(refund["consignment"].as_str().expect("a transfer file")).expect("Base64");
+        let id: Txid = refund["txid"].as_str().expect("an ID").parse().expect("an ID");
+        let before = self.units();
+        self.take_refund(&paying.offer.offer().refund, &file);
+        if shop.stack.confirmations(&id) == 0 {
+            shop.block(&[&shop.stack.transaction(&id)]);
+        }
+        self.units() - before
     }
 
     /// The settled units of the asset.

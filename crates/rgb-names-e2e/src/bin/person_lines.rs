@@ -8,6 +8,7 @@ use rgb_names_check::{equal, holds, refused};
 use rgb_names_e2e::stack::wait;
 use rgb_names_e2e::test_buyer::Paying;
 use rgb_names_e2e::test_operator::{paid, test_keys};
+use rgb_names_e2e::test_service::world::BITCOIN;
 use rgb_names_e2e::test_shop::{CONFIRMATIONS, DEPTH, UNIT, old_coin};
 use rgb_names_e2e::{TestBuyer, TestShop};
 use rgb_names_testkit::{OFFER_KEY, public_key};
@@ -137,10 +138,19 @@ fn new_key(shop: &mut TestShop, buyer: &mut TestBuyer) {
     shop.write_secret("offer.key", &format!("{NEW_KEY:02x}").repeat(32));
     shop.restart(|_| {});
     shop.settle();
-    let new = shop.offer(&order).expect("an offer");
+    // the wallet program checks the offer with the key of the log
+    let wallet = shop.wallet("holder", &[]);
+    shop.mine(1);
+    shop.sell(&wallet, "buy", "new", BITCOIN);
+    let deals = shop.deals("new");
+    let [bought] = &deals[..] else { panic!("one offer and not {}", deals.len()) };
     let key = shop.names().key;
-    let text = format!("an offer of the new key is good, and one of the old key gives: {:?}", old.verify(&key));
-    let found = (key, new.verify(&key).is_ok(), old.verify(&key).is_ok());
+    let text = format!(
+        "the wallet bought {}, and an offer of the old key gives: {:?}",
+        wallet.name("new").trim_end(),
+        old.verify(&key),
+    );
+    let found = (key, bought.signed.verify(&key).is_ok(), old.verify(&key).is_ok());
     equal("REQ-94", "new-offer-key-counts-for-buyers", found, (public_key(NEW_KEY).serialize(), true, false), text);
 }
 
@@ -156,12 +166,10 @@ fn new_settings(shop: &TestShop, buyer: &mut TestBuyer) {
     let settings = ["settings", "--term", &term, "--grace", &grace, "--terms", terms];
     order_line(shop, &settings);
     shop.mine(1 + DEPTH);
-    let answer = shop.hand_in(&cut).expect("an answer");
     let sales = ["cut", "short"].map(|name| shop.sales_of(name).len());
-    let back = answer["refund"]["txid"].as_str().unwrap_or("nothing");
-    let text = format!("the sale until {} goes back with {back}", cut.offer.offer().end);
-    let found = (answer["refund"]["txid"].is_string(), sales[0]);
-    equal("REQ-94", "paid-sale-that-new-terms-cut-returned", found, (true, 0), text);
+    let (units, offer) = (buyer.units_back(shop, &cut), cut.offer.offer());
+    let text = format!("{units} of {} units come back for the sale until {}", offer.amount, offer.end);
+    equal("REQ-94", "paid-sale-that-new-terms-cut-returned", (units, sales[0]), (offer.amount, 0), text);
     let end = shop.end_of("short");
     let text = format!("the sale paid in the same block stands in the log until {end:?}");
     equal("REQ-94", "next-sale-goes-on-behind-it", (sales[1], end), (1, Some(short.offer.offer().end)), text);

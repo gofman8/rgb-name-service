@@ -1,5 +1,9 @@
 //! What the operator refuses: wrong payments in an asset and in bitcoin, a second buyer of one name, and too many or
 //! too large questions.
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
 use bitcoin::{OutPoint, Transaction, Witness};
 use rgb_names::offer::SignedOffer;
 use rgb_names_check::{equal, holds, refused};
@@ -20,7 +24,7 @@ const QUESTIONS: usize = 5;
 
 fn main() {
     let mut shop = TestShop::new(|settings| settings["sales"]["lowestFeeRate"] = LOWEST_RATE.into());
-    let mut buyer = TestBuyer::new(&mut shop, &[60_000; 10], &[60; 9]);
+    let mut buyer = TestBuyer::new(&mut shop, &[60_000; 11], &[60; 10]);
     let mut other = TestBuyer::new(&mut shop, &[60_000], &[60]);
     asset_payments(&mut shop, &mut buyer, &mut other);
     let mut buyer = TestBuyer::new(&mut shop, &[60_000; 11], &[60; 3]);
@@ -63,11 +67,21 @@ fn asset_payments(shop: &mut TestShop, buyer: &mut TestBuyer, other: &mut TestBu
     let [good, two] = ["right", "two"].map(|name| offer(shop, buyer, name, true));
     let right = buyer.pay(&good);
     let foreign = answer(shop, &Paying { offer: two.clone(), ..right.clone() });
+    let mut question = right.question();
+    question["offer"] = "ab".repeat(32).into();
+    let unknown = shop.ask("payment", &question).map(|_| ());
     let (units, answered) = (good.offer().amount, shop.hand_in(&right));
     let is_there = shop.stack.mempool().contains(&right.txid());
     let text = format!("{units} units with {}, which is in the mempool then", right.txid());
     equal("REQ-77", "right-payment-ok", (answered, is_there), (yes(), true), text);
-    refused("REQ-77", "payment-for-another-offer-refused", foreign, "amount");
+    let no_receive = older_wallet(shop, buyer);
+    let text = format!(
+        "a good payment gives {foreign:?} for the offer of another name, {unknown:?} for an offer that the operator did \
+         not make, and {no_receive:?} for one whose invoice the wallet of the operator does not know"
+    );
+    let no = |why: &str| Err(why.to_owned());
+    let expected = (no("amount"), no("no-offer"), no("no-offer"));
+    equal("REQ-77", "payment-for-another-offer-refused", (foreign, unknown, no_receive), expected, text);
 
     let second = other.pay(&good);
     refused("REQ-77", "second-payment-refused", answer(shop, &second), "paid");
@@ -105,6 +119,36 @@ fn asset_payments(shop: &mut TestShop, buyer: &mut TestBuyer, other: &mut TestBu
     wrong_asset(shop, buyer);
     young_history(shop);
     low_fee(shop);
+}
+
+/// Copies a folder of the operator with everything in it.
+fn copy(from: &Path, to: &Path) {
+    assert!(Command::new("cp").arg("-Rp").args([from, to]).status().expect("a copy").success());
+}
+
+/// The answer to a good payment while the operator has its wallet from before the offer. With the newest wallet the same
+/// payment gets a yes.
+fn older_wallet(shop: &mut TestShop, buyer: &mut TestBuyer) -> Result<(), String> {
+    let (home, older, newest) = (shop.home(), shop.path("older-wallet"), shop.path("newest"));
+    let wallet = home.join("wallet");
+    shop.restart(|_| copy(&wallet, &older));
+    shop.idle();
+    let offer = offer(shop, buyer, "before", true);
+    let paying = buyer.pay(&offer);
+    shop.restart(|_| {
+        copy(&home, &newest);
+        fs::remove_dir_all(&wallet).expect("the wallet goes");
+        fs::rename(&older, &wallet).expect("the older wallet comes");
+    });
+    shop.idle();
+    let no = answer(shop, &paying);
+    shop.restart(|_| {
+        fs::remove_dir_all(&home).expect("the folder goes");
+        fs::rename(&newest, &home).expect("the newest folder comes");
+    });
+    shop.idle();
+    assert_eq!(shop.hand_in(&paying), yes());
+    no
 }
 
 /// Hands in the first payment one block before the last payment block, the second one at it and the third one behind it.

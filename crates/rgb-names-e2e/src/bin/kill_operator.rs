@@ -1,5 +1,5 @@
-//! Kills the program of the operator at random moments during sales and a refund, and lets it go on from the copy of its
-//! folder.
+//! Kills the program of the operator at random moments during sales and two refunds, and lets it go on from the copy of
+//! its folder.
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,8 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use bitcoin::Network;
 use rand::Rng;
 use rgb_names_check::equal;
+use rgb_names_e2e::shop_stops::{Back, Received, back, received};
+use rgb_names_e2e::stack::wait;
 use rgb_names_e2e::test_buyer::{FEE_RATE, Paying};
 use rgb_names_e2e::test_shop::{CONFIRMATIONS, Running, SATOSHIS, UNIT, UNITS, old_coin, paying_to, serve};
 use rgb_names_e2e::{TestBuyer, TestShop};
@@ -23,7 +26,7 @@ const OWN: [&str; 6] = ["settings.json", "login", "offer.key", "seed", "password
 
 fn main() {
     let mut shop = TestShop::new(|_| {});
-    let mut buyer = TestBuyer::new(&mut shop, &[60_000; 5], &[60; 5]);
+    let mut buyer = TestBuyer::new(&mut shop, &[60_000; 6], &[60; 5]);
     killed(&mut shop, &mut buyer);
     from_copy(&mut shop, &mut buyer);
 }
@@ -59,58 +62,79 @@ fn yes() -> Result<Value, String> {
     Ok(json!({ "yes": true }))
 }
 
-/// The transactions that pay the receiver of this offer.
-fn received(shop: &TestShop, start: u64, paying: &Paying) -> usize {
+/// A payment that the operator refuses gets into the chain, and goes back.
+fn refused(shop: &TestShop, buyer: &mut TestBuyer, name: &str, is_asset: bool) -> Paying {
+    let paying = pay(shop, buyer, name, is_asset, 1);
+    assert_eq!(shop.until("payment", &paying.question()), Err("amount".into()));
+    shop.stack.send(&paying.transaction);
+    paying
+}
+
+/// Waits until a transaction pays the place for the refund.
+fn wait_refund(shop: &TestShop, start: u64, paying: &Paying) {
     let offer = paying.offer.offer();
-    let script = script_of(&offer.currency, &offer.pay_to, bitcoin::Network::Regtest).expect("a script");
-    paying_to(&shop.stack, start, &script).len()
+    let script = script_of(&offer.currency, &offer.refund, Network::Regtest).expect("a script");
+    // the change of the payment can go to the same address
+    wait("a refund", || paying_to(&shop.stack, start, &script).iter().any(|id| *id != paying.txid()));
+}
+
+/// What each sale brought, by the chain or by the wallet of the operator: one payment with the price.
+fn exact(payments: &[&Paying]) -> Vec<Received> {
+    let one = |paying: &&Paying| Received { payments: vec![paying.txid()], amount: paying.offer.offer().amount };
+    payments.iter().map(one).collect()
+}
+
+/// The number of refunds, and what came back with the fee.
+fn whole(back: &Back) -> (usize, bool, u64) {
+    (back.refunds.len(), back.named.is_some_and(|id| back.refunds == [id]), back.amount + back.fee)
 }
 
 fn killed(shop: &mut TestShop, buyer: &mut TestBuyer) {
     let start = shop.stack.height();
     let is_enough = Arc::<AtomicBool>::default();
     let program = kill(shop.home(), shop.service.take().expect("the service runs"), is_enough.clone());
-    let mut payments = vec![];
-    for (name, is_asset) in [("kill0", true), ("kill1", false), ("kill2", true), ("kill3", false)] {
-        let paying = pay(shop, buyer, name, is_asset, 0);
-        assert_eq!(shop.until("payment", &paying.question()), yes(), "{name}");
-        payments.push((name, paying));
-        shop.stack.mine(1);
-    }
-    let refused = pay(shop, buyer, "refused", true, 1);
-    assert_eq!(shop.until("payment", &refused.question()), Err("amount".into()));
-    shop.stack.send(&refused.transaction);
+    let names = ["kill0", "kill1", "kill2", "kill3"];
+    let payments =
+        [(names[0], true), (names[1], false), (names[2], true), (names[3], false)].map(|(name, is_asset)| {
+            let paying = pay(shop, buyer, name, is_asset, 0);
+            assert_eq!(shop.until("payment", &paying.question()), yes(), "{name}");
+            shop.stack.mine(1);
+            paying
+        });
+    let refused =
+        [("refused0", true), ("refused1", false)].map(|(name, is_asset)| refused(shop, buyer, name, is_asset));
     shop.stack.mine(CONFIRMATIONS.into());
+    refused.iter().for_each(|paying| wait_refund(shop, start, paying));
+    shop.stack.mine(1);
+    // both refunds have a block
     is_enough.store(true, Ordering::Relaxed);
     let (kills, running) = program.join().expect("the program runs again");
     shop.service = Some(running);
     shop.settle();
     shop.mine(CONFIRMATIONS);
 
-    let found: Vec<_> = payments
-        .iter()
-        .map(|(name, paying)| (shop.sales_of(name).len(), received(shop, start, paying), paying.offer.offer().amount))
-        .collect();
-    let answer = shop.until("payment", &refused.question()).err();
-    let refund = shop.ask_as("192.0.2.1", "payment", &refused.question()).1["refund"]["txid"].is_string();
-    let refund_to = &refused.offer.offer().refund;
-    let script = script_of(&refused.offer.offer().currency, refund_to, bitcoin::Network::Regtest).expect("a script");
-    let refunds = paying_to(&shop.stack, start, &script).len();
+    let sales = names.map(|name| shop.sales_of(name).len());
     let appends = shop.log().appends().len();
-    let text = format!("{kills} kills, {appends} appends for {} sales, and {refunds} refund", payments.len());
-    let expected = [UNITS, SATOSHIS, UNITS, SATOSHIS].map(|amount| (1, 1, amount)).to_vec();
-    let found = (found, appends, refunds, refund, kills >= KILLS);
-    assert_eq!(answer.as_deref(), Some("amount"));
-    equal("RUN-06", "killed-at-random-moments", found, (expected, payments.len(), 1, true, true), text);
+    let backs = refused.each_ref().map(|paying| back(shop, buyer, start, paying));
+    let paid = payments.each_ref();
+    let (got, units) = received(shop, start, &paid);
+    let amounts: Vec<_> = got.iter().map(|got| got.amount).collect();
+    let text = format!(
+        "{kills} kills, {appends} appends, {amounts:?} units and satoshis arrived, {units} units are in the wallet, and \
+         {} units and {} sat with a fee of {} sat came back",
+        backs[0].amount, backs[1].amount, backs[1].fee
+    );
+    assert_eq!(amounts, [UNITS, SATOSHIS, UNITS, SATOSHIS]);
+    let found = (sales, appends, got, units, backs.each_ref().map(whole), backs[1].fee > 0, kills >= KILLS);
+    let whole = [(1, true, UNITS - 1), (1, true, SATOSHIS - 1)];
+    equal("RUN-06", "killed-at-random-moments", found, ([1; 4], 4, exact(&paid), 2 * UNITS, whole, true, true), text);
 }
 
 /// The folder is lost between the yes and the append.
 fn from_copy(shop: &mut TestShop, buyer: &mut TestBuyer) {
     let start = shop.stack.height();
     // the backup of the wallet behind each yes knows the invoices before it
-    let refused = pay(shop, buyer, "copy2", true, 1);
-    assert_eq!(shop.hand_in(&refused), Err("amount".into()));
-    shop.stack.send(&refused.transaction);
+    let refused = refused(shop, buyer, "copy2", true);
     let names = ["copy0", "copy1"];
     let payments = [(names[0], true), (names[1], false)].map(|(name, is_asset)| {
         let paying = pay(shop, buyer, name, is_asset, 0);
@@ -132,17 +156,23 @@ fn from_copy(shop: &mut TestShop, buyer: &mut TestBuyer) {
     shop.settle();
     shop.mine(2 * CONFIRMATIONS);
     let sales = names.map(|name| shop.sales_of(name).len());
-    let sent = payments.each_ref().map(|paying| received(shop, start, paying));
     let answers =
         payments.each_ref().map(|paying| shop.hand_in(paying).expect("an answer")["append"]["txid"].is_string());
-    let refund = shop.ask_as("192.0.2.1", "payment", &refused.question()).1["refund"]["txid"].is_string();
+    let back = back(shop, buyer, start, &refused);
     // the wallet of the copy sells on
     let next = pay(shop, buyer, "copy3", false, 0);
     assert_eq!(shop.hand_in(&next), yes());
     shop.mine(CONFIRMATIONS + 1);
     let appends = shop.log().appends().len() - before;
-    let text =
-        format!("{appends} appends for two paid sales and a new one, a refund, and the answers name the appends");
-    let found = (sales, sent, answers, refund, shop.sales_of("copy3").len(), appends);
-    equal("RUN-06", "goes-on-from-the-copy", found, ([1; 2], [1; 2], [true; 2], true, 1, 3), text);
+    let paid = [&payments[0], &payments[1], &next];
+    let (got, units) = received(shop, start, &paid);
+    let amounts: Vec<_> = got.iter().map(|got| got.amount).collect();
+    let text = format!(
+        "{appends} appends for two paid sales and a new one, {amounts:?} units and satoshis arrived, {units} units are \
+         in the wallet, {} units came back, and the answers name the appends",
+        back.amount
+    );
+    let found = (sales, answers, shop.sales_of("copy3").len(), appends, got, units, whole(&back));
+    let expected = ([1; 2], [true; 2], 1, 3, exact(&paid), 3 * UNITS, (1, true, UNITS - 1));
+    equal("RUN-06", "goes-on-from-the-copy", found, expected, text);
 }

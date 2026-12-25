@@ -341,7 +341,7 @@ impl Folder {
 impl Folder {
     /// The seller works in this thread, and the interface has threads of its own.
     fn serve(&self) -> Outcome {
-        let (front, worker) = service::open(&self.folder, Box::new(|_| false))?;
+        let (front, worker) = service::open(&self.folder)?;
         let form = OperatorForm::load(&self.folder)?.sales.ok_or(SettingsError::NoSales)?;
         let runtime = tokio::runtime::Runtime::new()?;
         let listener = runtime.block_on(tokio::net::TcpListener::bind(form.listen))?;

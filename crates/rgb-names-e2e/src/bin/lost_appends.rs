@@ -1,29 +1,33 @@
 //! Appends that wait for a block, get a higher fee or are lost, and renewals whose append is lost until the name is free.
+use bitcoin::hex::DisplayHex;
 use bitcoin::{Amount, Transaction, Txid};
-use rgb_names::audit_log::{Line, read_entry};
+use rgb_names::audit_log::Line;
 use rgb_names::token::Sale;
 use rgb_names_check::{equal, holds};
 use rgb_names_e2e::stack::wait;
 use rgb_names_e2e::test_buyer::Paying;
 use rgb_names_e2e::test_shop::{CONFIRMATIONS, DEPTH, FEE_RATE, HIGHEST_RATE, UNIT, new_coin, old_coin, spend};
 use rgb_names_e2e::{TestBuyer, TestShop};
-use rgb_names_operator::fees::APPEND;
 use serde_json::{Value, json};
 
 /// The blocks behind the end of a term until the name is free.
 const GRACE: u32 = 8;
+/// The name that gets a sale and a renewal.
+const RENEWED: &str = "later";
 
 fn main() {
     let mut shop = TestShop::new(|_| {});
-    let mut buyer = TestBuyer::new(&mut shop, &[60_000; 12], &[]);
+    let mut buyer = TestBuyer::new(&mut shop, &[60_000; 13], &[]);
     let raised = higher_fees(&mut shop, &mut buyer);
-    let lost = lost(&mut shop, &mut buyer);
+    let (lost, end) = lost(&mut shop, &mut buyer);
     let sold = [raised, lost].concat();
-    let found: Vec<_> = sold.iter().map(|name| shop.sales_of(name).len()).collect();
-    let (appends, lines) = (shop.log().appends().len(), sales(&shop));
-    let text = format!("{appends} appends hold {lines} sales of {} names", sold.len());
-    let expected = (vec![1; sold.len()], sold.len(), sold.len());
-    equal("REQ-86", "every-line-once", (found, appends, lines), expected, text);
+    let mut expected: Vec<_> = sold.iter().map(|name| format!("sale of {name}")).collect();
+    expected.push(format!("renewal of {RENEWED}"));
+    expected.sort();
+    let mut lines = shop.lines();
+    lines.sort();
+    let text = format!("{} appends: {}; the renewal ends at {end}", lines.len(), lines.join(", "));
+    equal("REQ-86", "every-line-once", (lines, shop.end_of(RENEWED)), (expected, Some(end)), text);
     late_renewals(&mut shop, &mut buyer);
 }
 
@@ -48,21 +52,19 @@ fn transactions(payments: &[Paying]) -> Vec<&Transaction> {
     payments.iter().map(|paying| &paying.transaction).collect()
 }
 
-/// The sales in the log.
-fn sales(shop: &TestShop) -> usize {
-    let log = shop.log();
-    let lines = log.appends().iter().flat_map(|append| &append.entries).filter_map(|entry| read_entry(entry)).flatten();
-    lines.filter(|line| matches!(line, Line::Sale { .. })).count()
+/// The fees of waiting transactions and their virtual sizes, as the node says.
+fn fees(shop: &TestShop, txs: &[Txid]) -> (Vec<u64>, Vec<u64>) {
+    let entries = txs.iter().map(|tx| {
+        let entry = shop.stack.rpc("getmempoolentry", json!([tx]));
+        let fee = Amount::from_btc(entry["fees"]["base"].as_f64().expect("a fee")).expect("an amount");
+        (fee.to_sat(), entry["vsize"].as_u64().expect("a size"))
+    });
+    entries.unzip()
 }
 
-/// The fee of a waiting transaction.
-fn fee(shop: &TestShop, tx: &Txid) -> u64 {
-    let fee = shop.stack.rpc("getmempoolentry", json!([tx]))["fees"]["base"].as_f64().expect("a fee");
-    Amount::from_btc(fee).expect("an amount").to_sat()
-}
-
-fn fees(shop: &TestShop, txs: &[Txid]) -> Vec<u64> {
-    txs.iter().map(|tx| fee(shop, tx)).collect()
+/// The sum of the fees, and the one that all transactions together need at this rate.
+fn sums((fees, sizes): &(Vec<u64>, Vec<u64>), rate: u64) -> (u64, u64) {
+    (fees.iter().sum(), rate * sizes.iter().sum::<u64>())
 }
 
 /// The operator starts again with this fee rate for its appends.
@@ -80,11 +82,12 @@ fn append_of(shop: &TestShop, paying: &Paying) -> Option<Txid> {
 fn higher_fees(shop: &mut TestShop, buyer: &mut TestBuyer) -> Vec<&'static str> {
     let first = sell(shop, buyer, &["first0", "first1", "first2"]);
     shop.block(&transactions(&first));
-    let later = sell(shop, buyer, &["later"]);
+    let later = sell(shop, buyer, &[RENEWED]);
     shop.block(&transactions(&later));
     (2..CONFIRMATIONS).for_each(|_| assert!(shop.block(&[]) > 0));
     let old = shop.waiting();
-    assert_eq!(fees(shop, &old), [APPEND * FEE_RATE; 3]);
+    let (low, sizes) = fees(shop, &old);
+    assert_eq!(low, sizes.iter().map(|size| size * FEE_RATE).collect::<Vec<_>>());
     let before = shop.stack.transaction(&old[2]);
 
     // the node of the operator takes no transaction for a while
@@ -120,10 +123,16 @@ fn higher_fees(shop: &mut TestShop, buyer: &mut TestBuyer) -> Vec<&'static str> 
         == (&after.input[0].previous_output, &after.output[0], after.lock_time, after.output.len());
     let lower = before.output[1].value > after.output[1].value;
     let paid = fees(shop, &shop.waiting());
-    let text = format!("the fee of the newest append goes from {} to {} sat", APPEND * FEE_RATE, paid[2]);
-    let sum = paid.iter().sum::<u64>();
-    let found = (is_same, lower, sum);
-    equal("REQ-85", "newest-append-replaced-for-a-higher-rate", found, (true, true, 3 * APPEND * rate), text);
+    let (sum, needed) = sums(&paid, rate);
+    let text = format!(
+        "the fee of the newest append goes from {} to {} sat, and {} appends with {:?} vB pay {sum} sat at {rate} sat/vB",
+        low[2],
+        paid.0[2],
+        paid.0.len(),
+        paid.1,
+    );
+    let found = (is_same, lower, paid.0.len(), sum);
+    equal("REQ-85", "newest-append-replaced-for-a-higher-rate", found, (true, true, 3, needed), text);
 
     // the next append comes together with a higher rate
     let rate = 8;
@@ -133,15 +142,11 @@ fn higher_fees(shop: &mut TestShop, buyer: &mut TestBuyer) -> Vec<&'static str> 
     shop.settle();
     let line = shop.waiting();
     let paid = fees(shop, &line);
-    let text = format!("the fees {paid:?} are {rate} sat/vB for {} appends", line.len());
-    let found = (&line[..3], paid.iter().sum::<u64>());
-    equal(
-        "REQ-85",
-        "next-append-pays-for-the-waiting-ones",
-        found,
-        (&[old[0], old[1], new][..], 4 * APPEND * rate),
-        text,
-    );
+    let (sum, needed) = sums(&paid, rate);
+    let text = format!("the fees {:?} for {:?} vB are {rate} sat/vB together", paid.0, paid.1);
+    let found = (&line[..3], line.len(), sum);
+    let expected = (&[old[0], old[1], new][..], 4, needed);
+    equal("REQ-85", "next-append-pays-for-the-waiting-ones", found, expected, text);
 
     set_rate(shop, HIGHEST_RATE + 1);
     wait("the signers refuse", || {
@@ -154,21 +159,21 @@ fn higher_fees(shop: &mut TestShop, buyer: &mut TestBuyer) -> Vec<&'static str> 
     set_rate(shop, HIGHEST_RATE);
     shop.settle();
     let highest = shop.waiting();
-    let sum = fees(shop, &highest).iter().sum::<u64>();
+    let (sum, needed) = sums(&fees(shop, &highest), HIGHEST_RATE);
     let text = format!("at {} sat/vB the operator says: {said}; at {HIGHEST_RATE} sat/vB it sends", HIGHEST_RATE + 1);
     let found = (after_refusal, highest[3] != line[3], sum);
-    equal("REQ-85", "rate-above-the-limit-refused", found, (line.clone(), true, 4 * APPEND * HIGHEST_RATE), text);
+    equal("REQ-85", "rate-above-the-limit-refused", found, (line.clone(), true, needed), text);
     let text = format!("{:?} stand as before the last two changes of the rate", &highest[..3]);
     equal("REQ-85", "older-append-never-replaced", &highest[..3], &line[..3], text);
 
     set_rate(shop, FEE_RATE);
     shop.mine(2);
     assert_eq!(shop.waiting(), []);
-    vec!["first0", "first1", "first2", "later"]
+    vec!["first0", "first1", "first2", RENEWED]
 }
 
-/// Gives the sold names.
-fn lost(shop: &mut TestShop, buyer: &mut TestBuyer) -> Vec<&'static str> {
+/// Gives the sold names, and the end of the renewed one.
+fn lost(shop: &mut TestShop, buyer: &mut TestBuyer) -> (Vec<&'static str>, u32) {
     let first = sell(shop, buyer, &["lost0", "lost1"]);
     shop.block(&transactions(&first));
     (1..CONFIRMATIONS).for_each(|_| assert!(shop.block(&[]) > 0));
@@ -181,28 +186,35 @@ fn lost(shop: &mut TestShop, buyer: &mut TestBuyer) -> Vec<&'static str> {
     let text = format!("{gone:?} wait in the empty mempool, and {again:?} behind the next block");
     equal("REQ-86", "append-sent-again-after-an-empty-mempool", (gone, &again), (vec![], &old), text);
 
-    // two sales stand behind the second version of the append before them, and a block takes the first version
+    // two sales and a renewal stand behind the second version of the append before them, and a block takes the first one
     let versions = old.iter().map(|id| shop.stack.transaction(id)).collect::<Vec<_>>();
     set_rate(shop, 2 * FEE_RATE);
     shop.settle();
     let higher = shop.waiting()[1];
     assert_ne!(higher, old[1]);
-    let behind = sell(shop, buyer, &["behind0", "behind1"]);
+    let mut behind = sell(shop, buyer, &["behind0"]);
+    let token = shop.deals(RENEWED)[0].offer().token.to_lower_hex_string();
+    let order = buyer.renewal(RENEWED, UNIT, false, &token);
+    behind.push(hand_in(shop, buyer, &order));
+    let end = behind[1].offer.offer().end;
+    behind.extend(sell(shop, buyer, &["behind1"]));
     shop.block(&transactions(&behind));
     (1..CONFIRMATIONS).for_each(|_| assert!(shop.block(&[]) > 0));
     let line = shop.waiting();
-    assert_eq!((line.len(), line[1]), (4, higher));
+    assert_eq!((line.len(), line[1]), (5, higher));
     shop.block(&versions.iter().collect::<Vec<_>>());
     let new = shop.waiting();
     let answers = behind.iter().map(|paying| append_of(shop, paying).expect("an append")).collect::<Vec<_>>();
     let of_the_first = append_of(shop, &first[1]);
-    let text = format!("{:?} are lost, and {new:?} are written behind {}", &line[2..], old[1]);
-    let found = (new.len(), new.iter().any(|id| line.contains(id)), answers, of_the_first);
-    let expected = (2, false, new.clone(), Some(old[1]));
+    let written: Vec<_> = shop.lines().split_off(shop.log().appends().len() - new.len());
+    let text = format!("{:?} are lost, and {new:?} are written behind {}: {}", &line[2..], old[1], written.join(", "));
+    let found = (written, new.iter().any(|id| line.contains(id)), answers, of_the_first);
+    let lines = ["sale of behind0".into(), format!("renewal of {RENEWED}"), "sale of behind1".into()];
+    let expected = (lines.to_vec(), false, new.clone(), Some(old[1]));
     equal("REQ-86", "lines-written-again-after-an-older-version-was-mined", found, expected, text);
     set_rate(shop, FEE_RATE);
     shop.mine(2);
-    vec!["lost0", "lost1", "behind0", "behind1"]
+    (vec!["lost0", "lost1", "behind0", "behind1"], end)
 }
 
 fn late_renewals(shop: &mut TestShop, buyer: &mut TestBuyer) {
@@ -226,7 +238,7 @@ fn late_renewals(shop: &mut TestShop, buyer: &mut TestBuyer) {
     shop.block(&transactions(&cover));
     let orders = [0, 1].map(|n| {
         let token = sold[n].offer.offer().token;
-        buyer.renewal(names[n], 2 * UNIT, false, &token.map(|byte| format!("{byte:02x}")).concat())
+        buyer.renewal(names[n], 2 * UNIT, false, &token.to_lower_hex_string())
     });
     let renewals = orders.map(|order| hand_in(shop, buyer, &order));
     shop.block(&transactions(&renewals));
