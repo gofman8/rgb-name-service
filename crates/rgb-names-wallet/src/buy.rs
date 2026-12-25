@@ -921,7 +921,7 @@ mod tests {
         }
 
         /// The news of the last step before the payment, for an offer that was good.
-        fn pay(&mut self, renewal: bool) -> Vec<News> {
+        fn pay(&mut self, renewal: bool) -> Result<Vec<News>, WalletError> {
             let root = self.wallet.settings.root_id;
             let first = first_coin(1);
             let id = sold_token_id(&root, NETWORK, "alice", &first).expect("a token");
@@ -946,9 +946,9 @@ mod tests {
             };
             self.wallet.write_order(1, order).expect("a write");
             let mut news = vec![];
-            assert_eq!(self.wallet.step(1, NOW, &mut news), Ok(false));
-            assert_eq!(self.wallet.orders[&1].payment, None);
-            news
+            let goes_on = self.wallet.step(1, NOW, &mut news)?;
+            assert!(!goes_on && self.wallet.orders[&1].payment.is_none());
+            Ok(news)
         }
 
         fn is_silent(&self) -> bool {
@@ -968,7 +968,7 @@ mod tests {
         let ordered = case.order("alice", Kind::Sale);
         let is_empty = case.wallet.orders.is_empty() && case.is_silent();
         let paid = case.pay(false);
-        let is_good = is_empty && ordered == Err(refusal) && paid == [News::Waits(Wait::Log(Says::Unknown))];
+        let is_good = is_empty && ordered == Err(refusal) && paid == Ok(vec![News::Waits(Wait::Log(Says::Unknown))]);
         holds("REQ-101", "no-payment-when-unknown", is_good, format!("{ordered:?}, and before a payment {paid:?}"));
 
         case.source.chain.lock().unwrap().is_old = false;
@@ -982,13 +982,13 @@ mod tests {
             operator.append(&[write(&[sale("alice", 2, end)])]);
             operator
         };
-        let stops = |operator: &Operator| Case::new(operator).pay(false);
+        let stops = |operator: &Operator| Case::new(operator).pay(false).unwrap();
         let mut waits = operator();
         let tx = waits.write(&[write(&[sale("alice", 2, END)])], &Form::default());
         waits.send(&tx);
         assert_eq!(stops(&waits), [News::Waits(Wait::Log(Says::Pending))]);
         let mut held = sold(END);
-        assert_eq!(Case::with_logs(&held, &operator()).pay(false), [News::Waits(Wait::Log(Says::NotProven))]);
+        assert_eq!(Case::with_logs(&held, &operator()).pay(false), Ok(vec![News::Waits(Wait::Log(Says::NotProven))]));
         held.chain.mine();
         assert!(matches!(stops(&held)[..], [News::Ended(End::Taken(Says::Held(_)))]));
         let mut ended = sold(START + 3);
@@ -1035,7 +1035,7 @@ mod tests {
         let ordered = case.order("alice", renewal);
         let is_empty = case.wallet.orders.is_empty() && case.is_silent();
         let paid = case.pay(true);
-        let is_good = is_empty && ordered == Err(refusal) && paid == [News::Waits(Wait::Log(Says::Unknown))];
+        let is_good = is_empty && ordered == Err(refusal) && paid == Ok(vec![News::Waits(Wait::Log(Says::Unknown))]);
         holds("REQ-108", "no-payment-when-unknown", is_good, format!("{ordered:?}, and before a payment {paid:?}"));
     }
 

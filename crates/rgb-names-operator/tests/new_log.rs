@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use bitcoin::hex::{DisplayHex, FromHex};
+use bitcoin::secp256k1::{Keypair, Secp256k1};
 use bitcoin::{Amount, BlockHash, OutPoint, ScriptBuf, Txid};
 use rgb_names::audit_log::Log;
 use rgb_names::audit_log::{Limits, LogError, LogKeys, Rules, file};
@@ -270,6 +271,30 @@ fn a_payment_has_to_have_both_coins_in_a_block() {
     let open = Payment::of(900, 900, 100);
     fs::set_permissions(open.path("login"), Permissions::from_mode(0o644)).unwrap();
     fails(open, "it needs the mode 0600");
+}
+
+#[test]
+fn a_new_key_stands_in_a_file_that_only_its_owner_reads() {
+    let folder = TempDir::new().unwrap();
+    let file = |name: &str| folder.path().join(name).to_str().unwrap().to_owned();
+    let key = |name: &str, more: &[&str]| {
+        let mut words = vec!["key".to_owned(), file(name)];
+        words.extend(more.iter().map(|word| word.to_string()));
+        run(&words)
+    };
+    let public = key("one", &["--new"]).unwrap();
+    assert_eq!(fs::metadata(file("one")).unwrap().permissions().mode() & 0o777, 0o600);
+    let secret = <[u8; 32]>::from_hex(fs::read_to_string(file("one")).unwrap().trim_end()).unwrap();
+    let pair = Keypair::from_seckey_slice(&Secp256k1::new(), &secret).unwrap();
+    assert_eq!(public, format!("{}\n", pair.x_only_public_key().0));
+    assert_eq!(key("one", &[]), Ok(public.clone()));
+    // no key takes the place of another one
+    assert!(key("one", &["--new"]).unwrap_err().contains("File exists"));
+    assert_eq!(key("one", &[]), Ok(public.clone()));
+    assert_ne!(key("two", &["--new"]), Ok(public));
+    fs::set_permissions(file("two"), Permissions::from_mode(0o640)).unwrap();
+    assert!(key("two", &[]).unwrap_err().contains("it needs the mode 0600"));
+    assert!(key("three", &[]).is_err());
 }
 
 #[test]

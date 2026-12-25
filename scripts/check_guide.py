@@ -36,7 +36,7 @@ UNKNOWN_KEYS = {
 STAND_IN = """#!/bin/sh
 echo "$*" >>"$CALLS"
 "{program}" "$@" --help >/dev/null 2>"$CALLS.error" || {{ echo "{name} $*"; cat "$CALLS.error"; }} >>"$CALLS.unknown"
-echo answer
+[ "$1" = key ] && echo {key} || echo answer
 """
 
 
@@ -120,11 +120,11 @@ def count_known(programs, blocks):
     with tempfile.TemporaryDirectory() as folder:
         place, calls = Path(folder), Path(folder) / "calls"
         for name, path in programs.items():
-            (place / name).write_text(STAND_IN.format(program=path, name=name))
+            (place / name).write_text(STAND_IN.format(program=path, name=name, key=KEY))
             (place / name).chmod(0o755)
         names = dict.fromkeys(re.findall(r"\$\{?([A-Z][A-Z0-9_]*)", script), KEY)
         names.update(NODE="http://127.0.0.1:1", CALLS=str(calls), PATH=f"{place}:{os.environ['PATH']}")
-        run = answer("bash", "-euc", f"public_key() {{ echo {KEY}; }}\n{script}", cwd=folder, env={**os.environ, **names})
+        run = answer("bash", "-euc", script, cwd=folder, env={**os.environ, **names})
         unknown = Path(f"{calls}.unknown")
         if run.returncode != 0 or unknown.exists():
             sys.exit(f"commands of the guide do not work:\n{run.stderr}{unknown.read_text() if unknown.exists() else ''}")

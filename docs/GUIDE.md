@@ -10,7 +10,7 @@ There are also free names. A free name is a public key, a long word that nobody 
 
 ## What you need
 
-- macOS or Linux, with Docker, Rust with `rustup`, Python 3, `openssl` and `xxd`.
+- macOS or Linux, with Docker, Rust with `rustup`, Python 3 and `openssl`.
 - This repository. All commands start in its folder.
 
 The demo starts everything else: two Bitcoin nodes, an Electrum server, which shows a wallet its coins, an RGB proxy, which is a mailbox between two wallets, and a DNS server.
@@ -78,20 +78,20 @@ Seven secret keys belong to an operator. Never keep two of the first six on one 
 
 ```sh
 for place in signer-1 signer-2 spare offline-1 offline-2 offline-3 operator; do
-  mkdir "$place" && openssl rand -hex 32 >"$place/key"
+  mkdir "$place" && rgb-names-operator key --new "$place/key"
 done
 ```
 
-The programs also need the public keys. A public key is not secret. This function computes it from the file of the secret key:
+The command prints the public key of each secret key. A public key is not secret, and the programs need it. Without `--new` the command prints the public key of a file that exists:
 
 ```sh
-public_key() {
-  (printf 302e0201010420; tr -d "\n" <"$1/key"; printf a00706052b8104000a) | xxd -r -p |
-    openssl ec -inform DER -pubout -outform DER -conv_form compressed 2>/dev/null | tail -c 32 | xxd -p -c 32
-}
-DAILY_1="$(public_key signer-1)" DAILY_2="$(public_key signer-2)" DAILY_3="$(public_key spare)"
-OFFLINE_1="$(public_key offline-1)" OFFLINE_2="$(public_key offline-2)" OFFLINE_3="$(public_key offline-3)"
-OFFER_KEY="$(public_key operator)"
+DAILY_1="$(rgb-names-operator key signer-1/key)"
+DAILY_2="$(rgb-names-operator key signer-2/key)"
+DAILY_3="$(rgb-names-operator key spare/key)"
+OFFLINE_1="$(rgb-names-operator key offline-1/key)"
+OFFLINE_2="$(rgb-names-operator key offline-2/key)"
+OFFLINE_3="$(rgb-names-operator key offline-3/key)"
+OFFER_KEY="$(rgb-names-operator key operator/key)"
 printf "%s\n" "$DAILY_1" "$DAILY_2" "$DAILY_3" "$OFFLINE_1" "$OFFLINE_2" "$OFFLINE_3" "$OFFER_KEY"
 ```
 
@@ -564,8 +564,8 @@ Nothing stops for good, because two daily keys are left.
 2. Make a new daily key. Then make a new log with it. This is the same work as for the first log, with the same rules and the same offline keys:
 
 ```bash
-mkdir new-daily && openssl rand -hex 32 >new-daily/key
-NEW_DAILY="$(public_key new-daily)"
+mkdir new-daily
+NEW_DAILY="$(rgb-names-operator key --new new-daily/key)"
 rgb-names-operator addresses --network regtest --daily "$NEW_DAILY" "$DAILY_2" "$DAILY_3" \
   --offline "$OFFLINE_1" "$OFFLINE_2" "$OFFLINE_3"
 ```
@@ -627,8 +627,8 @@ All other steps are the ones above. If two offline keys are lost, the log still 
 A thief with this key can promise names in your place and take the money for them. The thief cannot write into the log and cannot take a name. Make a new key, allow it at both signers and order it at the shop, which must run:
 
 ```bash
-mkdir new-offer && openssl rand -hex 32 >new-offer/key
-NEW_OFFER_KEY="$(public_key new-offer)"
+mkdir new-offer
+NEW_OFFER_KEY="$(rgb-names-operator key --new new-offer/key)"
 rgb-names-operator allow --folder signer-1 key "$NEW_OFFER_KEY"
 rgb-names-operator allow --folder signer-2 key "$NEW_OFFER_KEY"
 rgb-names-operator line --folder operator key "$NEW_OFFER_KEY"

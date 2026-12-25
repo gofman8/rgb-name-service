@@ -3,7 +3,7 @@
 # usage: scripts/demo.sh [--by-hand | --keep]
 #   --by-hand  starts only the servers for the commands of docs/GUIDE.md, until Ctrl-C
 #   --keep     shows everything and leaves the programs running until Ctrl-C
-# It needs Docker, Rust, Python 3, openssl and xxd.
+# It needs Docker, Rust, Python 3 and openssl.
 set -euo pipefail
 case "$*" in
   '' | --by-hand | --keep) mode="$*" ;;
@@ -130,7 +130,7 @@ stay() {
   local name count
   fact=''
   { printf 'cd %q\numask 077\n' "$folder"
-    declare -f public_key mine || true
+    declare -f mine || true
     for name in PATH RNS_RUN RNS_SLOT RNS_BITCOIND_PORT RNS_ELECTRS_PORT RNS_PROXY_PORT RNS_SECOND_PORT NODE NODE_2 \
       ELECTRUM RGB_PROXY OPERATOR SIGNER_1 SIGNER_2 PUBLISHER_1 PUBLISHER_2 DNS DNS_ZONE DNS_ROOT ASSET ASSET_HEX \
       ROOT_ID RULES DAILY_1 DAILY_2 DAILY_3 OFFLINE_1 OFFLINE_2 OFFLINE_3 OFFER_KEY; do
@@ -144,7 +144,7 @@ stay() {
   fail 'a program has ended'
 }
 
-for program in cargo python3 openssl xxd; do
+for program in cargo python3 openssl; do
   command -v "$program" >/dev/null || fail "it needs the program $program"
 done
 folder="$(mktemp -d "${TMPDIR:-/tmp}/rgb-names-demo.XXXXXX")"
@@ -213,16 +213,16 @@ if [ "$mode" = --by-hand ]; then stay; fi
 title '1. An operator opens a shop for names'
 step 'The operator makes seven secret keys. Each folder stands for another computer, so that a thief never finds two.' \
   'for place in signer-1 signer-2 spare offline-1 offline-2 offline-3 operator; do
-  mkdir "$place" && openssl rand -hex 32 >"$place/key"
+  mkdir "$place" && rgb-names-operator key --new "$place/key"
 done'
 step 'Each secret key has a public key, which everybody may know.' \
-  'public_key() {
-  (printf 302e0201010420; tr -d "\n" <"$1/key"; printf a00706052b8104000a) | xxd -r -p |
-    openssl ec -inform DER -pubout -outform DER -conv_form compressed 2>/dev/null | tail -c 32 | xxd -p -c 32
-}
-DAILY_1="$(public_key signer-1)" DAILY_2="$(public_key signer-2)" DAILY_3="$(public_key spare)"
-OFFLINE_1="$(public_key offline-1)" OFFLINE_2="$(public_key offline-2)" OFFLINE_3="$(public_key offline-3)"
-OFFER_KEY="$(public_key operator)"
+  'DAILY_1="$(rgb-names-operator key signer-1/key)"
+DAILY_2="$(rgb-names-operator key signer-2/key)"
+DAILY_3="$(rgb-names-operator key spare/key)"
+OFFLINE_1="$(rgb-names-operator key offline-1/key)"
+OFFLINE_2="$(rgb-names-operator key offline-2/key)"
+OFFLINE_3="$(rgb-names-operator key offline-3/key)"
+OFFER_KEY="$(rgb-names-operator key operator/key)"
 printf "%s\n" "$DAILY_1" "$DAILY_2" "$DAILY_3" "$OFFLINE_1" "$OFFLINE_2" "$OFFLINE_3" "$OFFER_KEY"'
 step 'The rules say how long a name can last. They never change.' \
   'cat spec/regtest.json

@@ -1,5 +1,11 @@
 //! A secret key of the log, its signatures, and the size of a signed transaction.
-use bitcoin::hex::FromHex;
+use std::fs::File;
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+use bitcoin::hex::{DisplayHex, FromHex};
+use bitcoin::secp256k1::rand::thread_rng;
 use bitcoin::secp256k1::schnorr::Signature;
 use bitcoin::secp256k1::{Keypair, Secp256k1};
 use bitcoin::{ScriptBuf, Transaction, TxOut, Witness, XOnlyPublicKey};
@@ -44,6 +50,17 @@ impl std::fmt::Debug for OwnKey {
 }
 
 impl OwnKey {
+    pub fn random() -> Self {
+        OwnKey(Keypair::new(&Secp256k1::new(), &mut thread_rng()))
+    }
+
+    /// Writes the key into a new file that only its owner may read.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let mut file = File::options().write(true).create_new(true).mode(0o600).open(path)?;
+        writeln!(file, "{}", self.0.secret_bytes().as_hex())?;
+        file.sync_all()
+    }
+
     /// Reads the text of a key file.
     pub fn read(text: &str) -> Result<Self, KeyError> {
         let bytes = <[u8; 32]>::from_hex(text.trim_end()).map_err(|_| KeyError::Form)?;

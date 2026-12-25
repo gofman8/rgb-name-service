@@ -15,6 +15,7 @@ use rgb_names::root::{ChainNet, bitcoin_network, network};
 use rgb_names::spec::RULE_SET;
 use rgb_names_chain::{Core, Source};
 use rgb_names_operator::journal::OwnLog;
+use rgb_names_operator::keys::OwnKey;
 use rgb_names_operator::new_log::{address, check_keys, coins, genesis};
 use rgb_names_operator::numbers::Numbers;
 use rgb_names_operator::offline::{Made, RequestForm, SignaturesForm};
@@ -38,6 +39,8 @@ struct Program {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print the public key of a file with a secret key
+    Key(KeyFile),
     /// Print the rules field of a root with the numbers of a file
     Rules(RulesOf),
     /// Print the log address and the link address of six keys
@@ -72,6 +75,25 @@ enum Command {
     Offline(Offline),
     /// Send a link or a move with the signatures of two offline keys
     Finish(Finish),
+}
+
+#[derive(Args)]
+struct KeyFile {
+    /// The file with the secret key
+    file: PathBuf,
+    /// Make a new secret key and write it into this new file
+    #[arg(long)]
+    new: bool,
+}
+
+impl KeyFile {
+    fn run(self) -> Outcome {
+        if self.new {
+            OwnKey::random().save(&self.file).map_err(|e| SettingsError::File(self.file.clone(), e))?;
+        }
+        println!("{}", OwnKey::read(&read_secret(&self.file)?)?.public());
+        Ok(())
+    }
 }
 
 /// The two public files of a step with the offline keys.
@@ -457,6 +479,7 @@ impl LineOf {
 
 fn main() -> ExitCode {
     let outcome = match Program::parse().command {
+        Command::Key(key) => key.run(),
         Command::Rules(rules) => rules.run(),
         Command::Addresses(keys) => keys.addresses(),
         Command::NewLog(log) => log.run(),
