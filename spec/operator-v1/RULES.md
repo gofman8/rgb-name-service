@@ -280,7 +280,9 @@ The answer "held" for a name whose newest line stands in an append with another 
 
 ### 11.4 Limits of a copy
 
-A reader looks at the first 100 waiting appends of the log that goes on, and at the block proofs of one copy at no more than 1,000 different heights, the highest ones first. The heights of all block proofs of the copy count here, also of those that are not good, but no height above the newest block. What is behind these limits counts as not given.
+A reader looks at the first 100 waiting appends of the log that goes on, and at the block proofs of one copy at no more than 1,000 different heights. What is behind these limits counts as not given.
+
+The heights have an order. First come those that give at least the confirmation depth, the highest one first. Then come the others, the lowest one first. No height is above the newest block. A height counts for the limit only if one of its block proofs, good or not, is for a transaction that the heights before it do not show in the chain. So a copy can hold a block proof for each transaction of a long log: the one of the newest append with the confirmation depth also stands for the appends before it. A transaction that has the confirmation depth needs no higher number, because no rule asks for it.
 
 ## 12. The checks of a name
 

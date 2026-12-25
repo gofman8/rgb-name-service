@@ -118,22 +118,25 @@ def proof_is_good(tx, proof, header):
     return node == header[36:68]
 
 
-def count_confirmations(transactions, proofs, chain):
-    """The confirmations of each transaction that stands in the chain (section 5.1)."""
-    newest, proven, standing = chain["height"], {}, {}
-    heights = sorted({proof["height"] for _, proof in proofs if proof["height"] <= newest}, reverse=True)
-    heights = set(heights[:MOST_HEIGHTS])
+def count_confirmations(transactions, proofs, chain, depth):
+    """The confirmations of each transaction that stands in the chain (section 5.1), at most the depth."""
+    at_height, standing, looked_at = {}, {}, 0
     for tx, proof in proofs:
-        height = proof["height"]
-        if height in heights and proof_is_good(tx, proof, chain["headers"].get(str(height))):
-            proven[tx.id] = max(proven.get(tx.id, 0), newest + 1 - height)
+        at_height.setdefault(proof["height"], []).append((tx, proof))
     # The highest number goes first, so the first number that reaches a transaction is its highest one.
-    for first in sorted(proven, key=proven.get, reverse=True):
-        reached = [first]
+    numbers = {height: min(chain["height"] + 1 - height, depth) for height in at_height}
+    for height in sorted(numbers, key=lambda height: (numbers[height], height), reverse=True):
+        needed = [(tx, proof) for tx, proof in at_height[height] if tx.id not in standing]
+        if numbers[height] < 1 or not needed:
+            continue
+        looked_at += 1
+        if looked_at > MOST_HEIGHTS:
+            break
+        reached = [tx.id for tx, proof in needed if proof_is_good(tx, proof, chain["headers"].get(str(height)))]
         while reached:
             txid = reached.pop()
             if txid not in standing:
-                standing[txid] = proven[first]
+                standing[txid] = numbers[height]
                 reached += [parent for parent, number in transactions[txid].inputs
                             if parent in transactions and number < len(transactions[parent].scripts)]
     return standing
@@ -310,7 +313,8 @@ class Copy:
             proofs += [(bundle.tx, bundle.proof) for bundle in bundles if bundle.accepted]
         proofs += [(read_tx(other["tx"]), other["proof"]) for other in data["others"]]
         self.transactions = {tx.id: tx for tx, _ in proofs}
-        self.standing = count_confirmations(self.transactions, [pair for pair in proofs if pair[1]], self.chain)
+        self.standing = count_confirmations(self.transactions, [pair for pair in proofs if pair[1]], self.chain,
+                                           self.rules["depth"])
         self.spenders = {}
         for tx in self.transactions.values():
             for coin in set(tx.inputs):

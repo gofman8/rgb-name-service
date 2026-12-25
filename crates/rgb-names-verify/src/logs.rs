@@ -1,6 +1,6 @@
 //! The logs of a root, read with a source of Bitcoin data: root ID, copy and chain in, the state of the names out.
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Mutex;
 
@@ -19,7 +19,7 @@ pub use rgb_names::audit_log::Held;
 
 /// The waiting appends of a log that a reader looks at, the first ones.
 pub const MAX_WAITING: usize = 100;
-/// The heights of the block proofs of a copy that a reader looks at, the highest ones.
+/// The heights at which a reader looks at the block proofs of a copy.
 pub const MAX_HEIGHTS: usize = 1_000;
 
 /// What a reader has. All of it can come from anybody.
@@ -38,6 +38,14 @@ impl Copy {
             self.logs.insert(log.id(), log);
         }
         Ok(())
+    }
+
+    /// So many transactions of each log, from the first one on, have the confirmation depth.
+    pub(crate) fn deep(&self, depth: u8, chain: &impl Chain) -> Result<HashMap<ContractId, usize>, SourceError> {
+        let txs: Vec<&Tx> = self.logs.values().flat_map(Log::txs).chain(&self.others).collect();
+        let confirmed = Confirmed::read(&txs, depth, chain)?;
+        let is_deep = |tx: &&Tx| confirmed.get(tx.id()) >= Some(depth.into());
+        Ok(self.logs.iter().map(|(id, log)| (*id, log.txs().iter().take_while(is_deep).count())).collect())
     }
 }
 
@@ -84,28 +92,32 @@ impl Confirmed {
     fn read(txs: &[&Tx], depth: u8, chain: &impl Chain) -> Result<Self, SourceError> {
         let known: HashMap<Txid, &Tx> = txs.iter().map(|tx| (tx.id(), *tx)).collect();
         let proofs = txs.iter().filter_map(|tx| Some((*tx, tx.proof.as_ref()?)));
-        let proofs: Vec<_> = proofs.filter(|(_, proof)| proof.block_height.get() <= chain.tip()).collect();
-        let heights: BTreeSet<u32> = proofs.iter().map(|(_, proof)| proof.block_height.get()).collect();
-        let lowest = heights.iter().rev().nth(MAX_HEIGHTS - 1).copied().unwrap_or_default();
+        let mut proofs: Vec<_> = proofs.filter(|(_, proof)| proof.block_height.get() <= chain.tip()).collect();
         let confirmations = |height: u32| (chain.tip() - height).saturating_add(1).min(depth.into());
         // the most confirmations first, and of these the newest: one good proof covers all appends before it
-        let mut proofs: Vec<_> = proofs.into_iter().filter(|(_, proof)| proof.block_height.get() >= lowest).collect();
         proofs.sort_by_key(|(_, proof)| {
             let height = proof.block_height.get();
             (Reverse(confirmations(height)), Reverse(height))
         });
         let mut found = Confirmed(HashMap::new());
-        let mut headers: HashMap<u32, Option<Header>> = HashMap::new();
+        // the header at the last height, and the number of heights
+        let (mut header, mut heights): (Option<(u32, Option<Header>)>, _) = (None, 0);
         for (tx, proof) in proofs {
             let (height, confirmations) = (proof.block_height.get(), confirmations(proof.block_height.get()));
             if found.get(tx.id()) >= Some(confirmations) {
                 continue;
             }
-            let header = match headers.get(&height) {
-                Some(header) => *header,
-                None => *headers.entry(height).or_insert(chain.header(height)?),
-            };
-            if header.is_some_and(|header| BlockProof::from(proof).check(tx.tx(), &header).is_ok()) {
+            if header.is_none_or(|(last, _)| last != height) {
+                heights += 1;
+                if heights > MAX_HEIGHTS {
+                    break;
+                }
+                header = Some((height, chain.header(height)?));
+            }
+            if header
+                .and_then(|(_, header)| header)
+                .is_some_and(|header| BlockProof::from(proof).check(tx.tx(), &header).is_ok())
+            {
                 found.spread(tx.id(), confirmations, &known);
             }
         }

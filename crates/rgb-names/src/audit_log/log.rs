@@ -1,6 +1,6 @@
 //! One log: its genesis, and the operations behind it. Each transaction is checked alone, so a program that keeps a log
 //! checks only what is new. Every byte can come from a stranger.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use amplify::ByteArray;
 use bitcoin::absolute::LockTime;
@@ -213,6 +213,25 @@ fn seal(operation: &Transition, ty: AssignmentType) -> Option<GraphSeal> {
     operation.assignments.get(&ty)?.as_declarative().first()?.revealed_seal()
 }
 
+/// The file shows every operation that the transaction commits to, and the output of every right that they give.
+/// RGB also accepts a file that hides one of them, and then the next operation can have no right.
+pub fn is_whole(witness: &WitnessBundle) -> bool {
+    let (tx, known) = (witness.tx.compute_txid(), &witness.bundle.known_transitions);
+    let shown: BTreeSet<OpId> = known.iter().map(|known| known.opid).collect();
+    let (mut rights, mut given) = (Rights::new(), 0);
+    for known in known {
+        let assignments = &known.transition.assignments;
+        given += assignments.values().map(|assigned| usize::from(assigned.len_u16())).sum::<usize>();
+        add_rights(known.opid, Some(tx), assignments, &mut rights);
+    }
+    rights.len() == given && witness.bundle.input_map.values().all(|id| shown.contains(id))
+}
+
+/// An operation of the transaction is an append.
+pub fn has_append(witness: &WitnessBundle) -> bool {
+    witness.bundle.known_transitions.iter().any(|known| known.transition.transition_type == APPEND)
+}
+
 fn outpoint(seal: &GenesisSeal) -> OutPoint {
     OutPoint::new(seal.txid, seal.vout.into_u32())
 }
@@ -265,18 +284,22 @@ impl Log {
         })
     }
 
-    /// Reads a whole file in its order. What RGB refuses is left out, and no append behind a refused one counts.
+    /// Reads a whole file in its order.
     pub fn read(network: ChainNet, rule_set: &Id, file: &Transfer) -> Result<Self, LogError> {
         let mut log = Log::new(network, rule_set, &file.genesis)?;
         for witness in &file.bundles {
-            if log.add(witness).is_err() {
-                let mut operations = witness.bundle.known_transitions.iter().map(|known| &known.transition);
-                if operations.any(|operation| operation.transition_type == APPEND) {
-                    log.ended.get_or_insert(log.txs.len());
-                }
-            }
+            let _ = log.take(witness);
         }
         Ok(log)
+    }
+
+    /// Takes the next transaction of a file. What RGB refuses is left out, and no append behind a refused one counts.
+    pub fn take(&mut self, witness: &WitnessBundle) -> Result<(), Refused> {
+        let added = self.add(witness);
+        if added.is_err() && has_append(witness) {
+            self.ended.get_or_insert(self.txs.len());
+        }
+        added
     }
 
     /// RGB accepts the operations of this transaction as the next ones.
@@ -402,6 +425,11 @@ impl Log {
             Some(append) => (append.operation, Some(append.coin())),
             None => (self.genesis, self.first_coin),
         }
+    }
+
+    /// The genesis shows the outputs of both rights.
+    pub fn shows_first_coins(&self) -> bool {
+        self.before.first().map_or(&self.rights, |before| &before.rights).len() == 2
     }
 
     /// The coin of the newest link right. None: a link has spent it, or the file hides it.

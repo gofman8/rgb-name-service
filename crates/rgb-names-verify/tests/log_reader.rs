@@ -209,7 +209,7 @@ fn a_reader_looks_at_the_first_waiting_appends() {
 }
 
 #[test]
-fn a_reader_looks_at_the_highest_block_proofs() {
+fn a_reader_looks_at_a_limited_number_of_heights() {
     let mut operator = operator();
     operator.append(&sells("alice", 1));
     operator.append_at(START + 1, &[entry(&[Line::Key([3; 32])])]);
@@ -221,6 +221,9 @@ fn a_reader_looks_at_the_highest_block_proofs() {
         operator.mine(&tx);
         others.push(Tx::new(tx.clone(), operator.chain.proof(&tx.compute_txid())));
     }
+    // the newest block gives less than the confirmation depth, so its height comes behind the one of the append
+    assert_eq!(Files { others: others.clone(), ..operator.files() }.read(None, &operator.chain).unwrap().all, 2);
+    operator.chain.mine();
     let base = Files { others: vec![], ..operator.files() };
     let first = base.logs[0].bundles[0].tx.compute_txid();
     let all = |count: usize| {

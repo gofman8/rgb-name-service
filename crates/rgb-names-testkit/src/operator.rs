@@ -106,6 +106,7 @@ pub enum Takes {
 /// One log as its operator has it.
 #[derive(Clone, Debug)]
 pub struct OwnLog {
+    id: ContractId,
     pub genesis: Genesis,
     pub keys: TestKeys,
     /// The operations in the order of the file.
@@ -124,13 +125,19 @@ impl OwnLog {
     pub fn new(rules: &Rules, keys: TestKeys, log_coin: OutPoint, link_coin: OutPoint) -> Self {
         let address = keys.public().log_address();
         let genesis = writer::genesis(NETWORK, rules, &address, log_coin, link_coin).expect("good rules");
+        Self::of(genesis, keys, log_coin, link_coin)
+    }
+
+    /// The log of this genesis, which has its rights on these coins.
+    pub fn of(genesis: Genesis, keys: TestKeys, log_coin: OutPoint, link_coin: OutPoint) -> Self {
+        let id = genesis.contract_id();
         let right = |ty| Some(Opout::new(genesis.id(), ty, 0));
         let rights = Rights { append: right(APPEND_RIGHT), link: right(LINK_RIGHT) };
-        OwnLog { genesis, keys, bundles: vec![], rights, right_coin: log_coin, log_coin, link_coin }
+        OwnLog { id, genesis, keys, bundles: vec![], rights, right_coin: log_coin, log_coin, link_coin }
     }
 
     pub fn id(&self) -> ContractId {
-        self.genesis.contract_id()
+        self.id
     }
 
     pub fn address(&self) -> ScriptBuf {

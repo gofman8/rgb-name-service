@@ -29,8 +29,18 @@ impl Files {
 
     /// Reads the names of the root. `only`: the answer is wanted for this name alone.
     pub fn read(&self, only: Option<&str>, chain: &impl Chain) -> Result<Names, ReadError> {
-        let only = only.map(str::as_bytes);
-        read(self.network, self.root, &self.rule_set, &self.copy(), only, &Known::default(), chain)
+        self.read_copy(&self.copy(), only, &Known::default(), chain)
+    }
+
+    /// The same with the copy that the reader took before, and the tokens that it knows.
+    pub fn read_copy(
+        &self,
+        copy: &Copy,
+        only: Option<&str>,
+        known: &Known,
+        chain: &impl Chain,
+    ) -> Result<Names, ReadError> {
+        read(self.network, self.root, &self.rule_set, copy, only.map(str::as_bytes), known, chain)
     }
 
     /// The answers for these names, each in one word.

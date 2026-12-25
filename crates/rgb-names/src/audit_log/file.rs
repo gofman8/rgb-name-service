@@ -3,11 +3,14 @@ use amplify::confinement::Confined;
 use bitcoin::Txid;
 use rgbstd::Genesis;
 use rgbstd::containers::{ConsignmentVer, FileContent, Transfer, WitnessBundle};
+use strict_encoding::{StrictEncode, StrictWriter};
 
 /// The bytes that name the kind of an RGB file.
 const FILE_KIND: usize = 7;
 /// The most bytes of a log: every size that an RGB file can have.
 pub const MAX_FILE: usize = FILE_KIND + (64 << 20);
+/// The room for a block proof: a block has fewer than 2^14 transactions of the smallest size.
+const PROOF: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FileError {
@@ -39,6 +42,13 @@ pub fn save(file: &Transfer) -> Result<Vec<u8>, FileError> {
     let mut bytes = Vec::new();
     file.save(&mut bytes).map_err(|e| FileError::Form(e.to_string()))?;
     Ok(bytes)
+}
+
+/// The bytes that a transaction with its operations takes in a file, with the room for a block proof.
+pub fn size(witness: &WitnessBundle) -> usize {
+    let witness = WitnessBundle { spv_proof: None, ..witness.clone() };
+    let counted = witness.strict_encode(StrictWriter::counter::<{ usize::MAX }>());
+    counted.map_or(usize::MAX, |writer| writer.unbox().unconfine().count.saturating_add(PROOF))
 }
 
 /// The genesis and at most `most` transactions behind this one, or from the first one on. None: the file does not hold

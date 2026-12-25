@@ -2,9 +2,11 @@
 stack	2	scripts/stack.sh check
 files	2	python3 -I scripts/check_files.py
 records	2	python3 -I scripts/check_records.py
+model	2	python3 -I scripts/check_model.py
 vendor	10	python3 -I scripts/check_vendor.py
 lint	30	scripts/check_lint.sh
 unit	30	scripts/check_tests.sh
+random	15	python3 -I scripts/check_random.py
 dns	15	scripts/e2e.sh dns only-dns
 sources	15	scripts/e2e.sh sources
 log	15	scripts/e2e.sh log

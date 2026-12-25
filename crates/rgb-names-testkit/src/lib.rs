@@ -8,9 +8,12 @@ pub mod files;
 pub mod forge;
 pub mod operator;
 pub mod publisher;
+pub mod random;
 pub mod server;
 pub mod source;
+pub mod stranger;
 pub mod token;
+pub mod worked;
 
 pub use chain::{Question, TestChain};
 pub use dice::Dice;

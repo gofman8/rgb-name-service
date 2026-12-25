@@ -113,6 +113,11 @@ impl TestChain {
         self.places.get(tx).copied()
     }
 
+    /// The transaction stands in a block or waits for one.
+    pub fn has(&self, tx: &Txid) -> bool {
+        self.places.contains_key(tx) || self.waiting.iter().any(|waiting| waiting.compute_txid() == *tx)
+    }
+
     fn header_at(&self, height: u32) -> Header {
         let empty = || {
             let forks = self.forks.iter().filter(|from| **from <= height).count();
@@ -123,7 +128,7 @@ impl TestChain {
     }
 
     /// The outputs that a new transaction can spend: of the chain and of the waiting transactions.
-    fn lives(&self, coin: &OutPoint) -> bool {
+    pub fn lives(&self, coin: &OutPoint) -> bool {
         let is_spent = self.waiting.iter().flat_map(|tx| &tx.input).any(|input| input.previous_output == *coin);
         let is_made = || self.waiting.iter().flat_map(outputs).any(|(output, _)| output == *coin);
         !is_spent && (self.coins.contains_key(coin) || is_made())
