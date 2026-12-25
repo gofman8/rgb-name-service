@@ -3510,7 +3510,10 @@ dependencies = [
  "rgb-names-check",
  "rgb-names-publisher",
  "rgb-names-resolver",
+ "rgb-names-testkit",
+ "rgb-names-verify",
  "rgb-names-wallet",
+ "rgb-ops",
  "serde_json",
  "tempfile",
 ]

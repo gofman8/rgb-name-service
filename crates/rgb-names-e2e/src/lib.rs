@@ -3,16 +3,20 @@ pub mod asset_wallet;
 pub mod dns_proxy;
 pub mod program;
 pub mod proxy;
+pub mod readers;
 pub mod servers;
 pub mod stack;
 pub mod test_dns;
+pub mod test_operator;
 
 pub use asset_wallet::AssetWallet;
 pub use dns_proxy::{DnsProxy, DnsReply};
 pub use proxy::{Proxy, Reply};
+pub use readers::Readers;
 pub use servers::Servers;
 pub use stack::Stack;
 pub use test_dns::TestDns;
+pub use test_operator::TestOperator;
 
 use rgb_lib_released as _;
 use rgb_names_wallet as _;

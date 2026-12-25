@@ -79,6 +79,20 @@ fn parent(left: sha256d::Hash, right: sha256d::Hash) -> sha256d::Hash {
     sha256d::Hash::hash(&[left.to_byte_array(), right.to_byte_array()].concat())
 }
 
+/// The proof that a block at this height with these transactions has the one at the position. None for block 0.
+pub fn block_proof(height: u32, ids: &[Txid], position: usize) -> Option<SpvProof> {
+    let mut level: Vec<_> = ids.iter().map(|id| id.to_raw_hash()).collect();
+    let (mut at, mut branch) = (position, vec![]);
+    while level.len() > 1 {
+        level.extend((level.len() % 2 == 1).then(|| level[level.len() - 1]));
+        branch.push(TxMerkleNode::from_raw_hash(level[at ^ 1]));
+        level = level.chunks(2).map(|pair| parent(pair[0], pair[1])).collect();
+        at /= 2;
+    }
+    let merkle = Confined::try_from(branch).expect("few levels");
+    Some(SpvProof { block_height: NonZeroU32::new(height)?, pos: position as u32, merkle })
+}
+
 impl TestChain {
     /// A chain of empty blocks with this height.
     pub fn new(height: u32) -> Self {
@@ -220,17 +234,8 @@ impl TestChain {
     /// The block proof of a transaction. None: it has no block.
     pub fn proof(&self, tx: &Txid) -> Option<SpvProof> {
         let height = self.place(tx)?;
-        let mut level: Vec<_> = self.blocks[&height].txdata.iter().map(|tx| tx.compute_txid().to_raw_hash()).collect();
-        let pos = level.iter().position(|id| *id == tx.to_raw_hash())?;
-        let (mut at, mut branch) = (pos, vec![]);
-        while level.len() > 1 {
-            level.extend((level.len() % 2 == 1).then(|| level[level.len() - 1]));
-            branch.push(TxMerkleNode::from_raw_hash(level[at ^ 1]));
-            level = level.chunks(2).map(|pair| parent(pair[0], pair[1])).collect();
-            at /= 2;
-        }
-        let merkle = Confined::try_from(branch).expect("few levels");
-        Some(SpvProof { block_height: NonZeroU32::new(height)?, pos: pos as u32, merkle })
+        let ids: Vec<_> = self.blocks[&height].txdata.iter().map(Transaction::compute_txid).collect();
+        block_proof(height, &ids, ids.iter().position(|id| id == tx)?)
     }
 
     fn ask(&self, question: Question) -> Result<(), SourceError> {
