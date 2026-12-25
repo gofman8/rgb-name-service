@@ -1,8 +1,11 @@
 //! Gets the logs of a root from a publisher and sends new operations to it. Everything that comes is checked, and a
 //! publisher can still leave out the newest operations.
+use std::collections::HashSet;
+use std::mem;
+use std::time::{Duration, Instant};
+
 use bitcoin::Txid;
 use bitcoin::hex::{DisplayHex, FromHex};
-use rgb_names::audit_log::Log;
 use rgb_names::audit_log::file::{self, MAX_FILE};
 use rgb_names_verify::log_files::{LogFiles, LogFilesError, OtherForm};
 use rgbstd::containers::Transfer;
@@ -11,12 +14,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::http::{Address, Client, HttpError};
 
-/// The most operations of one part of a log. An answer with as many means that there can be more.
+/// The most transactions of one part of a log. An answer with as many means that there can be more.
 pub const MAX_PART: usize = 1_000;
 /// The most bytes of the answer about a root.
 const MAX_ROOT: u64 = 64 << 20;
 /// The most logs of a root that a client asks for.
 const MAX_LOGS: usize = 1_000;
+/// The most bytes of all logs that one fetch gets, and its longest time.
+const MAX_FETCH: u64 = 4 * MAX_FILE as u64;
+const MAX_TIME: Duration = Duration::from_secs(10 * 60);
 const NOT_FOUND: u16 = 404;
 
 /// The answer to `GET /v1/root`.
@@ -71,13 +77,26 @@ impl Client {
         log: ContractId,
         after: Option<Txid>,
     ) -> Result<Option<Transfer>, FetchError> {
+        self.part(address, log, after, &mut { MAX_FILE as u64 })
+    }
+
+    /// Takes the bytes of the answer from `room`.
+    fn part(
+        &self,
+        address: &Address,
+        log: ContractId,
+        after: Option<Txid>,
+        room: &mut u64,
+    ) -> Result<Option<Transfer>, FetchError> {
         let after = after.map(|txid| format!("?after={txid}")).unwrap_or_default();
-        let bytes = match self.get(address, &format!("/v1/logs/{}{after}", id_text(log)), MAX_FILE as u64) {
+        let limit = (MAX_FILE as u64).min(*room);
+        let bytes = match self.get(address, &format!("/v1/logs/{}{after}", id_text(log)), limit) {
             Err(HttpError::Status { status: NOT_FOUND, word: Some(word), .. }) if word == "no-place" => {
                 return Ok(None);
             }
             result => result?,
         };
+        *room -= bytes.len() as u64;
         let part = file::load(&bytes, MAX_FILE).map_err(|_| FetchError::Part)?;
         if part.genesis.contract_id() == log { Ok(Some(part)) } else { Err(FetchError::Part) }
     }
@@ -93,20 +112,24 @@ impl Client {
         serde_json::from_slice(&answer).map(|Taken { taken }| taken).map_err(|_| HttpError::Document)
     }
 
-    /// The logs that a publisher has. What `own` has below `height` is not asked for again if the publisher has it too.
-    /// The caller decides which of both it takes: the publisher can have an old log.
-    pub fn fetch_logs(&self, address: &Address, own: &LogFiles, height: u32) -> Result<LogFiles, FetchError> {
+    /// The logs that a publisher has. `own` are the own logs up to the confirmation depth ([`LogFiles::settled`]), and
+    /// only what stands behind them is asked for if the publisher has them too. The caller decides which of both copies
+    /// it takes: the publisher can have an old log.
+    pub fn fetch_logs(&self, address: &Address, own: &LogFiles) -> Result<LogFiles, FetchError> {
         let answer = self.root(address)?;
         if answer.root != id_text(own.root()) {
             return Err(FetchError::OtherRoot);
         }
-        let mut found = LogFiles::new(own.network(), *own.rule_set(), own.root());
+        let (mut found, mut room) = (own.clone(), Room { bytes: MAX_FETCH, end: Instant::now() + MAX_TIME });
+        let mut seen = HashSet::new();
         for text in answer.logs.iter().take(MAX_LOGS) {
             let id = ContractId::from(<[u8; 32]>::from_hex(text).map_err(|_| FetchError::Form)?);
-            self.fetch_log(address, own, id, height, &mut found)?;
+            if seen.insert(id) {
+                self.fetch_log(address, id, &mut found, &mut room)?;
+            }
         }
         for other in &answer.others {
-            found.add_other(other.read().ok_or(FetchError::Form)?);
+            found.add_other(other.read().ok_or(FetchError::Form)?)?;
         }
         Ok(found)
     }
@@ -114,23 +137,20 @@ impl Client {
     fn fetch_log(
         &self,
         address: &Address,
-        own: &LogFiles,
         id: ContractId,
-        height: u32,
         found: &mut LogFiles,
+        room: &mut Room,
     ) -> Result<(), FetchError> {
-        let mut after = None;
-        if let (Some(file), Some(log)) = (own.file(id), own.log(id))
-            && let Some(at) = settled(log, height)
-        {
-            after = Some(log.txs()[at].id());
-            found.add_part(file)?;
-            found.cut(id, at + 1);
-        }
+        let last = |found: &LogFiles| found.log(id).and_then(|log| log.txs().last()).map(|tx| tx.id());
+        let mut after = last(found);
+        let mut is_own = after.is_some();
         loop {
-            let Some(part) = self.log_part(address, id, after)? else {
+            if Instant::now() > room.end {
+                return Err(HttpError::TimeLimit.into());
+            }
+            let Some(part) = self.part(address, id, after, &mut room.bytes)? else {
                 // the publisher has another version of the own part, or has less
-                if after.is_none() {
+                if !mem::take(&mut is_own) {
                     return Err(FetchError::Part);
                 }
                 found.cut(id, 0);
@@ -138,7 +158,7 @@ impl Client {
                 continue;
             };
             let taken = found.add_part(&part)?;
-            after = found.log(id).and_then(|log| log.txs().last()).map(|tx| tx.id());
+            (after, is_own) = (last(found), false);
             if part.bundles.len() < MAX_PART || taken < part.bundles.len() {
                 return Ok(());
             }
@@ -146,7 +166,38 @@ impl Client {
     }
 }
 
-/// The last transaction of a log whose block proof names a height up to this one.
-fn settled(log: &Log, height: u32) -> Option<usize> {
-    log.txs().iter().rposition(|tx| tx.proof.as_ref().is_some_and(|proof| proof.block_height.get() <= height))
+/// What the publisher can still send for one fetch.
+struct Room {
+    bytes: u64,
+    end: Instant,
+}
+
+#[cfg(test)]
+mod tests {
+    use rgb_names_testkit::{NETWORK, Operator, RULE_SET, TestPublisher, entry, regtest_rules, sale};
+
+    use super::*;
+
+    #[test]
+    fn a_fetch_has_a_limit_of_bytes_and_time() {
+        let mut operator = Operator::new(regtest_rules(2), 1_000);
+        for n in 0..3 {
+            operator.append(&[entry(&[sale("name", n, 1_050)])]);
+        }
+        let nothing = LogFiles::new(NETWORK, RULE_SET, operator.root());
+        let mut whole = nothing.clone();
+        whole.add_part(&operator.files().logs[0]).unwrap();
+        let bytes = file::save(whole.file(operator.root()).unwrap()).unwrap().len() as u64;
+        let publisher = TestPublisher::new(whole, MAX_PART);
+        let address = publisher.address.parse().unwrap();
+        let fetch = |bytes, end| {
+            let mut found = nothing.clone();
+            let result = Client::default().fetch_log(&address, operator.root(), &mut found, &mut Room { bytes, end });
+            result.map(|()| found.log(operator.root()).unwrap().txs().len())
+        };
+        let (now, soon) = (Instant::now(), Instant::now() + MAX_TIME);
+        assert_eq!(fetch(bytes, soon).unwrap(), 3);
+        assert!(matches!(fetch(bytes - 1, soon), Err(FetchError::Http(HttpError::TooLong(_)))));
+        assert!(matches!(fetch(bytes, now), Err(FetchError::Http(HttpError::TimeLimit))));
+    }
 }

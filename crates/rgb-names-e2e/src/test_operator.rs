@@ -145,7 +145,7 @@ impl TestOperator {
             ],
         };
         self.sign(&mut tx, Leaf::Daily);
-        self.files.add_other(Tx::new(tx.clone(), None));
+        self.files.add_other(Tx::new(tx.clone(), None)).expect("few wrong payments");
         tx
     }
 
@@ -161,7 +161,7 @@ impl TestOperator {
         }
         for tx in self.files.copy().others.clone() {
             let proof = self.block_proof(node, &tx.id());
-            self.files.add_other(Tx::new(tx.tx().clone(), proof));
+            self.files.add_other(Tx::new(tx.tx().clone(), proof)).expect("few wrong payments");
         }
     }
 

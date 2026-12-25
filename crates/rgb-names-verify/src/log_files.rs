@@ -8,9 +8,12 @@ use amplify::confinement::Confined;
 use bitcoin::consensus::encode;
 use bitcoin::hashes::Hash;
 use bitcoin::hex::{DisplayHex, FromHex};
-use bitcoin::{TxMerkleNode, Txid};
+use bitcoin::{TxMerkleNode, Txid, Weight};
 use rgb_names::audit_log::file::{self, FileError, MAX_FILE};
-use rgb_names::audit_log::{Id, Log, LogError, Refused, Tx};
+use rgb_names::audit_log::{Id, Log, LogError, Refused, Tx, has_append, is_whole};
+use rgb_names_chain::SourceError;
+use rgb_names_chain::chain::Chain;
+use rgb_names_chain::proof::MAX_LEVELS;
 use rgbstd::containers::{SpvProof, Transfer, WitnessBundle};
 use rgbstd::{ChainNet, ContractId, Genesis, Operation};
 use serde::{Deserialize, Serialize};
@@ -21,6 +24,9 @@ use crate::logs::Copy;
 const OTHERS: &str = "others.json";
 /// The most bytes of this file.
 const MAX_OTHERS: u64 = 64 << 20;
+/// The most transactions that no log shows, and the most bytes of all of them. A log has few of them.
+pub const MOST_OTHERS: usize = 1_000;
+const BYTES_OF_OTHERS: usize = 16 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum LogFilesError {
@@ -34,6 +40,12 @@ pub enum LogFilesError {
     Refused(#[from] Refused),
     #[error("the file {OTHERS} has a wrong form")]
     Others,
+    #[error("the file hides an operation of the transaction or an output that has a right")]
+    Hidden,
+    #[error("no block has room for the transaction")]
+    TooLarge,
+    #[error("the log or the list of the other transactions has no room for one more transaction")]
+    Full,
 }
 
 /// A transaction that no log shows, as it stands in JSON.
@@ -79,7 +91,8 @@ impl OtherForm {
 impl ProofForm {
     fn read(&self) -> Option<SpvProof> {
         let node = |text: &String| <[u8; 32]>::from_hex(text).ok().map(TxMerkleNode::from_byte_array);
-        let merkle = self.merkle.iter().map(node).collect::<Option<Vec<_>>>()?;
+        let merkle = self.merkle.iter().map(node).collect::<Option<Vec<_>>>();
+        let merkle = merkle.filter(|merkle| merkle.len() <= MAX_LEVELS)?;
         let merkle = Confined::try_from(merkle).ok()?;
         Some(SpvProof { block_height: self.height.try_into().ok()?, pos: self.pos, merkle })
     }
@@ -92,13 +105,16 @@ pub struct LogFiles {
     rule_set: Id,
     root: ContractId,
     files: BTreeMap<ContractId, Transfer>,
+    /// The bytes of each file behind each of its transactions.
+    sizes: BTreeMap<ContractId, Vec<usize>>,
     copy: Copy,
 }
 
 impl LogFiles {
     /// The logs of the root with this contract ID. There is no log yet, also not the first one.
     pub fn new(network: ChainNet, rule_set: Id, root: ContractId) -> Self {
-        LogFiles { network, rule_set, root, files: BTreeMap::new(), copy: Copy::default() }
+        let (files, sizes, copy) = Default::default();
+        LogFiles { network, rule_set, root, files, sizes, copy }
     }
 
     pub fn network(&self) -> ChainNet {
@@ -137,34 +153,73 @@ impl LogFiles {
         found
     }
 
+    /// The first transactions of each log that have the confirmation depth and that no reorganization has moved. A
+    /// program does not ask for them again.
+    pub fn settled(&self, chain: &impl Chain) -> Result<Self, SourceError> {
+        let mut found = LogFiles::new(self.network, self.rule_set, self.root);
+        if let Some(root) = self.log(self.root) {
+            let lengths = self.copy.deep(root.rules().depth, chain)?;
+            found = self.clone();
+            found.copy.others.clear();
+            lengths.into_iter().for_each(|(log, length)| found.cut(log, length));
+        }
+        Ok(found)
+    }
+
     /// Takes a log without its operations. One that it has stays as it is.
     pub fn add_log(&mut self, genesis: &Genesis) -> Result<ContractId, LogFilesError> {
         let id = genesis.contract_id();
         if !self.files.contains_key(&id) {
             let log = Log::new(self.network, &self.rule_set, genesis)?;
-            self.files.insert(id, file::assemble(genesis, vec![])?);
+            if !log.shows_first_coins() {
+                return Err(LogFilesError::Hidden);
+            }
+            let file = file::assemble(genesis, vec![])?;
+            self.sizes.insert(id, vec![file::save(&file)?.len()]);
+            self.files.insert(id, file);
             self.copy.logs.insert(id, log);
         }
         Ok(id)
     }
 
-    /// Takes the operations of the next transaction of a log. A refused one changes nothing.
+    /// Takes the operations of the next transaction of a log. A refused one changes nothing. The operations have to be
+    /// whole, because another copy can show what this one hides.
     pub fn add(&mut self, log: ContractId, witness: &WitnessBundle) -> Result<(), LogFilesError> {
-        let (Some(log), Some(file)) = (self.copy.logs.get_mut(&log), self.files.get_mut(&log)) else {
+        let (Some(file), Some(sizes)) = (self.files.get_mut(&log), self.sizes.get_mut(&log)) else {
             return Err(LogError::Schema.into());
         };
+        let Some(log) = self.copy.logs.get_mut(&log) else { return Err(LogError::Schema.into()) };
+        if witness.tx.weight() > Weight::MAX_BLOCK {
+            return Err(LogFilesError::TooLarge);
+        }
+        if !is_whole(witness) {
+            return Err(LogFilesError::Hidden);
+        }
+        let size = sizes.last().copied().unwrap_or_default().saturating_add(file::size(witness));
+        if size > MAX_FILE {
+            return Err(LogFilesError::Full);
+        }
         log.add(witness)?;
         if file.bundles.push(witness.clone()).is_err() {
             log.cut(log.txs().len() - 1);
-            return Err(FileError::Form("a log has no room for one more transaction".into()).into());
+            return Err(LogFilesError::Full);
         }
+        sizes.push(size);
         Ok(())
     }
 
-    /// Takes every transaction of a file or of a part that RGB accepts as the next one. Gives their number.
+    /// Takes the transactions of a file or of a part, each one as the next one, until it refuses an append. Gives the
+    /// number of those that it took.
     pub fn add_part(&mut self, part: &Transfer) -> Result<usize, LogFilesError> {
-        let log = self.add_log(&part.genesis)?;
-        Ok(part.bundles.iter().filter(|witness| self.add(log, witness).is_ok()).count())
+        let (log, mut taken) = (self.add_log(&part.genesis)?, 0);
+        for witness in &part.bundles {
+            match self.add(log, witness) {
+                Ok(()) => taken += 1,
+                Err(_) if has_append(witness) => break,
+                Err(_) => {}
+            }
+        }
+        Ok(taken)
     }
 
     /// Takes away the transactions of a log from this place on.
@@ -172,6 +227,9 @@ impl LogFiles {
         if let (Some(log), Some(file)) = (self.copy.logs.get_mut(&log), self.files.get_mut(&log)) {
             log.cut(at);
             while file.bundles.len() > at && file.bundles.pop().is_some() {}
+        }
+        if let Some(sizes) = self.sizes.get_mut(&log) {
+            sizes.truncate(at.saturating_add(1));
         }
     }
 
@@ -186,9 +244,15 @@ impl LogFiles {
     }
 
     /// Takes a transaction that spent a log coin and that no log shows. A newer block proof replaces the old one.
-    pub fn add_other(&mut self, tx: Tx) {
+    pub fn add_other(&mut self, tx: Tx) -> Result<(), LogFilesError> {
         self.remove_other(tx.id());
-        self.copy.others.push(tx);
+        let others = &mut self.copy.others;
+        let bytes: usize = others.iter().chain([&tx]).map(|tx| tx.tx().total_size()).sum();
+        if others.len() >= MOST_OTHERS || bytes > BYTES_OF_OTHERS {
+            return Err(LogFilesError::Full);
+        }
+        others.push(tx);
+        Ok(())
     }
 
     pub fn remove_other(&mut self, tx: Txid) {
@@ -219,8 +283,9 @@ impl LogFiles {
         if others.exists() {
             let others: Vec<OtherForm> =
                 serde_json::from_slice(&bytes(&others, MAX_OTHERS)?).map_err(|_| LogFilesError::Others)?;
-            let others = others.iter().map(OtherForm::read).collect::<Option<_>>();
-            found.copy.others = others.ok_or(LogFilesError::Others)?;
+            for other in &others {
+                found.add_other(other.read().ok_or(LogFilesError::Others)?)?;
+            }
         }
         Ok(found)
     }

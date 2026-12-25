@@ -12,7 +12,7 @@ use crate::source::SourceError;
 /// An inner node of a Merkle tree has this size, so a transaction of this size can stand for one.
 const NODE_SIZE: usize = 64;
 /// No block has more levels.
-const MAX_LEVELS: usize = 32;
+pub const MAX_LEVELS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ProofError {

@@ -11,6 +11,7 @@ use rgbstd::ContractId;
 use serde_json::{Value, json};
 
 use crate::server::start;
+use crate::{NETWORK, RULE_SET};
 
 #[derive(Clone)]
 pub struct TestPublisher {
@@ -22,9 +23,9 @@ pub struct TestPublisher {
 }
 
 /// A status and a body.
-type Answer = (u16, Vec<u8>);
+pub type Answer = (u16, Vec<u8>);
 
-fn problem(status: u16, error: &str) -> Answer {
+pub fn problem(status: u16, error: &str) -> Answer {
     (status, json!({ "error": error, "reason": "a test" }).to_string().into_bytes())
 }
 
@@ -32,9 +33,18 @@ impl TestPublisher {
     /// Starts it with these logs. A part has at most `most` operations.
     pub fn new(files: LogFiles, most: usize) -> Self {
         let (files, requests) = (Arc::new(Mutex::new(files)), Arc::new(Mutex::new(vec![])));
-        let (own, seen) = (files.clone(), requests.clone());
-        let address = start(move |stream| serve(stream, &own, &seen, most));
-        TestPublisher { address: format!("http://{address}"), files, requests }
+        let own = files.clone();
+        let give = move |method: &str, path: &str, body: &[u8]| {
+            answer(method, path, body, &mut own.lock().expect("no panic"), most)
+        };
+        TestPublisher { address: listen(give, requests.clone()), files, requests }
+    }
+
+    /// Starts one that answers a path as this function says. It has only the root ID.
+    pub fn false_one(root: ContractId, give: impl Fn(&str) -> Answer + Send + Sync + 'static) -> Self {
+        let (files, requests) = (LogFiles::new(NETWORK, RULE_SET, root), Arc::new(Mutex::new(vec![])));
+        let address = listen(move |_: &str, path: &str, _: &[u8]| give(path), requests.clone());
+        TestPublisher { address, files: Arc::new(Mutex::new(files)), requests }
     }
 
     /// The logs that it has.
@@ -48,7 +58,12 @@ impl TestPublisher {
     }
 }
 
-fn serve(stream: TcpStream, files: &Mutex<LogFiles>, seen: &Mutex<Vec<String>>, most: usize) -> Option<()> {
+/// Gives the address of a server.
+fn listen(give: impl Fn(&str, &str, &[u8]) -> Answer + Send + Sync + 'static, seen: Arc<Mutex<Vec<String>>>) -> String {
+    format!("http://{}", start(move |stream| serve(stream, &give, &seen)))
+}
+
+fn serve(stream: TcpStream, give: &impl Fn(&str, &str, &[u8]) -> Answer, seen: &Mutex<Vec<String>>) -> Option<()> {
     let mut stream = BufReader::new(stream);
     let (mut head, mut length) = (String::new(), 0);
     stream.read_line(&mut head).ok()?;
@@ -66,7 +81,7 @@ fn serve(stream: TcpStream, files: &Mutex<LogFiles>, seen: &Mutex<Vec<String>>, 
     let mut words = head.split(' ');
     let (method, path) = (words.next()?, words.next()?);
     seen.lock().ok()?.push(format!("{method} {path}"));
-    let (status, body) = answer(method, path, &body, &mut *files.lock().ok()?, most);
+    let (status, body) = give(method, path, &body);
     let head = format!("HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
     stream.get_mut().write_all(&[head.as_bytes(), &body].concat()).ok()
 }
@@ -90,7 +105,8 @@ fn answer(method: &str, path: &str, body: &[u8], files: &mut LogFiles, most: usi
     part.map_or_else(|| problem(404, "no-place"), |part| (200, file::save(&part).expect("a short file")))
 }
 
-fn root(files: &LogFiles) -> Value {
+/// The answer about the root.
+pub fn root(files: &LogFiles) -> Value {
     let id = |id: ContractId| id.to_byte_array().to_lower_hex_string();
     json!({
         "root": id(files.root()),

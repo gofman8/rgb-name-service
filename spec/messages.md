@@ -120,14 +120,14 @@ A part of a log is a file with the genesis and the operations behind a transacti
 | Request | Answer |
 | --- | --- |
 | `GET /v1/root` | JSON: `root`, `network`, `logs` (contract IDs in the order of the links), `others` (a list with `tx` in hexadecimal digits and `proof` with `height`, `pos` and `merkle`), `tip` (`height` and `hash`) |
-| `GET /v1/logs/{id}?after={txid}` | A part of the log with at most 1,000 operations behind this transaction. Without `after` it starts at the first one. 404 `no-place` if the log does not hold this transaction |
+| `GET /v1/logs/{id}?after={txid}` | A part of the log with the operations of at most 1,000 transactions behind this one. Without `after` it starts at the first one. 404 `no-place` if the log does not hold this transaction |
 | `POST /v1/logs/{id}` | The body is a part of the log with the new operations, at most 1 MiB. `200 {"taken": <number>}`, 409 `no-place`, 409 `refused-by-node` with the reason of the node, 409 `refused` if RGB or the rules refuse an operation, 404 `no-log`, 413, 429 or 503 |
 | `GET /v1/names/{name}` | JSON: `root`, `name`, `consignment`, `texts`. `consignment` is `null` for a token that never moved |
 
 - `others` holds the transactions that spent a log coin and that no file of the log shows.
 - A refusal is JSON with `error`, a word of the table, and `reason`, a text for a person.
 - A hash of `merkle` has 64 hexadecimal digits in the order of the double SHA-256 hash, from the leaf to the root.
-- A client asks behind the last transaction of its copy that has the confirmation depth, cuts its copy there and adds what comes. 1,000 operations mean that there can be more.
+- A client asks behind the last transaction of its copy up to which each one has the confirmation depth by a good block proof, cuts its copy there and adds what comes. 1,000 transactions mean that there can be more.
 - Anybody can upload an operation. The Bitcoin Core node of the publisher refuses a transaction without the signatures of the keys, and an append that waits has no effect on a name that is held.
 
 ## 6. The examples

@@ -69,7 +69,12 @@ pub fn coins(source: &dyn Source, keys: &LogKeys, depth: u8, payment: Txid, now:
     let (_, coins) = at_one_tip(source, now, |tip| {
         let mut outputs = vec![];
         for vout in 0..OUTPUTS {
-            if let OutputState::Unspent(output) = source.output(&OutPoint { txid: payment, vout }, tip)? {
+            let coin = OutPoint { txid: payment, vout };
+            // a node without an index of transactions cannot say why an output is not there
+            if source.is_trusted() && !source.is_unspent(&coin, false, tip)? {
+                continue;
+            }
+            if let OutputState::Unspent(output) = source.output(&coin, tip)? {
                 outputs.push(output);
             }
         }

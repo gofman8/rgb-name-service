@@ -9,7 +9,7 @@ use rgb_names::audit_log::Log;
 use rgb_names::audit_log::{Limits, LogError, LogKeys, Rules, file};
 use rgb_names::spec::RULE_SET;
 use rgb_names_check::{equal, refused};
-use rgb_names_testkit::server::{self, unknown_transaction};
+use rgb_names_testkit::server;
 use rgb_names_testkit::{NETWORK, TestKeys, hash, public_key, recommended_rules, regtest_rules};
 use serde_json::json;
 use tempfile::TempDir;
@@ -88,7 +88,8 @@ impl Payment {
                     })
                 }))
             }
-            _ => unknown_transaction(),
+            // a node without an index of transactions
+            _ => Err(json!({ "code": -5, "message": "No such mempool transaction. Use -txindex" })),
         });
         let folder = TempDir::new().unwrap();
         fs::write(folder.path().join("login"), "user:password\n").unwrap();
