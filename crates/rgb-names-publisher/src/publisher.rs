@@ -7,29 +7,26 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use bitcoin::{Amount, TxOut};
 use rgb_names::alias;
 use rgb_names::audit_log::Id;
-use rgb_names::label::has_alias_form;
+use rgb_names::label::{check_form, has_alias_form};
 use rgb_names::select::Context;
 use rgb_names::spec::RULE_SET;
-use rgb_names_chain::Unspent;
 use rgb_names_verify::log_files::LogFiles;
-use rgb_names_verify::{Proof, check, check_record, verify_free};
+use rgb_names_verify::{Proof, check, verify_free};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use tokio::sync::Notify;
 
-use crate::chain::{Chain, NotProved, Remote};
 use crate::clock::Clock;
 use crate::config::{Config, ConfigError, Roots};
 use crate::copy::{self, Other};
 use crate::log::{Log, note};
 use crate::logs::{Follower, NotTaken, State};
+use crate::names::{NotProved, Reader};
 use crate::plan::Planned;
 use crate::rate::Rate;
 use crate::store::{ChainState, Entry, NotStored, Rules, Store, StoreError, VERSION, free_context, hash_of, number};
 use crate::texts::{Checked, Report};
-use crate::watch::{WatchError, follow, read_names};
 use crate::zone::{self, Server};
 
 const DAY: u64 = 24 * 60 * 60;
@@ -170,7 +167,7 @@ pub struct Published {
     /// the proof was good and the state is unknown now.
     pub good: Option<bool>,
     pub why: Option<String>,
-    /// The expiry height of a paid name.
+    /// The last height of the term of a readable name.
     pub expiry: Option<u64>,
     /// The digest of the record that counts.
     pub record: Option<[u8; 32]>,
@@ -187,8 +184,6 @@ pub struct Progress {
     pub block: Option<u64>,
     /// False until the publisher has every block, and after a failure of the source.
     pub known: bool,
-    /// The names whose state was not read since a block that can change it.
-    pub waiting: u64,
     /// False if the records for the zone cannot be planned, so that the zone keeps old ones.
     pub plans: bool,
 }
@@ -197,23 +192,24 @@ pub struct Publisher {
     pub(crate) shared: Shared,
     pub(crate) config: Config,
     pub(crate) roots: Roots,
-    chain: Option<Box<dyn Chain>>,
+    /// What reads the chain for the readable names, if the publisher serves some.
+    names: Option<Arc<dyn Reader>>,
     /// The server of the zone, if the publisher has a zone.
     server: Option<Box<dyn Server>>,
     /// The publisher whose log and proofs this one copies.
     other: Option<Other>,
-    /// The public log, if the publisher keeps one.
-    pub(crate) log: Option<Follower>,
+    /// The public log, if the publisher keeps one. In the program it is also `names`.
+    pub(crate) log: Option<Arc<Follower>>,
     pub(crate) clock: Clock,
     new_aliases: Rate,
 }
 
 /// The parts of a publisher that reach the network.
 pub(crate) struct Remotes {
-    pub chain: Option<Box<dyn Chain>>,
+    pub names: Option<Arc<dyn Reader>>,
     pub server: Option<Box<dyn Server>>,
     pub other: Option<Other>,
-    pub log: Option<Follower>,
+    pub log: Option<Arc<Follower>>,
 }
 
 impl Publisher {
@@ -259,18 +255,12 @@ impl Publisher {
     pub fn open(config: Config, clock: Clock) -> Result<Arc<Self>, StartError> {
         config.check()?;
         let roots = config.roots()?;
-        let chain = match (&roots.paid, &config.source) {
-            (Some(_), Some(source)) => {
-                let remote = Remote::new(source.clone(), roots.network).map_err(ConfigError::from)?;
-                Some(Box::new(remote) as Box<dyn Chain>)
-            }
-            _ => None,
-        };
         let server = config.zone()?.map(|zone| Box::new(zone) as Box<dyn Server>);
         let other = config.other()?.map(Other::new);
         let store = Store::open(&config.database, Self::rules(&config, &roots), clock.now())?;
         let log = Self::open_log(&config, &roots, &store, RULE_SET, clock.clone())?;
-        Ok(Self::with(config, roots, store, Remotes { chain, server, other, log }, clock))
+        let names = log.clone().map(|log| log as Arc<dyn Reader>);
+        Ok(Self::with(config, roots, store, Remotes { names, server, other, log }, clock))
     }
 
     /// The log as the database has it, with the first log of the configuration.
@@ -280,18 +270,18 @@ impl Publisher {
         store: &Store,
         rule_set: Id,
         clock: Clock,
-    ) -> Result<Option<Follower>, StartError> {
+    ) -> Result<Option<Arc<Follower>>, StartError> {
         let (Some(root), Some(node)) = (roots.log, config.node()?) else { return Ok(None) };
         let mut state = store.logs(rule_set, root)?;
         if let Some(first) = config.first_log()? {
             state.add_log(&first).map_err(ConfigError::from)?;
         }
-        Ok(Some(Follower::new(node, clock, state)))
+        Ok(Some(Arc::new(Follower::new(node, clock, state))))
     }
 
     /// A copy of the log, if the publisher keeps one.
     pub fn log_files(&self) -> Option<LogFiles> {
-        self.log.as_ref().map(Follower::files)
+        self.log.as_ref().map(|log| log.files())
     }
 
     /// The address of the HTTP interface.
@@ -306,8 +296,8 @@ impl Publisher {
 
     pub(crate) fn with(config: Config, roots: Roots, store: Store, remotes: Remotes, clock: Clock) -> Arc<Self> {
         let new_aliases = Rate::new(DAY, config.limits.new_aliases_per_day);
-        let (Remotes { chain, server, other, log }, shared) = (remotes, Shared::new(store));
-        Arc::new(Publisher { shared, config, roots, chain, server, other, log, clock, new_aliases })
+        let (Remotes { names, server, other, log }, shared) = (remotes, Shared::new(store));
+        Arc::new(Publisher { shared, config, roots, names, server, other, log, clock, new_aliases })
     }
 
     /// Checks a proof and keeps it with its texts. `client` counts for the limit of new free names.
@@ -316,31 +306,27 @@ impl Publisher {
         if Some(proof.root) == self.roots.free {
             return self.add_free(&proof.name, &proof.texts, client, true);
         }
-        let (Some(root), Some(chain)) = (&self.roots.paid, &self.chain) else {
+        let Some(names) = self.names.as_ref().filter(|_| self.roots.log_root() == Some(proof.root)) else {
             return Err(Refused::check(check::ROOT, "the publisher does not serve this root"));
         };
-        let consignment = proof.consignment.as_deref().unwrap_or_default();
+        let consignment = proof.consignment.as_deref();
         let limit = self.config.limits.consignment_bytes;
-        if consignment.len() > limit {
+        if consignment.is_some_and(|file| file.len() > limit) {
             return Err(Refused::TooLarge { limit, what: "bytes for a consignment" });
         }
-        let hash = hash_of(consignment);
+        let hash = hash_of(consignment.unwrap_or_default());
         for _ in 0..READS {
             let now = self.clock.now();
             let known = {
                 let store = self.shared.lock();
-                let has = proof.root == root.contract_id() && store.has_proof(&proof.name, &hash)?;
-                if has { store.name(&proof.name)? } else { None }
+                if store.has_proof(&proof.name, &hash)? { store.holder(&proof.name)? } else { None }
             };
             // the same consignment needs no second reading of the chain
-            if let Some((outpoint, script_pubkey)) = known.and_then(|name| name.token_output()) {
-                let output = TxOut { value: Amount::ZERO, script_pubkey };
-                let output = Unspent { outpoint, output, height: 0 };
-                check_record(root, &proof.name, &output, &proof.texts, now)
-                    .map_err(|refusal| Refused::check(check::RECORD, refusal.reason))?;
+            if let Some(holder) = known {
+                holder.select(&proof.texts, now).map_err(|why| Refused::check(check::RECORD, why))?;
                 return self.add_texts(&proof.name, &proof.texts, client);
             }
-            let proved = chain.verify(root, proof, now).map_err(|e| match e {
+            let proved = names.verify(&self.shared, proof).map_err(|e| match e {
                 NotProved::Refused { check, why } => Refused::Check { check, why },
                 NotProved::Unknown { check, why } => {
                     note(format_args!("a proof has no result: {why}"));
@@ -365,10 +351,10 @@ impl Publisher {
         if has_alias_form(name) {
             return self.add_free(name, texts, client, false);
         }
-        let Some(root) = &self.roots.paid else {
+        if self.names.is_none() {
             return Err(Refused::check(check::ROOT, "the publisher serves no readable names"));
-        };
-        root.check_label(name).map_err(|e| Refused::check(check::LABEL, e))?;
+        }
+        check_form(name).map_err(|e| Refused::check(check::LABEL, e))?;
         let holder = self.shared.lock().holder(name)?.ok_or(Refused::NoName)?;
         let texts = self.check(&holder, texts)?;
         let reports = self.shared.lock().add_texts(name, &texts, self.clock.now())?;
@@ -452,10 +438,11 @@ impl Publisher {
         self.shared.lock().proof(name)
     }
 
-    /// The size of the consignment of a name. A free name has none.
+    /// The size of the consignment of a name. A free name and a token that never moved have none.
     pub(crate) fn consignment_bytes(&self, name: &str) -> Result<u64, StoreError> {
         let store = self.shared.lock();
-        let mut query = store.db.prepare_cached("SELECT length(file) AS n FROM consignments WHERE name = ?1")?;
+        let mut query =
+            store.db.prepare_cached("SELECT coalesce(length(file), 0) AS n FROM consignments WHERE name = ?1")?;
         Ok(query.query_row([name], |row| number(row, "n")).optional()?.unwrap_or(0))
     }
 
@@ -472,7 +459,7 @@ impl Publisher {
     /// At most `count` names of a root behind the name `after`. None for a root that the publisher does not serve.
     pub fn directory(&self, root: &[u8; 32], after: &str, count: u64) -> Result<Option<Vec<Entry>>, StoreError> {
         let free = Some(*root) == self.roots.free;
-        if !free && Some(*root) != self.roots.paid.as_ref().map(|root| root.contract_id()) {
+        if !free && Some(*root) != self.roots.log_root() {
             return Ok(None);
         }
         self.shared.lock().directory(free, after, count, self.clock.now()).map(Some)
@@ -481,26 +468,22 @@ impl Publisher {
     /// How far the publisher has read the chain.
     pub fn progress(&self) -> Result<Progress, StoreError> {
         let store = self.shared.lock();
-        let block = store.blocks()?.first().map(|(height, _)| *height);
-        let known = store.chain == ChainState::Known;
-        Ok(Progress { block, known, waiting: store.waiting()?, plans: store.plans })
+        let block = store.last()?.map(|(height, _)| height);
+        Ok(Progress { block, known: store.chain == ChainState::Known, plans: store.plans })
     }
 
     // the tasks
 
-    /// Starts the watch on the chain, the log, the updates of the zone and the copies from another publisher.
+    /// Starts the reading of the chain, the updates of the zone and the copies from another publisher.
     pub fn start(self: &Arc<Self>) -> Result<Tasks, StartError> {
         let mut tasks = Tasks { publisher: self.clone(), threads: vec![] };
-        let compare = self.server.as_ref().map(|_| ("compare", Publisher::compare as fn(&Publisher)));
-        let has_names = self.roots.paid.is_some() || self.roots.free.is_some();
-        let mirror = self.other.as_ref().filter(|_| has_names);
-        let mirror = mirror.map(|_| ("mirror", Publisher::mirror as fn(&Publisher)));
-        let log = self.log.as_ref().map(|_| ("log", Publisher::follow_log as fn(&Publisher)));
-        let log_copy = self.log.as_ref().and(self.other.as_ref());
-        let log_copy = log_copy.map(|_| ("log-copy", Publisher::copy_log as fn(&Publisher)));
-        let always: [Task; 3] =
-            [("watch", Publisher::watch), ("names", Publisher::read_names), ("zone", Publisher::keep_zone)];
-        for (name, run) in always.into_iter().chain(compare).chain(mirror).chain(log).chain(log_copy) {
+        let all: [(Task, bool); 4] = [
+            (("log", Publisher::follow), self.names.is_some()),
+            (("zone", Publisher::keep_zone), true),
+            (("compare", Publisher::compare), self.server.is_some()),
+            (("mirror", Publisher::mirror), self.other.is_some()),
+        ];
+        for ((name, run), _) in all.into_iter().filter(|(_, runs)| *runs) {
             let publisher = self.clone();
             let thread = thread::Builder::new().name(name.into()).spawn(move || {
                 // a publisher without one of its tasks would serve old records, so it stops as a whole
@@ -528,47 +511,27 @@ impl Publisher {
         }
     }
 
-    fn watch(&self) {
+    fn follow(&self) {
+        let Some(names) = &self.names else { return };
         let mut log = Log::default();
         while !self.shared.stops() {
-            if let (Some(_), Some(chain)) = (&self.roots.paid, &self.chain) {
-                let now = self.clock.now();
-                let state = match follow(chain.as_ref(), &self.shared, now) {
-                    Ok(tip) => {
-                        log.say(format_args!("the chain is read to the block {}", tip.height));
-                        ChainState::Known
-                    }
-                    Err(WatchError::Stopped) => return,
-                    Err(e) => {
-                        log.say(e);
-                        ChainState::Unknown
-                    }
-                };
-                if let Err(e) = self.shared.lock().set_chain(state, now) {
-                    log.say(e);
+            let now = self.clock.now();
+            let state = match names.follow(&self.shared) {
+                Ok(height) => {
+                    log.say(format_args!("the chain and the log are read to the block {height}"));
+                    ChainState::Known
                 }
-                self.shared.wake();
-            }
-            self.shared.pause(Duration::from_secs(self.config.poll_seconds));
-        }
-    }
-
-    /// A reading can take minutes, so it has another task than the blocks.
-    fn read_names(&self) {
-        let (mut log, mut seen) = (Log::default(), 0);
-        while !self.shared.stops() {
-            let known = match (&self.roots.paid, &self.chain) {
-                (Some(root), Some(chain)) => read_names(chain.as_ref(), root, &self.shared, || self.clock.now()),
-                _ => Ok(true),
-            };
-            match known {
-                Ok(true) => self.shared.sleep(&mut seen, TICK),
-                Ok(false) => self.shared.pause(Duration::from_secs(self.config.poll_seconds)),
+                Err(NotTaken::Stopped) => return,
                 Err(e) => {
-                    log.say(e);
-                    self.shared.pause(Duration::from_secs(self.config.poll_seconds));
+                    log.say(format_args!("the log: {e}"));
+                    ChainState::Unknown
                 }
+            };
+            if let Err(e) = self.shared.lock().set_chain(state, now) {
+                log.say(e);
             }
+            self.shared.wake();
+            self.shared.pause(Duration::from_secs(self.config.poll_seconds));
         }
     }
 
@@ -594,21 +557,25 @@ impl Publisher {
     fn mirror(&self) {
         let Some(other) = &self.other else { return };
         let poll = Duration::from_secs(self.config.mirror_of.as_ref().map_or(0, |mirror| mirror.poll_seconds));
-        let mut log = Log::default();
+        let (mut log, mut names, mut wait) = (Log::default(), Log::default(), poll);
         while !self.shared.stops() {
-            // before its first reading of the chain the publisher takes no proof of a paid name
-            if self.chain.is_some() && self.shared.lock().chain == ChainState::NotRead {
+            // before its first reading of the chain the publisher takes no operation and no proof
+            if self.names.is_some() && self.shared.lock().chain == ChainState::NotRead {
                 self.shared.pause(TICK);
                 continue;
             }
-            let wait = match copy::round(self, other) {
+            // a proof needs the operations of its log first
+            if wait >= poll {
+                self.copy_log(other, &mut log);
+            }
+            wait = match copy::round(self, other) {
                 Ok(true) => TICK,
                 Ok(false) => {
-                    log.say("the names of the other publisher are read");
+                    names.say("the names of the other publisher are read");
                     poll
                 }
                 Err(e) => {
-                    log.say(format_args!("the other publisher: {e}"));
+                    names.say(format_args!("the other publisher: {e}"));
                     poll.max(e.wait())
                 }
             };
@@ -616,30 +583,12 @@ impl Publisher {
         }
     }
 
-    fn follow_log(&self) {
+    fn copy_log(&self, other: &Other, log: &mut Log) {
         let Some(follower) = &self.log else { return };
-        let mut log = Log::default();
-        while !self.shared.stops() {
-            match follower.follow(&self.shared) {
-                Ok(height) => log.say(format_args!("the log is read to the block {height}")),
-                Err(NotTaken::Stopped) => return,
-                Err(e) => log.say(format_args!("the log: {e}")),
-            }
-            self.shared.pause(Duration::from_secs(self.config.poll_seconds));
-        }
-    }
-
-    fn copy_log(&self) {
-        let (Some(follower), Some(other)) = (&self.log, &self.other) else { return };
-        let poll = Duration::from_secs(self.config.mirror_of.as_ref().map_or(0, |mirror| mirror.poll_seconds));
-        let mut log = Log::default();
-        while !self.shared.stops() {
-            match follower.copy(&self.shared, other) {
-                Ok(0) => log.say("the log of the other publisher is read"),
-                Ok(new) => log.say(format_args!("new operations from the other publisher: {new}")),
-                Err(e) => log.say(format_args!("the log of the other publisher: {e}")),
-            }
-            self.shared.pause(poll);
+        match follower.copy(&self.shared, other) {
+            Ok(0) => log.say("the log of the other publisher is read"),
+            Ok(new) => log.say(format_args!("new operations from the other publisher: {new}")),
+            Err(e) => log.say(format_args!("the log of the other publisher: {e}")),
         }
     }
 
@@ -711,14 +660,14 @@ mod tests {
     use std::fs;
     use std::net::TcpStream;
 
-    use bitcoin::hex::DisplayHex;
-    use rgb_names::numbers::Numbers;
-    use rgb_names::root::{PaidRoot, Parameters};
+    use rgb_names::audit_log::{Rules as LogRules, file};
+    use rgb_names_resolver::logs::id_text;
+    use rgb_names_testkit::{Operator, regtest_rules};
 
     use super::*;
-    use crate::chain::Proved;
-    use crate::config::{MirrorConfig, RootFile, SourceConfig};
-    use crate::test_parts::{FIRST, Holder, NETWORK, NOW, Running, config, pair, roots, rules, uri};
+    use crate::config::{LogRoot, MirrorConfig, SourceConfig};
+    use crate::names::Proved;
+    use crate::test_parts::{FIRST, Holder, Running, config, roots, rules, uri};
 
     /// Every later use of this value ends in a panic.
     fn break_lock<T>(lock: impl FnOnce() -> T + Send) {
@@ -745,25 +694,11 @@ mod tests {
     }
 
     #[test]
-    fn a_panic_of_the_watch_ends_the_publisher() {
+    fn a_panic_of_the_reading_ends_the_publisher() {
         let running = Running::new(|_| {});
         break_lock(|| running.chain.made());
         ends_with_an_error(running);
         assert!(Running::new(|_| {}).end());
-    }
-
-    #[test]
-    fn a_panic_of_the_readings_ends_the_publisher() {
-        // the watch asks the chain only at the start
-        let running = Running::new(|config| config.poll_seconds = 60 * 60);
-        add_alice(&running);
-        break_lock(|| running.chain.made());
-        thread::sleep(Duration::from_secs(1));
-        assert!(!running.publisher.shared.stops());
-        // the name is due again
-        let last = running.publisher.shared.lock().last().unwrap();
-        running.publisher.shared.lock().rewind(last - 1, running.now).unwrap();
-        ends_with_an_error(running);
     }
 
     #[test]
@@ -782,7 +717,7 @@ mod tests {
         ends_with_an_error(running);
     }
 
-    /// A publisher that takes the names of the other one each second. Its watch asks the chain only at the start.
+    /// A publisher that takes the names of the other one each second. It reads the chain only at the start.
     fn mirror_of(source: &Running) -> Running {
         Running::new(|config| {
             config.mirror_of = Some(MirrorConfig { url: format!("http://{}", source.address), poll_seconds: 1 });
@@ -790,9 +725,9 @@ mod tests {
         })
     }
 
-    /// Gives the publisher the paid name alice.
+    /// Gives the publisher the readable name alice.
     fn add_alice(source: &Running) -> Proved {
-        let alice = Holder::paid("alice", 2);
+        let alice = Holder::sold("alice", 2);
         let proved = alice.proved(FIRST + 100, source.chain.last());
         source.chain.prove("alice", Ok(proved.clone()));
         assert_eq!(source.post(&alice.proof(&[&source.record(&alice, 1)])).0, 200);
@@ -831,14 +766,12 @@ mod tests {
     fn a_check_reads_each_file_and_changes_none() {
         let folder = tempfile::tempdir().unwrap();
         let path = |file: &str| folder.path().join(file);
-        let key = pair(1).x_only_public_key().0.serialize();
-        let (_, root) =
-            PaidRoot::issue(&Parameters::new(NETWORK, NOW as i64, key, Numbers::regtest()), NETWORK).unwrap();
-        fs::write(path("root.rgb"), root).unwrap();
-        let id = roots().paid.unwrap().contract_id().to_lower_hex_string();
+        let operator = Operator::new(LogRules { rule_set: RULE_SET, ..regtest_rules(2) }, 1_000);
+        fs::write(path("log.rgb"), file::save(&operator.log().file(&operator.chain)).unwrap()).unwrap();
+        let id = id_text(operator.root());
         let check = |file: &str| {
             let config = Config {
-                paid_root: Some(RootFile { file: path("root.rgb"), id: id.clone() }),
+                log_root: Some(LogRoot { id: id.clone(), file: Some(path("log.rgb")) }),
                 source: Some(SourceConfig::Core { url: "http://127.0.0.1:1".into(), login_file: path("login") }),
                 dns: None,
                 domain: None,
@@ -860,13 +793,14 @@ mod tests {
             drop(Store::open(&path(file), Rules { roots, ..rules() }, 0).unwrap());
             Connection::open(path(file)).unwrap()
         };
+        let roots = || Roots { log: Some(operator.root()), ..roots() };
         make("good.sqlite", roots());
         assert_eq!(check("good.sqlite"), Ok(()));
-        // a start with this configuration notes its paid root
-        let free = make("free.sqlite", Roots { paid: None, ..roots() });
+        // a start with this configuration notes its log
+        let free = make("free.sqlite", Roots { log: None, ..roots() });
         assert_eq!(check("free.sqlite"), Ok(()));
-        let paid = "SELECT count(*) FROM facts WHERE key = 'paid_root'";
-        assert_eq!(free.query_row(paid, [], |row| row.get(0)), Ok(0));
+        let log = "SELECT count(*) FROM facts WHERE key = 'log_root'";
+        assert_eq!(free.query_row(log, [], |row| row.get(0)), Ok(0));
         make("other.sqlite", Roots { free: Some([7; 32]), ..roots() });
         assert!(check("other.sqlite").unwrap_err().contains("belongs to another root"));
         make("later.sqlite", roots()).pragma_update(None, "user_version", VERSION + 1).unwrap();

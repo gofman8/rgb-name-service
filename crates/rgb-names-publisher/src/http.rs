@@ -119,8 +119,8 @@ fn router(interface: Interface) -> Router {
         .route("/v1/root", get(root))
         .route("/v1/logs/{id}", get(log_part).post(add_log_part))
         .route("/v1/status", get(status))
+        .route("/v1/names/{name}", get(proof).post(add_named_proof))
         .route("/v1/proofs", post(add_proof))
-        .route("/v1/names/{name}", get(proof))
         .route("/v1/names/{name}/status", get(name_status))
         .route("/v1/names/{name}/record", put(add_texts))
         .route("/v1/changes", get(changes))
@@ -219,7 +219,7 @@ impl From<NotTaken> for Problem {
             NotTaken::Node(_) => Problem::new(StatusCode::CONFLICT, "refused-by-node", text),
             NotTaken::OtherLog | NotTaken::Refused(_) => Problem::new(StatusCode::CONFLICT, "refused", text),
             NotTaken::Full => busy(&text),
-            NotTaken::NotRead | NotTaken::Unknown(_) | NotTaken::Stopped => {
+            NotTaken::NotRead | NotTaken::NoRoot | NotTaken::Unknown(_) | NotTaken::Stopped => {
                 Problem::later(StatusCode::SERVICE_UNAVAILABLE, "unknown", text, MINUTE)
             }
             NotTaken::Store(e) => e.into(),
@@ -413,20 +413,15 @@ fn hex(bytes: &[u8; 32]) -> String {
     bytes.to_lower_hex_string()
 }
 
-/// The document that leads from a domain to its interface and its roots.
+/// The document that leads from a domain to its interface, its roots and its limits.
 async fn well_known(State(app): App) -> Response {
     axum::Json(app.publisher.roots_json()).into_response()
 }
 
-/// The root of the log with what no part of a log shows. A publisher without a log names its roots and its limits.
+/// The root of the log with what no part of a log shows.
 async fn root(State(app): App, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap) -> Result<Response, Problem> {
     app.read(peer, &headers)?;
-    if app.publisher.log.is_none() {
-        let mut answer = app.publisher.roots_json();
-        answer["limits"] = json!(app.publisher.config.limits);
-        return Ok(axum::Json(answer).into_response());
-    }
-    let answer = app.log(|log| log.root().ok_or(NotTaken::NotRead)).await?;
+    let answer = app.log(|log| log.root().ok_or(NotTaken::NoRoot)).await?;
     Ok(axum::Json(answer).into_response())
 }
 
@@ -506,8 +501,9 @@ impl Publisher {
             "domain": self.config.domain,
             "interface": self.config.url,
             "network": network_name(self.roots.network),
-            "paidRoot": self.roots.paid.as_ref().map(|root| hex(&root.contract_id())),
+            "root": self.roots.log_root().as_ref().map(hex),
             "freeRoot": self.roots.free.as_ref().map(hex),
+            "limits": self.config.limits,
         })
     }
 }
@@ -518,14 +514,30 @@ async fn status(
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
     app.read(peer, &headers)?;
-    let Progress { block, known, waiting, plans } = app.run(Publisher::progress).await?;
+    let Progress { block, known, plans } = app.run(Publisher::progress).await?;
     let (chain, plans) = (if known { "known" } else { "unknown" }, if plans { "good" } else { "failed" });
-    Ok(axum::Json(json!({ "block": block, "chain": chain, "waiting": waiting, "plans": plans })).into_response())
+    Ok(axum::Json(json!({ "block": block, "chain": chain, "plans": plans })).into_response())
 }
 
-async fn add_proof(
+async fn add_named_proof(
+    app: App,
+    peer: ConnectInfo<Peer>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Problem> {
+    receive_proof(app, peer, Some(name), headers, body).await
+}
+
+async fn add_proof(app: App, peer: ConnectInfo<Peer>, headers: HeaderMap, body: Body) -> Result<Response, Problem> {
+    receive_proof(app, peer, None, headers, body).await
+}
+
+/// Takes a proof. `name`: the name in the address, which has to be the one in the proof.
+async fn receive_proof(
     State(app): App,
     ConnectInfo(peer): ConnectInfo<Peer>,
+    name: Option<String>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
@@ -540,6 +552,9 @@ async fn add_proof(
     let queued = app.queue.clone().try_acquire_owned().map_err(|_| busy(QUEUE))?;
     let proof = spawn_blocking(move || Proof::from_json(body.as_ref())).await.map_err(|_| Problem::internal())?;
     let proof = proof.map_err(bad_request)?;
+    if name.is_some_and(|name| name != proof.name) {
+        return Err(bad_request("the proof belongs to another name than the address"));
+    }
     // a free name needs no reading of the chain, so it does not wait behind those that do
     let permit: Option<OwnedSemaphorePermit> = match app.publisher.roots.free == Some(proof.root) {
         true => None,
@@ -768,10 +783,10 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::chain::NotProved;
     use crate::clock::Clock;
     use crate::config::{Config, Limits, LogRoot, SourceConfig};
     use crate::dns::{MIN_TTL, REMOVAL_TIME};
+    use crate::names::{NotProved, Reader};
     use crate::test_parts::{FIRST, Holder, NETWORK, Running, answered, digest, outpoint, read, roots, spend, uri};
 
     #[test]
@@ -820,19 +835,17 @@ mod tests {
         assert!(running.get(&format!("/v1/changes?after={next}")).1["next"].as_u64().unwrap() > next);
 
         let (_, known) = running.get("/.well-known/rgb-names.json");
-        let paid = hex(&roots().paid.unwrap().contract_id());
         let expected = json!({
             "domain": "names.example", "interface": "https://publisher.example", "network": "regtest",
-            "paidRoot": paid, "freeRoot": root,
+            "root": hex(&roots().log_root().unwrap()), "freeRoot": root, "limits": known["limits"],
         });
-        assert_eq!(known, expected);
-        assert_eq!(running.get("/v1/root").1["limits"]["uriBytes"], 900);
+        assert_eq!((known["limits"]["uriBytes"].as_u64(), &known), (Some(900), &expected));
     }
 
     #[test]
-    fn a_proof_of_a_paid_name() {
+    fn a_proof_of_a_readable_name() {
         let running = Running::new(|config| config.limits.consignment_bytes = 1_000);
-        let holder = Holder::paid("alice", 2);
+        let holder = Holder::sold("alice", 2);
         let record = running.record(&holder, 1);
         let mut proof = holder.proof(&[&record]);
         let prove = |result| running.chain.prove("alice", result);
@@ -855,7 +868,7 @@ mod tests {
         let line = format!("alice {} {} - {}\n", holder.signer, FIRST + 100, hex(&digest(&record)));
         assert_eq!(running.get(&format!("/v1/directory/{}", hex(&proof.root))), (200, line.into()));
         // the same consignment needs no second check, and the texts still count
-        running.until("no other read waits", |running| running.chain.reads().is_empty());
+        running.chain.checks();
         assert_eq!(running.post(&proof).0, 200);
         let next = running.record(&holder, 2);
         assert_eq!(running.post(&holder.proof(&[&next])).0, 200);
@@ -863,11 +876,14 @@ mod tests {
         assert_eq!((status, &answer["error"]), (409, &json!("not-kept")));
         let (status, answer) = running.post(&holder.proof(&[]));
         assert_eq!((status, &answer["check"]), (422, &json!(6)));
-        assert!(running.chain.reads().is_empty());
+        // the address can name the name, and then it is the one of the proof
+        for (path, status) in [("/v1/names/bob", 400), ("/v1/names/alice", 409), ("/v1/proofs", 409)] {
+            assert_eq!(read(running.ask("POST", path).send_string(&proof.to_json().unwrap())).0, status, "{path}");
+        }
+        assert!(running.chain.checks().is_empty());
 
         // the token moves away
-        running.chain.set("alice", crate::chain::Fate::Gone { why: "spent".into(), tip: 0 });
-        running.chain.add(vec![spend(outpoint(2), holder.script.clone())]);
+        running.chain.add(vec![spend(outpoint(2))]);
         running.until("the record has left the zone", |running| running.zone.uri("alice").is_none());
         assert_eq!(running.get("/v1/names/alice").0, 404);
         assert_eq!(running.get("/v1/names/alice/status").1["state"], "not-good");
@@ -996,7 +1012,7 @@ mod tests {
         let running = clients(|config| config.limits.check_seconds = 1);
         let limits = running.publisher.config.limits.clone();
         let proof = |name: &str, byte: u8| {
-            let holder = Holder::paid(name, byte);
+            let holder = Holder::sold(name, byte);
             running.chain.prove(name, Ok(holder.proved(FIRST + 100, running.chain.last())));
             holder.proof(&[&running.record(&holder, 1)])
         };
@@ -1042,7 +1058,7 @@ mod tests {
             (config.limits.parallel_checks, config.limits.parallel_uploads, config.limits.queue) = (2, 1, 0);
             config.limits.check_seconds = 1;
         });
-        let (alice, free) = (Holder::paid("alice", 2), Holder::free(7));
+        let (alice, free) = (Holder::sold("alice", 2), Holder::free(7));
         let alice = alice.proof(&[&running.record(&alice, 1)]).to_json().unwrap();
         let free = free.proof(&[&running.record(&free, 1)]).to_json().unwrap();
         let mut checks = vec![];
@@ -1126,7 +1142,7 @@ mod tests {
     #[test]
     fn a_slow_line_brings_a_proof_through() {
         let running = clients(|config| config.limits.check_seconds = 1);
-        let holder = Holder::paid("alice", 2);
+        let holder = Holder::sold("alice", 2);
         let proof = Proof { consignment: Some(vec![7; 45_000]), ..holder.proof(&[&running.record(&holder, 1)]) };
         running.chain.prove("alice", Ok(holder.proved(FIRST + 100, running.chain.last())));
         let json = proof.to_json().unwrap();
@@ -1175,7 +1191,7 @@ mod tests {
     /// A publisher with one name whose proof is larger than the buffers between the two ends take.
     fn with_large_proof(change: impl FnOnce(&mut Config)) -> (Running, Proof) {
         let running = clients(change);
-        let holder = Holder::paid("alice", 2);
+        let holder = Holder::sold("alice", 2);
         let consignment = Some(vec![7; running.publisher.config.limits.consignment_bytes]);
         let proof = Proof { consignment, ..holder.proof(&[&running.record(&holder, 1)]) };
         running.chain.prove("alice", Ok(holder.proved(FIRST + 100, running.chain.last())));
@@ -1286,7 +1302,7 @@ mod tests {
     #[test]
     fn the_limits_of_texts_hold_for_each_way_in() {
         let running = Running::new(|config| config.limits.writes_per_minute = 1_000);
-        let (alice, free) = (Holder::paid("alice", 2), Holder::free(7));
+        let (alice, free) = (Holder::sold("alice", 2), Holder::free(7));
         running.chain.prove("alice", Ok(alice.proved(FIRST + 100, running.chain.last())));
         let limits = running.publisher.config.limits.clone();
         for holder in [&alice, &free] {
@@ -1305,12 +1321,12 @@ mod tests {
                 let refused = running.publisher.add_texts(&holder.name, &texts, None);
                 assert!(matches!(refused, Err(Refused::TooLarge { .. })), "{what} {refused:?}");
             }
-            assert!(running.chain.reads().is_empty());
+            assert!(running.chain.checks().is_empty());
             assert_eq!(running.get(&format!("/v1/names/{}/status", holder.name)).0, 404);
             let most = vec![&good; limits.texts];
             assert_eq!(running.post(&holder.proof(&most)).0, 200);
             assert_eq!(running.put(holder, &most).0, 200);
-            running.chain.reads();
+            running.chain.checks();
         }
         let texts = [running.record(&free, 2)];
         let more = vec![&texts[0]; limits.texts + 1];
@@ -1571,6 +1587,7 @@ mod tests {
     fn a_publisher_without_a_log() {
         let running = Running::new(|_| {});
         let id = "1".repeat(64);
+        assert_eq!(running.get("/v1/root").1["error"], "no-log");
         assert_eq!(running.get(&format!("/v1/logs/{id}")).1["error"], "no-log");
         assert_eq!(post_log(&running, &id, b"").1["error"], "no-log");
     }

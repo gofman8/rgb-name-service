@@ -14,31 +14,30 @@ use bitcoin::{
     Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Transaction, TxIn, TxMerkleNode, TxOut, Txid,
     absolute, transaction,
 };
-use rgb_names::address::NameAddresses;
 use rgb_names::alias;
-use rgb_names::numbers::Numbers;
-use rgb_names::root::{ChainNet, PaidRoot, Parameters};
+use rgb_names::root::ChainNet;
 use rgb_names::select::Context;
 use rgb_names::spec::free_root_id;
 use rgb_names::text::{Body, RecordKey, Signed, Signer, Statement};
 use rgb_names::uri;
-use rgb_names_chain::{SourceError, Tip};
+use rgb_names_chain::SourceError;
 use rgb_names_testkit::RULE_SET;
 use rgb_names_verify::Proof;
+use rgbstd::ContractId;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 
-use crate::chain::{Chain, Fate, Known, NotProved, Proved, Scripts};
 use crate::clock::Clock;
 use crate::config::{Config, DnsConfig, Limits, Roots};
 use crate::copy::Other;
 use crate::dns::{Change, DnsError, Served};
 use crate::http::serve;
+use crate::logs::{NotTaken, Rows};
+use crate::names::{Look, NotProved, Proved, Reader, Watched};
 use crate::publisher::{Publisher, Remotes, Shared, Tasks};
 use crate::store::{ChainState, NotStored, Rules, Store, hash_of};
 use crate::texts::{Checked, Report};
-use crate::watch::{follow, read_names};
 use crate::zone::{Server, update};
 
 pub const NETWORK: ChainNet = ChainNet::BitcoinRegtest;
@@ -48,14 +47,7 @@ pub const DAY: u64 = 24 * 60 * 60;
 pub const FIRST: u64 = 200;
 
 pub fn roots() -> Roots {
-    let key = pair(1).x_only_public_key().0.serialize();
-    let parameters = Parameters::new(NETWORK, NOW as i64, key, Numbers::regtest());
-    Roots {
-        network: NETWORK,
-        paid: Some(PaidRoot::issue(&parameters, NETWORK).unwrap().0),
-        free: free_root_id(NETWORK),
-        log: None,
-    }
+    Roots { network: NETWORK, log: Some(ContractId::from([1; 32])), free: free_root_id(NETWORK) }
 }
 
 /// Without a pause between two texts of one signer.
@@ -67,8 +59,13 @@ pub fn rules() -> Rules {
     Rules { roots: roots(), limits: limits(), unknown_seconds: DAY }
 }
 
+/// A new database that has read one block.
 pub fn store() -> Store {
-    Store::with(rusqlite::Connection::open_in_memory().unwrap(), rules(), NOW).unwrap()
+    let mut store = Store::with(rusqlite::Connection::open_in_memory().unwrap(), rules(), NOW).unwrap();
+    let height = FIRST as u32;
+    let blocks = Some((height, vec![(height, BlockHash::all_zeros())]));
+    store.save_logs(&Rows { blocks, ..Rows::default() }, NOW).unwrap();
+    store
 }
 
 /// Uploads with the checks that the publisher makes before it locks the store.
@@ -86,8 +83,8 @@ impl Store {
 
     pub fn put_proof(&mut self, proof: &Proof, proved: &Proved, now: u64) -> Result<Vec<Report>, NotStored> {
         let holder = Context::paid(proof.root, NETWORK, &proof.name, proved.output, proved.script.clone());
-        let (texts, consignment) = (self.check(&holder, &proof.texts), proof.consignment.as_ref().unwrap());
-        self.add_proof(&proof.name, proved, consignment, &hash_of(consignment), &texts, now)
+        let (texts, consignment) = (self.check(&holder, &proof.texts), proof.consignment.as_deref());
+        self.add_proof(&proof.name, proved, consignment, &hash_of(consignment.unwrap_or_default()), &texts, now)
     }
 }
 
@@ -98,9 +95,8 @@ pub fn config() -> Config {
         url: "https://publisher.example".into(),
         listen: "127.0.0.1:0".parse().unwrap(),
         database: "unused".into(),
-        paid_root: None,
-        free_root: true,
         log_root: None,
+        free_root: true,
         source: None,
         dns: Some(DnsConfig { server: "127.0.0.1:1".parse().unwrap(), key_file: "unused".into() }),
         mirror_of: None,
@@ -141,11 +137,11 @@ pub struct Holder {
 
 impl Holder {
     /// A label whose token is on the output with this number.
-    pub fn paid(name: &str, byte: u8) -> Self {
+    pub fn sold(name: &str, byte: u8) -> Self {
         let secp = Secp256k1::new();
         let output = pair(byte).tap_tweak(&secp, None).to_keypair().x_only_public_key().0;
         let script = ScriptBuf::new_p2tr_tweaked(output.dangerous_assume_tweaked());
-        let root = roots().paid.unwrap().contract_id();
+        let root = roots().log_root().unwrap();
         Holder { name: name.into(), signer: Signer::Output(outpoint(byte)), root, script, key: pair(byte) }
     }
 
@@ -196,10 +192,10 @@ impl Holder {
         }
     }
 
-    /// The result of the checks at this block.
-    pub fn proved(&self, expiry: u64, tip: (u64, BlockHash)) -> Proved {
+    /// The result of the checks at this block, for a term up to the height `end`.
+    pub fn proved(&self, end: u64, tip: (u64, BlockHash)) -> Proved {
         let Signer::Output(output) = self.signer else { panic!("a free name") };
-        Proved { owner: outpoint(100), output, script: self.script.clone(), expiry, tip }
+        Proved { output, script: self.script.clone(), sale: self.name.clone(), end, made: FIRST, tip }
     }
 }
 
@@ -211,61 +207,47 @@ pub fn outpoint(byte: u8) -> OutPoint {
     OutPoint { txid: Txid::hash(&[byte]), vout: byte.into() }
 }
 
-pub fn addresses(name: &str) -> NameAddresses {
-    let root = roots().paid.unwrap();
-    NameAddresses::new(root.key(), &root.contract_id(), name).unwrap()
-}
-
-/// A transaction that spends the output and pays the script.
-pub fn spend(input: OutPoint, script: ScriptBuf) -> Transaction {
+/// A transaction that spends the output.
+pub fn spend(input: OutPoint) -> Transaction {
     Transaction {
         version: transaction::Version::TWO,
         lock_time: absolute::LockTime::ZERO,
         input: vec![TxIn { previous_output: input, ..Default::default() }],
-        output: vec![TxOut { value: Amount::from_sat(1_000), script_pubkey: script }],
+        output: vec![TxOut { value: Amount::from_sat(1_000), script_pubkey: ScriptBuf::new_op_return([1]) }],
     }
 }
 
 #[derive(Default)]
 pub struct Made {
     pub blocks: Vec<Block>,
-    /// The state that a check or a reading finds, for each name.
-    pub fates: BTreeMap<String, Fate>,
+    /// What a look finds for each name. The others are held.
+    pub looks: BTreeMap<String, Look>,
     pub proofs: BTreeMap<String, Result<Proved, NotProved>>,
     pub fault: Option<SourceError>,
-    /// The source fails from the next reading of a name on.
-    pub fails: bool,
-    /// An address server gives no blocks.
-    pub no_blocks: bool,
-    /// From this height on the source gives the blocks of another chain, as if the chain changed during a reading.
-    pub later: Option<(u64, MadeChain)>,
-    /// The histories of the scripts that no payment shows, as a server without blocks gives them.
-    pub histories: BTreeMap<ScriptBuf, u64>,
-    /// So many more blocks arrive, each while the server gives the histories.
-    pub arrives: usize,
-    /// The server refuses the history of this script.
-    pub refuses: Option<ScriptBuf>,
-    /// Runs during the next reading, after it has read the state.
-    pub during: Option<Box<dyn FnOnce() + Send>>,
-    /// The names in the order in which they were read.
-    pub reads: Vec<String>,
+    /// The names of the checked proofs, in their order.
+    pub checks: Vec<String>,
     /// So many checks wait until the test drops the other ends.
     pub waits: Vec<Receiver<()>>,
+    /// The clock of a test without a running publisher.
+    pub now: Option<u64>,
 }
 
-/// A chain that a test makes.
+/// A chain and a log that a test makes. The database gets its blocks as from the real ones.
 #[derive(Clone, Default)]
-pub struct MadeChain(Arc<Mutex<Made>>);
+pub struct MadeChain {
+    made: Arc<Mutex<Made>>,
+    clock: Clock,
+}
 
 impl MadeChain {
-    pub fn new() -> Self {
-        let chain = MadeChain::default();
+    pub fn new(clock: Clock) -> Self {
+        let chain = MadeChain { clock, ..Default::default() };
         chain.add(vec![]);
         chain
     }
 
     pub fn made(&self) -> MutexGuard<'_, Made> {
-        self.0.lock().unwrap()
+        self.made.lock().unwrap()
     }
 
     pub fn add(&self, transactions: Vec<Transaction>) {
@@ -296,8 +278,8 @@ impl MadeChain {
         (FIRST + made.blocks.len() as u64 - 1, made.blocks.last().unwrap().block_hash())
     }
 
-    pub fn set(&self, name: &str, fate: Fate) {
-        self.made().fates.insert(name.into(), fate);
+    pub fn set(&self, name: &str, look: Look) {
+        self.made().looks.insert(name.into(), look);
     }
 
     /// The result of the next checks of a proof for this name.
@@ -305,105 +287,53 @@ impl MadeChain {
         self.made().proofs.insert(name.into(), result);
     }
 
-    /// The names that were read since the last question.
-    pub fn reads(&self) -> Vec<String> {
-        std::mem::take(&mut self.made().reads)
+    /// The names of the proofs that were checked since the last question.
+    pub fn checks(&self) -> Vec<String> {
+        std::mem::take(&mut self.made().checks)
     }
 }
 
-impl Chain for MadeChain {
-    fn tip(&self, _: u64) -> Result<Tip, SourceError> {
-        let (height, hash) = self.last();
-        self.made().fault.clone().map_or(Ok(Tip { hash, height, time: NOW }), Err)
-    }
-
-    fn block_hash(&self, height: u64) -> Result<BlockHash, SourceError> {
-        let made = self.made();
-        if let Some((_, other)) = made.later.as_ref().filter(|(from, _)| height >= *from) {
-            return other.block_hash(height);
-        }
-        let block = height.checked_sub(FIRST).and_then(|place| made.blocks.get(place as usize));
-        block.map(|block| block.block_hash()).ok_or(SourceError::Cut)
-    }
-
-    fn gives_blocks(&self) -> bool {
-        !self.made().no_blocks
-    }
-
-    fn block(&self, hash: &BlockHash) -> Result<Block, SourceError> {
-        let made = self.made();
-        let block = made.blocks.iter().find(|block| block.block_hash() == *hash).cloned();
-        block.map_or_else(|| made.later.as_ref().ok_or(SourceError::Cut)?.1.block(hash), Ok)
-    }
-
-    fn marks(&self, tip: &Tip, names: &[Scripts]) -> Result<Vec<Option<[u8; 32]>>, SourceError> {
-        let arrives = self.made().arrives;
-        if arrives > 0 {
-            self.made().arrives = arrives - 1;
-            self.add(vec![]);
-        }
-        if (tip.height, tip.hash) != self.last() {
-            return Err(SourceError::NewBlocks);
+impl Reader for MadeChain {
+    fn follow(&self, shared: &Shared) -> Result<u32, NotTaken> {
+        if let Some(fault) = self.made().fault.clone() {
+            return Err(fault.into());
         }
         let made = self.made();
-        let mark = |scripts: &Scripts| {
-            let refused = scripts.iter().any(|script| Some(script) == made.refuses.as_ref());
-            let paid = |(place, block): (usize, &Block)| {
-                let mut outputs = block.txdata.iter().flat_map(|tx| &tx.output);
-                outputs.any(|output| scripts.contains(&output.script_pubkey)).then(|| (place, block.block_hash()))
+        let now = made.now.unwrap_or_else(|| self.clock.now());
+        let blocks = made.blocks.iter().zip(FIRST as u32..);
+        let mut store = shared.lock();
+        let known = store.log_blocks()?;
+        let new: Vec<_> = blocks.skip_while(|(block, height)| known.get(height) == Some(&block.block_hash())).collect();
+        let height = FIRST as u32 + made.blocks.len() as u32 - 1;
+        let from = new.first().map_or(height + 1, |(_, height)| *height);
+        if !new.is_empty() || known.len() != made.blocks.len() || store.is_behind() {
+            let hashes = new.iter().map(|(block, height)| (*height, block.block_hash())).collect();
+            let spends = |block: &Block| {
+                let inputs = block.txdata.iter().flat_map(|tx| &tx.input);
+                inputs.map(|input| input.previous_output).collect::<Vec<_>>()
             };
-            let payments: Vec<_> = made.blocks.iter().enumerate().filter_map(paid).collect();
-            let others: Vec<_> = scripts.iter().map(|script| made.histories.get(script)).collect();
-            (!refused).then(|| hash_of(format!("{payments:?} {others:?}").as_bytes()))
-        };
-        Ok(names.iter().map(mark).collect())
-    }
-
-    fn read(
-        &self,
-        _: &PaidRoot,
-        known: &Known,
-        consignment: &dyn Fn() -> Option<Vec<u8>>,
-        _: u64,
-    ) -> (Fate, Option<BlockHash>) {
-        assert!(consignment().is_some());
-        let (tip, hash) = self.last();
-        let fate = self.fate(known, tip);
-        let during = self.made().during.take();
-        if let Some(during) = during {
-            during();
+            let spent = new.iter().flat_map(|(block, height)| spends(block).into_iter().map(|coin| (*height, coin)));
+            let rows = Rows { blocks: Some((from, hashes)), spent: spent.collect(), ..Rows::default() };
+            store.save_logs(&rows, now)?;
         }
-        (fate, Some(hash))
+        let look = |name: Watched| {
+            let look = made.looks.get(&name.name).cloned().unwrap_or(Look::Held(FIRST + 100));
+            (name, look)
+        };
+        let looks: Vec<_> = store.watched()?.into_iter().map(look).collect();
+        store.add_looks(&looks, height.into(), now)?;
+        Ok(height)
     }
 
-    fn verify(&self, _: &PaidRoot, proof: &Proof, _: u64) -> Result<Proved, NotProved> {
+    fn verify(&self, _: &Shared, proof: &Proof) -> Result<Proved, NotProved> {
         let wait = self.made().waits.pop();
         if let Some(wait) = wait {
             wait.recv().ok();
         }
         let mut made = self.made();
-        made.reads.push(proof.name.clone());
-        made.proofs
-            .get(&proof.name)
-            .cloned()
-            .unwrap_or(Err(NotProved::Unknown { check: 3, why: "no such name".into() }))
-    }
-}
-
-impl MadeChain {
-    fn fate(&self, known: &Known, tip: u64) -> Fate {
-        let mut made = self.made();
-        made.reads.push(known.label.clone());
-        if made.fails {
-            made.fault = Some(SourceError::TimeOut);
-            return Fate::Unknown(SourceError::TimeOut.to_string());
-        }
-        match made.fates.get(&known.label).cloned().unwrap_or(Fate::Held { expiry: FIRST + 100, tip }) {
-            Fate::Held { expiry, .. } => Fate::Held { expiry, tip },
-            Fate::Gone { why, .. } => Fate::Gone { why, tip },
-            Fate::Waits { why, .. } => Fate::Waits { why, tip },
-            unknown => unknown,
-        }
+        made.checks.push(proof.name.clone());
+        let unknown = NotProved::Unknown { check: 3, why: "no such name".into() };
+        made.proofs.get(&proof.name).cloned().unwrap_or(Err(unknown))
     }
 }
 
@@ -474,7 +404,7 @@ pub struct Bench {
 
 impl Bench {
     pub fn new(store: Store) -> Self {
-        Bench { chain: MadeChain::new(), zone: MadeZone::default(), shared: Shared::new(store) }
+        Bench { chain: MadeChain::new(Clock::default()), zone: MadeZone::default(), shared: Shared::new(store) }
     }
 
     /// The same chain and zone after a new start of the publisher.
@@ -487,24 +417,18 @@ impl Bench {
         self.zone.shown().records.keys().cloned().collect()
     }
 
-    /// The names in the directory of the paid or of the free root.
+    /// The names in the directory of the log or of the free root.
     pub fn directory(&self, free: bool, now: u64) -> Vec<String> {
         let entries = self.shared.lock().directory(free, "", 10, now).unwrap();
         entries.into_iter().map(|entry| entry.name).collect()
     }
 
-    /// Adds the blocks as the task of the publisher does.
-    pub fn blocks(&self, now: u64) -> ChainState {
-        let state = follow(&self.chain, &self.shared, now).map_or(ChainState::Unknown, |_| ChainState::Known);
+    /// Reads the blocks and looks at the names as the task of the publisher does.
+    pub fn follow(&self, now: u64) -> ChainState {
+        self.chain.made().now = Some(now);
+        let state = self.chain.follow(&self.shared).map_or(ChainState::Unknown, |_| ChainState::Known);
         self.shared.lock().set_chain(state, now).ok();
         state
-    }
-
-    /// Adds the blocks and reads the names. The next question for the tip shows a source that failed at a name.
-    pub fn follow(&self, now: u64) -> ChainState {
-        let state = self.blocks(now);
-        let read = read_names(&self.chain, &roots().paid.unwrap(), &self.shared, || now);
-        if read.is_err() { self.blocks(now) } else { state }
     }
 
     /// Brings the plan into the zone.
@@ -517,7 +441,7 @@ impl Bench {
         self.update(now);
     }
 
-    /// A paid name with a proof that is good at the tip, and these texts.
+    /// A readable name with a proof that is good at the tip, and these texts.
     pub fn add(&self, holder: &Holder, texts: &[&String]) {
         let proof = holder.proof(texts);
         let proved = holder.proved(FIRST + 100, self.chain.last());
@@ -546,14 +470,16 @@ impl Running {
         let mut config = config();
         change(&mut config);
         config.check().unwrap();
-        let roots = Roots { log: config.log_id().unwrap(), ..roots() };
+        let roots = Roots { log: config.log_id().unwrap().or(roots().log), ..roots() };
         let rules = Publisher::rules(&config, &roots);
         let store = Store::with(rusqlite::Connection::open_in_memory().unwrap(), rules, clock.now()).unwrap();
         let log = Publisher::open_log(&config, &roots, &store, RULE_SET, clock.clone()).unwrap();
-        let (chain, zone) = (MadeChain::new(), MadeZone::default());
+        let (chain, zone) = (MadeChain::new(clock.clone()), MadeZone::default());
         let server = config.dns.as_ref().map(|_| Box::new(zone.clone()) as Box<dyn Server>);
         let other = config.other().unwrap().map(Other::new);
-        let remotes = Remotes { chain: Some(Box::new(chain.clone())), server, other, log };
+        let made = Arc::new(chain.clone()) as Arc<dyn Reader>;
+        let names = Some(log.clone().map_or(made, |log| log as Arc<dyn Reader>));
+        let remotes = Remotes { names, server, other, log };
         let now = clock.now();
         let publisher = Publisher::with(config, roots, store, remotes, clock);
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -590,7 +516,7 @@ impl Running {
     }
 
     pub fn post(&self, proof: &Proof) -> (u16, Value) {
-        read(self.ask("POST", "/v1/proofs").send_string(&proof.to_json().unwrap()))
+        read(self.ask("POST", &format!("/v1/names/{}", proof.name)).send_string(&proof.to_json().unwrap()))
     }
 
     pub fn put(&self, holder: &Holder, texts: &[&String]) -> (u16, Value) {

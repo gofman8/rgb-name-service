@@ -8,7 +8,7 @@ use std::time::Duration;
 use axum::http::HeaderName;
 use bitcoin::hex::FromHex;
 use rgb_names::audit_log::file::{self, FileError};
-use rgb_names::root::{ChainNet, MAX_FILE, PaidRoot, RootError, bitcoin_network, network};
+use rgb_names::root::{ChainNet, bitcoin_network, network};
 use rgb_names::spec::free_root_id;
 use rgb_names::uri::MAX_PUBLISHED_URI;
 use rgb_names_resolver::http::{Address, HttpError};
@@ -49,15 +49,12 @@ pub struct Config {
     pub listen: SocketAddr,
     /// The database file. The program makes a new one.
     pub database: PathBuf,
-    /// Without it the publisher serves no readable names.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub paid_root: Option<RootFile>,
-    #[serde(default = "yes")]
-    pub free_root: bool,
-    /// The public log of an operator. Without it the publisher keeps no log.
+    /// The public log of an operator and its readable names. Without it the publisher has neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_root: Option<LogRoot>,
-    /// The source of Bitcoin data for the paid root and for the log. The log needs a Bitcoin Core node.
+    #[serde(default = "yes")]
+    pub free_root: bool,
+    /// The source of Bitcoin data for the log and its names, which need a Bitcoin Core node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceConfig>,
     /// The zone of the domain.
@@ -72,7 +69,7 @@ pub struct Config {
     /// Seconds between two comparisons of the zone with the database.
     #[serde(default = "Config::compare")]
     pub compare_seconds: u64,
-    /// Seconds after the last complete reading of the chain until the record of a paid name leaves the zone.
+    /// Seconds after the last complete reading of the chain until the record of a readable name leaves the zone.
     #[serde(default = "Config::unknown")]
     pub unknown_seconds: u64,
     /// Lists all names for everyone: the feed of changes and the directory.
@@ -84,15 +81,6 @@ pub struct Config {
     pub client_header: Option<String>,
     #[serde(default)]
     pub limits: Limits,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RootFile {
-    /// The contract file of the root.
-    pub file: PathBuf,
-    /// Its contract ID: 64 hexadecimal digits.
-    pub id: String,
 }
 
 /// The root of a log. The ID decides which log it is, so the first log can come from anybody.
@@ -110,10 +98,11 @@ pub struct LogRoot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum SourceConfig {
-    /// The paid root needs a node with `-txindex` and `-blockfilterindex`. The log needs no index, and the node may
-    /// prune. The login file has the form `user:password`, as the cookie file of the node.
+    /// The node needs no index, and it may prune. The login file has the form `user:password`, as the cookie file of the
+    /// node.
     Core { url: String, login_file: PathBuf },
-    /// `address` is `host:port`. Only a trusted server shows that a name is no longer held.
+    /// `address` is `host:port`. Only a trusted server shows that a name is no longer held. A publisher takes no such
+    /// source.
     Electrum { address: String, trusted: bool },
 }
 
@@ -260,8 +249,6 @@ pub enum ConfigError {
     Json { file: PathBuf, why: serde_json::Error },
     #[error("{0} is no network of a root")]
     Network(String),
-    #[error("the ID of the paid root has no 64 hexadecimal digits")]
-    RootId,
     #[error("the ID of the root of the log has no 64 hexadecimal digits")]
     LogId,
     #[error("the file of the first log: {0}")]
@@ -272,14 +259,10 @@ pub enum ConfigError {
     Log(#[from] LogFilesError),
     #[error("a log needs a Bitcoin Core node as the source")]
     NoNode,
-    #[error("the paid root: {0}")]
-    Root(#[from] RootError),
     #[error("the network has no free root")]
     NoFreeRoot,
-    #[error("the configuration has neither a paid root nor the free root nor a log")]
+    #[error("the configuration has neither a log nor the free root")]
     NoRoot,
-    #[error("a paid root needs a source of Bitcoin data")]
-    NoSource,
     #[error("the address of the interface does not start with https:// or http://, or ends with a slash")]
     Url,
     #[error("a domain and its zone stand together: one of the fields domain and dns is missing")]
@@ -316,18 +299,21 @@ pub(crate) fn read_text(file: &Path) -> Result<String, ConfigError> {
 #[derive(Clone, Debug)]
 pub struct Roots {
     pub network: ChainNet,
-    pub paid: Option<PaidRoot>,
+    /// The root of the readable names: the contract ID of the first log.
+    pub log: Option<ContractId>,
     /// The contract ID of the free root.
     pub free: Option<[u8; 32]>,
-    /// The contract ID of the first log.
-    pub log: Option<ContractId>,
 }
 
 impl Roots {
     /// The IDs as the database keeps them. It belongs to them from the first start on.
-    pub(crate) fn ids(&self) -> [(&'static str, Option<[u8; 32]>); 3] {
-        let (paid, log) = (self.paid.as_ref().map(PaidRoot::contract_id), self.log.map(|id| id.to_byte_array()));
-        [("paid_root", paid), ("free_root", self.free), ("log_root", log)]
+    pub(crate) fn ids(&self) -> [(&'static str, Option<[u8; 32]>); 2] {
+        [("log_root", self.log_root()), ("free_root", self.free)]
+    }
+
+    /// The root of the readable names in the form of a proof.
+    pub fn log_root(&self) -> Option<[u8; 32]> {
+        self.log.map(|id| id.to_byte_array())
     }
 }
 
@@ -341,10 +327,9 @@ impl Config {
             Some(SourceConfig::Core { login_file, .. }) => Some(login_file),
             _ => None,
         };
-        let root = config.paid_root.as_mut().map(|root| &mut root.file);
         let log = config.log_root.as_mut().and_then(|root| root.file.as_mut());
         let key = config.dns.as_mut().map(|dns| &mut dns.key_file);
-        for path in [&mut config.database].into_iter().chain(key).chain(root).chain(log).chain(login) {
+        for path in [&mut config.database].into_iter().chain(key).chain(log).chain(login) {
             // an absolute path stays as it is
             *path = folder.join(&*path);
         }
@@ -361,13 +346,10 @@ impl Config {
             return Err(ConfigError::HalfZone);
         }
         self.other()?;
-        if self.paid_root.is_some() && self.source.is_none() {
-            return Err(ConfigError::NoSource);
-        }
         if self.log_root.is_some() && !matches!(self.source, Some(SourceConfig::Core { .. })) {
             return Err(ConfigError::NoNode);
         }
-        if self.paid_root.is_none() && !self.free_root && self.log_root.is_none() {
+        if self.log_root.is_none() && !self.free_root {
             return Err(ConfigError::NoRoot);
         }
         if let Some(name) = self.client_header.as_ref().filter(|name| HeaderName::try_from(*name).is_err()) {
@@ -413,12 +395,8 @@ impl Config {
 
     pub fn roots(&self) -> Result<Roots, ConfigError> {
         let network = network(&self.network).ok_or_else(|| ConfigError::Network(self.network.clone()))?;
-        let paid = self.paid_root.as_ref().map(|root| -> Result<PaidRoot, ConfigError> {
-            let id = <[u8; 32]>::from_hex(&root.id).map_err(|_| ConfigError::RootId)?;
-            Ok(PaidRoot::read(&read(&root.file, MAX_FILE)?, &id, network)?)
-        });
         let free = self.free_root.then(|| free_root_id(network).ok_or(ConfigError::NoFreeRoot));
-        Ok(Roots { network, paid: paid.transpose()?, free: free.transpose()?, log: self.log_id()? })
+        Ok(Roots { network, log: self.log_id()?, free: free.transpose()? })
     }
 
     pub(crate) fn log_id(&self) -> Result<Option<ContractId>, ConfigError> {
@@ -453,7 +431,7 @@ impl Config {
     /// Reads the login file of the node, which a start does not need.
     pub fn login(&self) -> Result<(), ConfigError> {
         let Some(SourceConfig::Core { login_file, .. }) = &self.source else { return Ok(()) };
-        if self.paid_root.is_none() && self.log_root.is_none() {
+        if self.log_root.is_none() {
             return Ok(());
         }
         let good = read_text(login_file)?.contains(':');
@@ -490,7 +468,7 @@ mod tests {
             "domain": "names.example",
             "url": "https://publisher.example",
             "database": "store",
-            "paidRoot": { "file": "root.rgb", "id": "00".repeat(32) },
+            "logRoot": { "file": "log.rgb", "id": "00".repeat(32) },
             "source": { "core": { "url": "http://127.0.0.1:18443", "loginFile": "/node/.cookie" } },
             "dns": { "server": "127.0.0.1:5353", "keyFile": "keys/zone.key" },
         })
@@ -514,7 +492,7 @@ mod tests {
     fn the_paths_and_the_defaults() {
         let config = read(|_| {}).unwrap();
         assert_eq!(config.database, Path::new("FOLDER/store"));
-        assert_eq!(config.paid_root.unwrap().file, Path::new("FOLDER/root.rgb"));
+        assert_eq!(config.log_root.unwrap().file.unwrap(), Path::new("FOLDER/log.rgb"));
         assert_eq!(config.dns.unwrap().key_file, Path::new("FOLDER/keys/zone.key"));
         let Some(SourceConfig::Core { login_file, .. }) = config.source else { panic!() };
         assert_eq!(login_file, Path::new("/node/.cookie"));
@@ -550,7 +528,7 @@ mod tests {
             (|json| json["limits"] = json!({ "alias": 1 }), "unknown field `alias`"),
             (|json| json["url"] = "https://publisher.example/".into(), "ends with a slash"),
             (|json| json["url"] = "publisher.example".into(), "does not start with https://"),
-            (|json| json["source"] = Value::Null, "needs a source"),
+            (|json| json["source"] = Value::Null, "a log needs a Bitcoin Core node"),
             (|json| json["dns"] = Value::Null, "a domain and its zone stand together"),
             (|json| json["domain"] = Value::Null, "a domain and its zone stand together"),
             (|json| json["mirrorOf"] = json!({ "url": "http://other.example" }), "starts with https://"),
@@ -591,20 +569,18 @@ mod tests {
                 "clientHeader is not the name of a header: \"X-Client \"",
             ),
             (
-                |json| (json["paidRoot"], json["freeRoot"]) = (Value::Null, false.into()),
-                "neither a paid root nor the free root nor a log",
+                |json| (json["logRoot"], json["freeRoot"]) = (Value::Null, false.into()),
+                "neither a log nor the free root",
             ),
             (|json| json["logRoot"] = json!({ "id": "00", "url": "x" }), "unknown field `url`"),
             (
                 |json| {
-                    json["logRoot"] = json!({ "id": "00".repeat(32) });
                     json["source"] = json!({ "electrum": { "address": "server.example:50002", "trusted": true } });
                 },
                 "a log needs a Bitcoin Core node",
             ),
             (
                 |json| {
-                    (json["logRoot"], json["paidRoot"]) = (json!({ "id": "00".repeat(32) }), Value::Null);
                     json["limits"] = json!({ "consignmentBytes": 1, "textBytes": 1_000, "receivingBytes": 9_000 });
                 },
                 "the limit receivingBytes is too low",
@@ -643,18 +619,15 @@ mod tests {
         fs::write(&login_file, "user:secret\n").unwrap();
         assert_eq!(error(&config), Ok(()));
         fs::remove_file(&login_file).unwrap();
-        // nobody reads it without a paid root and a log
-        let config = Config { paid_root: None, ..config };
-        assert_eq!(error(&config), Ok(()));
-        let log_root = Some(LogRoot { id: "00".repeat(32), file: None });
-        assert!(error(&Config { log_root, ..config }).unwrap_err().contains("login: No such file"));
+        // nobody reads it without a log
+        assert_eq!(error(&Config { log_root: None, ..config }), Ok(()));
     }
 
     #[test]
     fn the_files_of_the_configuration() {
-        let config = read(|json| json["paidRoot"] = Value::Null).unwrap();
+        let config = read(|_| {}).unwrap();
         let roots = config.roots().unwrap();
-        assert!(roots.paid.is_none() && roots.free.is_some());
+        assert!(roots.log_root() == Some([0; 32]) && roots.free.is_some());
         let other = Config { network: "moon".into(), ..config.clone() };
         assert!(matches!(other.roots(), Err(ConfigError::Network(_))));
         let folder = tempfile::tempdir().unwrap();
@@ -673,7 +646,7 @@ mod tests {
         fs::write(&path, file::save(&operator.log().file(&operator.chain)).unwrap()).unwrap();
         let config = |id: &str| {
             let log_root = json!({ "id": id, "file": path });
-            read(|json| (json["logRoot"], json["paidRoot"]) = (log_root, Value::Null)).unwrap()
+            read(|json| json["logRoot"] = log_root).unwrap()
         };
         let good = config(&operator.root().to_byte_array().to_lower_hex_string());
         assert_eq!(good.first_log().unwrap().unwrap().contract_id(), operator.root());

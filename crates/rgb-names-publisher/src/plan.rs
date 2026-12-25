@@ -57,7 +57,7 @@ impl Wanted {
 
 /// A free name needs no chain.
 pub fn is_known(name: &Name, chain: ChainState) -> bool {
-    name.free || (chain == ChainState::Known && name.unknown_since.is_none())
+    name.free || chain == ChainState::Known
 }
 
 pub fn planned(db: &Connection, name: &str) -> Result<Option<Planned>, StoreError> {
@@ -84,11 +84,8 @@ fn number_or_zero(number: Option<u64>) -> u64 {
 /// the name can have a new holder. Nothing leaves the zone before the first reading of the chain after a start fails.
 fn deadline(db: &Connection, rules: &Rules, chain: ChainState, name: &Name) -> Result<Option<u64>, StoreError> {
     let since = match chain {
-        _ if name.free => None,
-        ChainState::NotRead => None,
-        // the state can be unknown for a longer time than the chain
-        ChainState::Unknown => [Some(read_at(db)?), name.unknown_since].into_iter().flatten().min(),
-        ChainState::Known => name.unknown_since,
+        ChainState::Unknown if !name.free => Some(read_at(db)?),
+        _ => None,
     };
     Ok(since.map(|since| since.saturating_add(rules.unknown_seconds)))
 }
@@ -199,7 +196,7 @@ impl Unsent {
 pub fn unsent(db: &Connection, chain: ChainState, now: u64, count: usize) -> Result<Vec<Unsent>, StoreError> {
     let mut query = db.prepare_cached(
         "SELECT * FROM (SELECT *, coalesce(served_until <= ?3, 0) AS ended, shown = 1 AND EXISTS (SELECT 1 FROM names
-           WHERE names.name = zone.name AND (free = 1 OR (?1 AND unknown_since IS NULL))) AS goes
+           WHERE names.name = zone.name AND (free = 1 OR ?1)) AS goes
            FROM zone WHERE sent = 0)
          WHERE goes OR shown = 0 OR ended ORDER BY goes AND NOT ended, name LIMIT ?2",
     )?;
@@ -244,13 +241,12 @@ pub fn sent(tx: &Tx, changes: &[Unsent]) -> Result<(), StoreError> {
 pub fn ended(db: &Connection, rules: &Rules, chain: ChainState, now: u64) -> Result<Vec<String>, StoreError> {
     // the same rule as in [`deadline`]
     let since = match chain {
-        ChainState::NotRead => None,
-        ChainState::Known => Some(u64::MAX),
         ChainState::Unknown => Some(read_at(db)?),
+        _ => None,
     };
     let mut query = db.prepare_cached(
         "SELECT zone.name FROM zone LEFT JOIN names ON names.name = zone.name WHERE served_until IS NOT NULL AND
-         (served_until <= ?1 OR shown = 0 OR (free = 0 AND min(coalesce(unknown_since, ?2), ?2) <= ?3))
+         (served_until <= ?1 OR shown = 0 OR (free = 0 AND ?2 <= ?3))
          ORDER BY zone.name",
     )?;
     let left = now.checked_sub(rules.unknown_seconds).map(int);

@@ -36,8 +36,12 @@ impl TestDns {
 }
 
 pub fn key(domain: &str) -> Key {
-    let (_, key) = DOMAINS.iter().find(|(name, _)| *name == domain).expect("the domain of a publisher");
-    key.parse().expect("a key")
+    tsig(domain).parse().expect("a key")
+}
+
+/// The text of the TSIG key of a zone.
+pub fn tsig(domain: &str) -> &'static str {
+    DOMAINS.iter().find(|(name, _)| *name == domain).expect("the domain of a publisher").1
 }
 
 /// An invoice for regtest that leaves asset and amount open, with the name of a proxy server of this length.

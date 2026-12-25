@@ -134,8 +134,8 @@ pub enum Found {
 pub struct Document {
     /// The address of the interface.
     pub interface: String,
-    /// The contract IDs with 64 hexadecimal digits.
-    #[serde(default, deserialize_with = "root")]
+    /// The root of the readable names. Like the free root it has 64 hexadecimal digits.
+    #[serde(default, alias = "root", deserialize_with = "root")]
     pub paid_root: Option<[u8; 32]>,
     #[serde(default, deserialize_with = "root")]
     pub free_root: Option<[u8; 32]>,

@@ -13,5 +13,9 @@ new_log	15	scripts/e2e.sh new_log
 log	15	scripts/e2e.sh log
 log_random	15	scripts/e2e.sh log_random
 publish_log	15	scripts/e2e.sh publish_log
+publish_name	15	scripts/e2e.sh publish_name dns
+publish_ends	15	scripts/e2e.sh publish_ends dns
+publish_two	15	scripts/e2e.sh publish_two dns
+publish_operator	15	scripts/e2e.sh publish_operator
 purchase	25	scripts/e2e.sh purchase
 ci	60	python3 -I scripts/check_ci.py

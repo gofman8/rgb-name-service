@@ -2,7 +2,8 @@
 //! so the other one can only hide a proof.
 use std::time::Duration;
 
-use rgb_names::label::has_alias_form;
+use rgb_names::alias;
+use rgb_names::label::{check_form, has_alias_form};
 use rgb_names_resolver::http::{Address, Client, Found, HttpError};
 use rgb_names_verify::{Proof, ProofFormError, check};
 use rusqlite::{OptionalExtension, params};
@@ -23,7 +24,7 @@ const MAX_DOUBLE: u32 = 10;
 /// The most parts of the feed in one round, for each kind of names.
 const PAGES: usize = 100;
 /// The most names in one round. A flood of free names gets a small part of it.
-const PAID_NAMES: usize = 1_000;
+const READABLE_NAMES: usize = 1_000;
 const FREE_NAMES: usize = 100;
 /// The most bytes of one part of the feed.
 const MAX_PAGE: u64 = 64 * 1024;
@@ -46,7 +47,7 @@ impl Other {
 pub enum CopyError {
     #[error(transparent)]
     Http(#[from] HttpError),
-    #[error("it serves neither the paid root nor the free root of this publisher")]
+    #[error("it serves neither the log nor the free root of this publisher")]
     OtherRoots,
     #[error("the feed of its names is not readable")]
     Feed,
@@ -83,21 +84,21 @@ struct Change {
     name: String,
 }
 
-/// Copies the proofs whose time has come, the paid names before the free ones. True if the next round has work at once.
+/// Copies the proofs whose time has come, the readable names before the free ones. True if the next round has work at once.
 ///
 /// A name that fails waits for its next try and stops no other one. Only a failure of the other publisher as a whole
 /// ends the round early, and the next one goes on at the same place of the feed.
 pub fn round(publisher: &Publisher, other: &Other) -> Result<bool, CopyError> {
     let document = other.client.document(&other.address)?;
     let same = |own: Option<[u8; 32]>, other| own.is_some() && own == other;
-    let paid = same(publisher.roots.paid.as_ref().map(|root| root.contract_id()), document.paid_root);
+    let readable = same(publisher.roots.log_root(), document.paid_root);
     let free = same(publisher.roots.free, document.free_root);
-    if !paid && !free {
+    if !readable && !free {
         return Err(CopyError::OtherRoots);
     }
     let mut more = false;
-    if paid {
-        more |= copy_names(publisher, other, false, PAID_NAMES)?;
+    if readable {
+        more |= copy_names(publisher, other, false, READABLE_NAMES)?;
     }
     if free {
         more |= copy_names(publisher, other, true, FREE_NAMES)?;
@@ -153,18 +154,14 @@ fn read_page(publisher: &Publisher, other: &Other, free: bool) -> Result<bool, C
     let feed = feed(&page);
     // a feed without an end gives higher places and no names
     let more = !page.changes.is_empty() && page.next > after;
-    let names = page.changes.into_iter().map(|change| change.name).filter(|name| serves(publisher, free, name));
+    let names = page.changes.into_iter().map(|change| change.name).filter(|name| is_name(free, name));
     let place = if more { page.next } else { after };
     publisher.shared.lock().add_copies(free, &feed, place, &names.collect::<Vec<_>>())?;
     Ok(more)
 }
 
-fn serves(publisher: &Publisher, free: bool, name: &str) -> bool {
-    let root = publisher.roots.paid.as_ref().filter(|_| !free);
-    match has_alias_form(name) {
-        true => free && rgb_names::alias::decode(name).is_ok(),
-        false => root.is_some_and(|root| root.check_label(name).is_ok()),
-    }
+fn is_name(free: bool, name: &str) -> bool {
+    if free { alias::decode(name).is_ok() } else { check_form(name).is_ok() }
 }
 
 /// What happens with a name after a try.
@@ -315,9 +312,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::chain::NotProved;
     use crate::clock::Clock;
     use crate::config::{Config, MirrorConfig};
+    use crate::names::NotProved;
     use crate::test_parts::{DAY, FIRST, Fake, Holder, Running, digest, roots, store, uri};
 
     fn mirror_of(address: impl std::fmt::Display, poll_seconds: u64) -> Running {
@@ -332,10 +329,10 @@ mod tests {
     }
 
     fn ids() -> [String; 2] {
-        [roots().paid.unwrap().contract_id(), roots().free.unwrap()].map(|id| id.to_lower_hex_string())
+        [roots().log_root().unwrap(), roots().free.unwrap()].map(|id| id.to_lower_hex_string())
     }
 
-    /// The directory of the paid and of the free root.
+    /// The directory of the log and of the free root.
     fn directories(running: &Running) -> [String; 2] {
         ids().map(|id| running.get(&format!("/v1/directory/{id}")).1.as_str().unwrap_or_default().to_owned())
     }
@@ -344,7 +341,7 @@ mod tests {
     fn a_mirror_follows_another_publisher_without_a_zone() {
         let source = Running::new(|_| {});
         let mirror = mirror_of(source.address, 1);
-        let (alice, free) = (Holder::paid("alice", 2), Holder::free(7));
+        let (alice, free) = (Holder::sold("alice", 2), Holder::free(7));
         for running in [&source, &mirror] {
             running.chain.prove("alice", Ok(alice.proved(FIRST + 100, running.chain.last())));
         }
@@ -357,8 +354,8 @@ mod tests {
         }
         assert_eq!(directories(&mirror), directories(&source));
         assert!(directories(&mirror).iter().all(|lines| lines.lines().count() == 1));
-        // the mirror checked the paid name itself, and shows no zone
-        assert!(mirror.chain.reads().contains(&"alice".into()));
+        // the mirror checked the readable name itself, and shows no zone
+        assert!(mirror.chain.checks().contains(&"alice".into()));
         let (_, status) = mirror.get("/v1/names/alice/status");
         assert_eq!((&status["state"], &status["zone"], &status["sent"]), (&json!("good"), &Value::Null, &json!(false)));
         assert_eq!(mirror.get("/.well-known/rgb-names.json").1["domain"], Value::Null);
@@ -381,7 +378,7 @@ mod tests {
         let clock = folder.path().join("clock");
         let source = Running::new(|_| {});
         let mirror = Running::at(Clock::with_test_offset(clock.clone()), |_| {});
-        let alice = Holder::paid("alice", 2);
+        let alice = Holder::sold("alice", 2);
         let add = |seq| {
             source.chain.prove("alice", Ok(alice.proved(FIRST + 100, source.chain.last())));
             assert_eq!(source.post(&alice.proof(&[&source.record(&alice, seq)])).0, 200);
@@ -390,11 +387,11 @@ mod tests {
         let tries = |offset: u64| {
             fs::write(&clock, offset.to_string()).unwrap();
             assert!(!round(&mirror.publisher, &other).unwrap());
-            mirror.chain.reads().len()
+            mirror.chain.checks().len()
         };
         let waits = || noted(&mirror);
         add(1);
-        mirror.chain.reads();
+        mirror.chain.checks();
         let refuse = || mirror.chain.prove("alice", Err(NotProved::Refused { check: 5, why: "spent".into() }));
         refuse();
         assert_eq!([0, 0, 58, 62, 120, 184].map(tries), [1, 0, 0, 1, 0, 1]);
@@ -420,14 +417,14 @@ mod tests {
 
     /// The document of a publisher with the roots of the tests.
     fn document() -> String {
-        let [paid, free] = ids();
-        json!({ "interface": "https://publisher.example", "paidRoot": paid, "freeRoot": free }).to_string()
+        let [root, free] = ids();
+        json!({ "interface": "https://publisher.example", "root": root, "freeRoot": free }).to_string()
     }
 
     #[test]
     fn a_wrong_publisher_brings_no_name() {
         let mirror = Running::new(|_| {});
-        let (alice, free, foreign) = (Holder::paid("alice", 2), Holder::free(7), Holder::free(8));
+        let (alice, free, foreign) = (Holder::sold("alice", 2), Holder::free(7), Holder::free(8));
         let good = free.proof(&[&mirror.record(&free, 1)]);
         let changed = Proof { texts: vec![good.texts[0].replace("seq:1", "seq:2")], ..good.clone() };
         let stolen = foreign.proof(&[&mirror.record(&free, 1)]);
@@ -465,7 +462,7 @@ mod tests {
             let server = Fake::new(answer);
             (round(&mirror.publisher, &other(server.address)).unwrap_err(), server.requests().len())
         };
-        let (error, _) = fails(|_| (200, json!({ "interface": "", "paidRoot": "00".repeat(32) }).to_string()));
+        let (error, _) = fails(|_| (200, json!({ "interface": "", "root": "00".repeat(32) }).to_string()));
         assert!(matches!(error, CopyError::OtherRoots));
         let (error, _) = fails(|path| (200, if path.starts_with("/v1/c") { "{}".into() } else { document() }));
         assert!(matches!(error, CopyError::Feed));
@@ -514,7 +511,7 @@ mod tests {
         let both = [(); 2].map(|()| Running::new(|_| {}));
         let others = both.each_ref().map(|running| other(running.address));
         // the two consignments of one token differ, for example in their history
-        let alice = Holder::paid("alice", 2);
+        let alice = Holder::sold("alice", 2);
         for (running, end) in both.iter().zip(["", " "]) {
             running.chain.prove("alice", Ok(alice.proved(FIRST + 100, running.chain.last())));
             let mut proof = alice.proof(&[&running.record(&alice, 1)]);
@@ -562,8 +559,8 @@ mod tests {
         let mirror = Running::at(Clock::with_test_offset(clock.clone()), small);
         let limits = mirror.publisher.config.limits.clone();
         let labels = ["a-status", "b-silence", "c-length", "d-form", "e-name", "f-proof", "g-limit", "h-good"];
-        let paid = labels.iter().zip(20..).map(|(label, byte)| Holder::paid(label, byte));
-        let holders: Vec<_> = [Holder::free(7), Holder::free(8)].into_iter().chain(paid).collect();
+        let sold = labels.iter().zip(20..).map(|(label, byte)| Holder::sold(label, byte));
+        let holders: Vec<_> = [Holder::free(7), Holder::free(8)].into_iter().chain(sold).collect();
         let mut proofs = BTreeMap::new();
         for holder in &holders {
             if holder.name.contains('-') {
@@ -649,7 +646,7 @@ mod tests {
     #[test]
     fn a_flood_of_free_names_stops_no_other() {
         let mirror = Running::new(|config| config.limits.aliases = 10);
-        let (known, alice) = (Holder::free(7), Holder::paid("alice", 2));
+        let (known, alice) = (Holder::free(7), Holder::sold("alice", 2));
         assert_eq!(mirror.put(&known, &[&mirror.record(&known, 1)]).0, 200);
         mirror.chain.prove("alice", Ok(alice.proved(FIRST + 100, mirror.chain.last())));
         let flood = (1..=WAITING + 100).map(|number| {
@@ -697,9 +694,9 @@ mod tests {
         let mirror = Running::new(|_| {});
         let free = Holder::free(7);
         let (alias, good) = (free.name.clone(), free.proof(&[&mirror.record(&free, 1)]).to_json().unwrap());
-        let paid = (0..WAITING + 300).map(|number| format!("n{number}"));
-        let server = publisher(paid.chain([alias.clone()]).collect(), move |name| {
-            (200, if name == alias { good.clone() } else { Holder::paid(name, 2).proof(&[]).to_json().unwrap() })
+        let sold = (0..WAITING + 300).map(|number| format!("n{number}"));
+        let server = publisher(sold.chain([alias.clone()]).collect(), move |name| {
+            (200, if name == alias { good.clone() } else { Holder::sold(name, 2).proof(&[]).to_json().unwrap() })
         });
         for _ in 0..3 {
             round(&mirror.publisher, &other(server.address)).unwrap();
@@ -748,7 +745,7 @@ mod tests {
     #[test]
     fn a_feed_that_fails_stops_no_noted_name() {
         let mirror = Running::new(|_| {});
-        let alice = Holder::paid("alice", 2);
+        let alice = Holder::sold("alice", 2);
         mirror.chain.prove("alice", Ok(alice.proved(FIRST + 100, mirror.chain.last())));
         mirror.publisher.shared.lock().add_copies(false, "a", 0, &["alice".into()]).unwrap();
         let proof = alice.proof(&[&mirror.record(&alice, 1)]).to_json().unwrap();

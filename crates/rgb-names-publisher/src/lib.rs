@@ -1,7 +1,7 @@
 //! Checks the proofs of names, keeps them and serves their records in a DNS zone and over HTTP. Keeps, checks and gives
 //! the public log of an operator.
 //!
-//! The database is the truth. The watch on the chain and every upload change it, and the zone follows from it.
+//! The database is the truth. The blocks, the log and every upload change it, and the zone follows from it.
 mod chain;
 pub mod clock;
 pub mod config;
@@ -10,6 +10,7 @@ pub mod dns;
 pub mod http;
 mod log;
 mod logs;
+mod names;
 pub mod net;
 mod plan;
 mod publisher;
@@ -18,7 +19,6 @@ mod store;
 #[cfg(test)]
 mod test_parts;
 mod texts;
-mod watch;
 mod zone;
 
 pub use chain::open_source;

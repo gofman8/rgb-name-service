@@ -123,6 +123,7 @@ A part of a log is a file with the genesis and the operations behind a transacti
 | `GET /v1/logs/{id}?after={txid}` | A part of the log with the operations of at most 1,000 transactions behind this one. Without `after` it starts at the first one. 404 `no-place` if the log does not hold this transaction |
 | `POST /v1/logs/{id}` | The body is a part of the log with the new operations, at most 1 MiB. `200 {"taken": <number>}`, 409 `no-place`, 409 `refused-by-node` with the reason of the node, 409 `refused` if RGB or the rules refuse an operation, 404 `no-log`, 413, 429 or 503 |
 | `GET /v1/names/{name}` | JSON: `root`, `name`, `consignment`, `texts`. `consignment` is `null` for a token that never moved |
+| `POST /v1/names/{name}` | The body is the same JSON. The publisher runs the six checks. 200, 422 `refused` with the number of the first check that fails in `check`, 409 `not-kept` if it keeps other texts, 413, 429, or 503 `unknown` if a check has no result now |
 
 - `others` holds the transactions that spent a log coin and that no file of the log shows.
 - A refusal is JSON with `error`, a word of the table, and `reason`, a text for a person.

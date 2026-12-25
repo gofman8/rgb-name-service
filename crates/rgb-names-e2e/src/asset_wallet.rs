@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use bitcoin::{Amount, Psbt, Script, Txid};
+use bitcoin::{Amount, Psbt, Script, ScriptBuf, Txid};
 use rgb_lib::keys::{WitnessVersion, generate_keys, restore_keys};
 use rgb_lib::no_wallet::script_buf_from_recipient_id;
 use rgb_lib::wallet::{
@@ -62,9 +62,19 @@ impl AssetWallet {
 
     /// Pays units to a witness invoice without an RGB proxy, and sends the transaction at once. Gives the transfer file.
     pub fn give(&mut self, asset_id: &str, units: u64, invoice: &str) -> Vec<u8> {
-        let to = HashMap::from([(asset_id.to_owned(), vec![recipient(invoice, Assignment::Fungible(units))])]);
+        self.give_all(asset_id, Assignment::Fungible(units), invoice).1
+    }
+
+    /// Gives a token as [`AssetWallet::give`] gives units. Also gives the transaction ID.
+    pub fn give_token(&mut self, asset_id: &str, invoice: &str) -> (Txid, Vec<u8>) {
+        self.give_all(asset_id, Assignment::NonFungible, invoice)
+    }
+
+    fn give_all(&mut self, asset_id: &str, what: Assignment, invoice: &str) -> (Txid, Vec<u8>) {
+        let to = HashMap::from([(asset_id.to_owned(), vec![recipient(invoice, what)])]);
         let sent = self.wallet.send(self.online, to, true, FEE_RATE, 1, now() + HOUR, None).expect("a transfer");
-        std::fs::read(self.wallet.get_send_consignment_path(asset_id, &sent.txid)).expect("a transfer file")
+        let file = std::fs::read(self.wallet.get_send_consignment_path(asset_id, &sent.txid));
+        (sent.txid.parse().expect("an ID"), file.expect("a transfer file"))
     }
 
     /// An invoice for any asset on a new output.
@@ -146,6 +156,12 @@ pub fn recipient(invoice: &str, assignment: Assignment) -> Recipient {
         encryption: data.encryption,
         expiration_timestamp: data.expiration_timestamp,
     }
+}
+
+/// The script that a witness invoice pays.
+pub fn script_of(invoice: &str) -> ScriptBuf {
+    let data = Invoice::new(invoice.trim().into()).expect("an invoice").invoice_data();
+    script_buf_from_recipient_id(data.recipient_id).expect("a receiver").expect("a witness invoice")
 }
 
 pub fn endpoint(servers: &Servers) -> String {

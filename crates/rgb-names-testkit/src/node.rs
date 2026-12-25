@@ -1,5 +1,5 @@
-//! A Bitcoin Core node with made-up blocks, as its RPC interface answers. It checks that each input exists and is spent
-//! once. It checks no signature and no lock time.
+//! A Bitcoin Core node with made-up blocks, as its RPC interface answers. It has no index of transactions. It checks
+//! that each input exists and is spent once. It checks no signature and no lock time.
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -125,6 +125,11 @@ impl TestNode {
         made.waiting.extend(back.into_iter().filter(|tx| !tx.is_coinbase()));
     }
 
+    /// Nothing waits for a block any more.
+    pub fn forget(&self) {
+        self.made().waiting.clear();
+    }
+
     /// The block proof of a transaction. None: it has no block.
     pub fn proof(&self, tx: &Txid) -> Option<SpvProof> {
         let made = self.made();
@@ -228,9 +233,11 @@ impl Made {
         }
         match method {
             "getblockchaininfo" => {
-                let (height, hash) = (self.height(), self.blocks.last().map(|(hash, _)| hash));
+                let height = self.height();
+                let (hash, block) = &self.blocks[height as usize];
                 Ok(json!({
-                    "chain": "regtest", "blocks": height, "headers": height, "bestblockhash": hash, "time": 0,
+                    "chain": "regtest", "blocks": height, "headers": height, "bestblockhash": hash,
+                    "time": block.header.time,
                     "initialblockdownload": false,
                 }))
             }
@@ -252,15 +259,36 @@ impl Made {
                 let id = params[0].as_str().and_then(|id| id.parse().ok()).expect("a transaction ID");
                 let coin = OutPoint::new(id, params[1].as_u64().expect("a number") as u32);
                 let waiting: &[_] = if params[2] == true { &self.waiting } else { &[] };
-                let has = |txs: &[Transaction]| txs.iter().any(|tx| makes(tx, &coin));
-                let height = self.blocks.iter().position(|(_, block)| has(&block.txdata));
-                let exists = height.is_some() || self.funds.contains(&coin) || has(waiting);
-                let is_spent = Self::spends(self.mined().chain(waiting), &coin);
+                let find = |txs: &[Transaction]| txs.iter().find(|tx| makes(tx, &coin)).cloned();
+                let height = self.blocks.iter().position(|(_, block)| find(&block.txdata).is_some());
+                let tx = height.map_or_else(|| find(waiting), |height| find(&self.blocks[height].1.txdata));
+                if (tx.is_none() && !self.funds.contains(&coin)) || Self::spends(self.mined().chain(waiting), &coin) {
+                    return Ok(Value::Null);
+                }
                 let confirmations = height.map_or(0, |height| self.blocks.len() - height);
                 let hash = self.blocks.last().map(|(hash, _)| hash);
-                let output = json!({ "bestblock": hash, "confirmations": confirmations });
-                Ok(if exists && !is_spent { output } else { Value::Null })
+                let mut output = json!({ "bestblock": hash, "confirmations": confirmations });
+                // a coin from before the first block has no value and no script
+                if let Some(made) = tx.and_then(|tx| tx.output.get(coin.vout as usize).cloned()) {
+                    output["value"] = json!(made.value.to_btc());
+                    output["scriptPubKey"] = json!({ "hex": made.script_pubkey });
+                }
+                Ok(output)
             }
+            "gettxspendingprevout" => {
+                let spender = |output: &Value| {
+                    let coin = format!("{}:{}", output["txid"].as_str().unwrap_or_default(), output["vout"]);
+                    let coin: OutPoint = coin.parse().expect("an output");
+                    let spends = |tx: &&Transaction| tx.input.iter().any(|input| input.previous_output == coin);
+                    self.waiting.iter().find(spends).map(Transaction::compute_txid)
+                };
+                let answer = |output: &Value| match spender(output) {
+                    Some(id) => json!({ "txid": output["txid"], "vout": output["vout"], "spendingtxid": id }),
+                    None => output.clone(),
+                };
+                Ok(params[0].as_array().expect("a list").iter().map(answer).collect())
+            }
+            "getrawtransaction" => error(-5, "No such mempool transaction. Use -txindex"),
             "testmempoolaccept" => {
                 let tx: Transaction = deserialize_hex(params[0][0].as_str().expect("a text")).expect("a transaction");
                 let refusal = self.refusal(&tx);

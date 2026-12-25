@@ -3509,14 +3509,17 @@ dependencies = [
  "rgb-names",
  "rgb-names-chain",
  "rgb-names-check",
+ "rgb-names-operator",
  "rgb-names-publisher",
  "rgb-names-resolver",
  "rgb-names-testkit",
  "rgb-names-verify",
  "rgb-names-wallet",
  "rgb-ops",
+ "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "ureq",
 ]
 

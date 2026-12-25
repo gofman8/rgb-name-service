@@ -17,8 +17,8 @@ use crate::Outcome;
 pub enum Command {
     /// Check the configuration with every file that it names, and ask no server
     ///
-    /// It reads the contract file of the root, the file of the first log, the key of the zone and the login file of the
-    /// node. It opens the database without a change, and makes no new one.
+    /// It reads the file of the first log, the key of the zone and the login file of the node. It opens the database
+    /// without a change, and makes no new one.
     Check(Settings),
     /// Follow the chain, keep the zone and the log, and serve the HTTP interface until SIGINT or SIGTERM
     Run(Settings),

@@ -3,7 +3,8 @@
 //!
 //! Anybody can upload an operation. The node says if its transaction can come into the chain, which needs the signatures
 //! of the keys, and RGB and the rules say if it continues the log. An answer says "taken" only after the operation is
-//! on the disk.
+//! on the disk. After each block and each new operation the follower looks at every published name again.
+mod look;
 mod node;
 mod state;
 mod store;
@@ -20,6 +21,7 @@ use rgb_names::audit_log::{Tx, has_append};
 use rgb_names_chain::{BlockProof, Chain, Core, Source, SourceError, at_newest_block};
 use rgb_names_resolver::logs::{FetchError, RootForm};
 use rgb_names_verify::log_files::{LogFiles, LogFilesError};
+use rgb_names_verify::logs::Known;
 use rgbstd::containers::{SpvProof, Transfer, WitnessBundle};
 use rgbstd::{ContractId, Operation};
 
@@ -33,8 +35,7 @@ pub use node::Node;
 use node::Offered;
 use state::NotPlaced;
 pub use state::{MAX_WAITING, State};
-use store::Rows;
-pub use store::SCHEMA;
+pub use store::{Rows, SCHEMA};
 
 /// The publisher looks at the block proofs of a part at so many heights, the newest ones first, and at the one of every
 /// link and move. They cover the older appends.
@@ -58,6 +59,8 @@ pub enum NotTaken {
     Full,
     #[error("the publisher has not read the last blocks")]
     NotRead,
+    #[error("the publisher does not have the log of its root yet")]
+    NoRoot,
     #[error("the state of the chain is unknown now: {0}")]
     Unknown(#[from] SourceError),
     #[error(transparent)]
@@ -113,11 +116,13 @@ pub struct Follower {
     state: RwLock<State>,
     /// The publisher has read every block since its start or since the last failure.
     is_ready: AtomicBool,
+    known: Known,
 }
 
 impl Follower {
     pub fn new(node: Node, clock: Clock, state: State) -> Self {
-        Follower { node, clock, work: Mutex::default(), state: RwLock::new(state), is_ready: AtomicBool::new(false) }
+        let (state, is_ready) = (RwLock::new(state), AtomicBool::new(false));
+        Follower { node, clock, work: Mutex::default(), state, is_ready, known: Known::default() }
     }
 
     fn work(&self) -> MutexGuard<'_, ()> {
@@ -159,26 +164,21 @@ impl Follower {
 
     // the changes
 
-    /// Writes every change to the disk. What a failed write leaves goes with the next one.
-    fn save(&self, shared: &Shared) -> Result<(), StoreError> {
+    /// Writes every change to the disk. What a failed write leaves goes with the next one. False if there is none.
+    fn save(&self, shared: &Shared) -> Result<bool, StoreError> {
         let rows = {
             let state = self.state();
             if *state.changes() == Default::default() {
-                return Ok(());
+                return Ok(false);
             }
             Rows::new(&state)?
         };
-        shared.lock().save_logs(&rows)?;
+        shared.lock().save_logs(&rows, self.clock.now())?;
         self.state_mut().saved();
-        Ok(())
+        Ok(true)
     }
 
     /// Reads the new blocks. Gives the height of the last one.
-    pub fn follow(&self, shared: &Shared) -> Result<u32, NotTaken> {
-        let _work = self.work();
-        self.read_blocks(shared, &self.node.open()?)
-    }
-
     fn read_blocks(&self, shared: &Shared, core: &Core) -> Result<u32, NotTaken> {
         let result = self.read_new_blocks(shared, core);
         self.is_ready.store(result.is_ok(), Ordering::Relaxed);
@@ -243,8 +243,18 @@ impl Follower {
         let core = self.node.open()?;
         self.read_blocks(shared, &core)?;
         let result = self.take(&core, part, false);
-        self.save(shared)?;
+        self.save_and_look(shared, &core)?;
         result
+    }
+
+    /// The operations count when they are on the disk. If the look fails, the next reading of the blocks looks again.
+    fn save_and_look(&self, shared: &Shared, core: &Core) -> Result<(), StoreError> {
+        if self.save(shared)?
+            && let Err(e) = self.look(shared, core)
+        {
+            note(format_args!("the names after a change of the log: {e}"));
+        }
+        Ok(())
     }
 
     /// Takes the operations of a part one after another. `skips`: a refused one does not end it.
@@ -339,7 +349,7 @@ impl Follower {
             }
         }
         result = result.and(self.take_others(&core, &found.copy().others).map_err(Into::into));
-        self.save(shared).map_err(NotTaken::from)?;
+        self.save_and_look(shared, &core).map_err(NotTaken::from)?;
         Ok(result.map(|()| taken)?)
     }
 

@@ -20,9 +20,10 @@ pub const MAX_PROOF: usize = MAX_CONSIGNMENT.div_ceil(3) * 4 + 2 * MAX_TEXTS * M
 pub struct Proof {
     /// The contract ID of the root: 64 hexadecimal digits in lower case in JSON.
     pub root: [u8; 32],
-    /// The label under a paid root, or the alias under the free root.
+    /// The label under the root of an operator, or the alias under the free root.
     pub name: String,
-    /// The consignment file of the name token: canonical Base64 in JSON. A free name has none.
+    /// The consignment file of the name token: canonical Base64 in JSON. A free name and a token that never moved have
+    /// none.
     pub consignment: Option<Vec<u8>>,
     /// Records and delegations in the signed form.
     pub texts: Vec<String>,
@@ -60,7 +61,7 @@ impl Proof {
 struct Form {
     root: String,
     name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     consignment: Option<String>,
     #[serde(deserialize_with = "read_texts")]
     texts: Vec<String>,
@@ -138,9 +139,11 @@ mod tests {
         assert_eq!(proof().to_json().unwrap(), json);
         assert_eq!(Proof::from_json(json.as_bytes()).unwrap(), proof());
         let free = Proof { consignment: None, ..proof() };
-        let json = format!(r#"{{"root":"{root}","name":"alice","texts":["a\nb"]}}"#);
+        let json = format!(r#"{{"root":"{root}","name":"alice","consignment":null,"texts":["a\nb"]}}"#);
         assert_eq!(free.to_json().unwrap(), json);
-        assert_eq!(Proof::from_json(json.as_bytes()).unwrap(), free);
+        for json in [json.replace(r#""consignment":null,"#, ""), json] {
+            assert_eq!(Proof::from_json(json.as_bytes()).unwrap(), free);
+        }
     }
 
     #[test]

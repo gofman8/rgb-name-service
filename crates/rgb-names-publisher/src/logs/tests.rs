@@ -17,6 +17,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::config::Roots;
+use crate::names::Reader;
 use crate::store::Store;
 use crate::test_parts::{NOW, roots, rules};
 

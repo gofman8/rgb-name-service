@@ -161,15 +161,11 @@ impl crate::store::Store {
 
 #[cfg(test)]
 mod tests {
-    use bitcoin::ScriptBuf;
-
     use super::*;
-    use crate::chain::Fate;
     use crate::dns::{MAX_TTL, REMOVAL_TIME};
+    use crate::names::Look;
     use crate::store::{ChainState, NotStored};
-    use crate::test_parts::{
-        Bench, DAY, FIRST, Holder, NOW, Running, addresses, digest, outpoint, rules, spend, store, uri,
-    };
+    use crate::test_parts::{Bench, DAY, FIRST, Holder, NOW, Running, digest, outpoint, rules, spend, store, uri};
 
     const LATER: u64 = NOW + 10 * DAY;
 
@@ -290,7 +286,7 @@ mod tests {
     #[test]
     fn an_unknown_name_gets_no_record() {
         let bench = Bench::new(store());
-        let (alice, alias) = (Holder::paid("alice", 2), Holder::free(7));
+        let (alice, alias) = (Holder::sold("alice", 2), Holder::free(7));
         bench.follow(NOW);
         bench.add(&alice, &[&alice.record(1, LATER, &uri("a", None))]);
         free(&bench, 7, &[alias.record(1, LATER, &uri("a", None))]);
@@ -307,12 +303,7 @@ mod tests {
             bench.step(NOW);
             assert_eq!(bench.shown(), ["alice", &alias.name], "{state:?}");
         }
-        bench.chain.set("alice", Fate::Unknown("no answer".into()));
-        bench.chain.add(vec![]);
-        assert_eq!((bench.follow(NOW), empty()), (ChainState::Known, vec![alias.name.clone()]));
         // the end of a record waits for nothing
-        bench.chain.set("alice", Fate::Held { expiry: FIRST + 100, tip: 0 });
-        bench.step(NOW);
         bench.shared.lock().set_chain(ChainState::Unknown, NOW).unwrap();
         bench.update(NOW + DAY);
         assert_eq!(bench.shown(), [alias.name]);
@@ -320,7 +311,7 @@ mod tests {
 
     /// Alice with a record that has to leave at this time.
     fn ending(until: u64) -> (Bench, Holder) {
-        let (bench, alice) = (Bench::new(store()), Holder::paid("alice", 2));
+        let (bench, alice) = (Bench::new(store()), Holder::sold("alice", 2));
         bench.follow(NOW);
         let end = until + u64::from(MAX_TTL) + REMOVAL_TIME;
         bench.add(&alice, &[&alice.record(1, end, &uri("old", None))]);
@@ -398,20 +389,6 @@ mod tests {
     }
 
     #[test]
-    fn a_record_of_a_due_name_waits() {
-        let (bench, alice) = ending(NOW + 5 * DAY);
-        bench.shared.lock().put_texts("alice", &[alice.record(2, LATER, &uri("next", None))], NOW).unwrap();
-        // a payment arrives before the server gets the record, and the source stays good
-        let payment = spend(outpoint(90), addresses("alice").renewal);
-        bench.chain.add(vec![payment]);
-        assert_eq!(bench.blocks(NOW), ChainState::Known);
-        bench.update(NOW);
-        assert_eq!(bench.zone.uri("alice"), Some(uri("old", None)));
-        bench.step(NOW);
-        assert_eq!(bench.zone.uri("alice"), Some(uri("next", None)));
-    }
-
-    #[test]
     fn a_comparison_removes_what_must_be_gone() {
         let (bench, alice) = ending(NOW + 5 * DAY);
         let old = bench.zone.shown().records.clone();
@@ -430,7 +407,7 @@ mod tests {
         bench.step(NOW);
         assert_eq!(bench.zone.uri("alice"), Some(uri("next", None)));
         // the token is spent
-        bench.chain.add(vec![spend(outpoint(2), addresses("bob").claim)]);
+        bench.chain.add(vec![spend(outpoint(2))]);
         bench.step(NOW);
         assert!(bench.shown().is_empty());
         assert_eq!(back(), None);
@@ -441,7 +418,7 @@ mod tests {
     fn a_removal_needs_no_write_to_the_database() {
         let bench = Bench::new(store());
         bench.follow(NOW);
-        let [alice, bob] = [("alice", 2), ("bob", 3)].map(|(name, byte)| Holder::paid(name, byte));
+        let [alice, bob] = [("alice", 2), ("bob", 3)].map(|(name, byte)| Holder::sold(name, byte));
         bench.add(&alice, &[&alice.record(1, LATER, &uri("a", None))]);
         bench.add(&bob, &[&bob.record(1, NOW + 1_000, &uri("a", None))]);
         // more than one message takes
@@ -469,7 +446,7 @@ mod tests {
         let messages = bench.zone.shown().messages;
         fails(NOW + 1_001);
         assert_eq!(bench.zone.shown().messages, messages);
-        // the state of the paid name gets unknown, and it stays so for a day
+        // the state of the readable name gets unknown, and it stays so for a day
         bench.chain.made().fault = Some(rgb_names_chain::SourceError::TimeOut);
         assert_eq!(bench.follow(NOW + 1_001), ChainState::Unknown);
         fails(NOW + DAY - 1);
@@ -492,7 +469,7 @@ mod tests {
         bench.follow(NOW);
         let names = [("alice", 2), ("bob", 3), ("carol", 4), ("dave", 5)];
         for (name, byte) in names {
-            let holder = Holder::paid(name, byte);
+            let holder = Holder::sold(name, byte);
             bench.add(&holder, &[&holder.record(1, LATER, &uri("a", None))]);
         }
         bench.step(NOW);
@@ -504,9 +481,9 @@ mod tests {
         let send = |now| drop(update(Some(&bench.zone), &bench.shared, now));
         // two tokens move in different blocks, and no plan of a name is due
         for byte in [2, 3] {
-            bench.chain.add(vec![spend(outpoint(byte), ScriptBuf::new_op_return([1]))]);
+            bench.chain.add(vec![spend(outpoint(byte))]);
         }
-        assert_eq!(bench.blocks(NOW), ChainState::Unknown);
+        assert_eq!(bench.follow(NOW), ChainState::Unknown);
         send(NOW);
         assert_eq!(bench.shown(), ["carol", "dave"]);
         let messages = bench.zone.shown().messages;
@@ -531,22 +508,12 @@ mod tests {
             assert_eq!(compare(&bench.zone, &bench.shared).unwrap(), 0);
         };
         whole(NOW + DAY);
-        // the source fails, first without and then with a write, and carol is read in between
+        // the source fails, first without and then with a write
         bench.chain.made().fault = Some(rgb_names_chain::SourceError::TimeOut);
         takes_writes(false);
-        assert_eq!(bench.blocks(NOW + DAY), ChainState::Unknown);
+        assert_eq!(bench.follow(NOW + 2 * DAY), ChainState::Unknown);
         takes_writes(true);
-        let known = bench.shared.lock().due(FIRST + 101).unwrap();
-        let known = known.into_iter().find(|known| known.label == "carol").unwrap();
-        let held = Fate::Held { expiry: FIRST + 100, tip: bench.chain.last().0 };
-        bench.shared.lock().set_fate(&known, &held, NOW + 2 * DAY).unwrap();
-        bench.chain.made().fault = None;
-        whole(NOW + 2 * DAY);
-        bench.chain.made().fault = Some(rgb_names_chain::SourceError::TimeOut);
-        takes_writes(false);
-        assert_eq!(bench.blocks(NOW + 2 * DAY), ChainState::Unknown);
-        takes_writes(true);
-        assert_eq!(bench.blocks(NOW + 2 * DAY), ChainState::Unknown);
+        assert_eq!(bench.follow(NOW + 2 * DAY), ChainState::Unknown);
         bench.update(NOW + 3 * DAY);
         assert!(bench.shown().is_empty());
     }
@@ -586,7 +553,7 @@ mod tests {
 
     #[test]
     fn a_root_that_is_no_longer_served() {
-        let (alice, bob, alias) = (Holder::paid("alice", 2), Holder::paid("bob", 3), Holder::free(7));
+        let (alice, bob, alias) = (Holder::sold("alice", 2), Holder::sold("bob", 3), Holder::free(7));
         for free in [false, true] {
             let folder = tempfile::tempdir().unwrap();
             let open = |rules| crate::store::Store::open(&folder.path().join("store"), rules, NOW).unwrap();
@@ -607,7 +574,7 @@ mod tests {
             if free {
                 less.roots.free = None
             } else {
-                less.roots.paid = None
+                less.roots.log = None
             }
             let bench = bench.restart(open(less));
             bench.update(NOW);
@@ -641,16 +608,16 @@ mod tests {
 
     #[test]
     fn a_name_with_a_wrong_value_stops_no_other() {
-        for wrong in ["script = NULL", "output = x'00'", "owner = x'00'"] {
+        for wrong in ["script = NULL", "output = x'00'"] {
             let bench = Bench::new(store());
             bench.follow(NOW);
-            let holders = [("alice", 2), ("bob", 3)].map(|(name, byte)| Holder::paid(name, byte));
+            let holders = [("alice", 2), ("bob", 3)].map(|(name, byte)| Holder::sold(name, byte));
             holders.iter().for_each(|name| bench.add(name, &[&name.record(1, LATER, &uri("a", None))]));
             bench.update(NOW);
             assert_eq!(bench.shown(), ["alice", "bob"]);
             let sql = format!("UPDATE names SET {wrong}, due = 1, plan_at = 0 WHERE name = 'alice'");
             bench.shared.lock().db.execute(&sql, []).unwrap();
-            bench.chain.set("bob", Fate::Held { expiry: FIRST + 200, tip: 0 });
+            bench.chain.set("bob", Look::Held(FIRST + 200));
             bench.chain.add(vec![]);
             bench.step(NOW);
             assert_eq!(bench.shown(), ["bob"], "{wrong}");
@@ -714,7 +681,7 @@ mod tests {
     fn the_directory_lists_only_what_counts() {
         let bench = Bench::new(store());
         bench.follow(NOW);
-        let [alice, bob, carol] = [("alice", 2), ("bob", 3), ("carol", 4)].map(|(name, byte)| Holder::paid(name, byte));
+        let [alice, bob, carol] = [("alice", 2), ("bob", 3), ("carol", 4)].map(|(name, byte)| Holder::sold(name, byte));
         let delegation = bob.delegation(1, NOW + 1_000, 20);
         bench.add(&alice, &[&alice.record(1, NOW + 2_000, &uri("a", None))]);
         bench.add(&bob, &[&delegation, &bob.delegated(&delegation, 20, 1, LATER, &uri("a", None))]);
@@ -735,7 +702,7 @@ mod tests {
         let delegations: Vec<_> = entries.into_iter().map(|entry| entry.delegation).collect();
         assert_eq!(delegations, [None, Some(digest(&delegation)), None]);
         // the state of the name counts before the next plan
-        bench.chain.set("carol", Fate::Gone { why: "spent".into(), tip: 0 });
+        bench.chain.set("carol", Look::Gone("spent".into()));
         bench.chain.add(vec![]);
         bench.follow(NOW);
         assert_eq!(bench.directory(false, NOW), ["alice", "bob"]);

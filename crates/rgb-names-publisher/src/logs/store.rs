@@ -1,8 +1,8 @@
 //! The logs in the database: one row for each operation, so that a new one costs one write.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bitcoin::BlockHash;
 use bitcoin::hashes::Hash;
+use bitcoin::{BlockHash, OutPoint};
 use rgb_names::audit_log::file::{self, MAX_FILE};
 use rgb_names::audit_log::{Id, Log, Tx};
 use rgb_names_verify::log_files::OtherForm;
@@ -11,6 +11,7 @@ use rgbstd::containers::WitnessBundle;
 use rusqlite::{OptionalExtension, params};
 
 use super::state::{BLOCKS, Key, State};
+use crate::names;
 use crate::store::{Store, StoreError};
 
 /// `file` is a part of the log: the genesis alone, or with this one operation. An operation without a place is a
@@ -26,16 +27,19 @@ CREATE TABLE log_blocks (height INTEGER PRIMARY KEY, hash BLOB NOT NULL) STRICT;
 /// The key of the transactions that no log shows, in the table `facts`.
 const OTHERS: &str = "log_others";
 
-type Operation = (Option<usize>, Vec<u8>);
+pub type Operation = (Option<usize>, Vec<u8>);
 
-/// The changes of the logs in the form of the database.
+/// The changes of the logs and of the chain in the form of the database.
+#[derive(Default)]
 pub struct Rows {
-    logs: Vec<(ContractId, Vec<u8>)>,
+    pub logs: Vec<(ContractId, Vec<u8>)>,
     /// None: the operation is gone.
-    operations: Vec<(Key, Option<Operation>)>,
-    others: Option<String>,
+    pub operations: Vec<(Key, Option<Operation>)>,
+    pub others: Option<String>,
     /// The height of the first changed block, and all blocks from there on.
-    blocks: Option<(u32, Vec<(u32, BlockHash)>)>,
+    pub blocks: Option<(u32, Vec<(u32, BlockHash)>)>,
+    pub spent: Vec<(u32, OutPoint)>,
+    pub misses: bool,
 }
 
 fn broken<E>(what: &'static str) -> impl Fn(E) -> StoreError {
@@ -65,7 +69,8 @@ impl Rows {
         let others = changes.others.then(|| serde_json::to_string(&others).map_err(broken("a transaction")));
         let blocks = |from| state.blocks().range(from..).map(|(height, hash)| (*height, *hash)).collect();
         let blocks = changes.blocks.map(|from| (from, blocks(from)));
-        Ok(Rows { logs, operations, others: others.transpose()?, blocks })
+        let (others, spent, misses) = (others.transpose()?, changes.spent.clone(), changes.misses);
+        Ok(Rows { logs, operations, others, blocks, spent, misses })
     }
 }
 
@@ -77,7 +82,15 @@ fn part(state: &State, log: ContractId, operation: Option<&WitnessBundle>) -> Re
 }
 
 impl Store {
-    pub fn save_logs(&mut self, rows: &Rows) -> Result<(), StoreError> {
+    /// Writes the changes in one transaction. The blocks also change the names.
+    pub fn save_logs(&mut self, rows: &Rows, now: u64) -> Result<(), StoreError> {
+        let written = self.write_logs(rows, now);
+        self.note_spent(written.is_ok(), &rows.spent)?;
+        written
+    }
+
+    fn write_logs(&mut self, rows: &Rows, now: u64) -> Result<(), StoreError> {
+        let (chain, rules) = (self.chain, &self.rules);
         let tx = self.db.transaction()?;
         for (log, file) in &rows.logs {
             tx.execute("INSERT OR IGNORE INTO logs VALUES (?1, ?2)", params![log.to_byte_array(), file])?;
@@ -104,6 +117,11 @@ impl Store {
             }
             let last = "DELETE FROM log_blocks WHERE height <= (SELECT max(height) FROM log_blocks) - ?1";
             tx.execute(last, [BLOCKS as i64])?;
+            names::rewind(&tx, rules, chain, *from, now)?;
+        }
+        rows.spent.iter().try_for_each(|spent| names::spend(&tx, rules, chain, *spent, now))?;
+        if rows.misses {
+            names::miss(&tx)?;
         }
         Ok(tx.commit()?)
     }
@@ -128,9 +146,14 @@ impl Store {
         let others: Vec<OtherForm> =
             others.map_or(Ok(vec![]), |json| serde_json::from_str(&json).map_err(|_| wrong()))?;
         let others = others.iter().map(OtherForm::read).collect::<Option<Vec<Tx>>>().ok_or_else(wrong)?;
+        state.load_rest(others, self.log_blocks()?);
+        Ok(state)
+    }
+
+    /// The hashes of the last blocks by their heights.
+    pub fn log_blocks(&self) -> Result<BTreeMap<u32, BlockHash>, StoreError> {
         let mut query = self.db.prepare("SELECT height, hash FROM log_blocks")?;
         let blocks = query.query_map([], |row| Ok((row.get(0)?, BlockHash::from_byte_array(row.get(1)?))))?;
-        state.load_rest(others, blocks.collect::<Result<BTreeMap<_, _>, _>>()?);
-        Ok(state)
+        Ok(blocks.collect::<Result<_, _>>()?)
     }
 }

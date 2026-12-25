@@ -252,7 +252,7 @@ mod tests {
     use rgb_names::text::MAX_NUMBER;
 
     use super::*;
-    use crate::chain::Fate;
+    use crate::names::Look;
     use crate::store::Store;
     use crate::test_parts::{DAY, FIRST, Holder, NETWORK, NOW, digest, limits, store, uri};
 
@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn a_new_holder_and_a_new_delegation_start_at_any_number() {
-        let (seller, buyer) = (Holder::paid("alice", 2), Holder::paid("alice", 3));
+        let (seller, buyer) = (Holder::sold("alice", 2), Holder::sold("alice", 3));
         let mut store = store();
         let last = seller.record(MAX_NUMBER, LATER, &uri("seller", None));
         let delegation = seller.delegation(MAX_NUMBER, LATER, 20);
@@ -371,7 +371,7 @@ mod tests {
 
     #[test]
     fn a_new_holder_during_the_check() {
-        let (seller, buyer) = (Holder::paid("alice", 2), Holder::paid("alice", 3));
+        let (seller, buyer) = (Holder::sold("alice", 2), Holder::sold("alice", 3));
         let mut store = store();
         let [first, second] = [1, 2].map(|seq| seller.record(seq, LATER, &uri("seller", None)));
         assert_eq!(sell(&mut store, &seller, &[&first]), [Outcome::Kept]);
@@ -436,15 +436,18 @@ mod tests {
 
     #[test]
     fn a_number_stays_for_ever() {
-        let holder = Holder::paid("alice", 2);
+        let holder = Holder::sold("alice", 2);
         let mut store = store();
         let [old, new] = [1, 2].map(|seq| holder.record(seq, LATER, &uri("a", None)));
         assert_eq!(sell(&mut store, &holder, &[&new]), [Outcome::Kept]);
-        let known = store.due(u64::MAX).unwrap().remove(0);
-        store.set_fate(&known, &Fate::Gone { why: "spent".into(), tip: FIRST + 1 }, NOW).unwrap();
+        let look = |store: &mut Store, look| {
+            let name = store.watched().unwrap().remove(0);
+            store.add_looks(&[(name, look)], FIRST, NOW).unwrap();
+        };
+        look(&mut store, Look::Gone("ended".into()));
         assert_eq!(counts(&store, &holder), None);
         assert!(matches!(store.put_texts("alice", std::slice::from_ref(&new), NOW), Err(NotStored::NoName)));
-        store.set_fate(&known, &Fate::Held { expiry: FIRST + 100, tip: FIRST + 2 }, NOW).unwrap();
+        look(&mut store, Look::Held(FIRST + 100));
         assert_eq!(put(&mut store, &holder, &old), Outcome::Lower);
         assert_eq!(counts(&store, &holder), Some(digest(&new)));
     }
@@ -500,7 +503,7 @@ mod tests {
 
     #[test]
     fn an_unknown_state_publishes_nothing_new() {
-        let holder = Holder::paid("alice", 2);
+        let holder = Holder::sold("alice", 2);
         let mut store = store();
         let first = holder.record(1, LATER, &uri("first", None));
         sell(&mut store, &holder, &[&first]);

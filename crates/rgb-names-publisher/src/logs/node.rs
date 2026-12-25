@@ -1,5 +1,5 @@
 //! What the publisher of a log asks its Bitcoin Core node. The node needs no index, and it may prune.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
@@ -25,6 +25,8 @@ const WAITS: &str = "txn-already-in-mempool";
 const HAS_BLOCK: &str = "txn-already-known";
 /// The fee is no question of a publisher.
 const ANY_FEE_RATE: u32 = 0;
+/// The publisher asks about so many outputs in one call.
+const OUTPUTS: usize = 1_000;
 
 /// The node of the configuration. It gets a new connection for each piece of work, because it writes a new login file
 /// at each start.
@@ -88,6 +90,25 @@ pub fn last_blocks(core: &Core, height: u32, tip: BlockHash) -> Result<BTreeMap<
         let header: Header = deserialize_hex(&header).map_err(|e| SourceError::Form(format!("a header: {e}")))?;
         hash = header.prev_blockhash;
         found.insert(height, hash);
+    }
+    Ok(found)
+}
+
+#[derive(Deserialize)]
+struct Spent {
+    txid: Txid,
+    vout: u32,
+    spendingtxid: Option<Txid>,
+}
+
+/// Those of these outputs that a waiting transaction spends.
+pub fn spent_by_waiting(core: &Core, outputs: &[OutPoint]) -> Result<HashSet<OutPoint>, SourceError> {
+    let mut found = HashSet::new();
+    for part in outputs.chunks(OUTPUTS) {
+        let part: Vec<_> = part.iter().map(|coin| json!({ "txid": coin.txid, "vout": coin.vout })).collect();
+        let spent: Vec<Spent> = core.call("gettxspendingprevout", json!([part]))?;
+        let spent = spent.into_iter().filter(|output| output.spendingtxid.is_some());
+        found.extend(spent.map(|output| OutPoint::new(output.txid, output.vout)));
     }
     Ok(found)
 }

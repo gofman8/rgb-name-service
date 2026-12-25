@@ -50,6 +50,10 @@ pub struct Changes {
     pub others: bool,
     /// The blocks from this height on.
     pub blocks: Option<u32>,
+    /// What the new blocks spend, with their heights.
+    pub spent: Vec<(u32, OutPoint)>,
+    /// The node had deleted one of these blocks.
+    pub misses: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -345,6 +349,8 @@ impl State {
         }
         let from = self.changes.blocks.map_or(height, |from| from.min(height));
         self.changes.blocks = Some(from);
+        self.changes.spent.extend(txs.iter().flat_map(coins).map(|coin| (height, coin)));
+        self.changes.misses |= block.is_none();
         self.forget(height);
     }
 
@@ -371,6 +377,7 @@ impl State {
         let Some((height, _)) = self.blocks.pop_last() else { return };
         let from = self.changes.blocks.map_or(height, |from| from.min(height));
         self.changes.blocks = Some(from);
+        self.changes.spent.retain(|(spent_at, _)| *spent_at < height);
         let gone = |tx: &Tx| tx.proof.as_ref().is_some_and(|proof| proof.block_height.get() >= height);
         for log in self.logs() {
             let found = self.txs(log).iter().enumerate().filter(|(_, tx)| gone(tx));
