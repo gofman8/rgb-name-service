@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 bitcoin.workspace = true
+rgb-consensus.workspace = true
 rgb-names.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -15,4 +16,5 @@ thiserror.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+amplify.workspace = true
 rgb-names-check.workspace = true

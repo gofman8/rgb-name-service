@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 use bitcoin::block::Header;
-use bitcoin::{BlockHash, OutPoint, Txid};
+use bitcoin::{OutPoint, Txid};
 use rgb_names::audit_log::{Append, FirstCoin, Id, Link, Log, LogError, OfferKey, Rules, State, Tx, read_entry};
 use rgb_names::label::label_ok;
 use rgb_names::token::{TokenError, token_genesis};
@@ -21,8 +21,6 @@ pub use rgb_names::audit_log::Held;
 pub const MAX_WAITING: usize = 100;
 /// The heights of the block proofs of a copy that a reader looks at, the highest ones.
 pub const MAX_HEIGHTS: usize = 1_000;
-/// How often a read starts again before the new blocks count as a failure.
-const READS: usize = 10;
 
 /// What a reader has. All of it can come from anybody.
 #[derive(Clone, Debug, Default)]
@@ -341,20 +339,25 @@ pub fn read(
         !undecided.is_some_and(|(append, _)| has_line_of(append, name))
             && deep_state(&list.appends).names.get(name).is_some_and(|held| held.end >= chain.tip())
     });
+    let unspent = |coin: OutPoint, waiting| {
+        let known = list.end.and_then(|(log, _)| log.txs().iter().rfind(|tx| tx.id() == coin.txid));
+        known.iter().for_each(|tx| chain.keep(tx.tx()));
+        chain.unspent(coin, waiting)
+    };
     let (mut lost, mut coin, mut waiting) = (None, None, 0);
     if !held_without_a_coin {
         let last = list.end.and_then(|(_, coin)| coin);
-        if list.is_open && !last.map_or(Ok(false), |last| chain.unspent(last, false))? {
+        if list.is_open && !last.map_or(Ok(false), |last| unspent(last, false))? {
             lost = list.appends.pop();
         }
         for (n, append) in list.waiting.iter().take(MAX_WAITING).enumerate().rev() {
-            if chain.unspent(append.coin(), true)? {
+            if unspent(append.coin(), true)? {
                 (coin, waiting) = (Some(append.coin()), n + 1);
                 break;
             }
         }
         if let (0, None, Some(last)) = (waiting, lost, last) {
-            coin = chain.unspent(last, true)?.then_some(last);
+            coin = unspent(last, true)?.then_some(last);
         }
     }
 
@@ -427,29 +430,4 @@ impl Names {
     pub fn is_final(&self, label: &[u8]) -> bool {
         self.now.names.get(label).is_some_and(|held| held.append < self.settled)
     }
-}
-
-/// The newest block of a view, by its height and its hash.
-fn newest(chain: &impl Chain) -> Result<(u32, Option<BlockHash>), SourceError> {
-    Ok((chain.tip(), chain.header(chain.tip())?.map(|header| header.block_hash())))
-}
-
-/// Runs a read again until the newest block is the same before and after it. `open` gives a view of the chain at the
-/// newest block. An error counts only with an unchanged block.
-pub fn at_one_block<C: Chain, T, E: From<SourceError>>(
-    mut open: impl FnMut() -> Result<C, SourceError>,
-    mut read: impl FnMut(&C) -> Result<T, E>,
-) -> Result<T, E> {
-    let mut chain = open()?;
-    let mut block = newest(&chain)?;
-    for _ in 0..READS {
-        let result = read(&chain);
-        chain = open()?;
-        let after = newest(&chain)?;
-        if after == block {
-            return result;
-        }
-        block = after;
-    }
-    Err(SourceError::NewBlocks.into())
 }

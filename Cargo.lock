@@ -3460,7 +3460,9 @@ dependencies = [
 name = "rgb-names-chain"
 version = "0.1.0"
 dependencies = [
+ "amplify",
  "bitcoin",
+ "rgb-consensus",
  "rgb-names",
  "rgb-names-check",
  "serde",

@@ -2,10 +2,12 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
+use bitcoin::block::Header;
 use bitcoin::{BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 use rgb_names::address::NameAddresses;
 use rgb_names::replay::Payment;
 
+use crate::chain::at_newest_block;
 use crate::headers::HeaderError;
 use crate::proof::ProofError;
 
@@ -14,7 +16,7 @@ pub const MAX_TIP_AGE: u64 = 3 * 60 * 60;
 /// A tip with a time further ahead of the clock does not count, in seconds. Bitcoin Core has the same limit.
 pub const MAX_TIP_LEAD: u64 = 2 * 60 * 60;
 /// How often a read starts again before the new blocks count as a failure.
-const READS: usize = 10;
+pub(crate) const READS: usize = 10;
 /// The highest fee rate that counts as an estimate. Bitcoin Core refuses to send above it by default.
 const MAX_FEE: u64 = 10_000_000;
 
@@ -63,14 +65,20 @@ pub enum SourceError {
     Cut,
     #[error("the answer of the source has a wrong form: {0}")]
     Form(String),
+    #[error("the source does not answer this question")]
+    NoAnswer,
     #[error("the source answers with the error {code}: {message}")]
     Refused { code: i64, message: String },
     #[error("the source serves another network")]
     Network,
+    #[error("the source has {blocks} blocks and does not reach the checkpoint at the height {checkpoint}")]
+    BelowCheckpoint { blocks: u64, checkpoint: u64 },
     #[error(
         "the program cannot check every rule for the blocks of this network, and the user does not trust the server"
     )]
     NeedsTrust,
+    #[error("the user does not trust the server {0}, and it can hide that an output is spent")]
+    NoTrust(String),
     #[error("the headers of this network cannot be checked")]
     NoHeaderRules,
     #[error("the server does not give a transaction with its block hash and its confirmations")]
@@ -93,6 +101,8 @@ pub enum SourceError {
     HistoryCut,
     #[error("the source does not give the transaction {0} of a history")]
     NoTransaction(Txid),
+    #[error("the server knows the transaction {0} and leaves it out of the lists of its script")]
+    NotListed(Txid),
     #[error("the server does not list the output {0} as unspent and shows no transaction that spends it")]
     NoSpender(OutPoint),
     #[error(
@@ -160,7 +170,7 @@ pub enum OutputState {
     NotConfirmed,
 }
 
-/// A source of Bitcoin data. Call a function that takes a tip inside `at_one_tip`.
+/// A source of Bitcoin data. Call a function that takes a tip inside [`at_newest_block`] or [`at_one_tip`].
 pub trait Source: Send + Sync {
     /// The network that the user chose for the source.
     fn network(&self) -> Network;
@@ -173,6 +183,17 @@ pub trait Source: Send + Sync {
 
     /// The chain tip. `now` is the clock in Unix seconds; on regtest the time of the tip does not matter.
     fn tip(&self, now: u64) -> Result<Tip, SourceError>;
+
+    /// The chain tip, also one that does not count, with the reason. `now` as for `tip`.
+    fn newest(&self, now: u64) -> Result<(Tip, Option<SourceError>), SourceError> {
+        self.tip(now).map(|tip| (tip, None))
+    }
+
+    /// The header of the active chain at a height up to the tip. None below the checkpoint of a header chain, so no
+    /// block proof of such a height counts.
+    fn header(&self, _height: u64, _tip: &Tip) -> Result<Option<Header>, SourceError> {
+        Err(SourceError::NoAnswer)
+    }
 
     /// Every confirmed payment to the two addresses from the height on, without the commit ages.
     fn payments(&self, addresses: &NameAddresses, from: u64, tip: &Tip) -> Result<Vec<Payment>, SourceError>;
@@ -203,6 +224,15 @@ pub trait Source: Send + Sync {
     /// The transaction in the mempool that spends the output.
     fn spender(&self, outpoint: &OutPoint) -> Result<Option<Txid>, SourceError>;
 
+    /// True if the output exists and nothing spends it. With `waiting` the transactions of the mempool make and spend
+    /// outputs too. A server that the user does not trust gives [`SourceError::NoTrust`].
+    fn is_unspent(&self, _outpoint: &OutPoint, _waiting: bool, _tip: &Tip) -> Result<bool, SourceError> {
+        Err(SourceError::NoAnswer)
+    }
+
+    /// Takes a transaction that the caller has, so that the source does not have to load it.
+    fn keep(&self, _tx: &Transaction) {}
+
     /// The estimate for the next block. None if the source has none.
     fn fee_rate(&self) -> Result<Option<FeeRate>, SourceError>;
 
@@ -220,12 +250,12 @@ pub(crate) fn read_start() -> Instant {
 }
 
 /// A complete read until it is dropped. A read inside another one belongs to the outer one.
-struct Running {
+pub(crate) struct Running {
     outer: Option<Instant>,
 }
 
 impl Running {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         let outer = START.get();
         START.set(Some(read_start()));
         Running { outer }
@@ -238,23 +268,16 @@ impl Drop for Running {
     }
 }
 
-/// Runs `read` again until the chain tip is the same before and after it. An error counts only with an unchanged tip.
+/// Reads at a chain tip that counts. It runs `read` again as [`at_newest_block`] does.
 pub fn at_one_tip<T, E: From<SourceError>>(
     source: &dyn Source,
     now: u64,
     mut read: impl FnMut(&Tip) -> Result<T, E>,
 ) -> Result<(Tip, T), E> {
-    let _running = Running::start();
-    let mut tip = source.tip(now)?;
-    for _ in 0..READS {
-        let result = read(&tip);
-        let after = source.tip(now)?;
-        if after.hash == tip.hash {
-            return Ok((tip, result?));
-        }
-        tip = after;
-    }
-    Err(SourceError::NewBlocks.into())
+    at_newest_block(source, now, |chain| match chain.fault() {
+        Some(fault) => Err(fault.clone().into()),
+        None => Ok((*chain.newest(), read(chain.newest())?)),
+    })
 }
 
 /// An output of a transaction that a later transaction can spend.
@@ -270,6 +293,11 @@ pub(crate) fn check_age(tip: &Tip, now: u64) -> Result<(), SourceError> {
         (_, lead) if lead > MAX_TIP_LEAD => Err(SourceError::FutureTip(lead)),
         _ => Ok(()),
     }
+}
+
+/// The tip of [`Source::newest`], if it counts.
+pub(crate) fn counted((tip, fault): (Tip, Option<SourceError>)) -> Result<Tip, SourceError> {
+    fault.map_or(Ok(tip), Err)
 }
 
 /// The fee rate of an estimate in bitcoin for 1,000 virtual bytes.

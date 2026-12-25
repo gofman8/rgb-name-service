@@ -1,9 +1,11 @@
-//! The chain of block headers from the genesis block on, checked by the rules of Bitcoin.
+//! The chain of block headers from the first block or from a checkpoint on, checked by the rules of Bitcoin.
 use bitcoin::block::{Header, ValidationError};
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::consensus::Params;
 use bitcoin::pow::Work;
 use bitcoin::{BlockHash, CompactTarget, Network};
+
+use crate::checkpoint::Checkpoint;
 
 /// A header is later than the median time of this number of headers before it.
 const MEDIAN_SPAN: u64 = 11;
@@ -18,6 +20,8 @@ pub enum HeaderError {
     Work(u64),
     #[error("the header at the height {0} is not later than the median of the headers before it")]
     Time(u64),
+    #[error("the header at the height {0} is no checkpoint: it starts no difficulty period or has no proof of work")]
+    Checkpoint(u64),
     #[error("the server shows a chain with less work than the chain that it showed before")]
     LessWork,
 }
@@ -25,8 +29,10 @@ pub enum HeaderError {
 /// The known chain with the most work.
 pub struct Headers {
     params: Params,
-    genesis: Header,
-    /// The headers from the height 1 on.
+    /// The height of the first header: 0, or that of a checkpoint.
+    base: u64,
+    first: Header,
+    /// The headers behind the first one.
     later: Vec<Header>,
 }
 
@@ -41,21 +47,37 @@ impl Headers {
         }
     }
 
-    fn with_params(params: Params, genesis: Header) -> Self {
-        Headers { params, genesis, later: vec![] }
+    fn with_params(params: Params, first: Header) -> Self {
+        Headers { params, base: 0, first, later: vec![] }
+    }
+
+    /// A chain of the same network from a checkpoint on. The first header of a difficulty period is enough to check the
+    /// target of each later header.
+    pub fn start_at(self, checkpoint: &Checkpoint) -> Result<Self, HeaderError> {
+        let Checkpoint { height, header } = *checkpoint;
+        let is_start = height.is_multiple_of(self.params.difficulty_adjustment_interval());
+        if !is_start || header.validate_pow(header.target()).is_err() {
+            return Err(HeaderError::Checkpoint(height));
+        }
+        Ok(Headers { params: self.params, base: height, first: header, later: vec![] })
+    }
+
+    /// The height of the first header.
+    pub fn base(&self) -> u64 {
+        self.base
     }
 
     pub fn height(&self) -> u64 {
-        self.later.len() as u64
+        self.base + self.later.len() as u64
     }
 
     pub fn tip(&self) -> &Header {
-        self.later.last().unwrap_or(&self.genesis)
+        self.later.last().unwrap_or(&self.first)
     }
 
     pub fn at(&self, height: u64) -> Option<&Header> {
-        match height.checked_sub(1) {
-            None => Some(&self.genesis),
+        match height.checked_sub(self.base)?.checked_sub(1) {
+            None => Some(&self.first),
             Some(place) => self.later.get(usize::try_from(place).ok()?),
         }
     }
@@ -66,7 +88,7 @@ impl Headers {
 
     /// Starts a branch behind the known header at `height`.
     pub fn branch(&mut self, height: u64) -> Branch<'_> {
-        let height = height.min(self.height());
+        let height = height.clamp(self.base, self.height());
         Branch { known: self, height, headers: vec![] }
     }
 }
@@ -103,18 +125,22 @@ impl Branch<'_> {
         }
     }
 
-    fn median_time(&self) -> u32 {
+    /// None as long as the chain has too few headers behind a checkpoint: the times before it are unknown.
+    fn median_time(&self) -> Option<u32> {
         let tip = self.tip_height();
+        if self.known.base > 0 && tip - self.known.base < MEDIAN_SPAN - 1 {
+            return None;
+        }
         let mut times: Vec<_> =
             (0..MEDIAN_SPAN).filter_map(|back| self.at(tip.checked_sub(back)?)).map(|h| h.time).collect();
         times.sort_unstable();
-        times.get(times.len() / 2).copied().unwrap_or_default()
+        times.get(times.len() / 2).copied()
     }
 
     /// Checks the next header and adds it.
     pub fn push(&mut self, header: Header) -> Result<(), HeaderError> {
         let height = self.tip_height() + 1;
-        let last = *self.headers.last().or(self.known.at(self.height)).unwrap_or(&self.known.genesis);
+        let last = *self.headers.last().or(self.known.at(self.height)).unwrap_or(&self.known.first);
         if header.prev_blockhash != last.block_hash() {
             return Err(HeaderError::Link(height));
         }
@@ -126,7 +152,7 @@ impl Branch<'_> {
             ValidationError::BadTarget => HeaderError::Target(height),
             _ => HeaderError::Work(height),
         })?;
-        if header.time <= self.median_time() {
+        if self.median_time().is_some_and(|median| header.time <= median) {
             return Err(HeaderError::Time(height));
         }
         self.headers.push(header);
@@ -135,7 +161,7 @@ impl Branch<'_> {
 
     /// Replaces the known headers above the start of the branch, but never by less work.
     pub fn adopt(self) -> Result<(), HeaderError> {
-        let start = usize::try_from(self.height).unwrap_or(usize::MAX).min(self.known.later.len());
+        let start = usize::try_from(self.height - self.known.base).unwrap_or(usize::MAX).min(self.known.later.len());
         let replaced = self.known.later.split_at(start).1;
         if work(&self.headers) < work(replaced) {
             return Err(HeaderError::LessWork);
@@ -287,6 +313,153 @@ mod tests {
         assert!(headers.height() == 10 && headers.hash_at(10) != old);
         assert_eq!(fork(&mut headers, 9), Ok(()));
         assert_eq!(headers.height(), 16);
+    }
+
+    /// A chain of a bit more than three periods, one faster, one slower and one a little faster than the rule wants.
+    fn whole() -> Headers {
+        let mut whole = chain();
+        for (count, seconds) in [(INTERVAL, 5), (INTERVAL, 12), (INTERVAL + 12, 9)] {
+            for _ in 0..count {
+                let (height, last) = (whole.height(), *whole.tip());
+                let bits = whole.branch(height).required(&last);
+                next(&mut whole, after(&last, seconds, bits)).expect("a good header");
+            }
+        }
+        whole
+    }
+
+    /// Adds the headers of `whole` up to the height.
+    fn follow(headers: &mut Headers, whole: &Headers, height: u64) {
+        for height in headers.height() + 1..=height {
+            next(headers, *whole.at(height).expect("a header")).expect("a good header");
+        }
+    }
+
+    fn checkpoint(headers: &Headers, height: u64) -> Checkpoint {
+        Checkpoint { height, header: *headers.at(height).expect("a header") }
+    }
+
+    /// Headers for one height: the good one, then one for each rule that a header can break.
+    fn candidates(whole: &Headers, height: u64) -> [Header; 7] {
+        let good = *whole.at(height).expect("a header");
+        let from = height.saturating_sub(MEDIAN_SPAN);
+        let mut times: Vec<_> = (from..height).filter_map(|h| whole.at(h)).map(|h| h.time).collect();
+        times.sort_unstable();
+        let median = times[times.len() / 2];
+        let mut no_work = good;
+        while no_work.validate_pow(no_work.target()).is_ok() {
+            no_work.nonce += 1;
+        }
+        let easy = CompactTarget::from_consensus(good.bits.to_consensus() + 1);
+        let hard = CompactTarget::from_consensus(good.bits.to_consensus() - 1);
+        [
+            good,
+            mined(Header { time: median + 1, ..good }),
+            mined(Header { time: median, ..good }),
+            mined(Header { bits: easy, ..good }),
+            mined(Header { bits: hard, ..good }),
+            mined(Header { prev_blockhash: good.block_hash(), ..good }),
+            no_work,
+        ]
+    }
+
+    #[test]
+    fn a_checkpoint_gives_the_same_answers_as_the_first_block() {
+        let whole = whole();
+        let all: Vec<_> = (1..=whole.height()).map(|height| (height, candidates(&whole, height))).collect();
+        let (mut found, mut expected, mut skipped, mut forks) = (vec![], vec![], 0, [0, 0]);
+        for base in [INTERVAL, 2 * INTERVAL, 3 * INTERVAL] {
+            let start = checkpoint(&whole, base);
+            let mut from_first = chain();
+            let mut from_checkpoint = chain().start_at(&start).expect("a checkpoint");
+            for (height, candidates) in all.iter().filter(|(height, _)| *height > base) {
+                follow(&mut from_first, &whole, height - 1);
+                follow(&mut from_checkpoint, &whole, height - 1);
+                for candidate in candidates {
+                    let verdict = from_first.branch(height - 1).push(*candidate);
+                    // the median of the first ten headers behind the checkpoint needs times before it
+                    let is_skipped = *height <= base + 10 && verdict == Err(HeaderError::Time(*height));
+                    skipped += usize::from(is_skipped);
+                    expected.push(if is_skipped { Ok(()) } else { verdict });
+                    found.push(from_checkpoint.branch(height - 1).push(*candidate));
+                }
+            }
+            for height in 0..=whole.height() + 1 {
+                let known = from_first.at(height).filter(|_| height >= base);
+                assert_eq!(from_checkpoint.at(height), known);
+            }
+            // the most work wins in both chains
+            for (at, count) in [base, base + 3].into_iter().flat_map(|at| [(at, 2), (at, whole.height() - at + 3)]) {
+                let fork = |mut headers: Headers| {
+                    follow(&mut headers, &whole, whole.height());
+                    let (mut branch, mut last) = (headers.branch(at), *whole.at(at).expect("a header"));
+                    for n in 0..count {
+                        last = after(&last, if n == 0 { 10 } else { 9 }, branch.required(&last));
+                        branch.push(last)?;
+                    }
+                    branch.adopt()
+                };
+                let verdict = fork(chain());
+                forks[usize::from(verdict.is_ok())] += 1;
+                expected.push(verdict);
+                found.push(fork(chain().start_at(&start).expect("a checkpoint")));
+            }
+        }
+        let accepted = found.iter().filter(|verdict| verdict.is_ok()).count();
+        let fact = format!(
+            "{} headers and branches behind 3 checkpoints: {accepted} accepted, {} refused, {skipped} of the accepted \
+             ones without the median time",
+            found.len(),
+            found.len() - accepted
+        );
+        assert_eq!((skipped, forks), (30, [6, 6]));
+        equal("REQ-52", "same-headers-as-from-the-first-block", found, expected, fact);
+    }
+
+    #[test]
+    fn an_easy_target_behind_a_checkpoint() {
+        let (whole, base) = (whole(), 2 * INTERVAL);
+        let mut headers = chain().start_at(&checkpoint(&whole, base)).expect("a checkpoint");
+        let mut refused = vec![];
+        for height in base + 1..=whole.height() {
+            let good = *whole.at(height).expect("a header");
+            let easy = mined(Header { bits: CompactTarget::from_consensus(LIMIT), ..good });
+            assert!(easy.target() > good.target());
+            refused.push(headers.branch(height - 1).push(easy));
+            assert_eq!(next(&mut headers, good), Ok(()));
+        }
+        // the period of the checkpoint, the retarget behind it and the next period
+        let expected: Vec<_> = (base + 1..=whole.height()).map(|height| Err(HeaderError::Target(height))).collect();
+        let fact = format!("target {LIMIT:x} at the {} heights behind {base}, first {:?}", refused.len(), refused[0]);
+        equal("REQ-52", "easy-target-behind-it-refused", refused, expected, fact);
+        assert!(whole.height() > base + INTERVAL);
+    }
+
+    #[test]
+    fn a_checkpoint_starts_a_period() {
+        let whole = whole();
+        let start = |height| chain().start_at(&checkpoint(&whole, height)).map(|headers| headers.height());
+        for height in 1..=whole.height() {
+            let is_start = height % INTERVAL == 0;
+            assert_eq!(start(height), if is_start { Ok(height) } else { Err(HeaderError::Checkpoint(height)) });
+        }
+        // the period of the network
+        let header = genesis_block(Network::Bitcoin).header;
+        let start = |height| {
+            let headers = Headers::new(Network::Bitcoin).expect("rules");
+            headers.start_at(&Checkpoint { height, header }).map(|headers| headers.height())
+        };
+        assert_eq!([start(2_016), start(4_032)], [Ok(2_016), Ok(4_032)]);
+        let inside = [2_015, 2_017, 3_024, 4_031];
+        let refused = inside.map(start);
+        let fact = format!("mainnet, heights {inside:?}: {:?}", refused[0]);
+        let expected = inside.map(|height| Err(HeaderError::Checkpoint(height)));
+        equal("REQ-52", "checkpoint-inside-a-period-refused", refused, expected, fact);
+        // a header without its work is no checkpoint
+        let mut headers = Headers::new(Network::Bitcoin).expect("rules");
+        headers = headers.start_at(&Checkpoint { height: 2_016, header }).expect("a checkpoint");
+        let no_work = Checkpoint { height: 2_016, header: Header { nonce: 0, ..header } };
+        assert_eq!(headers.start_at(&no_work).err(), Some(HeaderError::Checkpoint(2_016)));
     }
 
     #[test]

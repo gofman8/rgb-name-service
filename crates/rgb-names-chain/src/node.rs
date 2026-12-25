@@ -4,6 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
+use bitcoin::block::Header;
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::{Amount, Block, BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 use rgb_names::address::NameAddresses;
@@ -14,14 +15,17 @@ use serde_json::{Value, json};
 
 use crate::answer::{Answer, Limited, Question, from_hex, io_error, json_error, known, printable};
 use crate::proof::{ProofError, check_block, check_id};
-use crate::source::{Limits, OutputState, Place, Source, SourceError, Tip, Unspent, check_age, fee_rate, spendable};
+use crate::source::{
+    Limits, OutputState, Place, Source, SourceError, Tip, Unspent, check_age, counted, fee_rate, spendable,
+};
 
 /// The error code of Bitcoin Core for a scan while another one runs.
 const SCAN_RUNS: i64 = -8;
 const SCAN_WAIT: Duration = Duration::from_millis(200);
 const NEXT_BLOCK: u32 = 1;
 
-/// A node with `-txindex` and `-blockfilterindex`.
+/// A node. [`Source::newest`], [`Source::header`] and [`Source::is_unspent`] need no index and no block, so the node may
+/// prune. The questions for transactions need `-txindex`, and the one for payments `-blockfilterindex`.
 pub struct Core {
     agent: ureq::Agent,
     url: String,
@@ -73,6 +77,12 @@ struct SingleOutput {
     #[serde(with = "bitcoin::amount::serde::as_btc")]
     value: Amount,
     script_pub_key: OutputScript,
+}
+
+/// What `gettxout` tells about each output that it finds.
+#[derive(Deserialize)]
+struct FoundOutput {
+    bestblock: BlockHash,
 }
 
 #[derive(Deserialize)]
@@ -196,21 +206,31 @@ impl Source for Core {
     }
 
     fn tip(&self, now: u64) -> Result<Tip, SourceError> {
+        self.newest(now).and_then(counted)
+    }
+
+    fn newest(&self, now: u64) -> Result<(Tip, Option<SourceError>), SourceError> {
         let info: ChainInfo = self.call("getblockchaininfo", json!([]))?;
         if info.chain != self.network.to_core_arg() {
             return Err(SourceError::Network);
         }
         let tip = Tip { hash: info.bestblockhash, height: info.blocks, time: info.time };
-        if self.network != Network::Regtest {
-            if info.initialblockdownload {
-                return Err(SourceError::InitialDownload);
-            }
-            if info.blocks < info.headers {
-                return Err(SourceError::MissingBlocks { blocks: info.blocks, headers: info.headers });
-            }
-            check_age(&tip, now)?;
-        }
-        Ok(tip)
+        let fault = if self.network == Network::Regtest {
+            None
+        } else if info.initialblockdownload {
+            Some(SourceError::InitialDownload)
+        } else if info.blocks < info.headers {
+            Some(SourceError::MissingBlocks { blocks: info.blocks, headers: info.headers })
+        } else {
+            check_age(&tip, now).err()
+        };
+        Ok((tip, fault))
+    }
+
+    fn header(&self, height: u64, _tip: &Tip) -> Result<Option<Header>, SourceError> {
+        let hash = self.block_hash(height)?;
+        let header: Header = from_hex(&self.call::<String>("getblockheader", json!([hash, false]))?)?;
+        if header.block_hash() == hash { Ok(Some(header)) } else { Err(ProofError::Block.into()) }
     }
 
     fn payments(&self, addresses: &NameAddresses, from: u64, tip: &Tip) -> Result<Vec<Payment>, SourceError> {
@@ -298,6 +318,14 @@ impl Source for Core {
         let output = json!({ "txid": outpoint.txid, "vout": outpoint.vout });
         let [spend]: [Spend; 1] = self.call("gettxspendingprevout", json!([[output]]))?;
         Ok(spend.spendingtxid.filter(|_| spend.blockhash.is_none()))
+    }
+
+    fn is_unspent(&self, outpoint: &OutPoint, waiting: bool, tip: &Tip) -> Result<bool, SourceError> {
+        let found: Option<FoundOutput> = self.call("gettxout", json!([outpoint.txid, outpoint.vout, waiting]))?;
+        match found {
+            Some(found) if found.bestblock != tip.hash => Err(SourceError::OtherTip),
+            found => Ok(found.is_some()),
+        }
     }
 
     fn fee_rate(&self) -> Result<Option<FeeRate>, SourceError> {

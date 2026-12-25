@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Regtest services of the scenarios. up: start fresh, down: remove, env: print the variables, check: is Docker there.
 # up starts the Bitcoin services, up dns also Knot DNS with the signed zones of tests/knot, up only-dns Knot DNS alone.
+# The second node follows the first one. second prune: start it again as a pruned node without an index,
+# second leave: cut it off, second join: connect it again.
 # RNS_RUN (accept, here, faults) and RNS_SLOT (0 to 9) choose the project name and the ports.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -15,7 +17,7 @@ case "$slot" in [0-9]) ;; *) echo "RNS_SLOT must be 0 to 9" >&2; exit 2 ;; esac
 base=$((base + 100 * slot))
 export RNS_PROJECT="rns-$run-$slot"
 export RNS_BITCOIND_PORT="$base" RNS_ELECTRS_PORT="$((base + 1))" RNS_PROXY_PORT="$((base + 2))"
-export RNS_KNOT_PORT="$((base + 3))"
+export RNS_KNOT_PORT="$((base + 3))" RNS_SECOND_PORT="$((base + 4))"
 command -v docker >/dev/null || export PATH="$HOME/bin:$HOME/.local/bin:$PATH"
 if [ -z "${DOCKER_HOST:-}" ] && [ -S "$HOME/.colima/default/docker.sock" ]; then
   export DOCKER_HOST="unix://$HOME/.colima/default/docker.sock"
@@ -31,7 +33,8 @@ claim() {
     echo "$RNS_PROJECT belongs to the running process $pid: take another RNS_SLOT" >&2; exit 1
   fi
 }
-cli() { dc exec -T -u blits bitcoind bitcoin-cli -regtest "$@"; }
+cli_of() { dc exec -T -u blits "$1" bitcoin-cli -regtest "${@:2}"; }
+cli() { cli_of bitcoind "$@"; }
 retry() { for _ in $(seq 60); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; echo "timeout: $*" >&2; dc --profile dns logs --tail 40 >&2; return 1; }
 electrs_ready() { python3 - "$RNS_ELECTRS_PORT" <<'P'
 import json, socket, sys
@@ -41,11 +44,25 @@ sys.exit(0 if json.loads(s.makefile().readline())["result"]["height"] >= 111 els
 P
 }
 proxy_ready() { curl -fsS -H 'content-type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"server.info"}' "http://127.0.0.1:$RNS_PROXY_PORT/json-rpc" | grep -q '"version":"0.4.0"'; }
+second_follows() { [ "$(cli_of second getbestblockhash)" = "$(cli getbestblockhash)" ]; }
+second_alone() { [ "$(cli_of second getconnectioncount)" = 0 ]; }
+# The start script of the image sets the index and keeps every block. fastprune makes block files that are soon full.
+second_prune() {
+  local script=/usr/local/bin/start-bitcoind.sh
+  dc exec -T -u root second sed -i 's/ -txindex / /; s/ -prune=0/ -prune=1 -fastprune/' "$script"
+  dc exec -T -u root second grep -q -e ' -prune=1 -fastprune' "$script"
+  dc restart second
+  retry second_pruned && retry second_follows
+}
+second_pruned() {
+  local info; info="$(cli_of second getblockchaininfo)" && grep -q '"pruned": true' <<<"$info" &&
+    info="$(cli_of second getindexinfo)" && [ "$(tr -d '[:space:]' <<<"$info")" = '{}' ]
+}
 start_bitcoin() {
   dc up -d --quiet-pull --wait bitcoind &&
     cli createwallet miner >/dev/null &&
     cli -rpcwallet=miner -generate 111 >/dev/null &&
-    dc up -d --quiet-pull && retry electrs_ready && retry proxy_ready &&
+    dc up -d --quiet-pull && retry electrs_ready && retry proxy_ready && retry second_follows &&
     echo "height $(cli getblockcount)"
 }
 # A failed start is repeated with new containers.
@@ -89,13 +106,20 @@ case "${1:-} ${2:-}" in
     [ "${2:-}" = only-dns ] || bitcoin_up
     [ -z "${2:-}" ] || knot_up
     echo "stack ready: $RNS_PROJECT, ports from $base${2:+, $2}" ;;
+  'second prune') second_prune ;;
+  'second leave') cli_of second setnetworkactive false >/dev/null; retry second_alone ;;
+  'second join')
+    cli_of second setnetworkactive true >/dev/null
+    cli_of second addnode bitcoind onetry
+    retry second_follows ;;
   'down ') claim; remove; rm -f "$owner" ;;
   'env ')
     # the root key of the test zones, if Knot runs
     RNS_DNS_ANCHOR="$(ds . 2>/dev/null || true)"
-    for v in RNS_PROJECT RNS_BITCOIND_PORT RNS_ELECTRS_PORT RNS_PROXY_PORT RNS_KNOT_PORT RNS_DNS_ANCHOR DOCKER_HOST PATH; do
+    for v in RNS_PROJECT RNS_BITCOIND_PORT RNS_ELECTRS_PORT RNS_PROXY_PORT RNS_KNOT_PORT RNS_SECOND_PORT \
+      RNS_DNS_ANCHOR DOCKER_HOST PATH; do
       [ -z "${!v:-}" ] || printf 'export %s=%q\n' "$v" "${!v}"
     done ;;
   'check ') check ;;
-  *) echo "usage: $0 up [dns|only-dns] | down | env | check" >&2; exit 2 ;;
+  *) echo "usage: $0 up [dns|only-dns] | second prune|leave|join | down | env | check" >&2; exit 2 ;;
 esac

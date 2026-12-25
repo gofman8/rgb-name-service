@@ -19,10 +19,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::answer::{Answer, Limited, Question, from_hex, io_error, json_error, known, read_line};
+use crate::checkpoint::Checkpoint;
 use crate::headers::Headers;
 use crate::proof::{ProofError, check_branch, check_id, check_size};
 use crate::source::{
-    Limits, OutputState, Place, Source, SourceError, Tip, Unspent, check_age, fee_rate, read_start, spendable,
+    Limits, OutputState, Place, Source, SourceError, Tip, Unspent, check_age, counted, fee_rate, read_start, spendable,
 };
 
 const PROTOCOL: &str = "1.4";
@@ -124,8 +125,23 @@ struct FirstTransaction {
 impl Electrum {
     /// `address` is `host:port`. Refuses a server that cannot prove the height of a transaction by its ID.
     pub fn connect(address: &str, trusted: bool, network: Network, limits: Limits) -> Result<Self, SourceError> {
-        let headers = Headers::new(network).ok_or(SourceError::NoHeaderRules)?;
-        // a header does not show the signature of a signet block, and the program has no checkpoint for mainnet
+        Self::connect_from(Checkpoint::of(network), address, trusted, network, limits)
+    }
+
+    /// As [`Electrum::connect`], with the header chain from a checkpoint on, or from the first block on without one.
+    pub fn connect_from(
+        checkpoint: Option<Checkpoint>,
+        address: &str,
+        trusted: bool,
+        network: Network,
+        limits: Limits,
+    ) -> Result<Self, SourceError> {
+        let mut headers = Headers::new(network).ok_or(SourceError::NoHeaderRules)?;
+        if let Some(checkpoint) = checkpoint {
+            headers = headers.start_at(&checkpoint)?;
+        }
+        // a header does not show the signature of a signet block, and from the first block on of mainnet a false chain
+        // costs little work
         if network != Network::Regtest && !trusted {
             return Err(SourceError::NeedsTrust);
         }
@@ -310,16 +326,19 @@ impl State {
 
     /// Reads the headers from the last block that the known chain and the server share up to `height`.
     fn follow(&mut self, height: u64) -> Result<(), SourceError> {
-        if height > self.limits.headers {
-            return Err(SourceError::TooLong);
+        let base = self.headers.base();
+        match height.checked_sub(base) {
+            None => return Err(SourceError::BelowCheckpoint { blocks: height, checkpoint: base }),
+            Some(count) if count > self.limits.headers => return Err(SourceError::TooLong),
+            Some(_) => {}
         }
         let (mut from, mut back) = (self.headers.height().min(height), 1);
         let mut part = self.headers_part(from, height)?;
         while part.first().map(Header::block_hash) != self.headers.hash_at(from) {
-            if from == 0 {
+            if from == base {
                 return Err(SourceError::Network);
             }
-            from = from.saturating_sub(back);
+            from = from.saturating_sub(back).max(base);
             back = back.saturating_mul(2);
             part = self.headers_part(from, height)?;
         }
@@ -371,6 +390,9 @@ impl State {
     fn prove(&mut self, tx: &Transaction, height: u64) -> Result<u32, SourceError> {
         check_size(tx)?;
         let txid = tx.compute_txid();
+        if height < self.headers.base() {
+            return Err(ProofError::Height.into());
+        }
         let header = *self.headers.at(height).ok_or(SourceError::OtherTip)?;
         let Branch { merkle, pos } = self.call("blockchain.transaction.get_merkle", json!([txid, height]))?;
         check_branch(&txid, pos, &merkle, &header.merkle_root)?;
@@ -474,11 +496,76 @@ impl State {
         if own_height.is_some() { Err(SourceError::NoSpender(*outpoint)) } else { Ok(OutputState::NotConfirmed) }
     }
 
+    /// The header chain still ends at the tip of the read. Another read can have moved it.
+    fn check_tip(&self, tip: &Tip) -> Result<(), SourceError> {
+        let is_same = self.headers.height() == tip.height && self.headers.hash_at(tip.height) == Some(tip.hash);
+        if is_same { Ok(()) } else { Err(SourceError::OtherTip) }
+    }
+
+    /// True if nothing spends the output. It loads the transaction of the output, and of the other transactions with
+    /// the script only those without a block, so a long history costs no more questions than a short one.
+    fn is_unspent(&mut self, outpoint: &OutPoint, waiting: bool, tip: &Tip) -> Result<bool, SourceError> {
+        self.check_tip(tip)?;
+        let Some(tx) = self.transaction(&outpoint.txid)? else {
+            return Ok(false);
+        };
+        let Some(output) = spendable(&tx, outpoint.vout) else {
+            return Ok(false);
+        };
+        for _ in 0..READS {
+            // the list leaves out an output that a transaction in the mempool spends
+            let listed = self.listed_unspent(&output.script_pubkey)?;
+            if let Some(found) = listed.iter().find(|o| (o.tx_hash, o.tx_pos) == (outpoint.txid, outpoint.vout)) {
+                return Ok(waiting || is_in_chain(found.height, tip)?);
+            }
+            let hash = script_hash(&output.script_pubkey);
+            let history: Vec<Entry> = self.call("blockchain.scripthash.get_history", json!([hash]))?;
+            let Some(own) = history.iter().find(|e| e.tx_hash == outpoint.txid) else {
+                if self.is_gone(&outpoint.txid)? {
+                    return Ok(false);
+                }
+                continue;
+            };
+            let is_confirmed = is_in_chain(own.height, tip)?;
+            // an output of the chain that the list leaves out is spent, and one of the mempool is not in the chain
+            if waiting == is_confirmed {
+                return Ok(false);
+            }
+            for entry in history.iter().filter(|e| height_of(e.height).is_none()) {
+                if spends(&self.listed(&entry.tx_hash)?, outpoint) {
+                    return Ok(is_confirmed);
+                }
+            }
+            // no waiting transaction spends the output, so one of the chain does
+            if is_confirmed {
+                return Ok(false);
+            }
+        }
+        Err(SourceError::NotListed(outpoint.txid))
+    }
+
+    /// True if the transaction is neither in the chain nor in the mempool. The short form of a transaction can come from
+    /// a block that left the chain, and the verbose form shows this.
+    fn is_gone(&mut self, txid: &Txid) -> Result<bool, SourceError> {
+        Ok(match self.verbose(txid)? {
+            None => true,
+            Some(found) => found.blockhash.is_some() && found.confirmations.unwrap_or_default() == 0,
+        })
+    }
+
     /// The script of an output, if the server knows its transaction.
     fn script_of(&mut self, outpoint: &OutPoint) -> Result<Option<ScriptBuf>, SourceError> {
         let outputs = self.transaction(&outpoint.txid)?.map(|tx| tx.output).unwrap_or_default();
         let vout = usize::try_from(outpoint.vout).unwrap_or(usize::MAX);
         Ok(outputs.into_iter().nth(vout).map(|output| output.script_pubkey))
+    }
+}
+
+/// True for the height of a confirmed transaction. The server can already know a block above the tip of the read.
+fn is_in_chain(listed: i64, tip: &Tip) -> Result<bool, SourceError> {
+    match height_of(listed) {
+        Some(height) if height > tip.height => Err(SourceError::OtherTip),
+        height => Ok(height.is_some()),
     }
 }
 
@@ -507,6 +594,10 @@ impl Source for Electrum {
     }
 
     fn tip(&self, now: u64) -> Result<Tip, SourceError> {
+        self.newest(now).and_then(counted)
+    }
+
+    fn newest(&self, now: u64) -> Result<(Tip, Option<SourceError>), SourceError> {
         let mut state = self.state();
         for _ in 0..READS {
             let Announced { height, hex } = state.call("blockchain.headers.subscribe", json!([]))?;
@@ -519,12 +610,16 @@ impl Source for Electrum {
                 continue;
             }
             let tip = Tip { hash, height, time: known.time.into() };
-            if self.network != Network::Regtest {
-                check_age(&tip, now)?;
-            }
-            return Ok(tip);
+            let fault = if self.network == Network::Regtest { None } else { check_age(&tip, now).err() };
+            return Ok((tip, fault));
         }
         Err(SourceError::OtherTip)
+    }
+
+    fn header(&self, height: u64, tip: &Tip) -> Result<Option<Header>, SourceError> {
+        let state = self.state();
+        state.check_tip(tip)?;
+        Ok(state.headers.at(height).copied())
     }
 
     fn payments(&self, addresses: &NameAddresses, from: u64, tip: &Tip) -> Result<Vec<Payment>, SourceError> {
@@ -605,6 +700,19 @@ impl Source for Electrum {
         Ok(None)
     }
 
+    fn is_unspent(&self, outpoint: &OutPoint, waiting: bool, tip: &Tip) -> Result<bool, SourceError> {
+        if !self.trusted {
+            return Err(SourceError::NoTrust(self.address.clone()));
+        }
+        self.state().is_unspent(outpoint, waiting, tip)
+    }
+
+    fn keep(&self, tx: &Transaction) {
+        let mut state = self.state();
+        let limit = state.limits.kept;
+        state.kept.add(tx.compute_txid(), tx, limit);
+    }
+
     fn fee_rate(&self) -> Result<Option<FeeRate>, SourceError> {
         // the server gives -1 without an estimate
         let estimate: f64 = self.state().call("blockchain.estimatefee", json!([NEXT_BLOCK]))?;
@@ -619,13 +727,60 @@ impl Source for Electrum {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader};
-    use std::net::TcpListener;
-    use std::thread;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use bitcoin::blockdata::constants::genesis_block;
+    use bitcoin::{Amount, TxIn};
 
     use super::*;
+    use crate::headers::HeaderError;
+    use crate::source::{MAX_TIP_AGE, MAX_TIP_LEAD};
+    use crate::test_server::{self, Answer, unknown_transaction};
+
+    /// The transaction that a new connection asks for.
+    fn first() -> Txid {
+        Txid::from_byte_array([0xff; 32])
+    }
+
+    /// The headers of a regtest chain with this number of blocks behind the first one.
+    fn chain(blocks: usize) -> Vec<Header> {
+        let mut headers = vec![genesis_block(Network::Regtest).header];
+        for n in 0..blocks {
+            let last = headers[n];
+            let mut header = Header { prev_blockhash: last.block_hash(), time: last.time + 1, ..last };
+            while header.validate_pow(header.target()).is_err() {
+                header.nonce += 1;
+            }
+            headers.push(header);
+        }
+        headers
+    }
+
+    /// The answers about the headers, and what a connection asks first.
+    fn headers_of(headers: &[Header], method: &str, params: &Value) -> Answer {
+        let hex = |headers: &[Header]| headers.iter().map(serialize_hex).collect::<String>();
+        let number = |n: usize| params[n].as_u64().expect("a number") as usize;
+        Ok(match method {
+            "blockchain.headers.subscribe" => {
+                json!({ "height": headers.len() - 1, "hex": hex(&headers[headers.len() - 1..]) })
+            }
+            "blockchain.block.header" => json!(hex(&headers[number(0)..=number(0)])),
+            "blockchain.block.headers" => {
+                let found: Vec<_> = headers.iter().skip(number(0)).take(number(1)).copied().collect();
+                json!({ "count": found.len(), "hex": hex(&found), "max": HEADERS_PART })
+            }
+            "blockchain.transaction.id_from_pos" => json!(first()),
+            "blockchain.transaction.get" if params[0] == json!(first()) => {
+                json!({ "hex": "", "blockhash": headers[0].block_hash(), "confirmations": 1 })
+            }
+            method => panic!("{method}"),
+        })
+    }
+
+    fn regtest(address: &str, trusted: bool) -> Result<Electrum, SourceError> {
+        Electrum::connect(address, trusted, Network::Regtest, Limits::default())
+    }
 
     #[test]
     fn script_hashes_and_statuses() {
@@ -654,28 +809,15 @@ mod tests {
     fn the_block_of_a_server_needs_no_rule_of_the_network() {
         let header = genesis_block(Network::Testnet).header;
         let (tip, hash) = (2, header.block_hash());
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
-        let address = listener.local_addr().expect("its address").to_string();
-        let server = thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().expect("a client");
-                let lines = BufReader::new(stream.try_clone().expect("a second handle")).lines();
-                for line in lines.map_while(Result::ok) {
-                    let question: Value = serde_json::from_str(&line).expect("a question");
-                    let result = match question["method"].as_str() {
-                        Some("server.version") => json!(["test", PROTOCOL]),
-                        Some("blockchain.headers.subscribe") => json!({ "height": tip, "hex": serialize_hex(&header) }),
-                        _ => json!(serialize_hex(&header)),
-                    };
-                    let answer = json!({ "jsonrpc": "2.0", "id": question["id"], "result": result });
-                    writeln!(stream, "{answer}").expect("the client reads");
-                }
-            }
+        let address = test_server::electrum(move |method, _| {
+            Ok(match method {
+                "blockchain.headers.subscribe" => json!({ "height": tip, "hex": serialize_hex(&header) }),
+                _ => json!(serialize_hex(&header)),
+            })
         });
         let block_of = |height| Electrum::block_of(&address, height, &Limits::default());
         assert_eq!(block_of(tip), Ok((tip, Some(hash))));
         assert_eq!(block_of(tip + 1), Ok((tip, None)));
-        server.join().expect("the server ends");
     }
 
     #[test]
@@ -694,5 +836,232 @@ mod tests {
             held.push((kept.transactions.len(), kept.size / size));
         }
         assert_eq!(held, [(1, 1), (2, 2), (1, 1), (2, 2), (1, 1)]);
+    }
+
+    #[test]
+    fn a_header_chain_from_a_checkpoint() {
+        let headers = Arc::new(chain(4_050));
+        let calls = Arc::new(Mutex::new(vec![]));
+        let connect = |headers: Arc<Vec<Header>>, checkpoint| {
+            calls.lock().expect("no panic").clear();
+            let calls = calls.clone();
+            let address = test_server::electrum(move |method, params| {
+                if method == "blockchain.block.headers" {
+                    calls.lock().expect("no panic").push(params.clone());
+                }
+                headers_of(&headers, method, params)
+            });
+            Electrum::connect_from(checkpoint, &address, true, Network::Regtest, Limits::default())
+        };
+        let checkpoint = |height: u64| Checkpoint { height, header: headers[height as usize] };
+        let tip = Tip { hash: headers[4_050].block_hash(), height: 4_050, time: headers[4_050].time.into() };
+        for (start, base, asked) in [
+            (None, 0, [json!([0, 2_016]), json!([2_016, 2_016]), json!([4_032, 19])].to_vec()),
+            (Some(checkpoint(2_016)), 2_016, [json!([2_016, 2_016]), json!([4_032, 19])].to_vec()),
+            (Some(checkpoint(4_032)), 4_032, [json!([4_032, 19])].to_vec()),
+        ] {
+            let server = connect(headers.clone(), start).expect("a server");
+            assert_eq!(server.tip(0), Ok(tip));
+            for (height, header) in (0..).zip(headers.iter()) {
+                assert_eq!(server.header(height, &tip), Ok((height >= base).then_some(*header)));
+            }
+            // the read has another newest block than the header chain
+            let other = Tip { hash: headers[4_049].block_hash(), height: 4_049, ..tip };
+            assert_eq!(server.header(4_049, &other), Err(SourceError::OtherTip));
+            assert_eq!(*calls.lock().expect("no panic"), asked);
+        }
+        assert_eq!(
+            connect(headers.clone(), Some(checkpoint(2_017))).err(),
+            Some(HeaderError::Checkpoint(2_017).into())
+        );
+        // a chain without the checkpoint, and one that ends before it
+        let mut other = checkpoint(2_016);
+        other.header = headers[2_015];
+        let tip_of = |headers, checkpoint| connect(headers, Some(checkpoint)).expect("a server").tip(0);
+        assert_eq!(tip_of(headers.clone(), other), Err(SourceError::Network));
+        let short = Arc::new(headers[..2_000].to_vec());
+        let below = SourceError::BelowCheckpoint { blocks: 1_999, checkpoint: 2_016 };
+        assert_eq!(tip_of(short, checkpoint(2_016)), Err(below));
+    }
+
+    /// Transactions with one script at output 1: `coin` has the output of the question, `spend` spends it, and `other`
+    /// has another one.
+    struct Sent {
+        coin: Transaction,
+        spend: Transaction,
+        other: Transaction,
+    }
+
+    impl Sent {
+        fn new() -> Self {
+            let tx = |previous_output| Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: bitcoin::absolute::LockTime::ZERO,
+                input: vec![TxIn { previous_output, ..Default::default() }],
+                output: vec![
+                    TxOut { value: Amount::ZERO, script_pubkey: ScriptBuf::new_op_return([1]) },
+                    TxOut { value: Amount::from_sat(900), script_pubkey: ScriptBuf::from(vec![0x51]) },
+                ],
+            };
+            let [first, second] = [1, 2].map(|n| OutPoint { txid: Txid::from_byte_array([n; 32]), vout: 0 });
+            let coin = tx(first);
+            let spend = tx(OutPoint { txid: coin.compute_txid(), vout: 1 });
+            Sent { coin, spend, other: tx(second) }
+        }
+
+        fn output(&self, vout: u32) -> OutPoint {
+            OutPoint { txid: self.coin.compute_txid(), vout }
+        }
+    }
+
+    /// What the server lists for the script: the unspent outputs and the history, with the height of each transaction.
+    type Lists<'a> = (&'a [(&'a Transaction, i64)], &'a [(&'a Transaction, i64)]);
+
+    /// Asks a server with a chain of two blocks for an output in the chain and also with the mempool. `lists` are its
+    /// answers one after the other, and `verbose` is the verbose form of the transaction. Gives the answers and the
+    /// number of transactions that each one loaded.
+    fn ask(
+        sent: &Sent,
+        outpoint: OutPoint,
+        lists: &[Lists],
+        verbose: Answer,
+    ) -> [(Result<bool, SourceError>, usize); 2] {
+        let entries = |list: &[(&Transaction, i64)]| {
+            let entry = |(tx, height): &(&Transaction, i64)| json!({ "tx_hash": tx.compute_txid(), "tx_pos": 1, "height": height, "value": 900 });
+            Value::Array(list.iter().map(entry).collect())
+        };
+        let lists: Vec<_> = lists.iter().map(|(unspent, history)| (entries(unspent), entries(history))).collect();
+        let known = [&sent.coin, &sent.spend, &sent.other].map(|tx| (json!(tx.compute_txid()), serialize_hex(tx)));
+        [false, true].map(|waiting| {
+            let (lists, known, verbose) = (lists.clone(), known.clone(), verbose.clone());
+            let (headers, asked, loaded) = (chain(2), AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+            let count = loaded.clone();
+            let address = test_server::electrum(move |method, params| {
+                let list = |n: usize| &lists[n.min(lists.len() - 1)];
+                match method {
+                    "blockchain.scripthash.listunspent" => Ok(list(asked.fetch_add(1, Ordering::SeqCst)).0.clone()),
+                    "blockchain.scripthash.get_history" => Ok(list(asked.load(Ordering::SeqCst) - 1).1.clone()),
+                    "blockchain.transaction.get" if params[0] != json!(first()) => {
+                        if params[1] == json!(true) {
+                            return verbose.clone();
+                        }
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let found = known.iter().find(|(txid, _)| *txid == params[0]);
+                        found.map_or_else(unknown_transaction, |(_, hex)| Ok(json!(hex)))
+                    }
+                    _ => headers_of(&headers, method, params),
+                }
+            });
+            let server = regtest(&address, true).expect("a server");
+            let tip = server.tip(0).expect("a tip");
+            let first = server.is_unspent(&outpoint, waiting, &tip);
+            (first, loaded.load(Ordering::SeqCst))
+        })
+    }
+
+    #[test]
+    fn the_state_of_an_output() {
+        let sent = Sent::new();
+        let Sent { coin, spend, other } = &sent;
+        let state = |lists: Lists| ask(&sent, sent.output(1), &[lists], unknown_transaction());
+        let unspent = |chain, mempool, loaded: [usize; 2]| [(Ok(chain), loaded[0]), (Ok(mempool), loaded[1])];
+        // in the chain, unspent and then spent in both ways
+        assert_eq!(state((&[(coin, 1)], &[(coin, 1)])), unspent(true, true, [1, 1]));
+        assert_eq!(state((&[(spend, 0)], &[(coin, 1), (spend, 0)])), unspent(true, false, [2, 1]));
+        assert_eq!(state((&[(spend, 2)], &[(coin, 1), (spend, 2)])), unspent(false, false, [1, 1]));
+        // another payment to the script waits
+        let waits: Lists = (&[(spend, 2), (other, 0)], &[(coin, 1), (spend, 2), (other, 0)]);
+        assert_eq!(state(waits), unspent(false, false, [2, 1]));
+        // in the mempool, unspent and then spent
+        assert_eq!(state((&[(coin, 0)], &[(coin, 0)])), unspent(false, true, [1, 1]));
+        assert_eq!(state((&[(spend, -1)], &[(coin, 0), (spend, -1)])), unspent(false, false, [1, 2]));
+        // outputs that do not exist, and the marker that nobody can spend
+        let unknown = OutPoint { txid: Txid::from_byte_array([9; 32]), vout: 0 };
+        for outpoint in [unknown, OutPoint::null(), sent.output(0), sent.output(2), sent.output(u32::MAX)] {
+            let found = ask(&sent, outpoint, &[(&[(coin, 1)], &[(coin, 1)])], unknown_transaction());
+            assert_eq!(found, unspent(false, false, [1, 1]), "{outpoint}");
+        }
+    }
+
+    #[test]
+    fn a_long_history_loads_no_more_transactions() {
+        let sent = Sent::new();
+        let filler: Vec<_> = (0..500)
+            .map(|n| Transaction { lock_time: bitcoin::absolute::LockTime::from_consensus(n), ..sent.other.clone() })
+            .collect();
+        for count in [0, 10, 500] {
+            let mut history: Vec<_> = filler.iter().take(count).map(|tx| (tx, 1)).collect();
+            history.extend([(&sent.coin, 1), (&sent.spend, 0)]);
+            let found = ask(&sent, sent.output(1), &[(&[(&sent.spend, 0)], &history)], unknown_transaction());
+            assert_eq!(found, [(Ok(true), 2), (Ok(false), 1)], "{count} transactions");
+        }
+    }
+
+    #[test]
+    fn a_transaction_that_the_lists_leave_out() {
+        let sent = Sent::new();
+        let (coin, other) = (&sent.coin, &sent.other);
+        let missing: Lists = (&[(other, 1)], &[(other, 1)]);
+        let results =
+            |lists: &[Lists], verbose: Value| ask(&sent, sent.output(1), lists, Ok(verbose)).map(|(result, _)| result);
+        let waits = json!({ "hex": serialize_hex(coin) });
+        let stands = |confirmations: u32| json!({ "hex": serialize_hex(coin), "blockhash": BlockHash::all_zeros(), "confirmations": confirmations });
+        // the server knows it, so the lists are old
+        let old = || Err(SourceError::NotListed(coin.compute_txid()));
+        assert_eq!(results(&[missing], waits.clone()), [old(), old()]);
+        assert_eq!(results(&[missing], stands(1)), [old(), old()]);
+        // its block left the chain, and it does not wait
+        assert_eq!(results(&[missing], stands(0)), [Ok(false), Ok(false)]);
+        let found = ask(&sent, sent.output(1), &[missing], unknown_transaction());
+        assert_eq!(found.map(|(result, _)| result), [Ok(false), Ok(false)]);
+        // the next lists have it
+        let later: Lists = (&[(coin, 0)], &[(coin, 0)]);
+        assert_eq!(results(&[missing, later], waits.clone()), [Ok(false), Ok(true)]);
+        // it came between the two lists, and nothing spends it
+        assert_eq!(results(&[(&[], &[(coin, 0)])], waits.clone()), [Ok(false), old()]);
+        assert_eq!(results(&[(&[], &[(coin, 0)]), later], waits), [Ok(false), Ok(true)]);
+    }
+
+    #[test]
+    fn answers_of_a_later_block_or_without_trust() {
+        let sent = Sent::new();
+        let (coin, spend) = (&sent.coin, &sent.spend);
+        // the chain of the read has two blocks
+        let later: Lists = (&[(coin, 3)], &[(coin, 3)]);
+        let found = ask(&sent, sent.output(1), &[later], unknown_transaction()).map(|(result, _)| result);
+        assert_eq!(found[0], Err(SourceError::OtherTip));
+        // a history names a transaction that the server does not give
+        let mut lost = Sent::new();
+        lost.spend.output.clear();
+        let lists: Lists = (&[(spend, 0)], &[(coin, 1), (spend, 0)]);
+        let found = ask(&lost, lost.output(1), &[lists], unknown_transaction()).map(|(result, _)| result);
+        assert_eq!(found, [Err(SourceError::NoTransaction(spend.compute_txid())), Ok(false)]);
+
+        let headers = chain(2);
+        let address = test_server::electrum(move |method, params| headers_of(&headers, method, params));
+        let server = regtest(&address, false).expect("a server");
+        let tip = server.tip(0).expect("a tip");
+        for waiting in [false, true] {
+            let result = server.is_unspent(&sent.output(1), waiting, &tip);
+            assert_eq!(result, Err(SourceError::NoTrust(address.clone())));
+        }
+    }
+
+    #[test]
+    fn the_age_of_the_tip_of_a_server() {
+        let header = genesis_block(Network::Signet).header;
+        let address = test_server::electrum(move |method, params| headers_of(&[header], method, params));
+        let server = Electrum::connect(&address, true, Network::Signet, Limits::default()).expect("a server");
+        let time = u64::from(header.time);
+        for (now, fault) in [
+            (time + MAX_TIP_AGE, None),
+            (time - MAX_TIP_LEAD, None),
+            (time + MAX_TIP_AGE + 1, Some(SourceError::OldTip(MAX_TIP_AGE + 1))),
+            (time - MAX_TIP_LEAD - 1, Some(SourceError::FutureTip(MAX_TIP_LEAD + 1))),
+        ] {
+            let tip = Tip { hash: header.block_hash(), height: 0, time };
+            assert_eq!(server.newest(now), Ok((tip, fault.clone())));
+            assert_eq!(server.tip(now), fault.map_or(Ok(tip), Err));
+        }
     }
 }

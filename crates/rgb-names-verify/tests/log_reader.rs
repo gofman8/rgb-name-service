@@ -6,13 +6,13 @@ use bitcoin::{OutPoint, ScriptBuf};
 use rgb_names::audit_log::schema::{APPEND_RIGHT, LINK, MOVE};
 use rgb_names::audit_log::writer::{self, Rights, Step};
 use rgb_names::audit_log::{Line, Log, Tx};
-use rgb_names_chain::SourceError;
 use rgb_names_chain::chain::Chain;
+use rgb_names_chain::{SourceError, at_one_block};
 use rgb_names_testkit::forge::{hiding, showing};
 use rgb_names_testkit::{
     Files, Form, NETWORK, Operator, Question, RULE_SET, Takes, TestChain, entry, export, regtest_rules, sale,
 };
-use rgb_names_verify::logs::{MAX_HEIGHTS, MAX_WAITING, Names, ReadError, Says, at_one_block};
+use rgb_names_verify::logs::{MAX_HEIGHTS, MAX_WAITING, Names, ReadError, Says};
 use serde_json::Value;
 
 const START: u32 = 1_000;
