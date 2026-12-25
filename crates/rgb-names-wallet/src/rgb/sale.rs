@@ -5,7 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use bitcoin::{Psbt, Script, Transaction, Txid};
+use bitcoin::absolute::LockTime;
+use bitcoin::hashes::Hash;
+use bitcoin::transaction::Version;
+use bitcoin::{Amount, FeeRate, OutPoint, Psbt, Script, ScriptBuf, Transaction, TxIn, TxOut, Txid};
 use rgb_lib::wallet::{
     AssetFilter, Invoice, Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline, SyncKeychain, SyncOptions, SyncStrategy,
     TransferKind, TransferScope, WitnessData,
@@ -15,6 +18,7 @@ use rgb_names::token::{self, Sale};
 
 use super::{LOOKBACK, RECEIVE_TIME, Rgb};
 use crate::error::WalletError;
+use crate::transactions::{self, BuildError, Coin};
 
 /// The satoshis on the output that takes the units.
 const OUTPUT_VALUE: u64 = 600;
@@ -49,6 +53,27 @@ pub struct Payment {
     pub transaction: Transaction,
     /// The transfer file for the receiver.
     pub consignment: Vec<u8>,
+}
+
+/// What a receive has taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Received {
+    pub status: TransferStatus,
+    pub txid: Option<Txid>,
+    pub units: u64,
+}
+
+impl Received {
+    /// The wallet has taken a transfer file, and waits for its transaction or has the units.
+    pub fn is_taken(&self) -> bool {
+        use TransferStatus::{Settled, WaitingBroadcast, WaitingConfirmations};
+        matches!(self.status, WaitingBroadcast | WaitingConfirmations | Settled)
+    }
+}
+
+fn units_of(assignments: &[Assignment]) -> u64 {
+    let units = |assignment: &Assignment| if let Assignment::Fungible(units) = assignment { *units } else { 0 };
+    assignments.iter().map(units).fold(0, u64::saturating_add)
 }
 
 /// The transaction of a signed PSBT.
@@ -187,16 +212,23 @@ impl Rgb {
         Ok(found.first().map(|transfer| transfer.status))
     }
 
+    /// What a receive has taken. None: the wallet does not have it.
+    pub fn receive_of(&self, batch: i32) -> Result<Option<Received>, Error> {
+        let found = self.wallet.list_transfers(AssetFilter::AnyOrNone, TransferScope::BatchTransfer(batch))?;
+        Ok(found.into_iter().next().map(|transfer| Received {
+            status: transfer.status,
+            txid: transfer.txid.and_then(|txid| txid.parse().ok()),
+            units: units_of(&transfer.assignments),
+        }))
+    }
+
     /// The units that a receive brought, or None before rgb-lib counts it as settled.
     pub fn received(&self, batch: i32) -> Result<Option<u64>, Error> {
         let found = self.wallet.list_transfers(AssetFilter::AnyOrNone, TransferScope::BatchTransfer(batch))?;
         let mut settled = found.iter().filter(|transfer| transfer.status == TransferStatus::Settled).peekable();
         let is_settled = settled.peek().is_some();
-        let units = settled.flat_map(|transfer| &transfer.assignments).map(|assignment| match assignment {
-            Assignment::Fungible(units) => *units,
-            _ => 0,
-        });
-        Ok(is_settled.then_some(units.fold(0, u64::saturating_add)))
+        let units = settled.map(|transfer| units_of(&transfer.assignments)).fold(0, u64::saturating_add);
+        Ok(is_settled.then_some(units))
     }
 
     /// Makes a payment in bitcoin and gives the signed PSBT. Its coins are held until [`Rgb::end_bitcoin`] or
@@ -205,14 +237,6 @@ impl Rgb {
         let online = self.online()?;
         let psbt = self.wallet.send_btc_begin(online, address.to_owned(), satoshis, fee_rate, false, false)?;
         self.wallet.sign_psbt(psbt, None)
-    }
-
-    /// The fee in satoshis that [`Rgb::begin_bitcoin`] with the same values would pay.
-    pub fn bitcoin_fee(&mut self, address: &str, satoshis: u64, fee_rate: u64) -> Result<u64, WalletError> {
-        let online = self.online()?;
-        let psbt = self.wallet.send_btc_begin(online, address.to_owned(), satoshis, fee_rate, false, true)?;
-        let psbt = Psbt::from_str(&psbt).map_err(|_| WalletError::Psbt)?;
-        Ok(psbt.fee().map_err(|_| WalletError::Psbt)?.to_sat())
     }
 
     /// Sends a payment in bitcoin. The same call again, or behind another sender, is good too.
@@ -233,6 +257,54 @@ impl Rgb {
             true => self.wallet.abort_pending_vanilla_tx(txid.to_string()),
             false => Ok(()),
         }
+    }
+
+    /// Signs a transaction that sends these outputs of the wallet to a script, less the fee, and gives the PSBT. Any other
+    /// one that spends one of them conflicts with it. None: too little is left for an output. It sends no request.
+    pub fn send_on(&self, coins: &[Coin], to: &ScriptBuf, fee_rate: u64) -> Result<Option<String>, WalletError> {
+        let rate = FeeRate::from_sat_per_vb(fee_rate).ok_or(BuildError::Amount)?;
+        let tx = match transactions::payment(coins, &[], to, Some(rate), None) {
+            Err(BuildError::Funds { .. }) => return Ok(None),
+            tx => tx?,
+        };
+        if tx.output.iter().any(|output| output.value < to.minimal_non_dust()) {
+            return Ok(None);
+        }
+        let signed = self.signed(tx, coins)?;
+        let is_signed = signed.inputs.iter().all(|input| input.final_script_witness.is_some());
+        if is_signed { Ok(Some(signed.to_string())) } else { Err(WalletError::Psbt) }
+    }
+
+    /// True if one of these scripts belongs to the wallet. It sends no request.
+    pub fn owns_any(&self, scripts: &[ScriptBuf]) -> Result<bool, WalletError> {
+        if scripts.is_empty() {
+            return Ok(false);
+        }
+        let input = |vout| TxIn { previous_output: OutPoint::new(Txid::all_zeros(), vout), ..TxIn::default() };
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: scripts.iter().zip(0..).map(|(_, vout)| input(vout)).collect(),
+            output: vec![],
+        };
+        let mut psbt = Psbt::from_unsigned_tx(tx).map_err(|_| WalletError::Psbt)?;
+        for (input, script) in psbt.inputs.iter_mut().zip(scripts) {
+            input.witness_utxo = Some(TxOut { value: Amount::ZERO, script_pubkey: script.clone() });
+        }
+        // rgb-lib only says it about the outputs that a PSBT spends
+        Ok(self.wallet.inspect_psbt(psbt.to_string())?.inputs.iter().any(|input| input.is_mine))
+    }
+
+    /// True if the wallet knows this transaction as one that spends an output of its own. It sends no request.
+    pub fn made(&mut self, txid: Txid) -> Result<bool, Error> {
+        let known = self.wallet.list_transactions(None, true)?;
+        Ok(known.iter().any(|tx| tx.sent > 0 && tx.txid.parse() == Ok(txid)))
+    }
+
+    /// The unspent and confirmed vanilla outputs of every address.
+    pub fn all_coins(&mut self) -> Result<Vec<Coin>, Error> {
+        self.sync_bitcoin()?;
+        self.confirmed_coins(true)
     }
 
     /// The height of the block with this transaction, by the Electrum server. None: no block has it.

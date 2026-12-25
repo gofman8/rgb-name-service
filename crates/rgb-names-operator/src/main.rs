@@ -361,6 +361,8 @@ impl Folder {
         let form = OperatorForm::load(&self.folder)?;
         let sales = form.sales.ok_or(SettingsError::NoSales)?;
         let mut wallet = service::open_wallet(&self.folder, &sales, network_of(&form.log.network)?.0)?;
+        // the wallet does not see its refunds in bitcoin before it asks for their scripts
+        wallet.sync_bitcoin()?;
         let balance = wallet.balance()?;
         println!("free: {} sat, all: {} sat", balance.vanilla.spendable, balance.vanilla.future);
         println!("address: {}", wallet.address()?);

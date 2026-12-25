@@ -6,17 +6,21 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use bitcoin::absolute::LockTime;
 use bitcoin::block::{Header, Version};
 use bitcoin::consensus::encode::{deserialize_hex, serialize, serialize_hex};
+use bitcoin::constants::genesis_block;
 use bitcoin::hashes::Hash;
 use bitcoin::merkle_tree::calculate_root;
 use bitcoin::{
-    Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Transaction, TxIn, TxMerkleNode, TxOut, Txid,
-    transaction,
+    Amount, Block, BlockHash, CompactTarget, Network, OutPoint, ScriptBuf, Transaction, TxIn, TxMerkleNode, TxOut,
+    Txid, transaction,
 };
 use serde_json::{Value, json};
 
 use crate::server::{self, Answer};
 
-/// The time of block 0, and the seconds between two blocks.
+mod electrum;
+pub use electrum::Fault;
+
+/// The time from which the blocks count, and the seconds between two of them.
 const START: u32 = 1_600_000_000;
 const SPACING: u32 = 600;
 /// The target of regtest.
@@ -36,6 +40,8 @@ struct State {
     spent: Vec<Vec<(OutPoint, (TxOut, u32))>>,
     /// The waiting transactions in the order in which they came.
     pool: Vec<Transaction>,
+    /// The transactions outside of the chain that made the coins of [`TestCore::pay_waiting`].
+    nobody: Vec<Transaction>,
     count: u32,
     /// The methods that programs called.
     calls: Vec<String>,
@@ -290,6 +296,7 @@ impl State {
                 "headers": self.height(), "bestblockhash": tip, "time": START + self.height() * SPACING,
                 "initialblockdownload": self.loads.is_some(),
             })),
+            "getbestblockhash" => Ok(json!(tip)),
             "getblockhash" => match params[0].as_u64().and_then(|height| self.blocks.get(height as usize)) {
                 Some(block) => Ok(json!(block.block_hash())),
                 None => error(-8, "Block height out of range"),
@@ -300,6 +307,10 @@ impl State {
                 None => error(-5, "Block not found"),
             },
             "getblock" => match place(&params[0]) {
+                Some(at) if params[1] == json!(1) => {
+                    let ids: Vec<_> = self.blocks[at].txdata.iter().map(Transaction::compute_txid).collect();
+                    Ok(json!({ "height": at, "tx": ids }))
+                }
                 Some(at) => Ok(json!(serialize_hex(&self.blocks[at]))),
                 None => error(-5, "Block not found"),
             },
@@ -333,7 +344,21 @@ impl State {
             "getrawtransaction" => {
                 let mut all = self.pool.iter().chain(self.blocks.iter().flat_map(|block| &block.txdata));
                 let found = id(&params[0]).and_then(|id| all.find(|tx| tx.compute_txid() == id));
-                found.map_or_else(server::unknown_transaction, |tx| Ok(json!(serialize_hex(tx))))
+                match (found, place(&params[2])) {
+                    (None, _) => server::unknown_transaction(),
+                    // with a block the node also shows the outputs that the transaction spent
+                    (Some(tx), Some(at)) if params[1] == json!(2) => {
+                        let spent = |coin: OutPoint| self.spent[at].iter().find(|(spent, _)| *spent == coin);
+                        let input = |(coin, (output, _)): &(OutPoint, (TxOut, u32))| {
+                            let script = json!({ "hex": output.script_pubkey.to_hex_string() });
+                            let prevout = json!({ "value": btc(output.value.to_sat()), "scriptPubKey": script });
+                            json!({ "txid": coin.txid, "vout": coin.vout, "prevout": prevout })
+                        };
+                        let shown = |coin| spent(coin).map_or_else(|| json!({ "coinbase": "" }), input);
+                        Ok(json!({ "txid": tx.compute_txid(), "vin": inputs(tx).map(shown).collect::<Vec<_>>() }))
+                    }
+                    (Some(tx), _) => Ok(json!(serialize_hex(tx))),
+                }
             }
             "getmempoolentry" => {
                 let Some(tx) = id(&params[0]).and_then(|id| self.waiting(&id)) else {
@@ -359,7 +384,9 @@ impl State {
             }
             "testmempoolaccept" => {
                 let Some(tx) = transaction(&params[0][0]) else { return error(-22, "TX decode failed") };
-                let mut answer = json!({ "txid": tx.compute_txid(), "allowed": true });
+                let fees = json!({ "base": btc(self.fee(&tx)) });
+                let mut answer =
+                    json!({ "txid": tx.compute_txid(), "allowed": true, "vsize": tx.vsize(), "fees": fees });
                 if let Err(reason) = self.check(&tx) {
                     (answer["allowed"], answer["reject-reason"]) = (json!(false), json!(reason));
                 }
@@ -396,8 +423,10 @@ fn header(prev_blockhash: BlockHash, merkle_root: TxMerkleNode, height: u32) -> 
 impl TestCore {
     /// A node with empty blocks up to this height.
     pub fn new(height: u32) -> Self {
-        let mut state = State::default();
-        for _ in 0..=height {
+        // a wallet compares the first block with the one of its network
+        let mut state =
+            State { blocks: vec![genesis_block(Network::Regtest)], spent: vec![vec![]], ..State::default() };
+        while state.height() < height {
             state.mine(vec![], vec![]);
         }
         TestCore::with(state)
@@ -444,8 +473,9 @@ impl TestCore {
         let value = outputs.iter().map(|output| output.value).sum::<Amount>() + fee;
         let open = TxOut { value, script_pubkey: ScriptBuf::from_bytes(vec![OPEN]) };
         let mut state = self.state();
-        let coin = OutPoint::new(state.first(vec![open.clone()]).compute_txid(), 0);
-        let height = state.height();
+        let made = state.first(vec![open.clone()]);
+        let (coin, height) = (OutPoint::new(made.compute_txid(), 0), state.height());
+        state.nobody.push(made);
         state.coins.insert(coin, (open, height));
         let input = vec![TxIn { previous_output: coin, ..Default::default() }];
         let tx = Transaction {

@@ -41,7 +41,7 @@ The names stand in the log as readable text. An append costs about 214 vB, and t
 ## 3. A sale
 
 1. The wallet reads the log. The name is free.
-2. It asks the operator for a price. The operator can refuse. The person sets the highest price that the wallet pays.
+2. It asks the operator for the price. The operator can refuse. The person sees the price first and sets the highest amount that the wallet pays.
 3. **The wallet makes the token itself,** with the ordinary issue call of its RGB library. The operator gets only the three values that make the token: first coin, time and random number.
 4. It sends an order. The operator answers with a **signed offer**: root, name, token, end, amount, where to pay, where a refund goes, the last block for the payment and the last block for the line in the log.
 5. The wallet compares the offer with its order and with the log. The offer key has to be the newest one of the log.
@@ -50,9 +50,9 @@ The names stand in the log as readable text. An append costs about 214 vB, and t
 8. When the payment has the confirmations that the operator wants, and the first coin of the token too, the operator writes the line. Two publishers and the buyer have the append before Bitcoin sees it.
 9. The wallet compares the line with the offer, and shows the name as working and later as final.
 
-The buyer pays first and gets the line afterwards. So the buyer trusts the operator for a few blocks. The signed offer is the proof: `rgb-names wallet payment` writes a file with it, and with this file every person can check who promised what, that the payment arrived, and if the line is missing.
+The buyer pays first and gets the line afterwards. So the buyer trusts the operator for a few blocks. The signed offer is the proof: `rgb-names wallet payment proof` writes a file with it, and with this file every person can check who promised what, that the payment arrived, and if the line is missing.
 
-**Money back.** The operator sends a payment back if it comes too late, if it comes after a no, if the first coin of the token was spent, or if the line did not begin in time. A refund goes only to the address that the signed offer names. A refund in an asset returns all units. A refund in bitcoin returns the amount less the fee.
+**Money back.** The operator sends a payment back if it comes too late, if it comes after a no, if the first coin of the token was spent, or if the line did not begin in time. A refund goes only to the address that the signed offer names. A refund in an asset returns all units. A refund in bitcoin returns the amount less the fee, and it spends the payment itself, so no payment goes back twice.
 
 ## 4. A renewal
 
@@ -133,7 +133,7 @@ A free name is a public key, written as text. It needs no operator, no payment, 
 
 A root fixes these values for ever: the rule set, the confirmation depth, the range of the length of a name, the limits of the maximum term and of the grace period, and the first offer key. [`spec/recommended.json`](../spec/recommended.json) holds recommended numbers.
 
-1. Make three daily keys, three offline keys and an offer key, each on a computer of its own.
+1. Make three daily keys, three offline keys and an offer key with `rgb-names-operator key --new`, each on a computer of its own.
 2. Print both addresses with `rgb-names-operator addresses` and compare them on a second computer.
 3. Send one payment with two outputs: one to the log address, one to the link address with at least as much.
 4. Wait for the confirmation depth and run `rgb-names-operator new-log`. It prints the root ID. The same input gives the same ID on every computer.

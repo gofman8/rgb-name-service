@@ -76,7 +76,7 @@ impl Wallet {
             return Err(WalletError::InvoiceTime);
         }
         // rgb-lib imports a contract only once, so after this call the token of an own sale could never follow
-        if self.rgb.free_outputs()?.contains(&held.first.first_coin) {
+        if self.rgb.free_outputs(false)?.contains(&held.first.first_coin) {
             return Err(WalletError::OwnToken);
         }
 

@@ -4,14 +4,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use bitcoin::{Transaction, Txid};
-use rgb_lib::{Error as RgbError, TransferStatus};
+use bitcoin::{OutPoint, ScriptBuf, Transaction};
+use rgb_lib::Error as RgbError;
 use rgb_names::audit_log::Id;
 use rgb_names::clock::now;
 use rgb_names_chain::{Core, SourceError};
 use rgb_names_wallet::WalletError;
 use rgb_names_wallet::rgb::Rgb;
 use rgb_names_wallet::rgb::sale::PaymentOrder;
+use rgb_names_wallet::transactions::Coin;
 
 use crate::node;
 use crate::offers::{Deal, Entry, OffersError, Shelf};
@@ -27,12 +28,17 @@ pub enum SellerError {
     Offers(#[from] OffersError),
     #[error("the node: {0}")]
     Node(#[from] SourceError),
+    #[error("the Electrum server: {0}")]
+    Electrum(SourceError),
     #[error("the wallet: {0}")]
     Wallet(#[from] WalletError),
     #[error("the copy of the wallet: {0}")]
     Copy(std::io::Error),
     #[error("{0}")]
     Other(String),
+    /// Only a new block or a new question can change it.
+    #[error("{0}")]
+    NextBlock(String),
     #[error("a test stopped the program behind: {0}")]
     Stopped(&'static str),
 }
@@ -106,9 +112,9 @@ impl Desk {
         self.call("a new invoice", |desk| desk.rgb.sale_invoice(asset, units, confirmations, now()))
     }
 
-    /// The wallet takes the transfer file of a payment. Gives the state of the receive.
-    pub fn take(&mut self, file: &[u8], receive: i32) -> Result<Option<TransferStatus>, SellerError> {
-        self.call("the wallet takes a payment", |desk| desk.rgb.take_transfer(file, receive))
+    /// The wallet gets the transfer file of a payment. Only the receive says if it took it.
+    pub fn take(&mut self, file: &[u8], receive: i32) -> Result<(), SellerError> {
+        self.call("the wallet takes a payment", |desk| desk.rgb.take_transfer(file, receive).map(|_| ()))
     }
 
     /// Writes a backup of the wallet in the place of the last one.
@@ -134,9 +140,10 @@ impl Desk {
         self.call("the wallet follows its transfers", |desk| desk.rgb.follow().map(|_| ()))
     }
 
-    /// Makes free outputs for the refunds in an asset, until there are `count`. Gives the number of new ones.
-    pub fn outputs(&mut self, count: u8, value: u32, fee_rate: u64) -> Result<u8, SellerError> {
-        self.call("new outputs for refunds", |desk| desk.rgb.add_outputs(count, value, true, fee_rate))
+    /// Makes free outputs for the refunds in an asset from these coins, until there are `count`. Gives the number of new
+    /// ones.
+    pub fn outputs(&mut self, from: &[OutPoint], count: u8, value: u32, fee_rate: u64) -> Result<u8, SellerError> {
+        self.call("new outputs for refunds", |desk| desk.rgb.create_outputs(from, count, value, true, fee_rate))
     }
 
     pub fn begin_asset(&mut self, order: &PaymentOrder<'_>) -> Result<String, SellerError> {
@@ -152,16 +159,17 @@ impl Desk {
         self.call("a refund in an asset is dropped", |desk| desk.rgb.end_unsent(batch))
     }
 
-    pub fn begin_bitcoin(&mut self, address: &str, satoshis: u64, fee_rate: u64) -> Result<String, SellerError> {
-        self.call("a refund in bitcoin begins", |desk| desk.rgb.begin_bitcoin(address, satoshis, fee_rate))
+    /// Signs the transaction that sends these coins on. None: too little is left.
+    pub fn begin_bitcoin(
+        &mut self,
+        coins: &[Coin],
+        to: &ScriptBuf,
+        fee_rate: u64,
+    ) -> Result<Option<String>, SellerError> {
+        self.call("a refund in bitcoin begins", |desk| desk.rgb.send_on(coins, to, fee_rate))
     }
 
-    pub fn end_bitcoin(&mut self, signed: &str) -> Result<(), SellerError> {
-        self.call("a refund in bitcoin goes to the network", |desk| desk.rgb.end_bitcoin(signed))
-    }
-
-    /// Frees the coins of a payment in bitcoin that nobody else has.
-    pub fn drop_bitcoin(&mut self, tx: Txid) -> Result<(), SellerError> {
-        self.call("a refund in bitcoin is dropped", |desk| desk.rgb.free_bitcoin(tx))
+    pub fn end_bitcoin(&mut self, tx: &Transaction) -> Result<(), SellerError> {
+        self.call("a refund in bitcoin goes to the network", |desk| node::send(&desk.node, tx))
     }
 }

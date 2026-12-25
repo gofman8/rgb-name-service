@@ -29,7 +29,7 @@ use crate::keys::{KeyError, OwnKey};
 use crate::node;
 use crate::offers::{self, Answer, Deal, OffersError, OrderForm, Shelf, read_id};
 use crate::sales::Board;
-use crate::seller::{Outcome, Seller, Ways};
+use crate::seller::{BEHIND, Outcome, Seller, Ways};
 use crate::settings::{OperatorForm, SalesForm, SettingsError, network_of, read_secret, root_of};
 use crate::shop::{Held, Refusal, Shop, Wish};
 use crate::writer::{Step, Writer, WriterError};
@@ -184,9 +184,12 @@ pub struct Worker {
     seller: Seller,
     questions: Receiver<Question>,
     sells_for_assets: bool,
-    /// The newest block of the last step, and the one at which the seller looked at its payments.
+    /// The newest block of the last step.
     stepped: Option<BlockHash>,
-    seen: Option<BlockHash>,
+    /// The seller has looked at a block, and its steps have not come since.
+    is_new: bool,
+    /// Since when the Electrum server has no answer for the newest block.
+    is_behind: Option<Instant>,
     /// The next step can do something at once.
     is_due: bool,
     /// The time of the last step, if it has to come again without a new block.
@@ -261,7 +264,8 @@ pub fn open(folder: &Path, stop: Stop) -> Result<(Front, Worker), ServiceError> 
         questions: waiting,
         sells_for_assets: !form.assets.is_empty(),
         stepped: None,
-        seen: None,
+        is_new: false,
+        is_behind: None,
         is_due: true,
         waits: None,
         told: HashSet::new(),
@@ -278,20 +282,21 @@ impl Worker {
     /// Works until a test stops the program or nobody can ask any more.
     pub fn run(mut self) {
         loop {
-            while let Ok(question) = self.questions.try_recv() {
-                self.answer(question);
-            }
             let goes_on = self.work();
             if self.seller.desk.is_stopped() {
                 return;
             }
-            if goes_on {
-                continue;
-            }
-            match self.questions.recv_timeout(PAUSE) {
-                Ok(question) => self.answer(question),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return self.writer.close(),
+            // the next step comes at its time, also if questions wait
+            let end = Instant::now() + if goes_on { Duration::ZERO } else { PAUSE };
+            loop {
+                match self.questions.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                    Ok(question) => self.answer(question),
+                    Err(RecvTimeoutError::Disconnected) if !goes_on => return self.writer.close(),
+                    Err(_) => break,
+                }
+                if Instant::now() >= end {
+                    break;
+                }
             }
         }
     }
@@ -325,9 +330,12 @@ impl Worker {
             }
             Question::Pay(paying, reply) => {
                 let Paying { offer, transaction, file } = &*paying;
+                if self.is_behind.is_none() {
+                    self.look();
+                }
                 let deal = self.seller.pay(offer, transaction, file.as_deref());
                 self.seller.publish();
-                self.is_due = true;
+                self.is_due |= deal.is_ok();
                 self.tell_later("a payment", &deal);
                 let _ = reply.send(deal);
             }
@@ -363,8 +371,8 @@ impl Worker {
             self.told.clear();
             (self.stepped, self.is_due) = (Some(newest.1), true);
         }
-        let is_new = self.seen != Some(newest.1) && self.see(newest);
-        self.is_due |= is_new || self.waits.is_some_and(|last| last.elapsed() >= RETRY);
+        self.look();
+        self.is_due |= self.is_new || self.waits.is_some_and(|last| last.elapsed() >= RETRY);
         if !self.is_due {
             return false;
         }
@@ -384,27 +392,37 @@ impl Worker {
                 self.tell(e.to_string());
             }
         }
-        if !self.is_due && self.seen == Some(newest.1) {
-            self.turn(is_new);
+        if !self.is_due && self.seller.seen == Some(newest.1) {
+            self.turn();
         }
         self.seller.publish();
         self.is_due
     }
 
-    /// The seller looks at its payments at the newest block. False: the Electrum server cannot tell yet.
-    fn see(&mut self, newest: (u32, BlockHash)) -> bool {
-        match self.seller.see(newest) {
-            Ok(true) => {
-                self.seen = Some(newest.1);
-                return true;
+    /// The seller looks at its payments at the newest block, once.
+    fn look(&mut self) {
+        let found = node::newest(&self.seller.desk.node).map_err(SellerError::from);
+        let found = found.and_then(|newest| match self.seller.seen {
+            Some(seen) if seen == newest.1 => Ok(None),
+            _ => self.seller.see(newest).map(Some),
+        });
+        match found {
+            Ok(None) => self.is_behind = None,
+            Ok(Some(true)) => (self.is_new, self.is_behind) = (true, None),
+            // each server needs a moment for a new block
+            Ok(Some(false)) if self.is_behind.is_none_or(|start| start.elapsed() < RETRY) => {
+                self.is_behind.get_or_insert_with(Instant::now);
             }
-            Ok(false) => {}
-            Err(e) => self.tell(e.to_string()),
+            Ok(Some(false)) => self.tell(format!("{BEHIND}: no payment gets a yes, an entry or a refund")),
+            Err(e) => {
+                self.is_behind.get_or_insert_with(Instant::now);
+                self.tell(e.to_string());
+            }
         }
-        false
     }
 
-    fn turn(&mut self, is_new: bool) {
+    fn turn(&mut self) {
+        let is_new = std::mem::take(&mut self.is_new);
         for done in self.seller.turn() {
             let line = done.unwrap_or_else(|line| {
                 self.waits = Some(Instant::now());

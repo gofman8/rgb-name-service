@@ -15,6 +15,7 @@ use rgb_names::audit_log::{FirstCoin, Id, Line};
 use rgb_names::offer::{Currency, Offer, SignedOffer};
 use rgb_names_verify::log_files::replace;
 use rgb_names_wallet::rgb::check::SaleInvoice;
+use rgb_names_wallet::transactions::Coin;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -196,11 +197,11 @@ impl Deal {
         deserialize_hex(&self.entry.payment.as_ref()?.transaction).ok()
     }
 
-    /// The first output of the payment that goes to the operator.
-    pub fn paid_output(&self) -> Option<OutPoint> {
-        let tx = self.payment()?;
-        let at = tx.output.iter().position(|output| output.script_pubkey == self.script)?;
-        Some(OutPoint::new(tx.compute_txid(), at.try_into().ok()?))
+    /// The outputs of the payment that go to the operator.
+    pub fn paid_coins(&self) -> Vec<Coin> {
+        let Some(tx) = self.payment() else { return vec![] };
+        let coins = (0..tx.output.len()).filter_map(|vout| Coin::of(&tx, vout.try_into().ok()?));
+        coins.filter(|coin| coin.output.script_pubkey == self.script).collect()
     }
 
     /// The satoshis that a transaction pays to the script of the offer.

@@ -97,7 +97,7 @@ impl Wallet {
     /// sale whose first coin belongs to the seed.
     pub fn accept(&mut self, label: &str, now: u64) -> Result<(), WalletError> {
         let (held, _) = self.holder(label, now)?;
-        if self.rgb.free_outputs()?.contains(&held.first.first_coin) {
+        if self.rgb.free_outputs(false)?.contains(&held.first.first_coin) {
             self.import(label, &held.first)?;
         }
         self.own(label, now)?;

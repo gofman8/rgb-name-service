@@ -20,6 +20,8 @@ const NO_HEIGHT: i64 = -8;
 /// The answers of Bitcoin Core for a transaction that it has.
 const IN_MEMPOOL: &str = "txn-already-in-mempool";
 const IN_CHAIN: &str = "txn-already-known";
+/// Bitcoin Core shows a transaction with the outputs that it spends.
+const WITH_SPENT: u8 = 2;
 /// The weight of a virtual byte.
 const WEIGHT: f64 = 4.0;
 /// The person or the settings limit each fee, so the node does not need to.
@@ -110,6 +112,24 @@ struct HeightForm {
 #[derive(Deserialize)]
 struct IdsForm {
     tx: Vec<Txid>,
+}
+
+#[derive(Deserialize)]
+struct SpendingForm {
+    vin: Vec<InputForm>,
+}
+
+#[derive(Deserialize)]
+struct InputForm {
+    /// Only the first transaction of a block has it, and spends nothing.
+    coinbase: Option<String>,
+    prevout: Option<PrevoutForm>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrevoutForm {
+    script_pub_key: ScriptForm,
 }
 
 /// What the node says to a transaction that it can take.
@@ -214,6 +234,13 @@ pub fn block_with(node: &Core, height: u32, tx: Txid) -> Result<Option<BlockHash
     let Some(hash) = hash_at(node, height)? else { return Ok(None) };
     let block: IdsForm = node.call("getblock", json!([hash, 1]))?;
     Ok(block.tx.contains(&tx).then_some(hash))
+}
+
+/// The scripts of the outputs that a transaction of this block spends. None: the node does not have them any more.
+pub fn spent_scripts(node: &Core, tx: Txid, block: BlockHash) -> Result<Option<Vec<ScriptBuf>>, SourceError> {
+    let found: SpendingForm = node.call("getrawtransaction", json!([tx, WITH_SPENT, block]))?;
+    let inputs = found.vin.into_iter().filter(|input| input.coinbase.is_none());
+    Ok(inputs.map(|input| Some(input.prevout?.script_pub_key.hex)).collect())
 }
 
 /// Gives a transaction to the network.

@@ -27,5 +27,6 @@ tokio.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+rgb-invoicing.workspace = true
 rgb-names-check.workspace = true
 rgb-names-testkit.workspace = true

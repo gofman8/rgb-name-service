@@ -2,6 +2,7 @@
 //! and the built program with its folders.
 #![allow(dead_code)]
 pub mod office;
+pub mod stand;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};

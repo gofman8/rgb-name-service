@@ -53,6 +53,12 @@ impl SaleInvoice {
     }
 }
 
+/// The transactions of a transfer file, the payment and those of the history. Nothing is checked.
+pub fn transactions_in(file: &[u8]) -> Result<Vec<Transaction>, Error> {
+    let content = Transfer::load(file).map_err(|e| Error::IO { details: e.to_string() })?;
+    Ok(content.bundles.iter().map(|bundle| bundle.tx.clone()).collect())
+}
+
 /// Where the history of units is checked.
 #[derive(Clone, Debug)]
 pub struct TransferCheck {
@@ -77,19 +83,16 @@ pub struct CheckedTransfer {
 }
 
 impl TransferCheck {
-    /// Checks the transfer file of a payment in this asset. `is_sent`: the Electrum server knows its transaction, else
-    /// it comes from the file.
+    /// Checks the transfer file of a payment in this asset, whose transaction nobody has to know yet.
     pub fn read(
         &self,
         file: &Path,
         contract: &[u8; 32],
         payment: &Transaction,
         script: &Script,
-        is_sent: bool,
     ) -> Result<CheckedTransfer, Error> {
         let txid = payment.compute_txid().to_string();
-        let offchain = (!is_sent).then(|| txid.clone());
-        let checked = self.validate(file, contract, offchain, BundleFilter::Witness(txid.clone()))?;
+        let checked = self.validate(file, contract, Some(txid.clone()), BundleFilter::Witness(txid.clone()))?;
         let mut young: Vec<String> = checked.warnings.iter().flat_map(young_history).collect();
         let count = young.len();
         young.retain(|young| *young != txid);
@@ -139,7 +142,8 @@ fn young_history(warning: &ValidationWarning) -> Vec<String> {
     }
 }
 
-/// The units that the transaction gives to a script, by the transfer file.
+/// The units that the transaction gives to a script, by the transfer file. A wallet takes only one allocation, so others
+/// count as nothing.
 fn units(checked: &ConsignmentValidation, payment: &Transaction, script: &Script) -> u64 {
     let txid = payment.compute_txid();
     let pays = |vout: u32| payment.output.get(vout as usize).is_some_and(|output| *output.script_pubkey == *script);
@@ -151,6 +155,14 @@ fn units(checked: &ConsignmentValidation, payment: &Transaction, script: &Script
         let is_own = output.txid.as_deref().is_some_and(|id| Txid::from_str(id) == Ok(txid));
         is_own && output.vout.is_some_and(pays)
     });
-    here.map(|output| if let Assignment::Fungible(units) = output.assignment { units } else { 0 })
-        .fold(0, u64::saturating_add)
+    match here.collect::<Vec<_>>()[..] {
+        [output] => {
+            if let Assignment::Fungible(units) = output.assignment {
+                units
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
 }

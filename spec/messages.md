@@ -94,8 +94,8 @@ The answer is `{"yes": true}` or `{"no": "<reason>"}`. The wallet asks the same 
 | `amount` | No output pays exactly this amount to the address or the invoice of the offer |
 | `transaction <reason of the node>` | The Bitcoin Core node of the operator refuses the transaction |
 | `low-fee` | The fee rate of the payment is too low |
-| `coin` | Another accepted payment spends a coin of this one |
-| `consignment` | The transfer file is not valid for this transaction and asset |
+| `coin` | Another accepted payment spends a coin of this one, or the wallet of the operator made the transaction |
+| `consignment` | The transfer file is not valid for this transaction and asset, or a transaction in it pays another offer |
 | `young-history` | A transaction in the history of the units has too few confirmations |
 
 ## 3. The signer

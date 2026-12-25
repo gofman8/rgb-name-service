@@ -62,10 +62,9 @@ pub enum Why {
 pub enum Next {
     /// There is nothing to do at this block.
     Wait,
-    /// The wallet takes the payment, and the network gets it.
+    /// The wallet takes the payment, and the network gets it. If the last payment block came first and the network does
+    /// not have it yet, the yes becomes a no.
     Send,
-    /// The yes becomes a no, because the last payment block came first. Nobody sends the payment.
-    TurnToNo,
     /// The line can stand in the next append.
     Append,
     /// The payment goes back.
@@ -87,8 +86,7 @@ impl Facts {
     pub fn next(&self) -> Next {
         match self.said {
             Said::Nothing => return Next::Wait,
-            Said::YesOnDisk if self.is_payable() => return Next::Send,
-            Said::YesOnDisk => return Next::TurnToNo,
+            Said::YesOnDisk => return Next::Send,
             Said::Yes | Said::No => {}
         }
         let Some(height) = self.paid_at else { return Next::Wait };
@@ -146,7 +144,7 @@ mod tests {
     fn a_yes_on_the_disk_is_no_answer_yet() {
         let fresh = Facts { said: Said::YesOnDisk, paid_at: None, tip: 105, ..PAID };
         assert_eq!(fresh.next(), Next::Send);
-        assert_eq!(Facts { tip: 106, ..fresh }.next(), Next::TurnToNo);
+        assert_eq!(Facts { tip: 106, ..fresh }.next(), Next::Send);
         assert_eq!(Facts { said: Said::Nothing, ..fresh }.next(), Next::Wait);
     }
 

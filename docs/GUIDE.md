@@ -813,7 +813,7 @@ The folder of an offline key has only `network`, `root` and `keyFile`.
 | `assets` | The RGB assets that the shop takes. Each has its `id` with 64 digits, `units` as the price of one `termUnit`, and `contractFile`, the file of the asset. An asset that is locked on another chain also has `chain` with the `id` and the `server` of this chain |
 | `confirmations` | A payment counts after so many blocks |
 | `payBlocks` | A buyer has so many blocks to pay |
-| `appendBlocks` | The shop has so many blocks to write the line. After them the money goes back. It must be more than `confirmations` and one |
+| `appendBlocks` | The shop has so many blocks to write the line. After them the money goes back. It must be more than `confirmations` and one, and at most 144 |
 | `lowestFeeRate` | The shop refuses a payment with fewer satoshis for each virtual byte |
 | `wallet` | The wallet of the shop: its `folder`, its 12 words in `seedFile`, and the Electrum server in `electrum` |
 | `copyPasswordFile` | The password for the wallet in the copy. It stands here only together with `copy` |

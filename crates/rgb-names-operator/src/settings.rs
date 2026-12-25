@@ -13,6 +13,7 @@ use rgb_names::audit_log::LogKeys;
 use rgb_names::root::{ChainNet, bitcoin_network, network};
 use rgb_names_chain::{Core, Limits};
 use rgb_names_resolver::http::{Address, HttpError};
+use rgb_names_wallet::offer::MAX_WAIT;
 use rgbstd::ContractId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -243,6 +244,8 @@ impl SalesForm {
             ("payBlocks", self.pay_blocks > 0),
             // else no payment block stands in front of the last append block
             ("appendBlocks", self.append_blocks > u32::from(self.confirmations) + 1),
+            // no wallet takes an offer that ends later
+            ("appendBlocks", self.append_blocks <= MAX_WAIT),
             ("copyPasswordFile", self.copy_password_file.is_some() == log.copy.is_some()),
         ] {
             if !is_good {
@@ -397,6 +400,7 @@ mod tests {
             ("confirmations", 0.into()),
             ("payBlocks", 0.into()),
             ("appendBlocks", 4.into()),
+            ("appendBlocks", (MAX_WAIT + 1).into()),
             ("copyPasswordFile", "password".into()),
         ] {
             let why = format!("the value of {field} in the part for the sale of names cannot be used");

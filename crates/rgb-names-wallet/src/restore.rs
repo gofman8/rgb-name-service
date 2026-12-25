@@ -160,7 +160,7 @@ impl Wallet {
     /// The coloured outputs that can hold an asset that rgb-lib does not know.
     pub fn unknown_outputs(&mut self) -> Result<Vec<OutPoint>, WalletError> {
         self.check()?;
-        Ok(self.rgb.free_outputs()?)
+        Ok(self.rgb.free_outputs(false)?)
     }
 
     /// Imports the token of each name in the log whose first coin is an unspent output of this wallet.

@@ -230,8 +230,12 @@ impl Rgb {
 
     /// The unspent and confirmed vanilla outputs, also those that a signed payment spends.
     pub fn coins(&mut self) -> Result<Vec<Coin>, Error> {
+        self.confirmed_coins(false)
+    }
+
+    fn confirmed_coins(&mut self, skip_sync: bool) -> Result<Vec<Coin>, Error> {
         let online = self.online()?;
-        let mut found = self.wallet.list_unspents_vanilla(online, 0, false)?;
+        let mut found = self.wallet.list_unspents_vanilla(online, 0, skip_sync)?;
         found.retain(|found| found.chain_position.is_confirmed());
         Ok(found.into_iter().map(|found| Coin { outpoint: found.outpoint, output: found.txout }).collect())
     }
@@ -258,6 +262,11 @@ impl Rgb {
 
     /// Signs the inputs that spend outputs of rgb-lib. `coins` are all inputs. It sends no request.
     pub fn sign(&self, tx: Transaction, coins: &[Coin]) -> Result<Transaction, WalletError> {
+        // the user or the limit for estimates decides about the fee rate
+        Ok(self.signed(tx, coins)?.extract_tx_unchecked_fee_rate())
+    }
+
+    fn signed(&self, tx: Transaction, coins: &[Coin]) -> Result<Psbt, WalletError> {
         let mut psbt = Psbt::from_unsigned_tx(tx).map_err(|_| WalletError::Psbt)?;
         for (input, coin) in psbt.inputs.iter_mut().zip(coins) {
             input.witness_utxo = Some(coin.output.clone());
@@ -265,29 +274,28 @@ impl Rgb {
         // the source checks the transaction of each coin by its ID, and a signature covers every amount
         let options = SignOptions { trust_witness_utxo: true, ..SignOptions::default() };
         let signed = self.wallet.sign_psbt(psbt.to_string(), Some(options))?;
-        // the user or the limit for estimates decides about the fee rate
-        Ok(Psbt::from_str(&signed).map_err(|_| WalletError::Psbt)?.extract_tx_unchecked_fee_rate())
+        Psbt::from_str(&signed).map_err(|_| WalletError::Psbt)
     }
 
-    /// The coloured outputs that the Electrum server shows.
-    fn coloured(&mut self) -> Result<impl Iterator<Item = (OutPoint, Unspent)>, Error> {
+    /// The coloured outputs that the Electrum server shows, or with `skip_sync` the ones that the last sync found.
+    fn coloured(&mut self, skip_sync: bool) -> Result<impl Iterator<Item = (OutPoint, Unspent)>, Error> {
         let online = self.online()?;
-        let found = self.wallet.list_unspents(Some(online), false, false)?;
+        let found = self.wallet.list_unspents(Some(online), false, skip_sync)?;
         Ok(found.into_iter().filter(|unspent| unspent.utxo.colorable && unspent.utxo.exists).filter_map(|unspent| {
             let (txid, vout) = (unspent.utxo.outpoint.txid.parse().ok()?, unspent.utxo.outpoint.vout);
             Some((OutPoint { txid, vout }, unspent))
         }))
     }
 
-    /// The coloured outputs that hold no asset that rgb-lib knows.
-    pub fn free_outputs(&mut self) -> Result<Vec<OutPoint>, Error> {
-        let free = self.coloured()?.filter(|(_, unspent)| unspent.rgb_allocations.is_empty());
+    /// The coloured outputs that hold no asset that rgb-lib knows. `skip_sync`: the ones that the last sync found.
+    pub fn free_outputs(&mut self, skip_sync: bool) -> Result<Vec<OutPoint>, Error> {
+        let free = self.coloured(skip_sync)?.filter(|(_, unspent)| unspent.rgb_allocations.is_empty());
         Ok(free.map(|(outpoint, _)| outpoint).collect())
     }
 
     /// The output that holds the token for good.
     pub fn token_output(&mut self, asset_id: &str) -> Result<Option<OutPoint>, Error> {
-        let mut coloured = self.coloured()?;
+        let mut coloured = self.coloured(false)?;
         let holds = |unspent: &Unspent| {
             unspent.rgb_allocations.iter().any(|held| held.settled && held.asset_id.as_deref() == Some(asset_id))
         };
@@ -435,8 +443,8 @@ impl Rgb {
         }
     }
 
-    /// Creates free coloured outputs of this value from these inputs, with `up_to` only until there are `count`. Gives
-    /// the number of new ones.
+    /// Creates free coloured outputs of this value from these inputs, which the last sync found, with `up_to` only until
+    /// there are `count`. Gives the number of new ones.
     pub fn create_outputs(
         &mut self,
         from: &[OutPoint],
@@ -446,7 +454,7 @@ impl Rgb {
         fee_rate: u64,
     ) -> Result<u8, Error> {
         let online = self.online()?;
-        match self.wallet.create_utxos_from(online, Some(from), up_to, Some(count), Some(value), fee_rate, false) {
+        match self.wallet.create_utxos_from(online, Some(from), up_to, Some(count), Some(value), fee_rate, true) {
             Err(Error::AllocationsAlreadyAvailable) => Ok(0),
             result => result,
         }
