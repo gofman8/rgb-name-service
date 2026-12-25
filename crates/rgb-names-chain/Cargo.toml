@@ -1,21 +1,20 @@
 [package]
 name = "rgb-names-chain"
-description = "Reads payments, headers and Merkle proofs from Bitcoin Core or an Electrum server"
+description = "Reads outputs, headers and Merkle proofs from Bitcoin Core or an Electrum server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+amplify.workspace = true
 bitcoin.workspace = true
 rgb-consensus.workspace = true
-rgb-names.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
-amplify.workspace = true
 rgb-names-check.workspace = true
 rgb-names-testkit.workspace = true

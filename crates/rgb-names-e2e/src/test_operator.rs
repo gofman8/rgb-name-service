@@ -6,7 +6,7 @@ use bitcoin::secp256k1::Secp256k1;
 use bitcoin::{Amount, BlockHash, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 use rgb_names::audit_log::writer::{self, SEQUENCE, WriteError};
 use rgb_names::audit_log::{Leaf, Log, LogKeys, Rules, Tx};
-use rgb_names_testkit::chain;
+use rgb_names_chain::block_proof;
 use rgb_names_testkit::{NETWORK, TestKeys};
 use rgb_names_verify::log_files::LogFiles;
 use rgbstd::containers::{SpvProof, WitnessBundle};
@@ -178,8 +178,7 @@ impl TestOperator {
             let (height, block) = node.core().block(&hash).expect("a block");
             (height, block.txdata.iter().map(Transaction::compute_txid).collect())
         });
-        let position = ids.iter().position(|id| id == tx).expect("the block has the transaction");
-        chain::block_proof(*height as u32, ids, position)
+        block_proof(*height as u32, ids, tx)
     }
 
     fn link_coin(&self) -> OutPoint {

@@ -75,7 +75,7 @@ pub(crate) fn left_out(source: &dyn Source, fault: TokenFault) -> Reason {
 }
 
 /// Writes the consignment to a file, because rgb-lib takes only a path. The file ends with the value.
-pub(crate) fn temporary(folder: &Path, consignment: &[u8]) -> Result<NamedTempFile, Reason> {
+fn temporary(folder: &Path, consignment: &[u8]) -> Result<NamedTempFile, Reason> {
     // the text of the error holds the path
     let no_file = |e: io::Error| Reason::NoFile(format!("no temporary file: {}", e.kind()));
     let mut file = NamedTempFile::new_in(folder).map_err(no_file)?;
@@ -144,7 +144,7 @@ impl<F: Fn(&Txid) -> Result<(Transaction, u64), Reason>> ResolveWitness for Witn
 }
 
 /// Accepts a consignment only if RGB validation accepts it without a warning.
-pub(crate) fn accepted(result: Result<ConsignmentValidation, rgb_lib::Error>) -> Result<(), Reason> {
+fn accepted(result: Result<ConsignmentValidation, rgb_lib::Error>) -> Result<(), Reason> {
     match result {
         Ok(valid) => match valid.warnings.first() {
             Some(warning) => Err(TokenFault::Warning(format!("{warning:?}")).into()),
@@ -179,10 +179,6 @@ pub(crate) enum History {
 
 impl History {
     /// Refuses a file with another genesis. This needs no source and runs no RGB script.
-    pub(crate) fn read(bytes: &[u8], genesis: &Genesis) -> Result<Self, TokenFault> {
-        Self::of_file(&load(bytes)?, genesis)
-    }
-
     pub(crate) fn of_file(file: &UniversalFile, genesis: &Genesis) -> Result<Self, TokenFault> {
         match file {
             UniversalFile::SchemaDefinition(_) => Err(TokenFault::Schema),
@@ -191,10 +187,7 @@ impl History {
         }
     }
 
-    pub(crate) fn of<const TRANSFER: bool>(
-        consignment: &Consignment<TRANSFER>,
-        genesis: &Genesis,
-    ) -> Result<Self, TokenFault> {
+    fn of<const TRANSFER: bool>(consignment: &Consignment<TRANSFER>, genesis: &Genesis) -> Result<Self, TokenFault> {
         let (found, expected) = (consignment.genesis.contract_id(), genesis.contract_id());
         if found != expected {
             return Err(TokenFault::OtherContract { found, expected });
@@ -229,12 +222,71 @@ impl History {
 
 #[cfg(test)]
 mod tests {
+    use amplify::confinement::Confined;
+    use bitcoin::ScriptBuf;
     use rgb_lib::AssetSchema;
     use rgb_lib::no_wallet::ValidationWarning;
-    use rgb_names_check::refused;
+    use rgb_names_check::{equal, refused};
+    use rgb_names_testkit::{NETWORK, Operator, Owner, SoldName, regtest_rules};
+    use rgbstd::containers::FileContent;
 
     use super::*;
     use crate::{Refusal, check};
+
+    const DEPTH: u8 = 2;
+
+    /// A name whose token moved once, with the confirmation depth.
+    fn moved() -> SoldName {
+        let mut name = SoldName::new(Operator::new(regtest_rules(DEPTH), 999), "alice", Owner::new(21), 1_050);
+        name.move_to(Owner::new(22));
+        name
+    }
+
+    #[test]
+    fn a_warning_of_the_rgb_validation_refuses_the_history() {
+        let (name, source) = (moved(), moved().source());
+        let tip = source.tip(0).unwrap();
+        let file = temporary(&tempfile::env::temp_dir(), &name.consignment().unwrap()).unwrap();
+        let options = ValidationOptions {
+            bitcoin_network: BitcoinNetwork::Regtest,
+            offchain_txid: None,
+            expected_asset_id: None,
+            inspect: None,
+        };
+        let height = name.operator.chain.place(&name.token.coin.txid).unwrap();
+        let validate = |safe_height| {
+            let find = |_: &Txid| Ok((name.token.bundles[0].tx.clone(), height.into()));
+            let (network, depth, fault) = (NETWORK, DEPTH.into(), RefCell::default());
+            let witnesses = Witnesses { source: &source, tip: &tip, network, depth, find, fault };
+            let (path, height) = (file.path().to_str().unwrap(), NonZeroU32::new(safe_height).unwrap());
+            validate_consignment_with_resolver(path, &witnesses, None, None, Some(height), &options)
+        };
+        // a transaction above the safe height gives a warning
+        let warning = ValidationWarning::UnsafeHistory { txids: vec![name.token.coin.txid.to_string()] };
+        let found = [height, height - 1].map(|safe_height| accepted(validate(safe_height)));
+        let expected = [Ok(()), Err(TokenFault::Warning(format!("{warning:?}")).into())];
+        let fact = format!("safe heights {height} and {}: {found:?}", height - 1);
+        equal("REQ-112", "invalid-consignment-refused", found, expected, fact);
+    }
+
+    #[test]
+    fn the_limit_is_the_largest_file_of_rgb() {
+        let name = moved();
+        let mut history = name.token.history(&name.operator.chain);
+        let mut fill = |bytes: usize| {
+            let mut bundles = history.bundles.to_unconfined();
+            bundles[0].tx.output[1].script_pubkey = ScriptBuf::from_bytes(vec![0; bytes]);
+            history.bundles = Confined::from_checked(bundles);
+            let mut file = Vec::new();
+            history.save(&mut file).map(|()| file)
+        };
+        let rest = fill(0).unwrap().len();
+        let full = fill(MAX_CONSIGNMENT - rest).unwrap();
+        assert_eq!(full.len(), MAX_CONSIGNMENT);
+        let read = History::of_file(&load(&full).unwrap(), &name.token.genesis);
+        assert!(matches!(read, Ok(History::Moved(Some(_)))));
+        assert!(fill(MAX_CONSIGNMENT - rest + 1).is_err());
+    }
 
     #[test]
     fn a_warning_refuses_a_history_that_rgb_accepts() {

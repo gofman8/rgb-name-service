@@ -23,12 +23,17 @@ SECRETS = re.compile(rb"(?i)(?:secret|private|seed|entropy|password)[^\n]{0,40}?
 VECTORS = {"spec/free-v1/aliases.json", "spec/free-v1/records.json", "spec/messages.json"}
 
 
-def main():
+def files():
+    """The files of the project without the code of other people."""
     listed = subprocess.run(["git", "-C", str(TOP), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
                             stdout=subprocess.PIPE, check=True).stdout.decode().split("\0")
     # Git names a file with a merge conflict more than once
-    names = sorted(f for f in set(listed) if f and not f.startswith("vendor/") and f != "tests/acceptance.tsv")
-    files = [f for f in names if (TOP / f).is_file()]
+    names = sorted(f for f in set(listed) if f and not f.startswith("vendor/"))
+    return [f for f in names if (TOP / f).is_file()]
+
+
+def main():
+    names = [f for f in files() if f != "tests/acceptance.tsv"]
     for sample in (b"// TO" b"DO later", b"to" b"do!()", b"un" b"implemented!()", b"a TB" b"D b", b"FIX" b"ME:"):
         assert MARKS.search(sample), sample
     for sample in (b"/Us" b"ers/name/x", b"/ho" b"me/name", b"C:\\Us" b"ers\\name"):
@@ -36,7 +41,7 @@ def main():
     for sample in (b'"secret": "' + b"0a" * 32 + b'"', b"seed = " + b"A" * 43 + b"=", b"BEGIN PRIVATE" b" KEY", b"c" + b"N" * 51):
         assert SECRETS.search(sample), sample
     marks, paths, secrets = [], [], []
-    for name in files:
+    for name in names:
         text = (TOP / name).read_bytes()
         marks += [f"{name}: {m.group().decode()}" for m in MARKS.finditer(text)]
         paths += [f"{name}: {m.group().decode('utf-8', 'replace')}" for m in PATHS.finditer(text)]
@@ -44,8 +49,8 @@ def main():
             secrets += [name for _ in SECRETS.finditer(text)]
     if secrets:
         sys.exit(f"a secret stands in a file without `test` in its path: {', '.join(secrets)}")
-    cases.equal("RUN-04", "no-unfinished-marks", marks, [], f"{len(files)} files, {len(marks)} marks")
-    cases.equal("RUN-04", "no-local-paths", paths, [], f"{len(files)} files, {len(paths)} paths")
+    cases.equal("RUN-04", "no-unfinished-marks", marks, [], f"{len(names)} files, {len(marks)} marks")
+    cases.equal("RUN-04", "no-local-paths", paths, [], f"{len(names)} files, {len(paths)} paths")
 
 
 if __name__ == "__main__":

@@ -96,7 +96,7 @@ impl NameZone {
     }
 
     pub fn send(&self, proof: &Proof) -> Result<(), HttpError> {
-        self.client.add_proof(&self.publisher, &proof.to_json().expect("a short proof"))
+        self.client.add_proof(&self.publisher, &proof.name, &proof.to_json().expect("a short proof"))
     }
 
     /// The proof that the publisher gives to everybody.

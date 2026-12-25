@@ -1,14 +1,11 @@
 //! What the publisher of a log asks its Bitcoin Core node. The node needs no index, and it may prune.
 use std::collections::{BTreeMap, HashSet};
-use std::num::NonZeroU32;
 use std::path::PathBuf;
 
-use amplify::confinement::Confined;
 use bitcoin::block::Header;
 use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
-use bitcoin::hashes::{Hash, HashEngine, sha256d};
-use bitcoin::{BlockHash, Network, OutPoint, Transaction, TxMerkleNode, Txid};
-use rgb_names_chain::{Core, Limits, SourceError};
+use bitcoin::{BlockHash, Network, OutPoint, Transaction, Txid};
+use rgb_names_chain::{Core, Limits, SourceError, block_proof};
 use rgbstd::containers::SpvProof;
 use serde::Deserialize;
 use serde_json::json;
@@ -132,28 +129,5 @@ pub fn find(core: &Core, output: OutPoint) -> Result<Option<SpvProof>, SourceErr
     let Some(height) = (height + 1).checked_sub(confirmations) else { return Ok(None) };
     let Some(block) = block(core, &core.block_hash(height.into())?)? else { return Ok(None) };
     let ids: Vec<_> = block.txdata.iter().map(Transaction::compute_txid).collect();
-    Ok(ids.iter().position(|id| *id == output.txid).and_then(|place| proof(height, &ids, place)))
-}
-
-/// The block proof of the transaction at this place among all transactions of a block.
-pub fn proof(height: u32, ids: &[Txid], place: usize) -> Option<SpvProof> {
-    let mut row: Vec<_> = ids.iter().map(|id| id.to_raw_hash()).collect();
-    let (mut at, mut merkle) = (place, vec![]);
-    while row.len() > 1 {
-        // a row with an odd length repeats its last hash
-        if row.len() % 2 == 1 {
-            row.push(*row.last()?);
-        }
-        merkle.push(TxMerkleNode::from_raw_hash(*row.get(at ^ 1)?));
-        row = row.as_chunks().0.iter().map(parent).collect();
-        at /= 2;
-    }
-    let (block_height, merkle) = (NonZeroU32::new(height)?, Confined::try_from(merkle).ok()?);
-    Some(SpvProof { block_height, pos: u32::try_from(place).ok()?, merkle })
-}
-
-fn parent(pair: &[sha256d::Hash; 2]) -> sha256d::Hash {
-    let mut engine = sha256d::Hash::engine();
-    pair.iter().for_each(|hash| engine.input(hash.as_byte_array()));
-    sha256d::Hash::from_engine(engine)
+    Ok(block_proof(height, &ids, &output.txid))
 }

@@ -24,7 +24,7 @@ fn verify(w: &World, proof: &Proof) -> Result<Verified, Refusal> {
 /// The holder of a proof that passes the checks.
 fn context(w: &World, verified: &Verified) -> Context {
     let output = &verified.holder.output;
-    Context::paid(w.root(), NETWORK, NAME, output.outpoint, output.output.script_pubkey.clone())
+    Context::readable(w.root(), NETWORK, NAME, output.outpoint, output.output.script_pubkey.clone())
 }
 
 /// The record and the delegation of a wallet.

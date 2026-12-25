@@ -13,7 +13,7 @@ use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, put};
 use axum::serve::IncomingStream;
 use bitcoin::Txid;
 use bitcoin::hex::{DisplayHex, FromHex};
@@ -119,8 +119,7 @@ fn router(interface: Interface) -> Router {
         .route("/v1/root", get(root))
         .route("/v1/logs/{id}", get(log_part).post(add_log_part))
         .route("/v1/status", get(status))
-        .route("/v1/names/{name}", get(proof).post(add_named_proof))
-        .route("/v1/proofs", post(add_proof))
+        .route("/v1/names/{name}", get(proof).post(add_proof))
         .route("/v1/names/{name}/status", get(name_status))
         .route("/v1/names/{name}/record", put(add_texts))
         .route("/v1/changes", get(changes))
@@ -519,25 +518,10 @@ async fn status(
     Ok(axum::Json(json!({ "block": block, "chain": chain, "plans": plans })).into_response())
 }
 
-async fn add_named_proof(
-    app: App,
-    peer: ConnectInfo<Peer>,
-    Path(name): Path<String>,
-    headers: HeaderMap,
-    body: Body,
-) -> Result<Response, Problem> {
-    receive_proof(app, peer, Some(name), headers, body).await
-}
-
-async fn add_proof(app: App, peer: ConnectInfo<Peer>, headers: HeaderMap, body: Body) -> Result<Response, Problem> {
-    receive_proof(app, peer, None, headers, body).await
-}
-
-/// Takes a proof. `name`: the name in the address, which has to be the one in the proof.
-async fn receive_proof(
+async fn add_proof(
     State(app): App,
     ConnectInfo(peer): ConnectInfo<Peer>,
-    name: Option<String>,
+    Path(name): Path<String>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
@@ -552,7 +536,7 @@ async fn receive_proof(
     let queued = app.queue.clone().try_acquire_owned().map_err(|_| busy(QUEUE))?;
     let proof = spawn_blocking(move || Proof::from_json(body.as_ref())).await.map_err(|_| Problem::internal())?;
     let proof = proof.map_err(bad_request)?;
-    if name.is_some_and(|name| name != proof.name) {
+    if name != proof.name {
         return Err(bad_request("the proof belongs to another name than the address"));
     }
     // a free name needs no reading of the chain, so it does not wait behind those that do
@@ -876,10 +860,11 @@ mod tests {
         assert_eq!((status, &answer["error"]), (409, &json!("not-kept")));
         let (status, answer) = running.post(&holder.proof(&[]));
         assert_eq!((status, &answer["check"]), (422, &json!(6)));
-        // the address can name the name, and then it is the one of the proof
-        for (path, status) in [("/v1/names/bob", 400), ("/v1/names/alice", 409), ("/v1/proofs", 409)] {
+        // the address has the name of the proof
+        for (path, status) in [("/v1/names/bob", 400), ("/v1/names/alice", 409)] {
             assert_eq!(read(running.ask("POST", path).send_string(&proof.to_json().unwrap())).0, status, "{path}");
         }
+        assert_eq!(read(running.ask("POST", "/v1/names").call()).0, 404);
         assert!(running.chain.checks().is_empty());
 
         // the token moves away
@@ -901,7 +886,7 @@ mod tests {
         let holder = Holder::free(7);
         let good = running.record(&holder, 1);
         let name = holder.name.as_str();
-        let record = format!("/v1/names/{name}/record");
+        let (own, record) = (format!("/v1/names/{name}"), format!("/v1/names/{name}/record"));
         let texts = |text: &str| json!({ "texts": [text] }).to_string();
         let other = Holder::free(8);
         let wrong_signature = good.replace("sig:", "sig:0").replace("seq:1", "seq:2");
@@ -917,10 +902,10 @@ mod tests {
             ("GET", "/v1/directory/xyz", String::new(), 400),
             ("GET", &format!("/v1/directory/{}", "00".repeat(32)), String::new(), 404),
             ("DELETE", "/v1/names/alice", String::new(), 405),
-            ("POST", "/v1/proofs", String::new(), 400),
-            ("POST", "/v1/proofs", "[]".into(), 400),
-            ("POST", "/v1/proofs", "[".repeat(100_000), 400),
-            ("POST", "/v1/proofs", holder.proof(&[]).to_json().unwrap(), 422),
+            ("POST", &own, String::new(), 400),
+            ("POST", &own, "[]".into(), 400),
+            ("POST", &own, "[".repeat(100_000), 400),
+            ("POST", &own, holder.proof(&[]).to_json().unwrap(), 422),
             ("PUT", &record, String::new(), 400),
             ("PUT", &record, "{\"texts\":[]}".into(), 400),
             ("PUT", &record, "{\"texts\":[1]}".into(), 400),
@@ -946,8 +931,8 @@ mod tests {
         for bytes in [
             &b"\x16\x03\x01\x00\xff"[..],
             b"GET /v1/status HTTP/9.9\r\n\r\n",
-            b"POST /v1/proofs HTTP/1.1\r\nhost: a\r\ncontent-length: 99999999999999999999\r\n\r\n",
-            b"POST /v1/proofs HTTP/1.1\r\nhost: a\r\ncontent-length: 10\r\n\r\nabc",
+            b"POST /v1/names/alice HTTP/1.1\r\nhost: a\r\ncontent-length: 99999999999999999999\r\n\r\n",
+            b"POST /v1/names/alice HTTP/1.1\r\nhost: a\r\ncontent-length: 10\r\n\r\nabc",
             b"PUT /v1/names/alice/record HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n",
         ] {
             let mut stream = TcpStream::connect(running.address).unwrap();
@@ -1048,8 +1033,10 @@ mod tests {
         })
     }
 
+    /// Bytes that are no proof go to the address of `alice`.
     fn post_as(running: &Running, client: &str, proof: &str) -> (u16, Value) {
-        read(running.ask("POST", "/v1/proofs").set("x-client", client).send_string(proof))
+        let name = Proof::from_json(proof.as_bytes()).map_or("alice".into(), |proof| proof.name);
+        read(running.ask("POST", &format!("/v1/names/{name}")).set("x-client", client).send_string(proof))
     }
 
     #[test]
@@ -1074,10 +1061,11 @@ mod tests {
         running.until("a place is free", |running| post_as(running, "192.0.2.3", &free).0 == 200);
     }
 
-    /// Starts the upload of a proof with so many bytes, of which the first part comes.
+    /// Starts the upload of a proof of `alice` with so many bytes, of which the first part comes.
     fn upload(running: &Running, client: &str, length: usize, part: &str) -> TcpStream {
         let mut stream = connect(running);
-        let head = format!("POST /v1/proofs HTTP/1.1\r\nhost: a\r\nx-client: {client}\r\ncontent-length: {length}");
+        let head =
+            format!("POST /v1/names/alice HTTP/1.1\r\nhost: a\r\nx-client: {client}\r\ncontent-length: {length}");
         write!(stream, "{head}\r\n\r\n{part}").unwrap();
         stream
     }
@@ -1370,7 +1358,8 @@ mod tests {
         thread::scope(|scope| {
             for thread in 0..40 {
                 let (body, ends, statuses) = (&body, &ends, &statuses);
-                let (agent, url) = (ureq::Agent::new(), format!("http://{}/v1/proofs", running.address));
+                let url = format!("http://{}/v1/names/{}", running.address, holder.name);
+                let agent = ureq::Agent::new();
                 scope.spawn(move || {
                     for number in 0.. {
                         // a new address when the uploads of the last one are used up
@@ -1408,7 +1397,7 @@ mod tests {
         for (method, path, status) in [
             ("PUT", "/v1/names/alice/record", 413),
             ("PUT", "/v1/names/alice/record", 429),
-            ("POST", "/v1/proofs", 429),
+            ("POST", "/v1/names/alice", 429),
         ] {
             let mut stream = TcpStream::connect(running.address).unwrap();
             let head = format!("{method} {path} HTTP/1.1\r\nhost: a\r\ncontent-length: {}\r\n\r\n", body.len());
@@ -1424,7 +1413,7 @@ mod tests {
         let length = 30_000;
         let running = Running::new(|config| (config.limits.text_bytes, config.limits.check_seconds) = (length, 2));
         // the largest proof needs more time than the texts of a name
-        for (method, path, status) in [("PUT", "/v1/names/alice/record", 408), ("POST", "/v1/proofs", 400)] {
+        for (method, path, status) in [("PUT", "/v1/names/alice/record", 408), ("POST", "/v1/names/alice", 400)] {
             let mut stream = connect(&running);
             write!(stream, "{method} {path} HTTP/1.1\r\nhost: a\r\ncontent-length: {length}\r\n\r\n").unwrap();
             // the client keeps the pace

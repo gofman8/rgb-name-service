@@ -10,10 +10,11 @@ use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::hashes::Hash;
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, Block, BlockHash, OutPoint, ScriptBuf, Transaction, TxIn, TxMerkleNode, TxOut, Txid};
+use rgb_names_chain::block_proof;
 use rgbstd::containers::SpvProof;
 use serde_json::{Value, json};
 
-use crate::chain::{block_proof, header};
+use crate::chain::header;
 use crate::server::{self, Answer};
 
 /// The node. A copy of the value is the same node.
@@ -135,7 +136,7 @@ impl TestNode {
         let made = self.made();
         (0..made.blocks.len()).rev().find_map(|height| {
             let ids: Vec<_> = made.blocks[height].1.txdata.iter().map(Transaction::compute_txid).collect();
-            block_proof(height as u32, &ids, ids.iter().position(|id| id == tx)?)
+            block_proof(height as u32, &ids, tx)
         })
     }
 }

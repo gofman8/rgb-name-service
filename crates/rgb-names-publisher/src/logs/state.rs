@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use bitcoin::{Block, BlockHash, OutPoint, Transaction, Txid};
 use rgb_names::audit_log::{Id, Log, Refused, Tx, file};
 use rgb_names::root::network_name;
+use rgb_names_chain::block_proof;
 use rgb_names_resolver::logs::{MAX_PART, RootForm, TipForm, id_text};
 use rgb_names_verify::log_files::{LogFiles, LogFilesError, OtherForm};
 use rgbstd::containers::{SpvProof, Transfer, WitnessBundle};
 use rgbstd::{ChainNet, ContractId, Genesis, Operation, Opout};
 
-use super::node::proof;
 use crate::log::note;
 
 /// So many hashes of blocks stay. A deeper reorganization is not followed.
@@ -331,13 +331,13 @@ impl State {
         let txs = block.map_or(&[][..], |block| &block.txdata);
         let ids: Vec<_> = txs.iter().map(Transaction::compute_txid).collect();
         let (mut waiting, mut watched) = (self.without_proof(), self.log_coins());
-        for (at, (tx, id)) in txs.iter().zip(&ids).enumerate() {
+        for (tx, id) in txs.iter().zip(&ids) {
             let is_known = waiting.contains(id);
             let spends = || coins(tx).any(|coin| watched.contains(&coin));
             if !is_known && !spends() {
                 continue;
             }
-            let proof = proof(height, &ids, at);
+            let proof = block_proof(height, &ids, id);
             if !(is_known && self.confirm(*id, &proof)) && spends() {
                 self.add_other(Tx::new(tx.clone(), proof));
             }

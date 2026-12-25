@@ -82,7 +82,7 @@ impl Store {
     }
 
     pub fn put_proof(&mut self, proof: &Proof, proved: &Proved, now: u64) -> Result<Vec<Report>, NotStored> {
-        let holder = Context::paid(proof.root, NETWORK, &proof.name, proved.output, proved.script.clone());
+        let holder = Context::readable(proof.root, NETWORK, &proof.name, proved.output, proved.script.clone());
         let (texts, consignment) = (self.check(&holder, &proof.texts), proof.consignment.as_deref());
         self.add_proof(&proof.name, proved, consignment, &hash_of(consignment.unwrap_or_default()), &texts, now)
     }

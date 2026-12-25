@@ -98,7 +98,7 @@ fn highest<'a>(
 
 impl Context {
     /// A readable name and the output that holds its token.
-    pub fn paid(root: [u8; 32], network: ChainNet, label: &str, outpoint: OutPoint, script: ScriptBuf) -> Self {
+    pub fn readable(root: [u8; 32], network: ChainNet, label: &str, outpoint: OutPoint, script: ScriptBuf) -> Self {
         Self { root, network, name: label.to_owned(), holder: Holder::Output { outpoint, script } }
     }
 

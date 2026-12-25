@@ -1,17 +1,14 @@
-//! Rules, addresses, replay, roots, name token, records, offers and signatures of the RGB Name Service; no network.
-pub mod address;
+//! The log of an operator, the free root, the name token, records, offers and signatures of the RGB Name Service; no
+//! network.
 pub mod alias;
 pub mod audit_log;
 pub mod bip322;
 pub mod clock;
-pub mod commit;
 pub mod hash;
 pub mod input;
 pub mod keys;
 pub mod label;
-pub mod numbers;
 pub mod offer;
-pub mod replay;
 pub mod root;
 pub mod select;
 pub mod spec;

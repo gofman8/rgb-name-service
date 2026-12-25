@@ -127,8 +127,9 @@ impl Wallet {
         Ok((path, contract.contract_id().to_string()))
     }
 
-    /// The consignment that shows the output with the token. A token that never moved needs none.
-    fn consignment(&mut self, held: &Held) -> Result<Option<Vec<u8>>, WalletError> {
+    /// The consignment that shows the output with the token, with the block proof of each transaction. A token that never
+    /// moved needs none.
+    fn consignment(&mut self, held: &Held, now: u64) -> Result<Option<Vec<u8>>, WalletError> {
         if held.output == held.first_coin {
             return Ok(None);
         }
@@ -136,12 +137,12 @@ impl Wallet {
         self.rgb.export_proof(&held.asset_id, &held.output, &file)?;
         let consignment = read_file(&file);
         remove_file(&file)?;
-        consignment.map(Some)
+        Ok(Some(readable::prove(&*self.source()?, &consignment?, now)?))
     }
 
     /// Runs the checks of a verifier on the token of this wallet.
     pub(crate) fn check_token(&mut self, held: &Held, now: u64) -> Result<Result<(), Refusal>, WalletError> {
-        let consignment = self.consignment(held)?;
+        let consignment = self.consignment(held, now)?;
         let proof = Proof { root: self.settings.root_id, name: held.label.clone(), consignment, texts: vec![] };
         let source = self.source()?;
         Ok(readable::holder(&*source, &self.logs(), &proof, now).map(drop))
@@ -150,12 +151,12 @@ impl Wallet {
     /// The proof of a name that this wallet holds, with the texts that it signed for the present holder.
     pub fn proof(&mut self, name: &str, now: u64) -> Result<Proof, WalletError> {
         let signing = self.signing(name, now)?;
-        self.proof_of(&signing)
+        self.proof_of(&signing, now)
     }
 
-    pub(crate) fn proof_of(&mut self, signing: &Signing) -> Result<Proof, WalletError> {
+    pub(crate) fn proof_of(&mut self, signing: &Signing, now: u64) -> Result<Proof, WalletError> {
         let Signing { context, held } = signing;
-        let consignment = held.as_ref().map(|held| self.consignment(held)).transpose()?.flatten();
+        let consignment = held.as_ref().map(|held| self.consignment(held, now)).transpose()?.flatten();
         let texts = self.present_texts(context).iter().map(Signed::encode).collect();
         Ok(Proof { root: *context.root(), name: context.name().to_owned(), consignment, texts })
     }
@@ -181,7 +182,7 @@ impl Wallet {
         let held = self.held(name, now)?;
         held.check_depth()?;
         let (root, network) = (self.settings.root_id, self.settings.network);
-        let context = Context::paid(root, network, name, held.output, held.script.clone());
+        let context = Context::readable(root, network, name, held.output, held.script.clone());
         Ok(Signing { context, held: Some(held) })
     }
 

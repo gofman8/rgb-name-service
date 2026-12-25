@@ -4,7 +4,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
 
-use amplify::confinement::Confined;
 use bitcoin::absolute::LockTime;
 use bitcoin::block::{Header, Version};
 use bitcoin::hashes::{Hash, sha256d};
@@ -13,8 +12,8 @@ use bitcoin::{
     Amount, Block, BlockHash, CompactTarget, OutPoint, ScriptBuf, Transaction, TxIn, TxMerkleNode, TxOut, Txid,
     transaction,
 };
-use rgb_names_chain::SourceError;
 use rgb_names_chain::chain::Chain;
+use rgb_names_chain::{SourceError, block_proof};
 use rgbstd::ChainNet;
 use rgbstd::containers::SpvProof;
 use rgbstd::validation::{ResolveWitness, WitnessResolverError, WitnessStatus};
@@ -73,24 +72,6 @@ fn is_final(tx: &Transaction, height: u32) -> bool {
             LockTime::Blocks(lock) => lock.to_consensus_u32() < height,
             LockTime::Seconds(time) => time.to_consensus_u32() < START.saturating_add(height.saturating_mul(SPACING)),
         }
-}
-
-fn parent(left: sha256d::Hash, right: sha256d::Hash) -> sha256d::Hash {
-    sha256d::Hash::hash(&[left.to_byte_array(), right.to_byte_array()].concat())
-}
-
-/// The proof that a block at this height with these transactions has the one at the position. None for block 0.
-pub fn block_proof(height: u32, ids: &[Txid], position: usize) -> Option<SpvProof> {
-    let mut level: Vec<_> = ids.iter().map(|id| id.to_raw_hash()).collect();
-    let (mut at, mut branch) = (position, vec![]);
-    while level.len() > 1 {
-        level.extend((level.len() % 2 == 1).then(|| level[level.len() - 1]));
-        branch.push(TxMerkleNode::from_raw_hash(level[at ^ 1]));
-        level = level.chunks(2).map(|pair| parent(pair[0], pair[1])).collect();
-        at /= 2;
-    }
-    let merkle = Confined::try_from(branch).expect("few levels");
-    Some(SpvProof { block_height: NonZeroU32::new(height)?, pos: position as u32, merkle })
 }
 
 impl TestChain {
@@ -245,7 +226,7 @@ impl TestChain {
     pub fn proof(&self, tx: &Txid) -> Option<SpvProof> {
         let height = self.place(tx)?;
         let ids: Vec<_> = self.blocks[&height].txdata.iter().map(Transaction::compute_txid).collect();
-        block_proof(height, &ids, ids.iter().position(|id| id == tx)?)
+        block_proof(height, &ids, tx)
     }
 
     fn ask(&self, question: Question) -> Result<(), SourceError> {

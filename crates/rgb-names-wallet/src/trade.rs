@@ -212,7 +212,7 @@ impl Wallet {
     pub(crate) fn is_outspent(&mut self, tx: &Transaction, now: u64) -> Result<bool, WalletError> {
         let source = self.source()?;
         let (_, outspent) = at_one_tip(&*source, now, |tip| {
-            if source.place(&tx.compute_txid(), tip)?.is_some() {
+            if source.height(&tx.compute_txid(), tip)?.is_some() {
                 return Ok(false);
             }
             for input in &tx.input {

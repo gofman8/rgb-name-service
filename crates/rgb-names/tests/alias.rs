@@ -45,11 +45,11 @@ fn the_keys_of_one_seed_are_all_different() {
     for network in [Network::Bitcoin, Network::Regtest] {
         let seed = NameKeys::from_mnemonic(golden["mnemonic"].as_str().unwrap(), network).unwrap();
         for index in [0, 1, (1 << 31) - 1] {
-            keys.extend([seed.name(index), seed.record(index), seed.commit(index)].map(|k| k.unwrap().secret_bytes()));
+            keys.extend([seed.name(index), seed.record(index)].map(|k| k.unwrap().secret_bytes()));
         }
         assert!(seed.record(1 << 31).is_err());
     }
-    assert_eq!(keys.len(), 18);
+    assert_eq!(keys.len(), 12);
     let seed = |network| NameKeys::from_mnemonic(golden["mnemonic"].as_str().unwrap(), network).unwrap();
     assert_eq!(seed(Network::Signet).name(0).unwrap(), seed(Network::Regtest).name(0).unwrap());
 }

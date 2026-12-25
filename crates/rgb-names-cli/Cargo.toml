@@ -16,7 +16,6 @@ rgb-names-resolver.workspace = true
 rgb-names-verify.workspace = true
 rgb-names-wallet.workspace = true
 rgb-ops.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

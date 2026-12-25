@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::hex::DisplayHex;
-use rgb_names::root::{ChainNet, Header, Kind, NETWORKS, free_root_file, layout};
+use rgb_names::root::{ChainNet, Header, NETWORKS, free_root_file, layout};
 use rgb_names::spec::{FREE_ROOT_IDS, FREE_RULE_SET, RULE_SET, free_root_id};
 use rgb_names_check::equal;
 
@@ -113,7 +113,7 @@ fn each_network_has_the_free_root_of_the_rule_set() {
     assert_eq!(FREE_ROOT_IDS.map(|(network, _)| network), NETWORKS.map(|(network, _)| network));
     for (network, id) in FREE_ROOT_IDS {
         let header = Header::read(&free_root_file(&FREE_RULE_SET, network).unwrap()).unwrap();
-        assert_eq!(header, Header { kind: Kind::Free, contract_id: id, network });
+        assert_eq!(header, Header { contract_id: id, network });
         assert_eq!(free_root_id(network), Some(id));
     }
     assert_eq!(free_root_id(ChainNet::LiquidMainnet), None);

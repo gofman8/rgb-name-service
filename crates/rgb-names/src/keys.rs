@@ -9,7 +9,6 @@ use bitcoin::secp256k1::rand::{RngCore, rngs::OsRng};
 const PURPOSE: u32 = 827883;
 const NAME: u32 = 0;
 const RECORD: u32 = 1;
-const COMMIT: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KeyError {
@@ -38,11 +37,6 @@ impl NameKeys {
     /// A BIP 340 record key; the index comes with [`crate::select::Text::Delegation`].
     pub fn record(&self, index: u32) -> Result<Keypair, KeyError> {
         self.key(RECORD, index)
-    }
-
-    /// The key of a commit output; the index counts from 0.
-    pub fn commit(&self, index: u32) -> Result<Keypair, KeyError> {
-        self.key(COMMIT, index)
     }
 
     fn key(&self, kind: u32, index: u32) -> Result<Keypair, KeyError> {

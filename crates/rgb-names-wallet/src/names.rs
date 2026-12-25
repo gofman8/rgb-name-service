@@ -92,5 +92,5 @@ impl Wallet {
 
 /// Checks the form of a readable name by the rules of its root.
 pub(crate) fn check_label(label: &str, names: &Names) -> Result<(), WalletError> {
-    Ok(label::check(label, names.rules.smallest_label, names.rules.largest_label, &[])?)
+    Ok(label::check(label, names.rules.smallest_label, names.rules.largest_label)?)
 }

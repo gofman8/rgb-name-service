@@ -142,7 +142,7 @@ impl HttpPublisher {
     /// The roots that the publisher names in its document.
     fn served(&self) -> Result<Vec<[u8; 32]>, PublisherError> {
         let document = self.ask(|client, server| client.document(server)).map_err(no_answer)?;
-        Ok(document.paid_root.into_iter().chain(document.free_root).collect())
+        Ok(document.root.into_iter().chain(document.free_root).collect())
     }
 }
 
@@ -182,7 +182,7 @@ impl Publisher for HttpPublisher {
                     return Err(PublisherError::OtherRoot);
                 }
                 let json = proof.to_json().map_err(|e| PublisherError::Refused(e.to_string()))?;
-                self.ask(|client, server| client.add_proof(server, &json)).map_err(refusal)
+                self.ask(|client, server| client.add_proof(server, &proof.name, &json)).map_err(refusal)
             }
             answer => answer.map_err(refusal),
         }
@@ -356,7 +356,7 @@ mod tests {
 
     const GET: &str = "GET /v1/names/alice";
     const PUT: &str = "PUT /v1/names/alice/record";
-    const POST: &str = "POST /v1/proofs";
+    const POST: &str = "POST /v1/names/alice";
     const DOCUMENT: &str = "GET /.well-known/rgb-names.json";
     const NO_SUCH_NAME: &str = r#"{"error":"no-name","reason":"a"}"#;
 
@@ -403,8 +403,7 @@ mod tests {
         let refused = |why: &str| Err(PublisherError::Refused(why.into()));
         assert_eq!(send(&[(PUT, 200, "{}")]), (Ok(()), vec![PUT.into()]));
         let other_holder = r#"{"error":"refused","check":6,"reason":"the text names another holder"}"#;
-        let document =
-            |root: u8| format!(r#"{{"interface":"a","paidRoot":null,"freeRoot":"{}"}}"#, [root; 32].as_hex());
+        let document = |root: u8| format!(r#"{{"interface":"a","root":null,"freeRoot":"{}"}}"#, [root; 32].as_hex());
         for (status, body) in [(404, NO_SUCH_NAME), (422, other_holder)] {
             for (answer, expected) in [
                 ((200, "{}"), Ok(())),
@@ -499,7 +498,7 @@ mod tests {
         let (paid, free) = (root.to_lower_hex_string(), free_root_id(REGTEST).expect("a free root"));
         let serves = |paid: Option<&str>, free: Option<[u8; 32]>| {
             let free = free.map(|id| id.to_lower_hex_string());
-            let document = json!({ "interface": web, "paidRoot": paid, "freeRoot": free });
+            let document = json!({ "interface": web, "root": paid, "freeRoot": free });
             server.answers(&[(DOCUMENT, 200, &document.to_string())]);
         };
         serves(Some(&"ab".repeat(32)), None);

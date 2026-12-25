@@ -582,6 +582,14 @@ fn resold(w: &mut World, alice: &Buyer, dora: &Buyer) {
     assert_eq!(restored.lines().next(), Some(&*held), "{restored}");
 }
 
+/// The proof of a used name that the program writes is good for a node without an index.
+fn proof_of_used(w: &World, dora: &Buyer) {
+    let file = w.folder.path().join("proof");
+    dora.ok(&["name", "proof", "alice", "--out", file.to_str().expect("a path in UTF-8")]);
+    let proof = std::fs::read(&file).expect("a file");
+    rgb_names_e2e::test_names::check_proof_of_used(&w.stack, &w.operator.files, &proof);
+}
+
 fn main() {
     let mut world = World::new();
     let w = &mut world;
@@ -591,6 +599,7 @@ fn main() {
     renewals(w, &alice, &dora);
     restored(w, &alice);
     resold(w, &alice, &dora);
+    proof_of_used(w, &dora);
     let asset = w.asset.clone();
     for buyer in [&carol, &dora] {
         w.give(buyer, &asset, Assignment::Fungible(STOCK));

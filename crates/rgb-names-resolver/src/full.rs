@@ -472,7 +472,7 @@ mod tests {
     fn a_domain_cannot_lead_to_this_computer() {
         let input = input::read("alice@names.example").unwrap();
         let interface = |address: &str| {
-            let document = Document { interface: address.into(), paid_root: None, free_root: None };
+            let document = Document { interface: address.into(), root: None, free_root: None };
             remote_interface(&input, &document).map(|address| address.to_string())
         };
         assert_eq!(interface("https://a.example/names").unwrap(), "https://a.example/names");

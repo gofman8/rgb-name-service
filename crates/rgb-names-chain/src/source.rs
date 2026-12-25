@@ -3,9 +3,8 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use bitcoin::block::Header;
-use bitcoin::{BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
-use rgb_names::address::NameAddresses;
-use rgb_names::replay::Payment;
+use bitcoin::{BlockHash, FeeRate, Network, OutPoint, Transaction, TxOut, Txid};
+use rgbcore::validation::SpvProof;
 
 use crate::chain::at_newest_block;
 use crate::headers::HeaderError;
@@ -33,10 +32,6 @@ pub struct Limits {
     pub call: Duration,
     /// Time for the complete read of one state from an Electrum server.
     pub read: Duration,
-    /// Time for one scan of Bitcoin Core.
-    pub scan: Duration,
-    /// Time to wait while Bitcoin Core runs the scan of another program.
-    pub busy: Duration,
 }
 
 impl Default for Limits {
@@ -47,8 +42,6 @@ impl Default for Limits {
             kept: 16 << 20,
             call: Duration::from_secs(30),
             read: Duration::from_secs(15 * 60),
-            scan: Duration::from_secs(15 * 60),
-            busy: Duration::from_secs(60),
         }
     }
 }
@@ -91,12 +84,6 @@ pub enum SourceError {
     OldTip(u64),
     #[error("the time of the chain tip is {0} s ahead of the clock")]
     FutureTip(u64),
-    #[error("the block filter index has not reached the chain tip: {0}")]
-    FilterIndex(String),
-    #[error("the node runs the scan of another program")]
-    ScanBusy,
-    #[error("the scan of the node did not reach the chain tip")]
-    ScanCut,
     #[error("the history does not have the status that the server gives for it")]
     HistoryCut,
     #[error("the source does not give the transaction {0} of a history")]
@@ -110,11 +97,6 @@ pub enum SourceError {
          makes the history longer, and a server can refuse a long one: another server or an own node can show it"
     )]
     LongHistory { output: OutPoint, why: Box<SourceError> },
-    #[error(
-        "the server does not show the payments to the script {script}: {why}; each payment of a stranger to a script \
-         makes its history longer, and a server can refuse a long one: another server or an own node can show it"
-    )]
-    LongScript { script: ScriptBuf, why: Box<SourceError> },
     #[error("the answer belongs to another chain tip")]
     OtherTip,
     #[error("new blocks arrived during each read")]
@@ -140,13 +122,6 @@ impl Tip {
         let height = self.height.checked_sub(confirmations.saturating_sub(1));
         height.filter(|_| confirmations > 0).ok_or(SourceError::Proof(ProofError::Height))
     }
-}
-
-/// The checked place of a transaction in the chain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Place {
-    pub height: u64,
-    pub index: u32,
 }
 
 /// A confirmed output that no confirmed transaction spends. A transaction in the mempool can spend it.
@@ -175,10 +150,10 @@ pub trait Source: Send + Sync {
     /// The network that the user chose for the source.
     fn network(&self) -> Network;
 
-    /// The server that can hide a payment or a spend, and outside of regtest also invent one. None for an own node.
+    /// The server that can hide a transaction, and outside of regtest also invent one. None for an own node.
     fn server(&self) -> Option<&str>;
 
-    /// True if the user trusts the source to show that a name is free.
+    /// True if the user trusts the source to hide nothing.
     fn is_trusted(&self) -> bool;
 
     /// The chain tip. `now` is the clock in Unix seconds; on regtest the time of the tip does not matter.
@@ -195,20 +170,17 @@ pub trait Source: Send + Sync {
         Err(SourceError::NoAnswer)
     }
 
-    /// Every confirmed payment to the two addresses from the height on, without the commit ages.
-    fn payments(&self, addresses: &NameAddresses, from: u64, tip: &Tip) -> Result<Vec<Payment>, SourceError>;
-
     /// A transaction by its ID. None if the source does not know it. A server is not asked twice for one transaction:
-    /// `place` and `spender` tell if it is still in the chain or the mempool.
+    /// `block_proof` and `spender` tell if it is still in the chain or the mempool.
     fn transaction(&self, txid: &Txid) -> Result<Option<Transaction>, SourceError>;
 
-    /// The proven place of a transaction. None if it is not confirmed.
-    fn place(&self, txid: &Txid, tip: &Tip) -> Result<Option<Place>, SourceError>;
+    /// The checked block proof of a transaction. None if it is not confirmed.
+    fn block_proof(&self, txid: &Txid, tip: &Tip) -> Result<Option<SpvProof>, SourceError>;
 
-    /// The unspent outputs with one of the scripts. A server stops after `gap` scripts in a row without a history,
-    /// and an own node looks for every script. A script whose history a server refuses gives
-    /// [`SourceError::LongScript`].
-    fn unspent(&self, scripts: &[ScriptBuf], gap: usize, tip: &Tip) -> Result<Vec<Unspent>, SourceError>;
+    /// The proven height of a transaction. None if it is not confirmed.
+    fn height(&self, txid: &Txid, tip: &Tip) -> Result<Option<u64>, SourceError> {
+        Ok(self.block_proof(txid, tip)?.map(|proof| proof.block_height.get().into()))
+    }
 
     /// What the source shows about one output. A server that leaves a known output out without a reason gives an error.
     fn output(&self, outpoint: &OutPoint, tip: &Tip) -> Result<OutputState, SourceError>;

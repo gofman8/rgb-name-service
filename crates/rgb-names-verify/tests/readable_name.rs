@@ -3,15 +3,16 @@ use bitcoin::Network;
 use rgb_names::audit_log::file;
 use rgb_names::label::LabelError;
 use rgb_names::root::RootError;
-use rgb_names::text::RecordKey;
+use rgb_names::select::{NoAnswer, Refused};
+use rgb_names::text::{RecordKey, Signed, Signer, Statement, TextError};
 use rgb_names_chain::SourceError;
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_testkit::operator::key_pair;
 use rgb_names_testkit::token::{NOW, pay};
 use rgb_names_testkit::{Asked, NETWORK, Operator, Owner, RULE_SET, SoldName, TestSource, entry, regtest_rules, sale};
 use rgb_names_verify::logs::{Copy, Says};
-use rgb_names_verify::readable::{Logs, verify};
-use rgb_names_verify::{Proof, Reason, Refusal, TokenFault, check};
+use rgb_names_verify::readable::{Logs, prove, verify};
+use rgb_names_verify::{NoRecord, Proof, Reason, Refusal, TextFault, TokenFault, check};
 use rgbstd::{ChainNet, Operation};
 
 const START: u32 = 1_000;
@@ -256,6 +257,33 @@ fn a_pruned_node_answers_every_question() {
 }
 
 #[test]
+fn a_history_with_the_proofs_of_the_holder_needs_no_index() {
+    let name = moved();
+    let bare = without_proofs(&name).consignment.unwrap();
+    let pruned = source(&name, |s| s.pruned = true);
+    let holder = |consignment| name.verify(&pruned, &Proof { consignment: Some(consignment), ..name.proof() });
+    assert_eq!(holder(bare.clone()).unwrap_err().check, check::TOKEN);
+    let of_node = prove(&name.source(), &bare, NOW).unwrap();
+    assert_eq!(Some(&of_node), name.consignment().as_ref());
+    assert_eq!(holder(of_node.clone()).unwrap().holder.output.outpoint, name.token.coin);
+    // a server of a holder gives the same, and a new block starts again
+    assert_eq!(prove(&server(&name, true), &bare, NOW), Ok(of_node.clone()));
+    assert_eq!(prove(&source(&name, |s| s.blocks_behind = vec![1]), &bare, NOW), Ok(of_node.clone()));
+
+    // a source that does not show the block takes an old proof away
+    let first = name.token.bundles[0].tx.compute_txid();
+    let part = prove(&source(&name, |s| s.hidden = Some(first)), &of_node, NOW).unwrap();
+    let proofs = |bytes: &[u8]| {
+        let history = file::load(bytes, bytes.len()).unwrap();
+        history.bundles.iter().map(|witness| witness.spv_proof.is_some()).collect::<Vec<_>>()
+    };
+    assert_eq!([&bare, &of_node, &part].map(|file| proofs(file)), [[false; 2], [true; 2], [false, true]]);
+    let refusal = prove(&source(&name, |s| s.fails_at = Some(1)), &bare, NOW).unwrap_err();
+    assert_eq!((refusal.check, refusal.reason), (check::TOKEN, SourceError::TimeOut.into()));
+    assert!(prove(&name.source(), &bare[1..], NOW).unwrap_err().to_string().contains("no RGB file"));
+}
+
+#[test]
 fn a_server_without_trust_proves_a_fault_and_no_holder() {
     let mut name = moved();
     let proof = name.proof();
@@ -287,6 +315,51 @@ fn a_source_of_another_network_gets_no_question() {
         assert_eq!((refusal.check, refusal.reason.clone()), (check::LOG, SourceError::Network.into()));
         assert!(refusal.is_unknown() && other.asked().is_empty());
     }
+}
+
+#[test]
+fn each_text_that_does_not_count_has_its_reason() {
+    let mut name = sold();
+    let key = key_pair(31);
+    let record_key = RecordKey::Bip340(key.x_only_public_key().0);
+    let under = |name: &SoldName, delegation: &Signed| {
+        let signer = Signer::Delegation(delegation.statement().digest());
+        let body = name.record(5).statement().body.clone();
+        Statement { signer, ..name.statement(5, body) }.sign_bip340(&key).unwrap()
+    };
+    // the first holder signed these texts
+    let (old, record) = (name.delegation(1, record_key), name.record(9));
+    let of_old = under(&name, &old);
+    name.move_to(Owner::new(22));
+    let source = name.source();
+    let with = |texts: &[&Signed], more: &[String]| {
+        let texts = texts.iter().map(|text| text.encode()).chain(more.iter().cloned()).collect();
+        name.verify(&source, &Proof { texts, ..name.proof() })
+    };
+    let expected: [TextFault; 4] = [
+        Refused::OtherHolder.into(),
+        Refused::NotInForce.into(),
+        Refused::OtherHolder.into(),
+        TextError::NoSignature.into(),
+    ];
+    let expected = NoRecord { why: NoAnswer::NoRecord, texts: expected.into_iter().enumerate().collect() };
+    let refusal = with(&[&old, &of_old, &record], &["no text".into()]).unwrap_err();
+    assert_eq!((refusal.check, refusal.reason), (check::RECORD, expected.into()));
+
+    let new = name.delegation(1, record_key);
+    let signed = under(&name, &new);
+    let good = with(&[&old, &new, &signed], &[]).unwrap().selected;
+    assert_eq!((&good.record, &good.delegation), (&signed, &Some(new.clone())));
+    // the texts of a stranger do not take the answer away
+    let junk: Vec<_> = (0..1_000).map(|n| n.to_string()).collect();
+    assert_eq!(with(&[&old, &new, &signed], &junk).unwrap().selected, good);
+    // a delegation that has ended gives no record, also one that lives longer
+    let ended = Statement { expires: NOW, ..new.statement().clone() };
+    let ended = name.owner.sign(ended);
+    let signed = under(&name, &ended);
+    assert!(signed.statement().expires > NOW);
+    let expected = NoRecord { why: NoAnswer::NoRecord, texts: vec![(1, Refused::NotInForce.into())] };
+    assert_eq!(with(&[&ended, &signed], &[]).unwrap_err().reason, expected.into());
 }
 
 #[test]

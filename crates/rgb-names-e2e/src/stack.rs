@@ -25,6 +25,8 @@ const WALLET: &str = "wallet/miner";
 const FIRST_PROXY: u16 = 20;
 const POLL: Duration = Duration::from_millis(100);
 const LIMIT: Duration = Duration::from_secs(60);
+/// One call mines at most this number of blocks, because a call has a time limit.
+const MINED: u64 = 100;
 /// The mempool of Bitcoin Core forgets a transaction before this many seconds.
 const FORGET: u64 = 15 * 24 * 60 * 60;
 /// The payment for which a node looks at its mempool.
@@ -169,7 +171,10 @@ impl Stack {
 
     /// Mines blocks with the transactions of the mempool.
     pub fn mine(&self, blocks: u64) {
-        self.rpc("generatetoaddress", json!([blocks, self.new_address()]));
+        let address = self.new_address();
+        for done in (0..blocks).step_by(MINED as usize) {
+            self.rpc("generatetoaddress", json!([MINED.min(blocks - done), address]));
+        }
     }
 
     pub fn mine_until(&self, height: u64) {

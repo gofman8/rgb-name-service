@@ -177,7 +177,7 @@ impl Name {
         let broken = || StoreError::Broken("the output of a readable name");
         let output: OutPoint = deserialize(self.output.as_ref().ok_or_else(broken)?).map_err(|_| broken())?;
         let script = ScriptBuf::from_bytes(self.script.clone().ok_or_else(broken)?);
-        Ok(Context::paid(root, roots.network, &self.name, output, script))
+        Ok(Context::readable(root, roots.network, &self.name, output, script))
     }
 
     /// None if the publisher does not serve the root of the name.

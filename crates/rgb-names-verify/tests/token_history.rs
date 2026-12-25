@@ -192,8 +192,8 @@ fn every_transaction_of_a_history_needs_its_own_place() {
     let shows_no_place = source(&|s| s.hidden = Some(first));
     let expected = check(&name, &shows_no_place, &history(&name)).unwrap();
     assert_eq!(expected.output.outpoint, name.token.coin);
-    let asks_for_place = |source: &TestSource| source.asked().contains(&Asked::Place(first));
-    assert!(!asks_for_place(&shows_no_place), "a good block proof is enough");
+    let asks_for_proof = |source: &TestSource| source.asked().contains(&Asked::BlockProof(first));
+    assert!(!asks_for_proof(&shows_no_place), "a good block proof is enough");
 
     let good = name.operator.chain.proof(&first).unwrap();
     let forged = |change: &dyn Fn(&mut rgbstd::containers::SpvProof)| {
@@ -224,7 +224,7 @@ fn every_transaction_of_a_history_needs_its_own_place() {
         bundles[0].spv_proof = proof;
         let forged = with(&name, bundles);
         let result = check(&name, &shows_no_place, &forged);
-        assert!(asks_for_place(&shows_no_place));
+        assert!(asks_for_proof(&shows_no_place));
         let refusal = result.unwrap_err();
         let is_refused = refusal.reason == TokenFault::NotConfirmed(first).into();
         holds("REQ-49", "token-transactions-checked", is_refused, format!("{what}: {refusal}"));
@@ -672,6 +672,7 @@ fn a_token_on_an_output_that_never_existed_has_no_holder() {
 #[test]
 fn a_long_history_asks_for_one_header_for_each_transaction() {
     let mut name = moved(0);
+    let before = name.source();
     for n in 1..=300 {
         let tx = name.token.move_to(&name.owner.script.clone());
         name.operator.send(&tx);
@@ -687,4 +688,8 @@ fn a_long_history_asks_for_one_header_for_each_transaction() {
     let headers = asked.iter().filter(|asked| matches!(asked, Asked::Header(_))).count();
     // one more for the log, and the newest block twice and the output three times
     assert_eq!((headers, asked.len()), (301, 306));
+    // a source with none of the transactions gets only one question about them
+    let refusal = check(&name, &before, &history(&name)).unwrap_err();
+    assert!(matches!(refusal.reason, Reason::Token(TokenFault::NotConfirmed(_))), "{refusal}");
+    assert_eq!(before.asked().iter().filter(|asked| matches!(asked, Asked::BlockProof(_))).count(), 1);
 }

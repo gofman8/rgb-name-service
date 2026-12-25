@@ -1,20 +1,21 @@
 //! Readable names whose tokens wallets of rgb-lib make, hold and move.
+use std::io::Cursor;
+
 use bitcoin::{OutPoint, ScriptBuf, Transaction};
-use rgb_names::audit_log::{FirstCoin, Line, file};
+use rgb_names::audit_log::{FirstCoin, Line};
+use rgb_names::clock::now;
+use rgb_names::spec::RULE_SET;
 use rgb_names::text::{Body, Signed, Signer, Statement};
 use rgb_names::token::{details, sale_of};
-use rgb_names_testkit::chain;
-use rgb_names_verify::Proof;
+use rgb_names_verify::log_files::LogFiles;
+use rgb_names_verify::logs::Known;
+use rgb_names_verify::{Proof, check, readable};
 use rgbstd::ContractId;
-use rgbstd::containers::SpvProof;
-use serde_json::json;
+use rgbstd::containers::{FileContent, Transfer};
 
-use crate::AssetWallet;
 use crate::asset_wallet::script_of;
 use crate::stack::Node;
-
-/// The most bytes of the history of a token in a scenario.
-const MAX_HISTORY: usize = 1 << 20;
+use crate::{AssetWallet, Stack};
 
 /// A name as the holder of its token has it.
 #[derive(Clone)]
@@ -79,22 +80,33 @@ impl TestName {
 
     /// The history gets the block proof of each transaction. The node has an index.
     pub fn prove(&mut self, node: &Node) {
-        let Some(consignment) = &mut self.consignment else { return };
-        let mut history = file::load(consignment, MAX_HISTORY).expect("a transfer file");
-        for witness in &mut history.bundles {
-            witness.spv_proof = Some(block_proof(node, &witness.tx));
-        }
-        *consignment = file::save(&history).expect("a transfer file");
+        let prove = |history: Vec<u8>| readable::prove(&node.core(), &history, now()).expect("the node answers");
+        self.consignment = self.consignment.take().map(prove);
     }
 }
 
-/// The block proof of a transaction with a block.
-fn block_proof(node: &Node, tx: &Transaction) -> SpvProof {
-    let txid = tx.compute_txid();
-    let known = node.rpc("getrawtransaction", json!([txid, 1]));
-    let hash = serde_json::from_value(known["blockhash"].clone()).expect("a block hash");
-    let (height, block) = node.core().block(&hash).expect("a block");
-    let ids: Vec<_> = block.txdata.iter().map(Transaction::compute_txid).collect();
-    let position = ids.iter().position(|id| *id == txid).expect("the block has the transaction");
-    chain::block_proof(height as u32, &ids, position).expect("a transaction of the block")
+/// Checks the JSON of a proof whose token moved: a node without an index needs the block proofs of the history, and an
+/// Electrum server gives the same ones. From now on the second node has no index.
+pub fn check_proof_of_used(stack: &Stack, files: &LogFiles, json: &[u8]) {
+    let proof = Proof::from_json(json).expect("a proof");
+    let history = proof.consignment.as_deref().expect("a token that moved");
+    let mut unproven = Transfer::load(Cursor::new(history)).expect("a consignment");
+    for witness in &mut unproven.bundles {
+        witness.spv_proof = None;
+    }
+    let mut bare = vec![];
+    unproven.save(&mut bare).expect("a consignment");
+    let by_server = readable::prove(&stack.electrum(true), &bare, now()).expect("the server answers");
+    assert_eq!(by_server, history);
+
+    stack.prune_second();
+    stack.wait_same_tip();
+    let (network, root, known) = (files.network(), files.root(), Known::default());
+    let logs = readable::Logs { network, root, rule_set: &RULE_SET, copy: files.copy(), known: &known };
+    let holder = |history: &[u8]| {
+        let proof = Proof { consignment: Some(history.to_vec()), ..proof.clone() };
+        readable::holder(&stack.second().core(), &logs, &proof, now()).map_err(|refusal| refusal.check)
+    };
+    assert!(holder(history).is_ok(), "{:?}", holder(history));
+    assert_eq!(holder(&bare).unwrap_err(), check::TOKEN);
 }

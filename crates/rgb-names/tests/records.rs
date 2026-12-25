@@ -55,7 +55,7 @@ fn script(key: &Keypair) -> ScriptBuf {
 
 fn paid() -> Party {
     let holder = Keypair::from_secret_key(&Secp256k1::new(), &SecretKey::from_slice(&[7; 32]).unwrap());
-    let context = Context::paid([1; 32], ChainNet::BitcoinRegtest, "alice", output(9, 1), script(&holder));
+    let context = Context::readable([1; 32], ChainNet::BitcoinRegtest, "alice", output(9, 1), script(&holder));
     Party { context, holder }
 }
 
@@ -128,7 +128,7 @@ fn golden_context(golden: &Value, holder: &str) -> Context {
     let signer = text(holder, "signer");
     if let Some(outpoint) = signer.strip_prefix("utxo:") {
         let script = ScriptBuf::from_hex(text(holder, "script")).unwrap();
-        Context::paid(root, ChainNet::BitcoinRegtest, text(holder, "name"), outpoint.parse().unwrap(), script)
+        Context::readable(root, ChainNet::BitcoinRegtest, text(holder, "name"), outpoint.parse().unwrap(), script)
     } else {
         Context::free(root, ChainNet::BitcoinRegtest, signer.strip_prefix("key:").unwrap().parse().unwrap())
     }
@@ -518,7 +518,7 @@ fn texts_for_another_name_are_refused() {
     let fact = format!("record {} and delegation {} for {}", digests[0], digests[1], party.context.signer());
     equal("REQ-116", "own-texts-ok", check(&party.context), (Ok(()), Ok(())), fact);
     let paid = |root: u8, label: &str, vout: u32, holder: &Keypair| {
-        Context::paid([root; 32], ChainNet::BitcoinRegtest, label, output(9, vout), script(holder))
+        Context::readable([root; 32], ChainNet::BitcoinRegtest, label, output(9, vout), script(holder))
     };
     assert_eq!(check(&paid(1, "alice", 1, &party.holder)), (Ok(()), Ok(())));
     for (case, context, why) in [
@@ -627,7 +627,7 @@ fn a_text_of_one_kind_is_no_other_kind() {
     equal("REQ-61", "each-kind-as-itself-ok", found, (itself.clone(), itself), fact);
 
     // the readable name has the text of the alias as its label
-    let as_paid = Context::paid(root, network, free.context.name(), output(9, 1), script(&key));
+    let as_paid = Context::readable(root, network, free.context.name(), output(9, 1), script(&key));
     refused("REQ-61", "free-record-as-paid-refused", as_paid.check_record(None, &of_free), "names another holder");
     let relabeled = Statement { name: "alice".into(), ..of_free.statement().clone() };
     refused("REQ-61", "free-record-as-paid-refused", relabeled.sign_bip340(&key), "of a readable name is a name key");

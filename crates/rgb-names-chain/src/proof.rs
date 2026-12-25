@@ -1,6 +1,8 @@
 //! Proves the place of a transaction in a block.
 use std::collections::BTreeSet;
+use std::num::NonZeroU32;
 
+use amplify::confinement::Confined;
 use bitcoin::block::Header;
 use bitcoin::hashes::{Hash, HashEngine, sha256d};
 use bitcoin::{Block, BlockHash, Transaction, TxMerkleNode, Txid};
@@ -68,6 +70,26 @@ impl BlockProof<'_> {
     }
 }
 
+/// The proof that a block at this height with these transactions has this one. None: the block does not have it, or it is
+/// the first block of the chain.
+pub fn block_proof(height: u32, ids: &[Txid], txid: &Txid) -> Option<SpvProof> {
+    let position = ids.iter().position(|id| id == txid)?;
+    let mut row: Vec<_> = ids.iter().map(|id| id.to_raw_hash()).collect();
+    let (mut at, mut merkle) = (position, vec![]);
+    while row.len() > 1 {
+        // a row with an odd length repeats its last hash
+        row.extend((row.len() % 2 == 1).then(|| row[row.len() - 1]));
+        merkle.push(TxMerkleNode::from_raw_hash(row[at ^ 1]));
+        row = row.chunks(2).map(|pair| parent(pair[0], pair[1])).collect();
+        at /= 2;
+    }
+    Some(SpvProof {
+        block_height: NonZeroU32::new(height)?,
+        pos: position.try_into().ok()?,
+        merkle: Confined::try_from(merkle).ok()?,
+    })
+}
+
 pub fn check_id(tx: &Transaction, txid: &Txid) -> Result<(), ProofError> {
     if tx.compute_txid() == *txid { Ok(()) } else { Err(ProofError::TransactionId) }
 }
@@ -119,9 +141,6 @@ pub fn check_block(block: &Block, hash: &BlockHash) -> Result<(), ProofError> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
-
-    use amplify::confinement::Confined;
     use bitcoin::blockdata::constants::genesis_block;
     use bitcoin::{Amount, Network, OutPoint, ScriptBuf, TxIn, TxOut, absolute, merkle_tree, transaction};
     use rgb_names_check::equal;
@@ -170,10 +189,14 @@ mod tests {
             let (branches, root) = branches(count);
             let own = merkle_tree::calculate_root((0..count).map(|n| txid(n).to_raw_hash()));
             assert_eq!(own, Some(root.to_raw_hash()));
+            let ids: Vec<_> = (0..count).map(txid).collect();
             for (n, branch) in branches.iter().enumerate() {
+                let proof = block_proof(7, &ids, &ids[n]).expect("a transaction of the block");
+                assert_eq!((proof.block_height.get(), proof.pos, &proof.merkle[..]), (7, n as u32, &branch[..]));
                 let good: Vec<_> = (0..200).filter(|i| check_branch(&txid(n), *i, branch, &root).is_ok()).collect();
                 assert_eq!(good, [u32::try_from(n).expect("an index")], "{count} transactions");
             }
+            assert_eq!((block_proof(7, &ids, &txid(count)), block_proof(0, &ids, &ids[0])), (None, None));
         }
     }
 

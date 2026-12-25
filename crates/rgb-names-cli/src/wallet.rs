@@ -228,7 +228,7 @@ struct NewWallet {
     /// Trust the Electrum server to show every payment of a log coin
     #[arg(long)]
     trust_electrum: bool,
-    /// RPC interface of an own Bitcoin Core with -txindex and -blockfilterindex, which shows the state of names
+    /// RPC interface of an own Bitcoin Core with -txindex, which shows the state of names
     #[arg(long, value_name = "URL", requires = "core_login")]
     core: Option<String>,
     /// File with user:password for Bitcoin Core, such as its cookie file

@@ -9,7 +9,7 @@ use rgb_names_chain::{Source, SourceError, Tip, Unspent};
 use rgbstd::{ChainNet, ContractId, Operation};
 
 use crate::history::check_network;
-use crate::holder::token_output;
+use crate::holder::{self, token_output};
 use crate::logs::{self, Copy, Held, Known, ReadError, Says};
 use crate::{Proof, Reason, Refusal, check, record};
 
@@ -52,7 +52,7 @@ pub fn verify(source: &dyn Source, logs: &Logs, proof: &Proof, now: u64) -> Resu
     let holder = holder(source, logs, proof, now)?;
     let Unspent { outpoint, output, .. } = &holder.output;
     let root = logs.root.to_byte_array();
-    let context = Context::paid(root, logs.network, &proof.name, *outpoint, output.script_pubkey.clone());
+    let context = Context::readable(root, logs.network, &proof.name, *outpoint, output.script_pubkey.clone());
     let selected = record::select(&context, &proof.texts, now).map_err(|e| e.by(source))?;
     Ok(Verified { holder, selected })
 }
@@ -63,11 +63,17 @@ pub fn holder(source: &dyn Source, logs: &Logs, proof: &Proof, now: u64) -> Resu
     // without the log of the root the numbers of its rules are not known
     let rules = logs.copy.logs.get(&logs.root).map(|log| log.rules());
     let (min, max) = rules.map_or((1, MAX_LABEL as u8), |rules| (rules.smallest_label, rules.largest_label));
-    label::check(&proof.name, min, max, &[]).map_err(|e| Refusal::new(check::LABEL, e))?;
+    label::check(&proof.name, min, max).map_err(|e| Refusal::new(check::LABEL, e))?;
     let holder = check_network(source, logs.network)
         .map_err(Refusal::from)
         .and_then(|()| at_newest_block(source, now, |chain| holder_at(source, chain, logs, proof)));
     holder.map_err(|e| e.by(source))
+}
+
+/// The history of a token with the block proof that the source shows for each transaction. With these proofs a verifier
+/// needs no index of the transactions.
+pub fn prove(source: &dyn Source, consignment: &[u8], now: u64) -> Result<Vec<u8>, Refusal> {
+    holder::prove(source, consignment, now).map_err(|e| Refusal::new(check::TOKEN, e).by(source))
 }
 
 fn check_root(logs: &Logs, found: [u8; 32]) -> Result<(), RootError> {

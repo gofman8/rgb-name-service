@@ -91,7 +91,7 @@ struct Change {
 pub fn round(publisher: &Publisher, other: &Other) -> Result<bool, CopyError> {
     let document = other.client.document(&other.address)?;
     let same = |own: Option<[u8; 32]>, other| own.is_some() && own == other;
-    let readable = same(publisher.roots.log_root(), document.paid_root);
+    let readable = same(publisher.roots.log_root(), document.root);
     let free = same(publisher.roots.free, document.free_root);
     if !readable && !free {
         return Err(CopyError::OtherRoots);

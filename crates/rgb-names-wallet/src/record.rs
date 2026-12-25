@@ -517,7 +517,7 @@ impl Wallet {
                 continue;
             }
             if proof.is_none() {
-                proof = Some(self.proof_of(signing)?);
+                proof = Some(self.proof_of(signing, now)?);
             }
             let publisher = self.publishers.iter().find(|publisher| publisher.address() == address);
             let sent = publisher.zip(proof.as_ref());

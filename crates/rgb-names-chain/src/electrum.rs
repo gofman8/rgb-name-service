@@ -1,19 +1,20 @@
-//! An Electrum server as the source. The program checks headers, IDs and Merkle branches. The server can hide a payment,
-//! and outside of regtest it can also invent one.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+//! An Electrum server as the source. The program checks headers, IDs and Merkle branches. The server can hide a
+//! transaction, and outside of regtest it can also invent one.
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::{self, ErrorKind, Read, Write as _};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::num::NonZeroU32;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use amplify::confinement::Confined;
 use bitcoin::block::Header;
 use bitcoin::consensus::encode::{deserialize, serialize_hex};
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::hex::FromHex;
 use bitcoin::{BlockHash, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxMerkleNode, TxOut, Txid};
-use rgb_names::address::NameAddresses;
-use rgb_names::replay::{Payment, payments};
+use rgbcore::validation::SpvProof;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -23,7 +24,7 @@ use crate::checkpoint::Checkpoint;
 use crate::headers::Headers;
 use crate::proof::{ProofError, check_branch, check_id, check_size};
 use crate::source::{
-    Limits, OutputState, Place, Source, SourceError, Tip, Unspent, check_age, counted, fee_rate, read_start, spendable,
+    Limits, OutputState, Source, SourceError, Tip, Unspent, check_age, counted, fee_rate, read_start, spendable,
 };
 
 const PROTOCOL: &str = "1.4";
@@ -386,8 +387,8 @@ impl State {
         Err(SourceError::HistoryCut)
     }
 
-    /// Proves that the block at the height holds the transaction, and gives its position.
-    fn prove(&mut self, tx: &Transaction, height: u64) -> Result<u32, SourceError> {
+    /// Proves that the block at the height holds the transaction.
+    fn prove(&mut self, tx: &Transaction, height: u64) -> Result<SpvProof, SourceError> {
         check_size(tx)?;
         let txid = tx.compute_txid();
         if height < self.headers.base() {
@@ -400,7 +401,8 @@ impl State {
         if merkle.len() != self.levels(height, &header)? {
             return Err(ProofError::Length.into());
         }
-        Ok(pos)
+        let block_height = u32::try_from(height).ok().and_then(NonZeroU32::new).ok_or(ProofError::Height)?;
+        Ok(SpvProof { block_height, pos, merkle: Confined::try_from(merkle).map_err(|_| ProofError::Position)? })
     }
 
     /// The length of the branch of the coinbase transaction. No inner node has the form of such a transaction.
@@ -420,30 +422,6 @@ impl State {
 
     fn listed_unspent(&mut self, script: &ScriptBuf) -> Result<Vec<Listed>, SourceError> {
         self.call("blockchain.scripthash.listunspent", json!([script_hash(script)]))
-    }
-
-    /// The outputs with the script that no confirmed transaction spends.
-    fn unspent_of(&mut self, script: &ScriptBuf, history: &[Entry]) -> Result<Vec<Unspent>, SourceError> {
-        let heights = confirmed(history);
-        let listed = self.listed_unspent(script)?;
-        let mut outpoints: BTreeSet<_> =
-            listed.iter().filter(|o| o.height > 0).map(|o| OutPoint { txid: o.tx_hash, vout: o.tx_pos }).collect();
-        // the list leaves out an output that a transaction in the mempool spends
-        for entry in history.iter().filter(|e| e.height <= 0) {
-            let spent = self.transaction(&entry.tx_hash)?.map(|tx| tx.input).unwrap_or_default();
-            outpoints.extend(spent.iter().map(|i| i.previous_output).filter(|o| heights.contains_key(&o.txid)));
-        }
-        let mut found = vec![];
-        for outpoint in outpoints {
-            let height = *heights.get(&outpoint.txid).ok_or(SourceError::HistoryCut)?;
-            let tx = self.listed(&outpoint.txid)?;
-            let Some(output) = spendable(&tx, outpoint.vout).filter(|output| output.script_pubkey == *script) else {
-                continue;
-            };
-            self.prove(&tx, height)?;
-            found.push(Unspent { outpoint, output: output.clone(), height });
-        }
-        Ok(found)
     }
 
     /// The state of one output. [`PROTOCOL`] can ask only for a script, so each payment to the script makes the answer
@@ -622,32 +600,11 @@ impl Source for Electrum {
         Ok(state.headers.at(height).copied())
     }
 
-    fn payments(&self, addresses: &NameAddresses, from: u64, tip: &Tip) -> Result<Vec<Payment>, SourceError> {
-        let mut state = self.state();
-        let mut heights = BTreeSet::new();
-        for script in [&addresses.claim, &addresses.renewal] {
-            heights.extend(confirmed(&state.history(script)?).into_iter().map(|(txid, height)| (height, txid)));
-        }
-        let mut found = vec![];
-        for (height, txid) in heights.into_iter().filter(|(height, _)| *height >= from) {
-            if height > tip.height {
-                return Err(SourceError::OtherTip);
-            }
-            let tx = state.listed(&txid)?;
-            // the history also names the transactions that spend a payment
-            if payments(&tx, height, 0, addresses).is_empty() {
-                continue;
-            }
-            found.extend(payments(&tx, height, state.prove(&tx, height)?, addresses));
-        }
-        Ok(found)
-    }
-
     fn transaction(&self, txid: &Txid) -> Result<Option<Transaction>, SourceError> {
         self.state().transaction(txid)
     }
 
-    fn place(&self, txid: &Txid, tip: &Tip) -> Result<Option<Place>, SourceError> {
+    fn block_proof(&self, txid: &Txid, tip: &Tip) -> Result<Option<SpvProof>, SourceError> {
         let mut state = self.state();
         let Some(Verbose { hex, blockhash: Some(hash), confirmations: Some(count @ 1..) }) = state.verbose(txid)?
         else {
@@ -658,28 +615,7 @@ impl Source for Electrum {
         let from = tip.height_of(count)?;
         let height = (from..=tip.height).take(READS).find(|height| state.headers.hash_at(*height) == Some(hash));
         let height = height.ok_or(ProofError::Height)?;
-        Ok(Some(Place { height, index: state.prove(&tx, height)? }))
-    }
-
-    fn unspent(&self, scripts: &[ScriptBuf], gap: usize, _tip: &Tip) -> Result<Vec<Unspent>, SourceError> {
-        let mut state = self.state();
-        let (mut found, mut unused) = (vec![], 0);
-        for script in scripts {
-            let history = state.history(script).map_err(|e| match e {
-                e if is_too_long(&e) => SourceError::LongScript { script: script.clone(), why: Box::new(e) },
-                e => e,
-            })?;
-            if history.is_empty() {
-                unused += 1;
-                if unused >= gap {
-                    break;
-                }
-                continue;
-            }
-            unused = 0;
-            found.extend(state.unspent_of(script, &history)?);
-        }
-        Ok(found)
+        Ok(Some(state.prove(&tx, height)?))
     }
 
     fn output(&self, outpoint: &OutPoint, _tip: &Tip) -> Result<OutputState, SourceError> {
@@ -730,12 +666,15 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use bitcoin::absolute::LockTime;
     use bitcoin::blockdata::constants::genesis_block;
-    use bitcoin::{Amount, TxIn};
+    use bitcoin::{Amount, Block, TxIn};
     use rgb_names_testkit::server::{self, Answer, unknown_transaction};
 
     use super::*;
     use crate::headers::HeaderError;
+    use crate::node::Core;
+    use crate::proof::{BlockProof, block_proof};
     use crate::source::{MAX_TIP_AGE, MAX_TIP_LEAD};
 
     /// The transaction that a new connection asks for.
@@ -743,16 +682,19 @@ mod tests {
         Txid::from_byte_array([0xff; 32])
     }
 
+    fn mined(mut header: Header) -> Header {
+        while header.validate_pow(header.target()).is_err() {
+            header.nonce += 1;
+        }
+        header
+    }
+
     /// The headers of a regtest chain with this number of blocks behind the first one.
     fn chain(blocks: usize) -> Vec<Header> {
         let mut headers = vec![genesis_block(Network::Regtest).header];
         for n in 0..blocks {
             let last = headers[n];
-            let mut header = Header { prev_blockhash: last.block_hash(), time: last.time + 1, ..last };
-            while header.validate_pow(header.target()).is_err() {
-                header.nonce += 1;
-            }
-            headers.push(header);
+            headers.push(mined(Header { prev_blockhash: last.block_hash(), time: last.time + 1, ..last }));
         }
         headers
     }
@@ -824,7 +766,7 @@ mod tests {
     fn kept_transactions_have_a_limit() {
         let tx = |n: u32| Transaction {
             version: bitcoin::transaction::Version::TWO,
-            lock_time: bitcoin::absolute::LockTime::from_consensus(n),
+            lock_time: LockTime::from_consensus(n),
             input: vec![],
             output: vec![],
         };
@@ -899,7 +841,7 @@ mod tests {
         fn new() -> Self {
             let tx = |previous_output| Transaction {
                 version: bitcoin::transaction::Version::TWO,
-                lock_time: bitcoin::absolute::LockTime::ZERO,
+                lock_time: LockTime::ZERO,
                 input: vec![TxIn { previous_output, ..Default::default() }],
                 output: vec![
                     TxOut { value: Amount::ZERO, script_pubkey: ScriptBuf::new_op_return([1]) },
@@ -989,9 +931,8 @@ mod tests {
     #[test]
     fn a_long_history_loads_no_more_transactions() {
         let sent = Sent::new();
-        let filler: Vec<_> = (0..500)
-            .map(|n| Transaction { lock_time: bitcoin::absolute::LockTime::from_consensus(n), ..sent.other.clone() })
-            .collect();
+        let filler: Vec<_> =
+            (0..500).map(|n| Transaction { lock_time: LockTime::from_consensus(n), ..sent.other.clone() }).collect();
         for count in [0, 10, 500] {
             let mut history: Vec<_> = filler.iter().take(count).map(|tx| (tx, 1)).collect();
             history.extend([(&sent.coin, 1), (&sent.spend, 0)]);
@@ -1047,6 +988,112 @@ mod tests {
         for waiting in [false, true] {
             let result = server.is_unspent(&sent.output(1), waiting, &tip);
             assert_eq!(result, Err(SourceError::NoTrust(address.clone())));
+        }
+    }
+
+    /// A chain whose last block has a coinbase transaction, `sent.coin` and three others.
+    fn with_block(sent: &Sent) -> (Vec<Header>, Block) {
+        let other = |n| Transaction { lock_time: LockTime::from_consensus(n), ..sent.other.clone() };
+        let mut coinbase = other(0);
+        coinbase.input[0].previous_output = OutPoint::null();
+        let txdata = vec![coinbase, other(1), other(2), sent.coin.clone(), other(3)];
+        let mut headers = chain(2);
+        let mut block = Block { header: headers[2], txdata };
+        block.header.merkle_root = block.compute_merkle_root().expect("a transaction");
+        block.header = mined(block.header);
+        headers[2] = block.header;
+        (headers, block)
+    }
+
+    /// What both sources say about a transaction of the block.
+    fn place_of(block: &Block, params: &Value) -> Answer {
+        let Some(tx) = block.txdata.iter().find(|tx| json!(tx.compute_txid()) == params[0]) else {
+            return unknown_transaction();
+        };
+        if params[1] == json!(true) || params[1] == json!(1) {
+            return Ok(json!({ "hex": serialize_hex(tx), "blockhash": block.block_hash(), "confirmations": 1 }));
+        }
+        Ok(json!(serialize_hex(tx)))
+    }
+
+    fn node_of(block: Block) -> Core {
+        let url = server::node(move |method, params| match method {
+            "getrawtransaction" => place_of(&block, params),
+            "getblock" => Ok(json!(serialize_hex(&block))),
+            "getblockheader" => Ok(json!({ "height": 2 })),
+            "getblockhash" => Ok(json!(block.block_hash())),
+            method => panic!("{method}"),
+        });
+        Core::new(&url, "user", "password", Network::Regtest, Limits::default())
+    }
+
+    /// The server moves each transaction by `shift` positions.
+    fn server_of(headers: Vec<Header>, block: Block, shift: u32) -> Electrum {
+        let ids: Vec<_> = block.txdata.iter().map(Transaction::compute_txid).collect();
+        let address = server::electrum(move |method, params| match method {
+            "blockchain.transaction.get" if params[0] != json!(first()) => place_of(&block, params),
+            "blockchain.transaction.get_merkle" => {
+                let txid = serde_json::from_value(params[0].clone()).expect("a transaction ID");
+                let SpvProof { pos, merkle, .. } = block_proof(2, &ids, &txid).expect("a transaction of the block");
+                Ok(json!({ "pos": pos + shift, "merkle": merkle.to_vec(), "block_height": 2 }))
+            }
+            "blockchain.transaction.id_from_pos" if params[0] == json!(2) => {
+                let proof = block_proof(2, &ids, &ids[0]).expect("a transaction of the block");
+                Ok(json!({ "tx_hash": ids[0], "merkle": proof.merkle.to_vec() }))
+            }
+            _ => headers_of(&headers, method, params),
+        });
+        let server = regtest(&address, false).expect("a server");
+        server.tip(0).expect("a tip");
+        server
+    }
+
+    #[test]
+    fn both_sources_give_the_same_block_proof() {
+        let sent = Sent::new();
+        let (headers, block) = with_block(&sent);
+        let sources: [Box<dyn Source>; 2] =
+            [Box::new(node_of(block.clone())), Box::new(server_of(headers.clone(), block.clone(), 0))];
+        let tip = Tip { hash: block.block_hash(), height: 2, time: block.header.time.into() };
+        for source in sources {
+            for (position, tx) in (0..).zip(&block.txdata) {
+                let proof = source.block_proof(&tx.compute_txid(), &tip).expect("an answer").expect("a block");
+                assert_eq!((proof.block_height.get(), proof.pos), (2, position));
+                assert_eq!(BlockProof::from(&proof).check(tx, &block.header), Ok(()));
+                assert_eq!(source.height(&tx.compute_txid(), &tip), Ok(Some(2)));
+            }
+            assert_eq!(source.block_proof(&sent.spend.compute_txid(), &tip), Ok(None));
+        }
+        let wrong = server_of(headers, block, 1).block_proof(&sent.coin.compute_txid(), &tip);
+        assert_eq!(wrong, Err(ProofError::Branch.into()));
+    }
+
+    #[test]
+    fn a_block_without_the_transaction_proves_nothing() {
+        let sent = Sent::new();
+        let (_, block) = with_block(&sent);
+        let txid = sent.coin.compute_txid();
+        let tip = Tip { hash: block.block_hash(), height: 2, time: 0 };
+        // the block of the answer, and the confirmations that the node names
+        for (moved, confirmations, expected) in
+            [(false, 1, Err(ProofError::Branch.into())), (false, 0, Ok(None)), (true, 1, Err(ProofError::Block.into()))]
+        {
+            let mut other = block.clone();
+            other.txdata.remove(3);
+            if !moved {
+                other.header.merkle_root = other.compute_merkle_root().expect("a transaction");
+            }
+            let hash = other.block_hash();
+            let url = server::node(move |method, _| {
+                Ok(match method {
+                    "getrawtransaction" => json!({ "blockhash": hash, "confirmations": confirmations }),
+                    "getblock" => json!(serialize_hex(&other)),
+                    "getblockheader" => json!({ "height": 2 }),
+                    _ => json!(hash),
+                })
+            });
+            let node = Core::new(&url, "user", "password", Network::Regtest, Limits::default());
+            assert_eq!(node.block_proof(&txid, &tip), expected);
         }
     }
 

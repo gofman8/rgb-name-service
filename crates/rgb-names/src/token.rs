@@ -1,24 +1,24 @@
-//! The name token: a UDA whose genesis follows from the root, the label and the first owner.
+//! The name token: a UDA whose genesis follows from the root, the label and the sale.
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
 use amplify::confinement::Confined;
+use amplify::none;
 use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, Txid};
 use rgbstd::containers::{Contract, FileContent, ValidContract};
 use rgbstd::contract::{ContractBuilder, IssuerWrapper};
-use rgbstd::stl::Details;
+use rgbstd::stl::{AssetSpec, ContractTerms, Details, TokenData};
 use rgbstd::validation::SchemaRules;
 use rgbstd::{
-    Allocation, Assign, ChainNet, Genesis, GenesisSeal, Identity, Operation, OwnedFraction, RevealedData, TokenIndex,
-    TypedAssigns,
+    Allocation, Assign, ChainNet, Genesis, GenesisSeal, Identity, Operation, OwnedFraction, Precision, RevealedData,
+    TokenIndex, TypedAssigns,
 };
 use schemata::{GS_NOMINAL, OS_ASSET, UniqueDigitalAsset};
 use strict_encoding::StrictSerialize;
 
 use crate::label::{LabelError, check_form};
-use crate::root::{PaidRoot, TokenTemplate};
 
 /// The most bytes of one state value.
 const MAX_STATE: usize = 65_535;
@@ -33,6 +33,8 @@ pub enum TokenError {
     Issue(String),
 }
 
+/// The issuer of every name token.
+const ISSUER: &str = "ssi:anonymous";
 /// The ticker of every name token.
 pub const TICKER: &str = "NAME";
 /// The name of the asset, the same for every name token.
@@ -42,17 +44,6 @@ pub const NAME: &str = "RGB name";
 pub fn details(root: &[u8; 32], label: &str) -> String {
     let root: String = root.iter().map(|b| format!("{b:02x}")).collect();
     format!("rgb-names:1:{root}:{label}")
-}
-
-/// The contract of the name token of a label whose holder is `owner`.
-pub fn name_token(root: &PaidRoot, label: &str, owner: OutPoint) -> Result<ValidContract, TokenError> {
-    root.check_label(label)?;
-    from_template(&root.contract_id(), root.network(), root.token(), label, owner)
-}
-
-/// The contract ID of the name token of a label whose holder is `owner`.
-pub fn name_token_id(root: &PaidRoot, label: &str, owner: OutPoint) -> Result<[u8; 32], TokenError> {
-    Ok(name_token(root, label, owner)?.genesis.contract_id().to_byte_array())
 }
 
 /// The three values of a sale that make its token, beside the root and the label.
@@ -78,8 +69,27 @@ pub fn sale_of(contract: &[u8]) -> Option<Sale> {
 /// The contract of the name token of a sale under the root with this contract ID.
 pub fn sold_token(root: &[u8; 32], network: ChainNet, label: &str, sale: &Sale) -> Result<ValidContract, TokenError> {
     check_form(label)?;
-    let template = TokenTemplate { blinding: sale.random_number, ..TokenTemplate::of_rule_set(sale.time) };
-    from_template(root, network, &template, label, sale.first_coin)
+    let whole = Allocation::with(TokenIndex::from(0), OwnedFraction::from(1));
+    ContractBuilder::with(Identity::from_str(ISSUER).map_err(issue)?, UDA_RULES.clone(), network)
+        .add_global_state("spec", spec(root, label)?)
+        .and_then(|b| b.add_global_state("terms", ContractTerms { text: none!(), media: None }))
+        .and_then(|b| b.add_global_state("tokens", TokenData::default()))
+        .and_then(|b| b.add_data("assetOwner", seal(sale), whole))
+        .and_then(|b| b.issue_contract_raw(sale.time))
+        .map_err(issue)
+}
+
+fn issue(e: impl std::fmt::Display) -> TokenError {
+    TokenError::Issue(e.to_string())
+}
+
+fn spec(root: &[u8; 32], label: &str) -> Result<AssetSpec, TokenError> {
+    let details = Details::from_str(&details(root, label)).map_err(issue)?;
+    Ok(AssetSpec { details: Some(details), ..AssetSpec::new(TICKER, NAME, Precision::Indivisible) })
+}
+
+fn seal(sale: &Sale) -> GenesisSeal {
+    GenesisSeal::with_blinding(sale.first_coin.txid, sale.first_coin.vout, sale.random_number)
 }
 
 /// The contract ID of the name token of a sale.
@@ -89,20 +99,16 @@ pub fn sold_token_id(root: &[u8; 32], network: ChainNet, label: &str, sale: &Sal
 
 /// The genesis of `sold_token`, written field by field: the builder checks the constant parts again for each token.
 pub fn token_genesis(root: &[u8; 32], network: ChainNet, label: &str, sale: &Sale) -> Result<Genesis, TokenError> {
-    let issue = |e: &dyn std::fmt::Display| TokenError::Issue(e.to_string());
     check_form(label)?;
-    let mut spec = TokenTemplate::of_rule_set(sale.time).spec;
-    spec.details = Some(Details::from_str(&details(root, label)).map_err(|e| issue(&e))?);
-    let spec = spec.to_strict_serialized::<MAX_STATE>().map_err(|e| issue(&e))?;
+    let spec = spec(root, label)?.to_strict_serialized::<MAX_STATE>().map_err(issue)?;
     let mut genesis = PATTERN.clone();
-    genesis.globals.remove(&GS_NOMINAL).map_err(|e| issue(&e))?;
-    genesis.globals.add_state(GS_NOMINAL, spec.into()).map_err(|e| issue(&e))?;
-    let seal = GenesisSeal::with_blinding(sale.first_coin.txid, sale.first_coin.vout, sale.random_number);
+    genesis.globals.remove(&GS_NOMINAL).map_err(issue)?;
+    genesis.globals.add_state(GS_NOMINAL, spec.into()).map_err(issue)?;
     let whole = Allocation::with(TokenIndex::from(0), OwnedFraction::from(1));
-    let whole = whole.to_strict_serialized::<MAX_STATE>().map_err(|e| issue(&e))?;
-    let owned = Confined::<Vec<_>, 1, MAX_STATE>::with(Assign::revealed(seal, RevealedData::from(whole)));
+    let whole = whole.to_strict_serialized::<MAX_STATE>().map_err(issue)?;
+    let owned = Confined::<Vec<_>, 1, MAX_STATE>::with(Assign::revealed(seal(sale), RevealedData::from(whole)));
     let owned = BTreeMap::from([(OS_ASSET, TypedAssigns::Structured(owned.into()))]);
-    genesis.assignments = Confined::try_from(owned).map_err(|e| issue(&e))?.into();
+    genesis.assignments = Confined::try_from(owned).map_err(issue)?.into();
     (genesis.timestamp, genesis.chain_net) = (sale.time, network);
     Ok(genesis)
 }
@@ -115,49 +121,16 @@ static PATTERN: LazyLock<Genesis> = LazyLock::new(|| {
     token.expect("the constant parts give a token").into_consignment().genesis
 });
 
-fn from_template(
-    root: &[u8; 32],
-    network: ChainNet,
-    template: &TokenTemplate,
-    label: &str,
-    owner: OutPoint,
-) -> Result<ValidContract, TokenError> {
-    let issue = |e: &dyn std::fmt::Display| TokenError::Issue(e.to_string());
-    let issuer = Identity::from_str(template.issuer.as_str()).map_err(|e| issue(&e))?;
-    let mut spec = template.spec.clone();
-    spec.details = Some(Details::from_str(&details(root, label)).map_err(|e| issue(&e))?);
-    let seal = GenesisSeal::with_blinding(owner.txid, owner.vout, template.blinding);
-    let whole = Allocation::with(template.token.index, OwnedFraction::from(1));
-    ContractBuilder::with(issuer, UDA_RULES.clone(), network)
-        .add_global_state("spec", spec)
-        .and_then(|b| b.add_global_state("terms", template.terms.clone()))
-        .and_then(|b| b.add_global_state("tokens", template.token.clone()))
-        .and_then(|b| b.add_data("assetOwner", seal, whole))
-        .and_then(|b| b.issue_contract_raw(template.timestamp))
-        .map_err(|e| issue(&e))
-}
-
 #[cfg(test)]
 mod tests {
-    use bitcoin::hex::{DisplayHex, FromHex};
+    use bitcoin::hex::DisplayHex;
     use rgb_names_check::equal;
     use rgbstd::containers::{ConsignmentExt, Contract, FileContent};
-    use rgbstd::stl::{AssetSpec, ContractTerms, TokenData};
     use rgbstd::{Genesis, GlobalStateType};
-    use schemata::{GS_NOMINAL, GS_TERMS, GS_TOKENS, OS_ASSET, UDA_SCHEMA_ID};
+    use schemata::{GS_NOMINAL, GS_TERMS, GS_TOKENS, OS_ASSET};
     use strict_encoding::{StrictDeserialize, StrictSerialize};
 
     use super::*;
-    use crate::numbers::Numbers;
-    use crate::root::Parameters;
-
-    fn root() -> PaidRoot {
-        let key = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
-        let key = FromHex::from_hex(key).unwrap();
-        let numbers = Numbers { min_label: 3, max_label: 8, ..Numbers::signet(200_000) };
-        let parameters = Parameters::new(ChainNet::BitcoinSignet, 1_799_999_999, key, numbers);
-        PaidRoot::issue(&parameters, ChainNet::BitcoinSignet).unwrap().0
-    }
 
     fn owner(vout: u32) -> OutPoint {
         let txid: [u8; 32] = std::array::from_fn(|i| i as u8);
@@ -167,43 +140,6 @@ mod tests {
     fn global<T: StrictDeserialize>(genesis: &Genesis, ty: GlobalStateType) -> T {
         let [value] = &genesis.globals[&ty][..] else { panic!("more than one value") };
         T::from_strict_serialized(amplify::Wrapper::to_inner(value)).unwrap()
-    }
-
-    #[test]
-    fn every_field_of_the_token_comes_from_the_root_the_name_and_the_output() {
-        let (root, owner) = (root(), owner(7));
-        let mut file = Vec::new();
-        name_token(&root, "-alice", owner).unwrap().save(&mut file).unwrap();
-        let contract = Contract::load(&file[..]).unwrap();
-        let (genesis, template) = (&contract.genesis, root.token());
-
-        assert_eq!(genesis.schema_id, UDA_SCHEMA_ID);
-        let spec: AssetSpec = global(genesis, GS_NOMINAL);
-        let [assign] = genesis.assignments[&OS_ASSET].as_structured() else { panic!("not one owned state") };
-        let (seal, state) = assign.as_revealed().unwrap();
-        let from_genesis = TokenTemplate {
-            schema: genesis.schema_id.to_byte_array().into(),
-            timestamp: genesis.timestamp,
-            issuer: genesis.issuer.to_string().parse().unwrap(),
-            spec: AssetSpec { details: None, ..spec.clone() },
-            terms: global::<ContractTerms>(genesis, GS_TERMS),
-            token: global::<TokenData>(genesis, GS_TOKENS),
-            blinding: seal.blinding,
-        };
-        // `==` ignores the case of a ticker, so its text stands beside the template
-        let found = (&from_genesis, spec.ticker(), spec.details(), seal.to_outpoint(), genesis.chain_net);
-        let text = format!("rgb-names:1:{}:-alice", root.contract_id().as_hex());
-        let expected = (template, template.spec.ticker(), Some(&text[..]), owner, root.network());
-        assert_eq!(found, expected);
-
-        let whole = Allocation::with(template.token.index, OwnedFraction::from(1));
-        assert_eq!(state.as_slice(), whole.to_strict_serialized::<65_535>().unwrap().as_slice());
-        assert_eq!((genesis.globals.len(), genesis.assignments.len()), (3, 1));
-        assert_eq!((genesis.metadata.len(), contract.bundles.len()), (0, 0));
-        assert_eq!(
-            (template.timestamp, template.spec.ticker(), template.spec.name()),
-            (1_799_999_999, "NAME", "RGB name")
-        );
     }
 
     #[test]
@@ -251,20 +187,5 @@ mod tests {
         assert_eq!(state.as_slice(), whole.to_strict_serialized::<65_535>().unwrap().as_slice());
         assert_eq!((genesis.globals.len(), genesis.assignments.len()), (3, 1));
         assert_eq!((genesis.metadata.len(), contract.bundles.len()), (0, 0));
-    }
-
-    #[test]
-    fn a_label_that_the_root_does_not_sell_has_no_token() {
-        let root = root();
-        let refusal = |label| name_token_id(&root, label, owner(0)).err();
-        assert_eq!(["abc", "abcdefgh"].map(refusal), [None, None]);
-        for (label, reason) in [
-            ("", LabelError::Empty),
-            ("xn--a", LabelError::Punycode),
-            ("ab", LabelError::BelowMinimum),
-            ("abcdefghi", LabelError::AboveMaximum),
-        ] {
-            assert_eq!(refusal(label), Some(TokenError::Label(reason)));
-        }
     }
 }

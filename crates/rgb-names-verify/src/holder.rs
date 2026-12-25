@@ -3,9 +3,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use bitcoin::{OutPoint, Transaction, Txid};
+use rgb_names::audit_log::file;
 use rgb_names_chain::chain::ChainAt;
 use rgb_names_chain::proof::BlockProof;
-use rgb_names_chain::{OutputState, Source, SourceError, Unspent};
+use rgb_names_chain::{OutputState, Source, SourceError, Unspent, at_one_tip};
 use rgbstd::containers::{SpvProof, UniversalFile};
 use rgbstd::{Genesis, Operation};
 
@@ -26,6 +27,19 @@ pub(crate) fn token_output(
 ) -> Result<Unspent, Reason> {
     let moved = consignment.map(|file| end_of_history(source, chain, genesis, file, depth)).transpose()?;
     open_output(source, chain, moved.flatten().unwrap_or(first_coin), depth)
+}
+
+/// The consignment with the block proof of each transaction that the source shows in a block.
+pub(crate) fn prove(source: &dyn Source, consignment: &[u8], now: u64) -> Result<Vec<u8>, Reason> {
+    let UniversalFile::Transfer(mut history) = load(consignment)? else { return Ok(consignment.into()) };
+    at_one_tip(source, now, |tip| {
+        for witness in &mut history.bundles {
+            witness.spv_proof = source.block_proof(&witness.witness_id(), tip)?;
+        }
+        Ok::<_, SourceError>(())
+    })?;
+    // a file with no room for the proofs is good without them
+    Ok(file::save(&history).unwrap_or_else(|_| consignment.into()))
 }
 
 /// The output that the history puts the token on. None if the file has only the genesis.
@@ -49,9 +63,9 @@ fn end_of_history(
                 Err(e) => return Err(e.into()),
             }
         }
-        let place = source.place(txid, chain.newest())?;
-        let place = place.ok_or_else(|| left_out(source, TokenFault::NotConfirmed(*txid)))?;
-        Ok(((*tx).clone(), place.height))
+        let height = source.height(txid, chain.newest())?;
+        let height = height.ok_or_else(|| left_out(source, TokenFault::NotConfirmed(*txid)))?;
+        Ok(((*tx).clone(), height))
     };
     let (tip, network) = (chain.newest(), genesis.chain_net);
     let witnesses = Witnesses { source, tip, network, depth, find, fault: RefCell::default() };

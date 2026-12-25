@@ -135,13 +135,13 @@ pub struct Document {
     /// The address of the interface.
     pub interface: String,
     /// The root of the readable names. Like the free root it has 64 hexadecimal digits.
-    #[serde(default, alias = "root", deserialize_with = "root")]
-    pub paid_root: Option<[u8; 32]>,
-    #[serde(default, deserialize_with = "root")]
+    #[serde(default, deserialize_with = "root_id")]
+    pub root: Option<[u8; 32]>,
+    #[serde(default, deserialize_with = "root_id")]
     pub free_root: Option<[u8; 32]>,
 }
 
-fn root<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<[u8; 32]>, D::Error> {
+fn root_id<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<[u8; 32]>, D::Error> {
     use bitcoin::hex::FromHex;
     let text = Option::<String>::deserialize(value)?;
     let root = text.map(|text| <[u8; 32]>::from_hex(&text)).transpose();
@@ -238,9 +238,9 @@ impl Client {
         serde_json::from_slice(&json).map_err(|_| HttpError::Document)
     }
 
-    /// Sends the JSON form of a proof. Ok means that the publisher keeps every text of it.
-    pub fn add_proof(&self, address: &Address, proof: &str) -> Result<(), HttpError> {
-        self.send("POST", &format!("{address}/v1/proofs"), proof)
+    /// Sends the JSON form of the proof of a name. Ok means that the publisher keeps every text of it.
+    pub fn add_proof(&self, address: &Address, name: &str, proof: &str) -> Result<(), HttpError> {
+        self.send("POST", &format!("{address}/v1/names/{name}"), proof)
     }
 
     /// Sends texts for a name whose token the publisher has, or for an alias. Ok means that it keeps every text.
@@ -447,10 +447,11 @@ mod tests {
             let bytes = answer(status, headers, body.as_bytes());
             // it reads one request of each connection, so an upload on a used one has no answer
             let server = TestServer::open(move |_| bytes.clone());
-            let found = client.add_proof(&server.address(), r#"{"root":"ab"}"#);
+            let found = client.add_proof(&server.address(), "alice", r#"{"root":"ab"}"#);
             assert_eq!(client.add_texts(&server.address(), "alice", &["a\nb".into()]), found);
             let [proof, texts] = &server.requests()[..] else { panic!("two requests") };
-            assert!(proof.starts_with("POST /v1/proofs HTTP/1.1\r\n") && proof.ends_with("\r\n\r\n{\"root\":\"ab\"}"));
+            assert!(proof.starts_with("POST /v1/names/alice HTTP/1.1\r\n"), "{proof}");
+            assert!(proof.ends_with("\r\n\r\n{\"root\":\"ab\"}"), "{proof}");
             assert!(texts.starts_with("PUT /v1/names/alice/record HTTP/1.1\r\n"), "{texts}");
             assert!(texts.ends_with("\r\n\r\n{\"texts\":[\"a\\nb\"]}"), "{texts}");
             found
@@ -517,8 +518,8 @@ mod tests {
             Client::default().document(&server.address())
         };
         let id = "ab".repeat(32);
-        let text = format!(r#"{{"interface":"https://a.example","paidRoot":"{id}","freeRoot":null,"new":1}}"#);
-        let expected = Document { interface: "https://a.example".into(), paid_root: Some([0xab; 32]), free_root: None };
+        let text = format!(r#"{{"interface":"https://a.example","root":"{id}","freeRoot":null,"new":1}}"#);
+        let expected = Document { interface: "https://a.example".into(), root: Some([0xab; 32]), free_root: None };
         assert_eq!(read(text.clone()), Ok(expected));
         for wrong in ["".into(), "[]".into(), text.replace(&id, "ab"), text.replace("interface", "address")] {
             assert_eq!(read(wrong), Err(HttpError::Document));

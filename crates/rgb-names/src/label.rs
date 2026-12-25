@@ -1,4 +1,4 @@
-//! The label rule of the paid root. Every other part calls this module.
+//! The rule for the label of a readable name. Every other part calls this module.
 use crate::alias::ALIAS_LEN;
 
 /// The longest label: one label of a DNS name.
@@ -20,8 +20,6 @@ pub enum LabelError {
     BelowMinimum,
     #[error("the label is longer than the maximum of the root")]
     AboveMaximum,
-    #[error("the label is on the reserved list of the root")]
-    Reserved,
 }
 
 /// `ALIAS_LEN` bytes that start with `k1`, whatever the checksum is.
@@ -29,7 +27,7 @@ pub fn has_alias_form(label: &str) -> bool {
     label.len() == ALIAS_LEN && label.starts_with("k1")
 }
 
-/// The rule that holds for every paid root.
+/// The rule that holds for every root.
 pub fn check_form(label: &str) -> Result<(), LabelError> {
     match label {
         "" => Err(LabelError::Empty),
@@ -41,8 +39,8 @@ pub fn check_form(label: &str) -> Result<(), LabelError> {
     }
 }
 
-/// The rule of one root: its range of lengths and its reserved list, sorted by bytes.
-pub fn check(label: &str, min: u8, max: u8, reserved: &[String]) -> Result<(), LabelError> {
+/// The rule of one root with its range of lengths.
+pub fn check(label: &str, min: u8, max: u8) -> Result<(), LabelError> {
     check_form(label)?;
     if label.len() < usize::from(min) {
         return Err(LabelError::BelowMinimum);
@@ -50,15 +48,12 @@ pub fn check(label: &str, min: u8, max: u8, reserved: &[String]) -> Result<(), L
     if label.len() > usize::from(max) {
         return Err(LabelError::AboveMaximum);
     }
-    match reserved.binary_search_by(|r| r.as_bytes().cmp(label.as_bytes())) {
-        Ok(_) => Err(LabelError::Reserved),
-        Err(_) => Ok(()),
-    }
+    Ok(())
 }
 
 /// The label rule for the bytes of an entry. The rules field of the log gives the two lengths.
 pub fn label_ok(label: &[u8], smallest: u8, largest: u8) -> bool {
-    std::str::from_utf8(label).is_ok_and(|label| check(label, smallest, largest, &[]).is_ok())
+    std::str::from_utf8(label).is_ok_and(|label| check(label, smallest, largest).is_ok())
 }
 
 #[cfg(test)]
@@ -67,7 +62,7 @@ mod tests {
     use rgb_names_check::{equal, refused};
 
     fn rule(label: &str) -> Result<(), LabelError> {
-        check(label, 1, 63, &[])
+        check(label, 1, 63)
     }
 
     #[test]
@@ -91,7 +86,7 @@ mod tests {
 
     #[test]
     fn a_root_takes_the_labels_of_its_range() {
-        let narrow = |label: &str| check(label, 3, 8, &[]);
+        let narrow = |label: &str| check(label, 3, 8);
         assert_eq!((narrow("abc"), narrow("abcdefgh")), (Ok(()), Ok(())));
         for (case, label, reason) in [
             ("below-root-minimum-refused", "ab", LabelError::BelowMinimum),
@@ -108,7 +103,7 @@ mod tests {
         let long = "a".repeat(64);
         for label in ["", "a", "-a-", "ab", "abc", "abcdefgh", "abcdefghi", "Alice", "a.b", "xn--a", "alicé", &long] {
             for (smallest, largest) in [(1, 63), (3, 8)] {
-                let good = check(label, smallest, largest, &[]).is_ok();
+                let good = check(label, smallest, largest).is_ok();
                 assert_eq!(label_ok(label.as_bytes(), smallest, largest), good, "{label}");
             }
         }

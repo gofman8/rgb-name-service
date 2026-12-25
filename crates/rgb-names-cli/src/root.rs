@@ -11,7 +11,7 @@ use clap::{Args, Subcommand};
 use rgb_names::audit_log::file::{self, FileError};
 use rgb_names::audit_log::{FORMAT, Limits, Log};
 use rgb_names::clock::UnixTime;
-use rgb_names::root::{ChainNet, FreeRoot, Header, Kind, MAX_FILE, NETWORKS, RootError, bitcoin_network, network_name};
+use rgb_names::root::{ChainNet, FreeRoot, Header, MAX_FILE, NETWORKS, RootError, bitcoin_network, network_name};
 use rgb_names::spec::{FREE_ROOT_TIMESTAMP, FREE_RULE_SET, RULE_SET};
 use rgbstd::Genesis;
 
@@ -124,9 +124,6 @@ impl Show {
 
     fn free(&self, bytes: &[u8]) -> Result<Fields, Box<dyn Error>> {
         let header = Header::read(bytes)?;
-        if header.kind != Kind::Free {
-            return Err(RootError::Schema.into());
-        }
         self.expected.check_id(header.contract_id)?;
         let root = FreeRoot::read(bytes, self.expected.network.unwrap_or(header.network))?;
         Ok(vec![

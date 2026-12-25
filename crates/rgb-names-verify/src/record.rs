@@ -1,10 +1,8 @@
 //! Check 6: the record that counts for the holder.
 use std::fmt;
 
-use rgb_names::root::PaidRoot;
 use rgb_names::select::{Context, NoAnswer, Refused, Selected};
 use rgb_names::text::{Signed, TextError};
-use rgb_names_chain::Unspent;
 
 use crate::{Refusal, check};
 
@@ -33,19 +31,7 @@ impl fmt::Display for NoRecord {
 
 impl std::error::Error for NoRecord {}
 
-/// Check 6: the selection for the output that [`crate::check_token`] gives. A refusal does not name the server of the
-/// output, because this check asks no source.
-pub fn check_record<T: AsRef<str>>(
-    root: &PaidRoot,
-    label: &str,
-    output: &Unspent,
-    texts: &[T],
-    now: u64,
-) -> Result<Selected, Refusal> {
-    let script = output.output.script_pubkey.clone();
-    select(&Context::paid(root.contract_id(), root.network(), label, output.outpoint, script), texts, now)
-}
-
+/// The selection for this holder. It asks no source.
 pub(crate) fn select<T: AsRef<str>>(context: &Context, texts: &[T], now: u64) -> Result<Selected, Refusal> {
     context.select(texts, now).map_err(|why| {
         let texts = faults(context, texts, now);

@@ -225,8 +225,8 @@ impl Paid {
                 let script = script.ok_or(ProofFault::NotPaid(offer.amount))?;
                 let (paid, young) = by.transfers.payment(file.path(), contract, &script, offer.amount)?;
                 let txid = paid.ok_or(ProofFault::NotPaid(offer.amount))?;
-                let place = by.source.place(&txid, chain.newest())?.ok_or(ProofFault::Young { txid, found: 0 })?;
-                let height = u32::try_from(place.height).map_err(|_| ProofFault::Form)?;
+                let height = by.source.height(&txid, chain.newest())?.ok_or(ProofFault::Young { txid, found: 0 })?;
+                let height = u32::try_from(height).map_err(|_| ProofFault::Form)?;
                 match young.into_iter().find(|young| *young != txid.to_string()) {
                     Some(young) => Err(ProofFault::YoungHistory(young)),
                     None => Ok((txid, height)),

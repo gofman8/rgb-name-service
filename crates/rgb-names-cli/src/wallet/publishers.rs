@@ -65,7 +65,9 @@ fn status(PublisherStatus { address, roots }: &PublisherStatus) -> Outcome {
     let what = match roots {
         Ok(Roots { paid: true, free: true }) => "it takes the readable names and the free names of this wallet".into(),
         Ok(Roots { paid: true, free: false }) => "it takes the readable names of this wallet, and no free name".into(),
-        Ok(Roots { paid: false, free: true }) => "it takes only free names, because it serves another paid root".into(),
+        Ok(Roots { paid: false, free: true }) => {
+            "it takes only free names, because it serves another root of readable names".into()
+        }
         Ok(Roots { paid: false, free: false }) => "it serves another root, so it never keeps a record here".into(),
         Err(why) => why.to_string(),
     };

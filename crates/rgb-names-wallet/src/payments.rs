@@ -22,8 +22,8 @@ pub(crate) fn placeholder() -> ScriptBuf {
 /// The version of a transaction that is confirmed, with its height.
 fn confirmed(source: &dyn Source, sent: &Sent, tip: &Tip) -> Result<Option<(Txid, u64)>, SourceError> {
     for txid in sent.versions() {
-        if let Some(place) = source.place(&txid, tip)? {
-            return Ok(Some((txid, place.height)));
+        if let Some(height) = source.height(&txid, tip)? {
+            return Ok(Some((txid, height)));
         }
     }
     Ok(None)

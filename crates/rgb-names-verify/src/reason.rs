@@ -1,10 +1,9 @@
 //! Why a name is refused, and at which check.
 use rgb_names::alias::AliasError;
 use rgb_names::label::LabelError;
-use rgb_names::replay::NameState;
 use rgb_names::root::RootError;
 use rgb_names::token::TokenError;
-use rgb_names_chain::{Source, SourceError, Unknown};
+use rgb_names_chain::{Source, SourceError};
 
 use crate::check;
 use crate::history::TokenFault;
@@ -56,12 +55,10 @@ pub enum Reason {
     #[error(transparent)]
     Alias(#[from] AliasError),
     #[error("the state is unknown: {0}")]
-    Unknown(#[from] Unknown),
+    Unknown(#[from] SourceError),
     /// The answer of a server that can leave out what exists. Only a user who trusts the server takes it as a fault.
     #[error("the state is unknown: {0}, and the user does not trust the server")]
     Unproven(TokenFault),
-    #[error("the name is not held: {}", state(*.0))]
-    NotHeld(NameState),
     #[error("the copy of the logs does not hold the log of the root")]
     NoLog,
     #[error("the name is not held: the log says {0}")]
@@ -77,12 +74,6 @@ pub enum Reason {
     Record(#[from] NoRecord),
 }
 
-impl From<SourceError> for Reason {
-    fn from(e: SourceError) -> Self {
-        Reason::Unknown(e.into())
-    }
-}
-
 fn trust(server: &Option<String>) -> String {
     server.as_ref().map(|server| format!(", on trust of {server}")).unwrap_or_default()
 }
@@ -96,14 +87,5 @@ fn name_of(number: u8) -> &'static str {
         check::TOKEN => "token",
         check::RECORD => "record",
         _ => "other",
-    }
-}
-
-fn state(state: NameState) -> &'static str {
-    match state {
-        NameState::Held => "a holder has it",
-        NameState::Grace => "its term has ended and only a renewal takes effect",
-        NameState::Pending => "a payment waits for the confirmation depth, or the root has not started",
-        NameState::Free => "it is free",
     }
 }

@@ -334,7 +334,7 @@ impl Publisher {
                 }
             })?;
             let (network, script) = (self.roots.network, proved.script.clone());
-            let holder = Context::paid(proof.root, network, &proof.name, proved.output, script);
+            let holder = Context::readable(proof.root, network, &proof.name, proved.output, script);
             let texts = self.check(&holder, &proof.texts)?;
             let added = self.shared.lock().add_proof(&proof.name, &proved, consignment, &hash, &texts, now);
             match added {

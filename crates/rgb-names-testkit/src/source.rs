@@ -2,11 +2,10 @@
 use std::sync::{Mutex, MutexGuard};
 
 use bitcoin::block::Header;
-use bitcoin::{FeeRate, Network, OutPoint, ScriptBuf, Transaction, Txid};
-use rgb_names::address::NameAddresses;
-use rgb_names::replay::Payment;
+use bitcoin::{FeeRate, Network, OutPoint, Transaction, Txid};
 use rgb_names_chain::chain::Chain;
-use rgb_names_chain::{OutputState, Place, Source, SourceError, Tip, Unspent};
+use rgb_names_chain::{OutputState, Source, SourceError, Tip, Unspent};
+use rgbstd::containers::SpvProof;
 use rgbstd::validation::{ResolveWitness, WitnessStatus};
 
 use crate::chain::TestChain;
@@ -16,7 +15,7 @@ use crate::chain::TestChain;
 pub enum Asked {
     Newest,
     Header(u64),
-    Place(Txid),
+    BlockProof(Txid),
     Output(OutPoint),
     Unspent { coin: OutPoint, waiting: bool },
 }
@@ -133,23 +132,15 @@ impl Source for TestSource {
         self.ask(Asked::Header(height), |chain| Chain::header(chain, height as u32))?
     }
 
-    fn payments(&self, _: &NameAddresses, _: u64, _: &Tip) -> Result<Vec<Payment>, SourceError> {
-        unreachable!("no check asks for payments")
-    }
-
     fn transaction(&self, _: &Txid) -> Result<Option<Transaction>, SourceError> {
         unreachable!("each check has its transactions")
     }
 
-    fn place(&self, txid: &Txid, _: &Tip) -> Result<Option<Place>, SourceError> {
-        self.ask(Asked::Place(*txid), |chain| {
-            let place = |(_, height)| Place { height, index: chain.proof(txid).expect("a block").pos };
-            if self.pruned { Err(no_index()) } else { Ok(self.find(chain, *txid).map(place)) }
+    fn block_proof(&self, txid: &Txid, _: &Tip) -> Result<Option<SpvProof>, SourceError> {
+        self.ask(Asked::BlockProof(*txid), |chain| {
+            let proof = || self.find(chain, *txid).and_then(|_| chain.proof(txid));
+            if self.pruned { Err(no_index()) } else { Ok(proof()) }
         })?
-    }
-
-    fn unspent(&self, _: &[ScriptBuf], _: usize, _: &Tip) -> Result<Vec<Unspent>, SourceError> {
-        unreachable!("no check asks for scripts")
     }
 
     fn output(&self, outpoint: &OutPoint, _: &Tip) -> Result<OutputState, SourceError> {
