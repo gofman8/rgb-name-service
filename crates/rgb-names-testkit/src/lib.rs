@@ -18,10 +18,13 @@ pub use forge::Forger;
 pub use operator::{Form, Next, Operator, OwnLog, Takes, TestKeys};
 pub use publisher::TestPublisher;
 
+use amplify::ByteArray;
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::{OutPoint, Txid, XOnlyPublicKey};
 use rgb_names::audit_log::{FirstCoin, Id, Limits, Line, Rules, write_entry};
-use rgbstd::ChainNet;
+use rgb_names::token::token_genesis;
+use rgb_names_verify::logs::Says;
+use rgbstd::{ChainNet, ContractId, Operation};
 
 pub const NETWORK: ChainNet = ChainNet::BitcoinRegtest;
 /// The made-up rule-set hash of the vectors.
@@ -70,6 +73,17 @@ pub fn first_coin(n: u64) -> FirstCoin {
 /// The sale of a label to the token with this number.
 pub fn sale(label: &str, token: u64, end: u32) -> Line {
     Line::Sale { label: label.into(), first: first_coin(token), end }
+}
+
+/// The renewal of a label with the token of this number.
+pub fn renewal(root: ContractId, label: &str, token: u64, end: u32) -> Line {
+    let genesis = token_genesis(&root.to_byte_array(), NETWORK, label, &first_coin(token)).expect("a good label");
+    Line::Renewal { label: label.into(), token: genesis.contract_id().to_byte_array(), end }
+}
+
+/// The answer in one word, or the number of the token that has the name.
+pub fn word(says: Says) -> String {
+    if let Says::Held(held) = says { held.first.random_number.to_string() } else { says.to_string() }
 }
 
 /// The entry with these lines.

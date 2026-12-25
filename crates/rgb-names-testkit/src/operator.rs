@@ -75,8 +75,8 @@ pub struct Form {
     pub next: Next,
     /// None: the newest block for an append, else 0.
     pub lock: Option<LockTime>,
-    /// Bitcoin does not enforce the lock time.
-    pub last_sequence: bool,
+    /// So many inputs are final, the first ones. If all are, Bitcoin does not enforce the lock time.
+    pub final_inputs: usize,
     /// The offline keys spend the log coin.
     pub offline: bool,
     /// The script of output 1. None: the log address for an append, the link address for a move, and for a link the log
@@ -88,7 +88,7 @@ pub struct Form {
 
 impl Default for Form {
     fn default() -> Self {
-        Form { next: Next::Own(1), lock: None, last_sequence: false, offline: false, to: None, inputs: vec![] }
+        Form { next: Next::Own(1), lock: None, final_inputs: 0, offline: false, to: None, inputs: vec![] }
     }
 }
 
@@ -268,9 +268,7 @@ impl Operator {
         let lock = form.lock.unwrap_or(LockTime::ZERO);
         let mut bundles = writer::transaction(operations, &inputs, output, lock).expect("operations of a log");
         let mut tx = bundles[0].tx.clone();
-        if form.last_sequence {
-            tx.input.iter_mut().for_each(|input| input.sequence = Sequence::MAX);
-        }
+        tx.input.iter_mut().take(form.final_inputs).for_each(|input| input.sequence = Sequence::MAX);
         self.sign(&mut tx, form.offline);
         for mut witness in bundles.drain(..) {
             witness.tx = tx.clone();
@@ -344,6 +342,17 @@ impl Operator {
         self.commit(vec![operation], &[coin], &address, form)
     }
 
+    /// One transaction with these operations of the last log. Each one spends the rights that the one before it gives.
+    pub fn write_steps(&mut self, steps: &[Step], inputs: &[OutPoint], to: &ScriptBuf, form: &Form) -> Transaction {
+        let (contract, mut rights, mut operations) = (self.log().id(), self.log().rights, vec![]);
+        for step in steps {
+            let operation = writer::operation(contract, &rights, step).expect("the log has this right");
+            rights = rights.after(&operation);
+            operations.push(operation);
+        }
+        self.commit(operations, inputs, to, form)
+    }
+
     /// A transaction without an operation that spends these coins. Its output 1 pays `to`.
     pub fn pay(&mut self, coins: &[OutPoint], to: &ScriptBuf) -> Transaction {
         let output = |value, script_pubkey| TxOut { value, script_pubkey };
@@ -368,6 +377,17 @@ impl Operator {
     pub fn mine(&mut self, tx: &Transaction) -> u32 {
         self.send(tx);
         self.chain.mine()
+    }
+
+    /// The next block has so many unknown transactions and behind them this one. Gives its height.
+    pub fn mine_behind(&mut self, unknown: usize, tx: &Transaction) -> u32 {
+        for _ in 0..unknown {
+            let coin = self.coin(ScriptBuf::new());
+            let other = self.pay(&[coin], &ScriptBuf::new());
+            self.others.pop();
+            self.send(&other);
+        }
+        self.mine(tx)
     }
 
     /// Writes an append with these entries into the next block. Its height r is the height of this block.
@@ -396,6 +416,12 @@ impl Operator {
         self.log_mut().bundles.pop().expect("the log has an operation")
     }
 
+    /// Every transaction of the logs as one that no log shows.
+    pub fn transactions(&self) -> Vec<Tx> {
+        let bundles = self.logs.iter().flat_map(|log| &log.bundles);
+        bundles.map(|witness| Tx::new(witness.tx.clone(), self.chain.proof(&witness.tx.compute_txid()))).collect()
+    }
+
     /// Everything that there is.
     pub fn files(&self) -> Files {
         let others = self.others.iter().map(|tx| Tx::new(tx.clone(), self.chain.proof(&tx.compute_txid())));
@@ -416,6 +442,11 @@ impl Operator {
     /// The answer for a name with everything that there is.
     pub fn says(&self, name: &str) -> Says {
         self.names().says(name.as_bytes())
+    }
+
+    /// The answers for these names with everything that there is, each in one word.
+    pub fn answers<const N: usize>(&self, names: [&str; N]) -> [String; N] {
+        self.files().answers(names, &self.chain)
     }
 
     /// Mines until this height and gives the answer for a name.

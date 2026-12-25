@@ -10,9 +10,9 @@ use rgb_names_chain::chain::Chain;
 use rgb_names_chain::{SourceError, at_one_block};
 use rgb_names_testkit::forge::{hiding, showing};
 use rgb_names_testkit::{
-    Files, Form, NETWORK, Operator, Question, RULE_SET, Takes, TestChain, entry, export, regtest_rules, sale,
+    Files, Form, NETWORK, Operator, Question, RULE_SET, Takes, TestChain, entry, export, regtest_rules, sale, word,
 };
-use rgb_names_verify::logs::{MAX_HEIGHTS, MAX_WAITING, Names, ReadError, Says};
+use rgb_names_verify::logs::{MAX_HEIGHTS, MAX_WAITING, Names, ReadError};
 use serde_json::Value;
 
 const START: u32 = 1_000;
@@ -24,16 +24,6 @@ fn operator() -> Operator {
 
 fn sells(name: &str, number: u64) -> [Vec<u8>; 1] {
     [entry(&[sale(name, number, END)])]
-}
-
-/// The answer in one word, or the number of the token.
-fn word(says: Says) -> String {
-    if let Says::Held(held) = says { held.first.random_number.to_string() } else { says.to_string() }
-}
-
-fn answers<const N: usize>(operator: &Operator, names: [&str; N]) -> [String; N] {
-    let read = operator.names();
-    names.map(|name| word(read.says(name.as_bytes())))
 }
 
 #[test]
@@ -74,7 +64,7 @@ fn one_name_asks_for_a_log_coin_only_if_the_answer_needs_it() {
     assert_eq!(files.read(Some("alice"), &operator.chain).unwrap_err(), ReadError::Source(SourceError::TimeOut));
     operator.chain.fault = None;
     operator.chain.is_old = true;
-    assert_eq!(answers(&operator, ["alice", "carol"]), ["unknown"; 2]);
+    assert_eq!(operator.answers(["alice", "carol"]), ["unknown"; 2]);
 }
 
 #[test]
@@ -85,7 +75,7 @@ fn a_link_counts_in_three_cases() {
     kept.link(Takes::Right);
     kept.append(&sells("bob", 2));
     kept.chain.mine();
-    assert_eq!(answers(&kept, ["alice", "bob", "carol"]), ["1", "2", "free"]);
+    assert_eq!(kept.answers(["alice", "bob", "carol"]), ["1", "2", "free"]);
     // it drops the last append
     let mut dropped = operator();
     dropped.append(&sells("alice", 1));
@@ -93,19 +83,19 @@ fn a_link_counts_in_three_cases() {
     dropped.link(Takes::Coin);
     dropped.append(&sells("carol", 3));
     dropped.chain.mine();
-    assert_eq!(answers(&dropped, ["alice", "bob", "carol"]), ["1", "free", "3"]);
+    assert_eq!(dropped.answers(["alice", "bob", "carol"]), ["1", "free", "3"]);
     // it drops a transaction that looks like an append and that nobody can read
     let mut lost = operator();
     lost.append(&sells("alice", 1));
     let tx = lost.write(&sells("bob", 2), &Form::default());
     lost.mine(&tx);
     lost.lose();
-    assert_eq!(answers(&lost, ["alice", "bob"]), ["not proven"; 2]);
+    assert_eq!(lost.answers(["alice", "bob"]), ["not proven"; 2]);
     lost.others.push(tx);
-    assert_eq!(answers(&lost, ["alice", "bob"]), ["1", "not proven"]);
+    assert_eq!(lost.answers(["alice", "bob"]), ["1", "not proven"]);
     lost.link(Takes::Coin);
     lost.chain.mine();
-    assert_eq!(answers(&lost, ["alice", "bob"]), ["1", "free"]);
+    assert_eq!(lost.answers(["alice", "bob"]), ["1", "free"]);
     // a wrong payment ended the log
     let mut paid = operator();
     paid.append(&sells("alice", 1));
@@ -113,16 +103,16 @@ fn a_link_counts_in_three_cases() {
     let tx = paid.pay(&[coin], &ScriptBuf::new());
     paid.mine(&tx);
     paid.chain.mine();
-    assert_eq!(answers(&paid, ["alice", "bob"]), ["not proven"; 2]);
+    assert_eq!(paid.answers(["alice", "bob"]), ["not proven"; 2]);
     paid.link(Takes::Nothing);
     paid.append(&sells("bob", 2));
     paid.chain.mine();
-    assert_eq!(answers(&paid, ["alice", "bob", "carol"]), ["1", "2", "free"]);
+    assert_eq!(paid.answers(["alice", "bob", "carol"]), ["1", "2", "free"]);
     let names = paid.names();
     assert_eq!((names.links, names.all, names.deep, names.log), (1, 2, 2, Some(paid.log().id())));
     // without the payment in the copy the link proves nothing
     paid.others.clear();
-    assert_eq!(answers(&paid, ["alice", "bob"]), ["not proven"; 2]);
+    assert_eq!(paid.answers(["alice", "bob"]), ["not proven"; 2]);
 
     // behind a link without its next log the list ends
     let mut files = kept.files();
@@ -140,23 +130,21 @@ fn one_transaction_can_hold_more_operations() {
     let coin = operator.link_coin();
     let log = operator.log().clone();
     let entries = sells("bob", 2);
-    let steps = [Step::Move(Some(coin)), Step::Append(&entries)].map(|step| log.operation(&step));
+    let steps = [Step::Move(Some(coin)), Step::Append(&entries)];
     let form = Form { lock: Some(operator.lock()), ..Form::default() };
-    let tx = operator.commit(steps.into(), &[log.link_coin, log.right_coin], &log.address(), &form);
+    let tx = operator.write_steps(&steps, &[log.link_coin, log.right_coin], &log.address(), &form);
     operator.mine(&tx);
     // a move and behind it the link that spends the moved right
     let log = operator.log().clone();
     let (to, next) = (operator.link_coin(), operator.new_log(&regtest_rules(2)));
-    let moved = log.operation(&Step::Move(Some(to)));
-    let step = Step::Link { next: next.id(), takes_append_right: true };
-    let link = writer::operation(log.id(), &log.rights.after(&moved), &step).unwrap();
+    let steps = [Step::Move(Some(to)), Step::Link { next: next.id(), takes_append_right: true }];
     let inputs = [log.link_coin, to, log.right_coin];
-    let tx = operator.commit(vec![moved, link], &inputs, &next.keys.public().link_address(), &Form::default());
+    let tx = operator.write_steps(&steps, &inputs, &next.keys.public().link_address(), &Form::default());
     operator.logs.push(next);
     operator.mine(&tx);
     operator.append(&sells("carol", 3));
     operator.chain.mine();
-    assert_eq!(answers(&operator, ["alice", "bob", "carol", "dave"]), ["1", "2", "3", "free"]);
+    assert_eq!(operator.answers(["alice", "bob", "carol", "dave"]), ["1", "2", "3", "free"]);
     assert_eq!(operator.names().links, 1);
 
     // the public writer writes the same operations
@@ -166,7 +154,6 @@ fn one_transaction_can_hold_more_operations() {
     }
     assert_eq!(Rights::of(&stored), log.rights);
     let last = &operator.logs[0].bundles[2];
-    let steps = [Step::Move(Some(to)), step];
     let written =
         writer::write(&stored, &steps, &inputs, last.tx.output[1].clone(), bitcoin::absolute::LockTime::ZERO).unwrap();
     assert_eq!((&written.bundle, written.tx.compute_txid()), (&last.bundle, last.tx.compute_txid()));
@@ -183,10 +170,10 @@ fn an_append_with_a_hidden_log_coin_ends_the_list() {
     operator.append(&sells("bob", 2));
     operator.chain.mine();
     operator.chain.mine();
-    assert_eq!(answers(&operator, ["alice", "bob"]), ["1", "2"]);
+    assert_eq!(operator.answers(["alice", "bob"]), ["1", "2"]);
     let last = operator.log().bundles[1].clone();
     operator.log_mut().bundles[1] = hiding(&last, APPEND_RIGHT);
-    assert_eq!(answers(&operator, ["alice", "bob"]), ["1", "not proven"]);
+    assert_eq!(operator.answers(["alice", "bob"]), ["1", "not proven"]);
 }
 
 #[test]
@@ -195,7 +182,7 @@ fn a_term_is_final_behind_another_deep_append() {
     let is_final = |operator: &Operator| operator.names().is_final(b"alice");
     operator.append(&sells("alice", 1));
     operator.chain.mine_to(START + 5);
-    assert_eq!((answers(&operator, ["alice"]), is_final(&operator)), (["1".into()], false));
+    assert_eq!((operator.answers(["alice"]), is_final(&operator)), (["1".into()], false));
     operator.append(&sells("bob", 2));
     assert!(!is_final(&operator));
     operator.chain.mine();
@@ -203,7 +190,7 @@ fn a_term_is_final_behind_another_deep_append() {
     // a link that drops the append behind it keeps the term final
     operator.link(Takes::Coin);
     operator.chain.mine();
-    assert_eq!((answers(&operator, ["alice", "bob"]), is_final(&operator)), (["1".into(), "free".into()], true));
+    assert_eq!((operator.answers(["alice", "bob"]), is_final(&operator)), (["1".into(), "free".into()], true));
 }
 
 #[test]
@@ -216,7 +203,7 @@ fn a_reader_looks_at_the_first_waiting_appends() {
         operator.send(&tx);
         let expected = if n < MAX_WAITING { ["pending", "pending"] } else { ["not proven", "not proven"] };
         if n + 2 > MAX_WAITING {
-            assert_eq!(answers(&operator, ["name-0", &format!("name-{n}")]), expected, "{} waiting", n + 1);
+            assert_eq!(operator.answers(["name-0", &format!("name-{n}")]), expected, "{} waiting", n + 1);
         }
     }
 }
@@ -256,14 +243,9 @@ fn a_reader_looks_at_the_highest_block_proofs() {
 #[test]
 fn only_a_good_block_proof_puts_an_append_into_the_chain() {
     let mut operator = operator();
-    // four transactions in the block with the append
-    for _ in 0..3 {
-        let coin = operator.coin(ScriptBuf::new());
-        let tx = operator.pay(&[coin], &ScriptBuf::new());
-        operator.send(&tx);
-    }
-    operator.others.clear();
-    operator.append(&sells("alice", 1));
+    // the append is the last of five transactions in its block
+    let tx = operator.write(&sells("alice", 1), &Form::default());
+    operator.mine_behind(3, &tx);
     operator.chain.mine();
     let whole = operator.files();
     let good = whole.logs[0].bundles[0].spv_proof.clone().unwrap();
@@ -290,7 +272,7 @@ fn a_reorganization_takes_a_sale_back() {
     operator.append(&sells("bob", 2));
     operator.chain.mine();
     let before = operator.files();
-    assert_eq!(answers(&operator, ["alice", "bob"]), ["1", "2"]);
+    assert_eq!(operator.answers(["alice", "bob"]), ["1", "2"]);
     operator.chain.remove(START + 1);
     // the append waits again, and the old proof fits no header
     operator.chain.mine_to(START + 1);

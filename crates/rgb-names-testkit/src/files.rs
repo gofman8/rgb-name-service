@@ -3,7 +3,7 @@ use bitcoin::Txid;
 use rgb_names::audit_log::{Id, Tx, file};
 use rgb_names_chain::chain::Chain;
 use rgb_names_verify::logs::{Copy, Known, Names, ReadError, read};
-use rgbstd::containers::Transfer;
+use rgbstd::containers::{SpvProof, Transfer, WitnessBundle};
 use rgbstd::{ChainNet, ContractId};
 
 #[derive(Clone, Debug)]
@@ -33,16 +33,34 @@ impl Files {
         read(self.network, self.root, &self.rule_set, &self.copy(), only, &Known::default(), chain)
     }
 
-    /// Takes away the block proof of a transaction in all files.
-    pub fn without_proof(mut self, tx: Txid) -> Self {
-        for log in &mut self.logs {
-            let mut bundles = log.bundles.to_vec();
-            for witness in bundles.iter_mut().filter(|witness| witness.tx.compute_txid() == tx) {
-                witness.spv_proof = None;
-            }
-            *log = file::assemble(&log.genesis, bundles).expect("as many as before");
-        }
-        self.others.iter_mut().filter(|other| other.id() == tx).for_each(|other| other.proof = None);
+    /// The answers for these names, each in one word.
+    pub fn answers<const N: usize>(&self, names: [&str; N], chain: &impl Chain) -> [String; N] {
+        let read = self.read(None, chain).expect("the first log is a root");
+        names.map(|name| crate::word(read.says(name.as_bytes())))
+    }
+
+    /// Changes the transactions in the file of the log at this place.
+    pub fn change(mut self, log: usize, change: impl FnOnce(&mut Vec<WitnessBundle>)) -> Self {
+        let mut bundles = self.logs[log].bundles.to_vec();
+        change(&mut bundles);
+        self.logs[log] = file::assemble(&self.logs[log].genesis, bundles).expect("the file has room");
         self
+    }
+
+    /// Gives a transaction this block proof in all files.
+    pub fn with_proof(mut self, tx: Txid, proof: Option<SpvProof>) -> Self {
+        for log in 0..self.logs.len() {
+            self = self.change(log, |bundles| {
+                let same = bundles.iter_mut().filter(|witness| witness.tx.compute_txid() == tx);
+                same.for_each(|witness| witness.spv_proof = proof.clone());
+            });
+        }
+        self.others.iter_mut().filter(|other| other.id() == tx).for_each(|other| other.proof = proof.clone());
+        self
+    }
+
+    /// Takes away the block proof of a transaction in all files.
+    pub fn without_proof(self, tx: Txid) -> Self {
+        self.with_proof(tx, None)
     }
 }

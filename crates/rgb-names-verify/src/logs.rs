@@ -11,7 +11,7 @@ use rgb_names::label::label_ok;
 use rgb_names::token::{TokenError, token_genesis};
 use rgb_names_chain::SourceError;
 use rgb_names_chain::chain::Chain;
-use rgb_names_chain::proof::{check_branch, check_size};
+use rgb_names_chain::proof::BlockProof;
 use rgbstd::containers::Transfer;
 use rgbstd::{ChainNet, ContractId, Operation};
 
@@ -98,15 +98,14 @@ impl Confirmed {
         let mut headers: HashMap<u32, Option<Header>> = HashMap::new();
         for (tx, proof) in proofs {
             let (height, confirmations) = (proof.block_height.get(), confirmations(proof.block_height.get()));
-            if found.get(tx.id()) >= Some(confirmations) || check_size(tx.tx()).is_err() {
+            if found.get(tx.id()) >= Some(confirmations) {
                 continue;
             }
             let header = match headers.get(&height) {
                 Some(header) => *header,
                 None => *headers.entry(height).or_insert(chain.header(height)?),
             };
-            let good = |header: Header| check_branch(&tx.id(), proof.pos, &proof.merkle, &header.merkle_root).is_ok();
-            if header.is_some_and(good) {
+            if header.is_some_and(|header| BlockProof::from(proof).check(tx.tx(), &header).is_ok()) {
                 found.spread(tx.id(), confirmations, &known);
             }
         }

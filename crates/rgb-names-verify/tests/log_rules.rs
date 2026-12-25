@@ -1,18 +1,15 @@
 //! What each line of a log does, read from files on a made-up chain.
 use std::borrow::Borrow;
 
-use amplify::ByteArray;
 use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, Txid, XOnlyPublicKey};
 use rgb_names::audit_log::schema::{AUDIT_LOG, ENTRY};
 use rgb_names::audit_log::{FirstCoin, Id, Line, Rules};
-use rgb_names::token::token_genesis;
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_testkit::{
     Form, NETWORK, OFFER_KEY, Operator, RULE_SET, entry, first_coin, public_key, regtest_rules, sale,
 };
 use rgb_names_verify::logs::{Copy, Held, Known, ReadError, Says, read};
-use rgbstd::Operation;
 use rgbstd::contract::{FilteredContractState, UnfilteredContractState};
 use rgbstd::vm::{ContractStateAccess, ContractStateEvolve, GlobalStateEntry, OrdOpRef};
 
@@ -59,8 +56,7 @@ fn answer(says: Says) -> String {
 
 /// The entry that renews a name with the token of this number.
 fn renewal(operator: &Operator, name: &str, number: u64, end: u32) -> Vec<u8> {
-    let genesis = token_genesis(&operator.root().to_byte_array(), NETWORK, name, &first_coin(number)).unwrap();
-    entry(&[Line::Renewal { label: name.into(), token: genesis.contract_id().to_byte_array(), end }])
+    entry(&[rgb_names_testkit::renewal(operator.root(), name, number, end)])
 }
 
 fn settings(term: u32, grace: u32) -> Vec<u8> {
