@@ -24,7 +24,9 @@ import sys
 import time
 from pathlib import Path
 
-BRANCH = "main"
+BRANCH = "operator-log"
+# The branch starts at this commit, which has a list already: the days count from the first later commit of the list.
+BASE = "dde52236556d01ec43061576ef9374f4ea5b837a"
 LIST = "tests/acceptance.tsv"
 COMMANDS = "tests/commands.tsv"
 SCRIPT = "scripts/accept.py"
@@ -64,7 +66,7 @@ def requirements(top):
 
 
 def state(top):
-    added = git(top, "log", "--diff-filter=A", "--format=%ct", "--", LIST).split()
+    added = git(top, "log", "--format=%ct", BASE + "..HEAD", "--", LIST).split()
     day = int((time.time() - int(added[-1])) // 86400) + 1 if added else 0
     remote = git(top, "ls-remote", "origin", "refs/heads/" + BRANCH).split()
     return {
