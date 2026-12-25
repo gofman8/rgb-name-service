@@ -1105,16 +1105,22 @@ mod tests {
         assert_eq!(running.put(&free, &[&running.record(&free, 1)]).0, 200);
         let ends = AtomicBool::new(false);
         let kept = limits.patience() * 2;
+        let clients = limits.proofs / limits.proofs_per_address as usize;
         thread::scope(|scope| {
             let _end = End(&ends);
-            for number in 0..limits.proofs {
+            // each client has twice as many readers as places, so a place that one loses goes to the next one
+            for number in 0..2 * limits.proofs {
                 let (running, ends) = (&running, &ends);
-                let client = format!("192.0.2.{}", number / limits.proofs_per_address as usize);
+                let client = format!("192.0.2.{}", number % clients);
                 scope.spawn(move || {
-                    // each comes back when it has lost its place, also while bytes of the old answer still arrive
                     while !ends.load(Ordering::Relaxed) {
                         let start = Instant::now();
-                        let mut reader = large(running, &client).into_reader();
+                        let answer = large(running, &client);
+                        if answer.status() != 200 {
+                            thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                        let mut reader = answer.into_reader();
                         let reads = || !ends.load(Ordering::Relaxed) && start.elapsed() < kept;
                         while reads() && reader.read(&mut [0; 100]).is_ok_and(|count| count > 0) {
                             thread::sleep(Duration::from_millis(100));
@@ -1123,7 +1129,6 @@ mod tests {
                 });
             }
             running.until("the readers have every place", |running| {
-                let clients = limits.proofs / limits.proofs_per_address as usize;
                 (0..clients).all(|client| large(running, &format!("192.0.2.{client}")).status() == 429)
             });
             let start = Instant::now();
