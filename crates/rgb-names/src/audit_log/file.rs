@@ -9,7 +9,7 @@ use strict_encoding::{StrictEncode, StrictWriter};
 const FILE_KIND: usize = 7;
 /// The most bytes of a log: every size that an RGB file can have.
 pub const MAX_FILE: usize = FILE_KIND + (64 << 20);
-/// The room for a block proof: a block has fewer than 2^14 transactions of the smallest size.
+/// The room for a block proof that comes later: a block has fewer than 2^14 transactions of the smallest size.
 const PROOF: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -46,9 +46,12 @@ pub fn save(file: &Transfer) -> Result<Vec<u8>, FileError> {
 
 /// The bytes that a transaction with its operations takes in a file, with the room for a block proof.
 pub fn size(witness: &WitnessBundle) -> usize {
-    let witness = WitnessBundle { spv_proof: None, ..witness.clone() };
-    let counted = witness.strict_encode(StrictWriter::counter::<{ usize::MAX }>());
-    counted.map_or(usize::MAX, |writer| writer.unbox().unconfine().count.saturating_add(PROOF))
+    let count = |witness: &WitnessBundle| {
+        let counted = witness.strict_encode(StrictWriter::counter::<{ usize::MAX }>());
+        counted.map_or(usize::MAX, |writer| writer.unbox().unconfine().count)
+    };
+    let bare = WitnessBundle { spv_proof: None, ..witness.clone() };
+    count(&bare).saturating_add(PROOF).max(count(witness))
 }
 
 /// The genesis and at most `most` transactions behind this one, or from the first one on. None: the file does not hold

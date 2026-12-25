@@ -143,25 +143,27 @@ impl Client {
     ) -> Result<(), FetchError> {
         let last = |found: &LogFiles| found.log(id).and_then(|log| log.txs().last()).map(|tx| tx.id());
         let mut after = last(found);
+        // the log still begins with the own part
         let mut is_own = after.is_some();
         loop {
             if Instant::now() > room.end {
                 return Err(HttpError::TimeLimit.into());
             }
-            let Some(part) = self.part(address, id, after, &mut room.bytes)? else {
-                // the publisher has another version of the own part, or has less
-                if !mem::take(&mut is_own) {
-                    return Err(FetchError::Part);
-                }
+            let part = self.part(address, id, after, &mut room.bytes)?;
+            let is_taken = match &part {
+                Some(part) => found.add_part(part)? == part.bundles.len(),
+                None => false,
+            };
+            // the publisher has another version of the own part, or the own part lacks something
+            if !is_taken && mem::take(&mut is_own) {
                 found.cut(id, 0);
                 after = None;
                 continue;
-            };
-            let taken = found.add_part(&part)?;
-            (after, is_own) = (last(found), false);
-            if part.bundles.len() < MAX_PART || taken < part.bundles.len() {
-                return Ok(());
             }
+            if !is_taken || part.as_ref().is_some_and(|part| part.bundles.len() < MAX_PART) {
+                return part.map(|_| ()).ok_or(FetchError::Part);
+            }
+            after = last(found);
         }
     }
 }

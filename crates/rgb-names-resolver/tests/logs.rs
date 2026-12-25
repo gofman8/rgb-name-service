@@ -1,14 +1,15 @@
 //! Gets the logs of a root from a publisher and keeps them in a folder.
 use rgb_names::audit_log::schema::APPEND_RIGHT;
-use rgb_names::audit_log::{Log, Tx, file};
+use rgb_names::audit_log::{Line, Log, Tx, file};
 use rgb_names_resolver::http::{Address, Client};
 use rgb_names_resolver::logs::{FetchError, MAX_PART, id_text};
 use rgb_names_testkit::forge::hiding;
 use rgb_names_testkit::publisher::{problem, root};
-use rgb_names_testkit::{NETWORK, Operator, RULE_SET, Takes, TestPublisher, entry, regtest_rules, sale};
-use rgb_names_verify::log_files::{LogFiles, LogFilesError, MOST_OTHERS};
+use rgb_names_testkit::{Form, NETWORK, Operator, RULE_SET, Takes, TestPublisher, entry, regtest_rules, sale};
+use rgb_names_verify::log_files::{LogFiles, LogFilesError, MOST_OTHERS, OtherForm, ProofForm};
 use rgb_names_verify::logs::{Known, read};
 use rgbstd::ContractId;
+use rgbstd::containers::{Transfer, WitnessBundle};
 use tempfile::TempDir;
 
 const START: u32 = 1_000;
@@ -129,6 +130,115 @@ fn a_moved_append_gets_its_new_proof() {
     assert_eq!(says(&found, &operator, "alice"), "held");
 }
 
+/// The same operation with a false signature of this size. The transaction ID says nothing about it.
+fn signed(witness: &WitnessBundle, size: usize) -> WitnessBundle {
+    let mut witness = witness.clone();
+    witness.tx.input[0].witness = bitcoin::Witness::from_slice(&[vec![7_u8; size]]);
+    witness
+}
+
+/// A part of the first log with only these transactions.
+fn only(operator: &Operator, places: &[usize]) -> Transfer {
+    let whole = &operator.files().logs[0];
+    file::assemble(&whole.genesis, places.iter().map(|at| whole.bundles[*at].clone()).collect()).unwrap()
+}
+
+/// A client whose own copy comes from `first` alone has the same answers after one fetch as a new client.
+fn heals(operator: &mut Operator, own: &LogFiles, names: &[&str]) {
+    operator.chain.mine();
+    let publisher = TestPublisher::new(files_of(operator), MAX_PART);
+    let fetch = |own: &LogFiles| {
+        let settled = own.settled(&operator.chain).unwrap();
+        Client::default().fetch_logs(&address(&publisher), &settled).unwrap()
+    };
+    let (after, new) = (fetch(own), fetch(&LogFiles::new(NETWORK, RULE_SET, operator.root())));
+    for name in names {
+        assert_ne!(says(&new, operator, name), "not proven");
+        assert_eq!(says(&after, operator, name), says(&new, operator, name), "{name}");
+    }
+}
+
+#[test]
+fn a_client_fills_a_gap_in_front_of_a_link() {
+    let sold = |name: &str, n| [entry(&[sale(name, n, START + 100)])];
+    for order in [&[1, 2][..], &[1, 0, 2][..]] {
+        // the first publisher does not have the move, or has it behind an append
+        let mut operator = Operator::new(regtest_rules(2), START);
+        let moved = operator.write_move(None, &Form::default());
+        operator.mine(&moved);
+        operator.append(&sold("alice", 1));
+        operator.append(&sold("bob", 2));
+        operator.chain.mine();
+        let mut own = LogFiles::new(NETWORK, RULE_SET, operator.root());
+        assert_eq!(own.add_part(&only(&operator, order)).unwrap(), order.len());
+        operator.link(Takes::Right);
+        operator.append(&sold("carol", 3));
+        heals(&mut operator, &own, &["alice", "bob", "carol", "eve"]);
+    }
+    for takes in [Takes::Coin, Takes::Nothing] {
+        // the first publisher leaves out the append in front of the link
+        let mut operator = Operator::new(regtest_rules(2), START);
+        operator.append(&sold("alice", 1));
+        operator.append(&sold("bob", 2));
+        operator.link(takes);
+        operator.append(&sold("carol", 3));
+        operator.chain.mine();
+        let mut own = LogFiles::new(NETWORK, RULE_SET, operator.root());
+        assert_eq!(own.add_part(&only(&operator, &[0, 2])).unwrap(), 2);
+        own.add_part(&operator.files().logs[1]).unwrap();
+        heals(&mut operator, &own, &["alice", "carol", "eve"]);
+    }
+}
+
+#[test]
+fn false_signatures_do_not_fill_a_copy_for_good() {
+    let mut operator = operator_with(17);
+    operator.chain.mine();
+    let mut own = LogFiles::new(NETWORK, RULE_SET, operator.root());
+    own.add_log(&operator.log().genesis).unwrap();
+    let bundles = operator.files().logs[0].bundles.to_vec();
+    let mut left = file::MAX_FILE;
+    for witness in &bundles {
+        let size = file::size(&signed(witness, 100_000)) - 100_000;
+        let room = (left - size - 600).min(3_990_000);
+        own.add(operator.root(), &signed(witness, room)).unwrap();
+        left -= size + room;
+    }
+    operator.append(&[entry(&[sale("later", 99, START + 100)])]);
+    heals(&mut operator, &own, &["name-0", "later", "eve"]);
+}
+
+#[test]
+fn a_link_counts_behind_an_append_that_nobody_shows() {
+    let mut operator = Operator::new(regtest_rules(2), START);
+    operator.append(&[entry(&[sale("alice", 1, START + 100)])]);
+    let lost = operator.append(&[entry(&[sale("bob", 2, START + 100)])]);
+    operator.link(Takes::Coin);
+    operator.append(&[entry(&[sale("carol", 3, START + 100)])]);
+    operator.chain.mine();
+    let files = operator.files().change(0, |bundles| bundles[1] = hiding(&bundles[1], APPEND_RIGHT));
+    let mut own = LogFiles::new(NETWORK, RULE_SET, files.root);
+    assert_eq!(own.add_part(&files.logs[0]).unwrap(), 2);
+    own.add_part(&files.logs[1]).unwrap();
+    own.add_other(Tx::new(files.logs[0].bundles[1].tx.clone(), operator.chain.proof(&lost))).unwrap();
+    let names = files.read(None, &operator.chain).unwrap();
+    for (name, answer) in [("alice", "held"), ("bob", "free"), ("carol", "held")] {
+        assert!(says(&own, &operator, name).starts_with(answer), "{name}: {}", says(&own, &operator, name));
+        assert_eq!(names.says(name.as_bytes()).to_string(), says(&own, &operator, name), "{name}");
+    }
+}
+
+#[test]
+fn a_log_that_no_link_names_is_not_settled() {
+    let mut operator = operator_with(1);
+    operator.chain.mine();
+    let mut own = files_of(&operator);
+    own.add_log(&operator.new_log(&regtest_rules(2)).genesis.clone()).unwrap();
+    let settled = own.settled(&operator.chain).unwrap();
+    assert_eq!((own.copy().logs.len(), settled.copy().logs.len()), (2, 1));
+    assert_eq!(settled.log(operator.root()).unwrap().txs().len(), 1);
+}
+
 #[test]
 fn a_kept_log_takes_only_whole_operations() {
     let mut operator = operator_with(3);
@@ -157,10 +267,12 @@ fn a_kept_log_has_the_size_of_a_file() {
     let (root, folder) = (operator.root(), TempDir::new().unwrap());
     let mut own = LogFiles::new(NETWORK, RULE_SET, root);
     own.add_log(&operator.log().genesis).unwrap();
+    operator.append(&vec![vec![9; 65_000]; 20]);
+    own.add(root, operator.log().bundles.last().unwrap()).unwrap();
     let mut full = None;
     while full.is_none() {
-        operator.append(&vec![vec![9; 65_000]; 100]);
-        full = own.add(root, operator.log().bundles.last().unwrap()).err();
+        operator.append(&[entry(&[Line::Key([3; 32])])]);
+        full = own.add(root, &signed(operator.log().bundles.last().unwrap(), 3_900_000)).err();
     }
     assert!(matches!(full, Some(LogFilesError::Full)), "{full:?}");
     own.save(folder.path()).unwrap();
@@ -168,6 +280,15 @@ fn a_kept_log_has_the_size_of_a_file() {
     assert_eq!(content(&loaded), content(&own));
     let size = file::save(own.file(root).unwrap()).unwrap().len();
     assert!(size > file::MAX_FILE * 9 / 10, "{size}");
+
+    // the longest proof takes no more than its room
+    let form = ProofForm { height: 1, pos: 0, merkle: vec!["03".repeat(32); 32] };
+    let mut witness = operator.log().bundles[0].clone();
+    let other = OtherForm { proof: Some(form), ..OtherForm::from(&Tx::new(witness.tx.clone(), None)) };
+    witness.spv_proof = other.read().unwrap().proof;
+    let bytes = |bundles| file::save(&file::assemble(&operator.log().genesis, bundles).unwrap()).unwrap().len();
+    let taken = bytes(vec![witness.clone()]) - bytes(vec![]);
+    assert!(taken <= file::size(&witness), "{taken}");
 }
 
 #[test]
@@ -184,6 +305,10 @@ fn the_other_transactions_have_a_limit() {
     // one that is there gets a new proof
     files.add_other(other(1)).unwrap();
     assert!(matches!(files.add_other(other(MOST_OTHERS)), Err(LogFilesError::Full)));
+    // a refused one changes nothing
+    let mut large = other(1).tx().clone();
+    large.input[0].witness = bitcoin::Witness::from_slice(&[vec![7_u8; 17 << 20]]);
+    assert!(matches!(files.add_other(Tx::new(large, None)), Err(LogFilesError::Full)));
     assert_eq!(files.copy().others.len(), MOST_OTHERS);
 }
 

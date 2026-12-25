@@ -40,12 +40,18 @@ impl Copy {
         Ok(())
     }
 
-    /// So many transactions of each log, from the first one on, have the confirmation depth.
-    pub(crate) fn deep(&self, depth: u8, chain: &impl Chain) -> Result<HashMap<ContractId, usize>, SourceError> {
-        let txs: Vec<&Tx> = self.logs.values().flat_map(Log::txs).chain(&self.others).collect();
-        let confirmed = Confirmed::read(&txs, depth, chain)?;
-        let is_deep = |tx: &&Tx| confirmed.get(tx.id()) >= Some(depth.into());
-        Ok(self.logs.iter().map(|(id, log)| (*id, log.txs().iter().take_while(is_deep).count())).collect())
+    /// So many transactions of each log of this root, from the first one on, have the confirmation depth. A log with
+    /// such a link that does not count gives none: the copy can lack an operation in front of the link.
+    pub(crate) fn settled(&self, root: &Log, chain: &impl Chain) -> Result<HashMap<ContractId, usize>, SourceError> {
+        let reader = Reader::new(self, root, chain)?;
+        let depth = Some(u32::from(root.rules().depth));
+        let settled = |log: &Log| {
+            let deep = log.txs().iter().take_while(|tx| reader.confirmed.get(tx.id()) >= depth).count();
+            let appends = reader.in_chain(log).count();
+            let counts = |link: &Link| link.at >= deep || reader.count(log, link, appends).is_some();
+            if log.link().is_none_or(counts) { deep } else { 0 }
+        };
+        Ok(reader.logs.iter().map(|(id, log)| (*id, settled(log))).collect())
     }
 }
 
@@ -185,6 +191,11 @@ impl<'a> Reader<'a> {
         self.spenders.get(&coin).into_iter().flatten().copied()
     }
 
+    /// The appends of a log that stand in the chain, each with its confirmations.
+    fn in_chain<'b>(&self, log: &'b Log) -> impl Iterator<Item = (&'b Append, u32)> {
+        log.appends().iter().map_while(|append| Some((append, self.confirmed.get(append.tx)?)))
+    }
+
     /// The confirmations that a link gives to the appends behind it, and true if it drops the last append. None: it
     /// does not count. `appends`: so many appends of the log stand in the chain.
     fn count(&self, log: &Log, link: &Link, appends: usize) -> Option<(u32, bool)> {
@@ -224,9 +235,8 @@ impl<'a> Reader<'a> {
         let mut list = List { appends: vec![], waiting: &[], end: None, is_open: false, links: 0, settled: 0 };
         let (mut log, mut least, mut seen) = (root, u32::MAX, HashSet::from([root.id()]));
         loop {
-            let in_chain = log.appends().iter().map_while(|append| Some((append, self.confirmed.get(append.tx)?)));
             let before = list.appends.len();
-            for (append, confirmations) in in_chain {
+            for (append, confirmations) in self.in_chain(log) {
                 least = least.min(confirmations);
                 if least >= depth {
                     list.settled = list.appends.len();

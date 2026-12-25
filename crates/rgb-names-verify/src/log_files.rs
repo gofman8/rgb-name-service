@@ -153,15 +153,19 @@ impl LogFiles {
         found
     }
 
-    /// The first transactions of each log that have the confirmation depth and that no reorganization has moved. A
-    /// program does not ask for them again.
+    /// The first transactions of each log that have the confirmation depth and that no reorganization has moved, and no
+    /// log that no link names. A program does not ask for them again.
     pub fn settled(&self, chain: &impl Chain) -> Result<Self, SourceError> {
         let mut found = LogFiles::new(self.network, self.rule_set, self.root);
         if let Some(root) = self.log(self.root) {
-            let lengths = self.copy.deep(root.rules().depth, chain)?;
+            let lengths = self.copy.settled(root, chain)?;
             found = self.clone();
             found.copy.others.clear();
             lengths.into_iter().for_each(|(log, length)| found.cut(log, length));
+            let named = found.chain();
+            found.copy.logs.retain(|log, _| named.contains(log));
+            found.files.retain(|log, _| named.contains(log));
+            found.sizes.retain(|log, _| named.contains(log));
         }
         Ok(found)
     }
@@ -208,15 +212,17 @@ impl LogFiles {
         Ok(())
     }
 
-    /// Takes the transactions of a file or of a part, each one as the next one, until it refuses an append. Gives the
-    /// number of those that it took.
+    /// Takes the transactions of a file or of a part, each one as the next one. Behind a refused append it takes only
+    /// moves and links. Gives the number of those that it took.
     pub fn add_part(&mut self, part: &Transfer) -> Result<usize, LogFilesError> {
-        let (log, mut taken) = (self.add_log(&part.genesis)?, 0);
+        let (log, mut taken, mut has_ended) = (self.add_log(&part.genesis)?, 0, false);
         for witness in &part.bundles {
+            if has_ended && has_append(witness) {
+                continue;
+            }
             match self.add(log, witness) {
                 Ok(()) => taken += 1,
-                Err(_) if has_append(witness) => break,
-                Err(_) => {}
+                Err(_) => has_ended |= has_append(witness),
             }
         }
         Ok(taken)
@@ -245,13 +251,13 @@ impl LogFiles {
 
     /// Takes a transaction that spent a log coin and that no log shows. A newer block proof replaces the old one.
     pub fn add_other(&mut self, tx: Tx) -> Result<(), LogFilesError> {
-        self.remove_other(tx.id());
-        let others = &mut self.copy.others;
-        let bytes: usize = others.iter().chain([&tx]).map(|tx| tx.tx().total_size()).sum();
-        if others.len() >= MOST_OTHERS || bytes > BYTES_OF_OTHERS {
+        let kept = || self.copy.others.iter().filter(|other| other.id() != tx.id());
+        let bytes: usize = kept().chain([&tx]).map(|tx| tx.tx().total_size()).sum();
+        if kept().count() >= MOST_OTHERS || bytes > BYTES_OF_OTHERS {
             return Err(LogFilesError::Full);
         }
-        others.push(tx);
+        self.remove_other(tx.id());
+        self.copy.others.push(tx);
         Ok(())
     }
 
