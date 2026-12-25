@@ -806,7 +806,7 @@ mod tests {
     use rgb_names::root::ChainNet;
     use rgb_names::spec::RULE_SET;
     use rgb_names_chain::Limits;
-    use rgb_names_check::holds;
+    use rgb_names_check::{holds, refused};
     use rgb_names_testkit::operator::key_pair;
     use rgb_names_testkit::{
         Form, NETWORK, OFFER_KEY, Operator, TestPublisher, TestSource, entry as write, first_coin, regtest_rules, sale,
@@ -950,8 +950,8 @@ mod tests {
         let id = sold_token_id(&root, NETWORK, "alice", &first_coin(1)).unwrap();
         let mut case = Case::new(&operator);
         for (name, token) in [("alice", [1; 32]), ("bob", id)] {
-            let refused = case.order(name, Kind::Renewal { token: Some(token) });
-            assert!(matches!(refused, Err(WalletError::NotNow(_))), "{refused:?}");
+            let ordered = case.order(name, Kind::Renewal { token: Some(token) });
+            assert!(matches!(ordered, Err(WalletError::NotNow(_))), "{ordered:?}");
         }
         assert_eq!(case.order("alice", Kind::Renewal { token: Some(id) }), Ok(1));
         assert_eq!(case.wallet.orders[&1].next(), Some(Step::Ask));
@@ -962,6 +962,21 @@ mod tests {
             let ordered = Case::new(&operator).order("alice", Kind::Renewal { token: Some(id) });
             assert_eq!(ordered.is_ok(), is_good, "{ordered:?}");
         }
+    }
+
+    #[test]
+    fn nobody_orders_a_free_name() {
+        let mut case = Case::new(&operator());
+        let alias = case.wallet.alias(0).unwrap();
+        let reason = "the label has the form of an alias";
+        let renewed = case.order(&alias, Kind::Renewal { token: Some([1; 32]) }).unwrap_err();
+        assert!(renewed.to_string().contains(reason), "{renewed}");
+        let ordered = case.order(&alias, Kind::Sale);
+        assert!(case.wallet.orders.is_empty() && case.is_silent());
+        refused("REQ-128", "alias-offer-refused", ordered, reason);
+        // the next step for a name of the same length is the question to the operator
+        assert_eq!(case.order(&alias.replacen("k1", "k2", 1), Kind::Sale), Ok(1));
+        assert_eq!(case.wallet.orders[&1].next(), Some(Step::Ask));
     }
 
     #[test]

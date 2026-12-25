@@ -338,7 +338,8 @@ impl Full {
             }
             None => LogFiles::new(network, RULE_SET, id),
         };
-        let asked = self.client.newest_logs(&publishers, own, source.as_ref(), &known, clock());
+        let only = Some(name.as_bytes());
+        let asked = self.client.newest_logs(&publishers, own, source.as_ref(), only, &known, clock());
         let Asked { files, names, is_own, silent, .. } = asked.map_err(|AskError { why, silent }| {
             let is_other = silent.iter().any(|(_, why)| matches!(why, FetchError::OtherRoot));
             match (&why, Faults::from(silent)) {

@@ -7,10 +7,18 @@ use crate::Outcome;
 use crate::resolve::Query;
 use crate::wallet::{Fee, Folder, ask_for_backup, line, now, sent, work};
 
+/// The folder in the wallet folder that keeps the logs for the check of a payment. The wallet has its own copy, which
+/// only the program that has the wallet open may change.
+const LOGS: &str = "logs-of-payments";
+
 #[derive(Args)]
 pub struct Pay {
     #[command(flatten)]
     query: Query,
+    /// Check only the signatures of the DNS, and not who holds the name. Without it a readable name is checked with the
+    /// root, the publishers and the source of the wallet, if no argument names others
+    #[arg(long, conflicts_with = "full_mode")]
+    light: bool,
     #[command(flatten)]
     folder: Folder,
     /// The asset to pay
@@ -25,11 +33,12 @@ pub struct Pay {
 
 impl Pay {
     pub fn run(self) -> Outcome {
-        let Pay { query, folder, asset, amount, fee } = self;
+        let Pay { query, light, folder, asset, amount, fee } = self;
         query.check_name()?;
         // the wallet is free for its other work while the servers answer
-        let network = folder.open()?.network();
-        let invoice = query.answer(network)?.invoice;
+        let settings = folder.open()?.settings().clone();
+        let query = if light { query } else { query.with_wallet(&settings, folder.path().join(LOGS)) };
+        let invoice = query.answer(settings.network)?.invoice;
         if matches!(invoice.amount, Some(InvoiceState::Data(_))) {
             return Err("the invoice is for an asset that exists once and not for an amount".into());
         }

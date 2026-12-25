@@ -117,6 +117,10 @@ pub struct Folder {
 }
 
 impl Folder {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Waits for a short time while another program, such as `run`, has the wallet open.
     pub fn open(&self) -> Result<Wallet, WalletError> {
         let end = Instant::now() + IN_USE;

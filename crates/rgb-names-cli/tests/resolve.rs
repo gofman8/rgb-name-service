@@ -24,11 +24,17 @@ const HOUR: u64 = 60 * 60;
 const MAX_PART: usize = 1_000;
 const ALIAS: &str = "k1k9jf2xmkdvrs9fm6v77ha4t0qzf8k0zsjdmwpck45fqf4q6rx2msrk7teu";
 
-/// The output of the program, or its error.
-fn run(arguments: &[&str]) -> Result<String, String> {
+/// The output of the program, and its error if it failed.
+fn outputs(arguments: &[&str]) -> (String, Option<String>) {
     let output = Command::new(env!("CARGO_BIN_EXE_rgb-names")).args(arguments).output().unwrap();
     let text = |bytes| String::from_utf8(bytes).unwrap();
-    if output.status.success() { Ok(text(output.stdout)) } else { Err(text(output.stderr)) }
+    (text(output.stdout), (!output.status.success()).then(|| text(output.stderr)))
+}
+
+/// The output of the program, or its error.
+fn run(arguments: &[&str]) -> Result<String, String> {
+    let (output, error) = outputs(arguments);
+    error.map_or(Ok(output), Err)
 }
 
 fn resolve(zone: &TestZone, name: &str, more: &[&str]) -> Result<String, String> {
@@ -147,6 +153,7 @@ fn the_output_says_what_was_checked_and_whom_it_trusts() {
     let login = folder.path().join("login").to_str().unwrap().to_owned();
     fs::write(&login, "user:password").unwrap();
     let says = |output: &str| ["URI", "checked", "trust", "end of the name"].map(|name| field(output, name).to_owned());
+    let mode = |output: &str| field(output, "mode").to_owned();
     let dns = "the signatures of the DNS";
 
     let light = resolve(&zone, "alice@names.example", &[]).unwrap();
@@ -156,7 +163,7 @@ fn the_output_says_what_was_checked_and_whom_it_trusts() {
         "the operator of names.example, who can put any invoice here; nothing shows who holds the name",
         "not checked, only the full mode shows it",
     ];
-    assert_eq!(says(&light), expected);
+    assert_eq!((says(&light), &*mode(&light)), (expected.map(str::to_owned), "light"));
     assert!(publisher.requests().is_empty());
 
     let root = name.operator.root().to_byte_array().map(|byte| format!("{byte:02x}")).concat();
@@ -177,7 +184,8 @@ fn the_output_says_what_was_checked_and_whom_it_trusts() {
     for more in [&["--full", &file][..], &by_arguments] {
         let height = name.operator.chain.height();
         let end = format!("block 1050; the newest block is {height}");
-        assert_eq!(says(&full(&name, more).unwrap()), [&uri, &whole, young, &end]);
+        let output = full(&name, more).unwrap();
+        assert_eq!((says(&output), &*mode(&output)), ([&uri, &whole, young, &end].map(str::to_owned), "full"));
     }
     // behind a link of the operator nobody can take the sale back
     name.operator.link(Takes::Right);
@@ -202,4 +210,59 @@ fn the_output_says_what_was_checked_and_whom_it_trusts() {
     let error = resolve(&zone, "alice@names.example", &by_arguments).unwrap_err();
     assert_eq!(error, "error: a readable name needs a source of Bitcoin data\n");
     assert!(full(&name, &[]).unwrap_err().contains("required"));
+}
+
+#[test]
+fn a_payer_takes_the_root_and_the_source_from_the_wallet() {
+    let rules = Rules { rule_set: RULE_SET, ..regtest_rules(2) };
+    let name = SoldName::new(Operator::new(rules, 1_000), "alice", Owner::new(21), 1_050);
+    let (uri, expires) = (marked_uri("a", None), now() + HOUR);
+    let mut statement = name.statement(1, Body::Record { uri: uri.clone() });
+    statement.expires = expires;
+    let texts = vec![name.owner.sign(statement).encode()];
+    let publisher = TestPublisher::new(name.operator.log_files(), MAX_PART);
+    publisher.set_proof(&Proof { texts, ..name.proof() });
+    let (zone, free) = (TestZone::new(now()), FreeName::new(7));
+    let free = format!("{}@names.example", free.alias);
+    ["alice@names.example", "bob@names.example", &free].iter().for_each(|name| zone.set(name, &uri));
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = |name: &str| folder.path().join(name).to_str().unwrap().to_owned();
+    let (login, wallet, node) = (path("login"), path("wallet"), node_with(&name.operator.chain));
+    fs::write(&login, "user:password").unwrap();
+    let hex = |id: [u8; 32]| id.map(|byte| format!("{byte:02x}")).concat();
+    let (root, other) = (hex(name.operator.root().to_byte_array()), hex([0xab; 32]));
+    let servers = ["--electrum", "127.0.0.1:1", "--core", &node, "--core-login", &login];
+    let settings = ["--network", "regtest", "--root-id", &root, "--publisher", &publisher.address];
+    run(&[&["wallet", "create", "--wallet", &wallet], &settings[..], &servers].concat()).unwrap();
+    let pay = |name: &str, more: &[&str]| {
+        let server = zone.address.to_string();
+        let first = ["pay", name, "--server", &server, "--anchor", &zone.anchor, "--wallet", &wallet];
+        let (output, error) = outputs(&[&first[..], &["--asset", "a", "--amount", "1"], more].concat());
+        (output, error.unwrap(), publisher.requests().len())
+    };
+
+    // the wallet knows no asset, so each payment ends behind the check
+    let (output, _, requests) = pay("alice@names.example", &[]);
+    assert!(field(&output, "mode").starts_with("full, with the root of the wallet"), "{output}");
+    assert_eq!(field(&output, "root"), root);
+    assert!(field(&output, "trust").starts_with("only your own node"), "{output}");
+    assert!(output.contains("asset: a") && requests > 0);
+    let kept = folder.path().join("wallet/logs-of-payments").join(&root).join(format!("{root}.rgb"));
+    assert!(kept.is_file());
+    // nobody bought this name from the operator, and the DNS alone does not show it
+    let (output, error, _) = pay("bob@names.example", &[]);
+    assert!(output.starts_with("mode: full, ") && output.lines().count() == 1, "{output}");
+    assert!(error.contains("is \"free\": nobody holds the name"), "{error}");
+    for (name, more) in [("bob@names.example", &["--light"][..]), (&free, &[])] {
+        let (output, _, requests) = pay(name, more);
+        assert_eq!((field(&output, "mode"), requests), ("light", 0), "{name}");
+        assert!(output.contains("asset: a"));
+    }
+    // an argument of the user counts more than the wallet
+    let (output, error, _) = pay("alice@names.example", &["--root-id", &other, "--publisher", &publisher.address]);
+    assert_eq!(output, "mode: full\n");
+    assert!(error.contains("serves another root than abab"), "{error}");
+    let error = pay("alice@names.example", &["--light", "--root-id", &root]).1;
+    assert!(error.contains("cannot be used with"), "{error}");
 }

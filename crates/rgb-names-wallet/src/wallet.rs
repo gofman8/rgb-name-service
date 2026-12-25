@@ -8,7 +8,6 @@ use std::sync::Arc;
 use bitcoin::{Amount, BlockHash, FeeRate, OutPoint, Transaction, TxOut};
 use rgb_lib::{BitcoinNetwork, TransferStatus};
 use rgb_names::keys::NameKeys;
-use rgb_names::root::ChainNet;
 use rgb_names_chain::{Core, Electrum, Limits, Source, SourceError, Tip};
 use rgb_names_verify::log_files::LogFiles;
 use rgb_names_verify::logs::{Known, Names, Says};
@@ -135,8 +134,8 @@ impl Wallet {
         })
     }
 
-    pub fn network(&self) -> ChainNet {
-        self.settings.network
+    pub fn settings(&self) -> &Settings {
+        &self.settings
     }
 
     pub fn state(&self) -> &State {

@@ -83,31 +83,57 @@ pub struct AskError {
 /// Reads every copy at one newest block and takes the one with the most appends in the chain, so a longer file with
 /// false waiting appends wins nothing. Of equal ones it takes the first one whose last log coin nothing spends. A copy
 /// that cannot be read does not count.
+///
+/// `only`: the answer is wanted for this name alone, and no field but the answer of `says` for it counts. Copies that
+/// agree about the name need no such order, so this read asks for a last log coin only if an answer needs it.
 pub fn newest_copy(
     source: &dyn Source,
     copies: &[LogFiles],
+    only: Option<&[u8]>,
     known: &Known,
     now: u64,
 ) -> Result<(usize, Names), ReadError> {
-    at_newest_block(source, now, |chain| best(copies, known, chain))
+    at_newest_block(source, now, |chain| best(copies, only, known, chain))
 }
 
 /// The place of the best copy at the newest block of this chain.
-fn best(copies: &[LogFiles], known: &Known, chain: &impl Chain) -> Result<(usize, Names), ReadError> {
-    let (mut best, mut fault) = (None::<(usize, Names)>, ReadError::NoRoot);
+fn best(
+    copies: &[LogFiles],
+    only: Option<&[u8]>,
+    known: &Known,
+    chain: &impl Chain,
+) -> Result<(usize, Names), ReadError> {
+    if let Some(name) = only {
+        let found = read_each(copies, only, known, chain)?;
+        if found.windows(2).all(|pair| pair[0].1.says(name) == pair[1].1.says(name)) {
+            return longest(found);
+        }
+    }
+    longest(read_each(copies, None, known, chain)?)
+}
+
+/// The copies that can be read, with their places.
+fn read_each(
+    copies: &[LogFiles],
+    only: Option<&[u8]>,
+    known: &Known,
+    chain: &impl Chain,
+) -> Result<Vec<(usize, Names)>, ReadError> {
+    let (mut found, mut fault) = (vec![], ReadError::NoRoot);
     for (at, files) in copies.iter().enumerate() {
-        match logs::read(files.network(), files.root(), files.rule_set(), files.copy(), None, known, chain) {
-            Ok(names) => {
-                let rank = |names: &Names| (names.all, names.coin.is_some());
-                if best.as_ref().is_none_or(|(_, before)| rank(before) < rank(&names)) {
-                    best = Some((at, names));
-                }
-            }
+        match logs::read(files.network(), files.root(), files.rule_set(), files.copy(), only, known, chain) {
+            Ok(names) => found.push((at, names)),
             Err(ReadError::NoRoot) => {}
             Err(e) => fault = e,
         }
     }
-    best.ok_or(fault)
+    if found.is_empty() { Err(fault) } else { Ok(found) }
+}
+
+/// The first one of the best copies.
+fn longest(found: Vec<(usize, Names)>) -> Result<(usize, Names), ReadError> {
+    let rank = |(_, names): &(usize, Names)| (names.all, names.coin.is_some());
+    found.into_iter().rev().max_by_key(rank).ok_or(ReadError::NoRoot)
 }
 
 /// The text of a contract ID in the messages.
@@ -171,6 +197,7 @@ impl Client {
         publishers: &[Address],
         own: LogFiles,
         source: &dyn Source,
+        only: Option<&[u8]>,
         known: &Known,
         now: u64,
     ) -> Result<Asked, AskError> {
@@ -186,7 +213,7 @@ impl Client {
             }
         }
         let answers = copies.len() - 1;
-        let (at, names) = match newest_copy(source, &copies, known, now) {
+        let (at, names) = match newest_copy(source, &copies, only, known, now) {
             Ok(best) => best,
             Err(why) => return Err(AskError { why, silent }),
         };
@@ -257,7 +284,9 @@ struct Room {
 
 #[cfg(test)]
 mod tests {
-    use rgb_names_testkit::{Form, NETWORK, Operator, RULE_SET, Takes, TestPublisher, entry, regtest_rules, sale};
+    use rgb_names_testkit::{
+        Form, NETWORK, Operator, Question, RULE_SET, Takes, TestPublisher, entry, regtest_rules, renewal, sale,
+    };
     use rgb_names_verify::logs::Says;
 
     use super::*;
@@ -303,7 +332,7 @@ mod tests {
 
     /// The place of the best copy, which is the same one in the other order, and what it says about carol.
     fn choice(operator: &Operator, copies: [&LogFiles; 2]) -> (usize, Says) {
-        let read = |copies: &[LogFiles]| best(copies, &Known::default(), &operator.chain).unwrap();
+        let read = |copies: &[LogFiles]| best(copies, None, &Known::default(), &operator.chain).unwrap();
         let (at, names) = read(&copies.map(LogFiles::clone));
         assert_eq!(read(&[copies[1].clone(), copies[0].clone()]).0, 1 - at);
         (at, names.says(b"carol"))
@@ -337,7 +366,8 @@ mod tests {
         // the link drops the last append, so each copy has one append in the chain
         operator.link(Takes::Coin);
         let after = files_of(&operator);
-        let read = |files: &LogFiles| best(std::slice::from_ref(files), &Known::default(), &operator.chain).unwrap().1;
+        let read =
+            |files: &LogFiles| best(std::slice::from_ref(files), None, &Known::default(), &operator.chain).unwrap().1;
         assert_eq!(
             [&before, &after].map(|files| (read(files).all, read(files).coin.is_some())),
             [(1, false), (1, true)]
@@ -349,9 +379,68 @@ mod tests {
     fn a_copy_of_another_root_does_not_count() {
         let operator = Operator::new(regtest_rules(2), START);
         let nothing = LogFiles::new(NETWORK, RULE_SET, operator.root());
-        let read = |copies: &[LogFiles]| best(copies, &Known::default(), &operator.chain).map(|(at, _)| at);
+        let read = |copies: &[LogFiles]| best(copies, None, &Known::default(), &operator.chain).map(|(at, _)| at);
         assert_eq!(read(&[nothing.clone(), files_of(&operator)]), Ok(1));
         assert_eq!(read(&[nothing]), Err(ReadError::NoRoot));
         assert_eq!(read(&[]), Err(ReadError::NoRoot));
+    }
+
+    /// The place of the best copy for a program that wants one name, what it says, and how many outputs the read of
+    /// this name and a read of all names ask for. Both reads give the same answer.
+    fn alone(operator: &Operator, copies: &[LogFiles], name: &str) -> (usize, Says, [usize; 2]) {
+        let read = |only| {
+            operator.chain.asked();
+            let (at, names) = best(copies, only, &Known::default(), &operator.chain).unwrap();
+            let asked = operator.chain.asked().into_iter();
+            let coins = asked.filter(|question| matches!(question, Question::Unspent { .. })).count();
+            (at, names.says(name.as_bytes()), coins)
+        };
+        let (one, all) = (read(Some(name.as_bytes())), read(None));
+        assert_eq!(one.1, all.1, "{name}");
+        (one.0, one.1, [one.2, all.2])
+    }
+
+    #[test]
+    fn a_program_that_wants_one_name_asks_for_no_log_coin_without_need() {
+        let mut operator = Operator::new(regtest_rules(2), START);
+        for (name, token) in [("alice", 1), ("bob", 2), ("carol", 3)] {
+            sell(&mut operator, name, token);
+        }
+        let old = files_of(&operator);
+        sell(&mut operator, "dave", 4);
+        sell(&mut operator, "erin", 5);
+        operator.chain.mine();
+        let new = files_of(&operator);
+        let copies = [old, new.clone(), new.clone()];
+        for name in ["alice", "bob"] {
+            let (at, says, coins) = alone(&operator, &copies, name);
+            assert!(matches!(says, Says::Held(_)));
+            assert_eq!((at, coins[0]), (1, 0), "{name}");
+            assert!(coins[1] >= copies.len());
+        }
+        // the old copy cannot prove the sale of carol and has none of dave
+        for name in ["carol", "dave"] {
+            assert!(matches!(alone(&operator, &copies, name), (1, Says::Held(_), [(1..), _])), "{name}");
+        }
+        // copies that agree are read once
+        let (at, says, [one, all]) = alone(&operator, &[new.clone(), new], "zoe");
+        assert_eq!((at, says, one), (0, Says::Free, all));
+        assert!(all > 0);
+    }
+
+    #[test]
+    fn the_newest_end_of_a_name_counts_in_each_order_of_the_copies() {
+        let mut operator = Operator::new(regtest_rules(2), START);
+        sell(&mut operator, "alice", 1);
+        sell(&mut operator, "bob", 2);
+        let (old, end) = (files_of(&operator), START + 54);
+        operator.append(&[entry(&[renewal(operator.root(), "alice", 1, end)])]);
+        sell(&mut operator, "carol", 3);
+        operator.chain.mine();
+        let new = files_of(&operator);
+        for copies in [[old.clone(), new.clone()], [new, old]] {
+            let (_, says, _) = alone(&operator, &copies, "alice");
+            assert!(matches!(says, Says::Held(held) if held.end == end), "{says:?}");
+        }
     }
 }

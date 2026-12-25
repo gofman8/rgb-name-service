@@ -13,6 +13,7 @@ use rgb_names_publisher::config::SourceConfig;
 use rgb_names_publisher::open_source;
 use rgb_names_resolver::http::Address;
 use rgb_names_resolver::{Anchor, Answer, Checked, Domains, Entry, Full, FullAnswer, ResolveError, Resolver, light};
+use rgb_names_wallet::Settings;
 
 use crate::Outcome;
 use crate::root::{hex32, network};
@@ -66,12 +67,26 @@ struct Root {
     /// Publisher or mirror that gives the logs and the proof; repeat it for each one. Without it the domain names one
     #[arg(long = "publisher", value_name = "URL", id = "publishers")]
     publishers: Vec<Address>,
+    /// The root comes from the settings of the wallet.
+    #[arg(skip)]
+    of_wallet: bool,
 }
 
 impl Root {
+    /// The mode in words for the user.
+    fn mode(&self) -> &'static str {
+        match self {
+            Root { of_wallet: true, .. } => {
+                "full, with the root of the wallet; --root-id names another root, and --light asks only the DNS"
+            }
+            Root { full: None, root_id: None, publishers, .. } if publishers.is_empty() => "light",
+            _ => "full",
+        }
+    }
+
     /// None: the user chose the light mode.
     fn domains(self) -> Result<Option<Domains>, Box<dyn Error>> {
-        let Root { full, root_id: root, publishers } = self;
+        let Root { full, root_id: root, publishers, .. } = self;
         Ok(match full {
             Some(file) => Some(Domains::read(&file)?),
             None if root.is_none() && publishers.is_empty() => None,
@@ -98,6 +113,17 @@ struct Source {
 }
 
 impl Source {
+    /// The source that the wallet reads the state of names from.
+    fn of(settings: &Settings) -> Self {
+        let core = settings.core.as_ref();
+        Source {
+            core: core.map(|core| core.url.clone()),
+            core_login: core.map(|core| core.login.clone()),
+            electrum: core.is_none().then(|| settings.electrum.clone()),
+            trust_electrum: settings.trust_electrum,
+        }
+    }
+
     fn config(self) -> Option<SourceConfig> {
         let core = self.core.zip(self.core_login).map(|(url, login_file)| SourceConfig::Core { url, login_file });
         let trusted = self.trust_electrum;
@@ -117,6 +143,25 @@ impl Query {
         light::read(&self.name, self.confirmed).map(|_| ())
     }
 
+    /// Takes from the wallet what the user leaves out: the root and its publishers for a readable name, and the source.
+    /// The folder keeps the logs of this root. A free name has no root of an operator, so it stays in the light mode.
+    pub fn with_wallet(mut self, settings: &Settings, logs: PathBuf) -> Self {
+        let is_readable =
+            matches!(light::read(&self.name, self.confirmed), Ok(input) if matches!(input.name, Name::Label(_)));
+        if is_readable && self.root.full.is_none() && self.root.root_id.is_none() {
+            (self.root.root_id, self.root.of_wallet) = (Some(settings.root_id), true);
+            self.logs.get_or_insert(logs);
+            if self.root.publishers.is_empty() {
+                // a publisher that is a folder takes records and gives no log
+                self.root.publishers = settings.publishers.iter().filter_map(|text| text.parse().ok()).collect();
+            }
+        }
+        if self.source.core.is_none() && self.source.electrum.is_none() {
+            self.source = Source::of(settings);
+        }
+        self
+    }
+
     /// Finds the payment instruction for this network, and prints it with what was checked.
     pub fn answer(self, network: ChainNet) -> Result<Answer, Box<dyn Error>> {
         self.check_name()?;
@@ -125,6 +170,8 @@ impl Query {
         if !self.anchors.is_empty() {
             resolver = resolver.with_anchors(self.anchors);
         }
+        // before the first question, so that it also stands in front of a refusal
+        writeln!(stdout(), "mode: {}", self.root.mode())?;
         let Some(domains) = self.root.domains()? else {
             let answer = resolver.resolve(name, confirmed, network, now)?;
             let mut out = stdout().lock();

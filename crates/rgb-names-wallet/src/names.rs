@@ -62,7 +62,7 @@ impl Wallet {
         let source = self.source()?;
         let tip = source.tip(now).map(|tip| tip.hash);
         let client = Client::default().answers_in(ANSWER);
-        let asked = client.newest_logs(&publishers, self.logs.clone(), &*source, &self.known, now);
+        let asked = client.newest_logs(&publishers, self.logs.clone(), &*source, None, &self.known, now);
         let asked = asked.map_err(|e| WalletError::Logs(plain(&e.to_string())))?;
         if !asked.is_own {
             let folder = self.folder.join(LOGS);
