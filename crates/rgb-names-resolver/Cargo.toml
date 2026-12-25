@@ -12,10 +12,12 @@ dnssec-prover.workspace = true
 rgb-names.workspace = true
 rgb-names-chain.workspace = true
 rgb-names-verify.workspace = true
+rgb-ops.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+rgb-names-testkit.workspace = true
 tempfile.workspace = true

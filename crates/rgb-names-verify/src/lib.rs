@@ -1,4 +1,5 @@
 //! The state of a name and the six checks. Only the given source reaches the network.
+pub mod log_files;
 pub mod logs;
 mod name;
 mod proof;

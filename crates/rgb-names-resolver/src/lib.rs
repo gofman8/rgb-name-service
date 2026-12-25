@@ -3,6 +3,7 @@
 pub mod full;
 pub mod http;
 pub mod light;
+pub mod logs;
 pub mod proof;
 pub mod tcp;
 #[cfg(test)]

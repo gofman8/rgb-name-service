@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+amplify.workspace = true
 bitcoin.workspace = true
 rgb-lib.workspace = true
 rgb-names.workspace = true
@@ -18,7 +19,6 @@ tempfile.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-amplify.workspace = true
 rgb-names-check.workspace = true
 rgb-names-testkit.workspace = true
 rgb-schemas.workspace = true

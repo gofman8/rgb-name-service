@@ -250,11 +250,16 @@ impl Client {
     }
 
     fn send(&self, method: &str, url: &str, json: &str) -> Result<(), HttpError> {
-        let time = self.upload_limit.saturating_add(more_time(json.len() as u64));
-        let request = self.uploads.request(method, url).timeout(time).set("Content-Type", "application/json");
-        let response = answered(request.send_string(json))?;
+        self.send_bytes(method, url, "application/json", json.as_bytes()).map(|_| ())
+    }
+
+    /// Uploads the bytes and gives the answer.
+    pub(crate) fn send_bytes(&self, method: &str, url: &str, kind: &str, bytes: &[u8]) -> Result<Vec<u8>, HttpError> {
+        let time = self.upload_limit.saturating_add(more_time(bytes.len() as u64));
+        let request = self.uploads.request(method, url).timeout(time).set("Content-Type", kind);
+        let response = answered(request.send_bytes(bytes))?;
         match response.status() {
-            200 => body(response, MAX_DOCUMENT).map(|_| ()),
+            200 => body(response, MAX_DOCUMENT),
             _ => Err(problem(response)),
         }
     }

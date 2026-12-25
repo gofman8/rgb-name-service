@@ -8,10 +8,10 @@ mod copy;
 pub mod dns;
 pub mod http;
 mod log;
-mod net;
+pub mod net;
 mod plan;
 mod publisher;
-mod rate;
+pub mod rate;
 mod store;
 #[cfg(test)]
 mod test_parts;

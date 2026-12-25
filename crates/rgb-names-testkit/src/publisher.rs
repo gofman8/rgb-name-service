@@ -1,0 +1,102 @@
+//! A publisher of logs that takes everything RGB accepts and asks no node.
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use bitcoin::hex::{DisplayHex, FromHex};
+use rgb_names::audit_log::file;
+use rgb_names::root::network_name;
+use rgb_names_verify::log_files::{LogFiles, OtherForm};
+use rgbstd::ContractId;
+use serde_json::{Value, json};
+
+use crate::server::start;
+
+#[derive(Clone)]
+pub struct TestPublisher {
+    /// `http://host:port`.
+    pub address: String,
+    files: Arc<Mutex<LogFiles>>,
+    /// The requests so far, as `<method> <path>`.
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+/// A status and a body.
+type Answer = (u16, Vec<u8>);
+
+fn problem(status: u16, error: &str) -> Answer {
+    (status, json!({ "error": error, "reason": "a test" }).to_string().into_bytes())
+}
+
+impl TestPublisher {
+    /// Starts it with these logs. A part has at most `most` operations.
+    pub fn new(files: LogFiles, most: usize) -> Self {
+        let (files, requests) = (Arc::new(Mutex::new(files)), Arc::new(Mutex::new(vec![])));
+        let (own, seen) = (files.clone(), requests.clone());
+        let address = start(move |stream| serve(stream, &own, &seen, most));
+        TestPublisher { address: format!("http://{address}"), files, requests }
+    }
+
+    /// The logs that it has.
+    pub fn files(&self) -> MutexGuard<'_, LogFiles> {
+        self.files.lock().expect("no panic")
+    }
+
+    /// The requests since the last call.
+    pub fn requests(&self) -> Vec<String> {
+        std::mem::take(&mut *self.requests.lock().expect("no panic"))
+    }
+}
+
+fn serve(stream: TcpStream, files: &Mutex<LogFiles>, seen: &Mutex<Vec<String>>, most: usize) -> Option<()> {
+    let mut stream = BufReader::new(stream);
+    let (mut head, mut length) = (String::new(), 0);
+    stream.read_line(&mut head).ok()?;
+    loop {
+        let mut line = String::new();
+        stream.read_line(&mut line).ok()?;
+        match line.split_once(':') {
+            Some((name, value)) if name.eq_ignore_ascii_case("content-length") => length = value.trim().parse().ok()?,
+            None => break,
+            _ => {}
+        }
+    }
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).ok()?;
+    let mut words = head.split(' ');
+    let (method, path) = (words.next()?, words.next()?);
+    seen.lock().ok()?.push(format!("{method} {path}"));
+    let (status, body) = answer(method, path, &body, &mut *files.lock().ok()?, most);
+    let head = format!("HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
+    stream.get_mut().write_all(&[head.as_bytes(), &body].concat()).ok()
+}
+
+fn answer(method: &str, path: &str, body: &[u8], files: &mut LogFiles, most: usize) -> Answer {
+    if path == "/v1/root" {
+        return (200, root(files).to_string().into_bytes());
+    }
+    let (path, after) = path.split_once("?after=").map_or((path, None), |(path, after)| (path, Some(after)));
+    let id = path.strip_prefix("/v1/logs/").and_then(|id| <[u8; 32]>::from_hex(id).ok()).map(ContractId::from);
+    let Some(id) = id.filter(|id| files.file(*id).is_some()) else { return problem(404, "no-log") };
+    if method == "POST" {
+        let part = file::load(body, file::MAX_FILE).expect("a part of a log");
+        return match files.add_part(&part).expect("a log of the test") {
+            0 => problem(409, "no-place"),
+            taken => (200, json!({ "taken": taken }).to_string().into_bytes()),
+        };
+    }
+    let after = after.map(|txid| txid.parse().expect("a transaction ID"));
+    let part = file::part(files.file(id).expect("a log"), after, most);
+    part.map_or_else(|| problem(404, "no-place"), |part| (200, file::save(&part).expect("a short file")))
+}
+
+fn root(files: &LogFiles) -> Value {
+    let id = |id: ContractId| id.to_byte_array().to_lower_hex_string();
+    json!({
+        "root": id(files.root()),
+        "network": network_name(files.network()),
+        "logs": files.chain().into_iter().map(id).collect::<Vec<_>>(),
+        "others": files.copy().others.iter().map(OtherForm::from).collect::<Vec<_>>(),
+        "tip": { "height": 0, "hash": "00".repeat(32) },
+    })
+}

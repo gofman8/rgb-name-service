@@ -7,6 +7,7 @@ pub mod export;
 pub mod files;
 pub mod forge;
 pub mod operator;
+pub mod publisher;
 pub mod server;
 
 pub use chain::{Question, TestChain};
@@ -15,6 +16,7 @@ pub use export::export;
 pub use files::Files;
 pub use forge::Forger;
 pub use operator::{Form, Next, Operator, OwnLog, Takes, TestKeys};
+pub use publisher::TestPublisher;
 
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::{OutPoint, Txid, XOnlyPublicKey};

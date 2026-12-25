@@ -22,7 +22,7 @@ fn body(id: &Value, answer: Answer) -> String {
 }
 
 /// Starts a server and gives its `host:port`. Each connection has a thread that ends with it.
-fn start(serve: impl Fn(TcpStream) -> Option<()> + Send + Sync + 'static) -> String {
+pub(crate) fn start(serve: impl Fn(TcpStream) -> Option<()> + Send + Sync + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let address = listener.local_addr().expect("an address").to_string();
     let serve = Arc::new(serve);
