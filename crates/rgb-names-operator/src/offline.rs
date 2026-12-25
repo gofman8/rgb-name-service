@@ -10,7 +10,7 @@ use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 use rgb_names::audit_log::file::{self, FileError, MAX_FILE};
 use rgb_names::audit_log::schema::{LINK, MOVE};
 use rgb_names::audit_log::writer::{WriteError, link, move_link};
-use rgb_names::audit_log::{Append, Line, Log, LogKeys, read_entry};
+use rgb_names::audit_log::{Append, Line, Link, Log, LogKeys, read_entry};
 use rgb_names::spec::RULE_SET;
 use rgb_names_resolver::logs::id_text;
 use rgb_names_verify::log_files::{LogFiles, LogFilesError, OtherForm};
@@ -19,13 +19,14 @@ use rgbstd::{ChainNet, ContractId, Genesis, TransitionType};
 use serde::{Deserialize, Serialize};
 
 use crate::fees::DUST;
-use crate::journal::{Built, Origin};
-use crate::keys::{KeyError, OwnKey, Way, complete, signed_size};
+use crate::journal::{Built, Origin, OwnLog};
+use crate::keys::{KeyError, OwnKey, Way, complete, has_same_offline_keys, signed_size};
 use crate::network::{End, NetworkError, Trouble, View};
 use crate::node;
 use crate::sales::NoSales;
 use crate::settings::{KeysForm, OfflineForm, SETTINGS, SettingsError, network_of, read, read_secret, root_of};
-use crate::writer::{Step, Writer, WriterError, hold};
+use crate::signer::with_value;
+use crate::writer::{FULL, Step, Writer, WriterError, hold};
 
 /// A request to the offline keys. The offline program has no node, so it holds everything that the person sees.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +43,8 @@ pub struct RequestForm {
     pub coins: Vec<String>,
     /// The public keys of the last log.
     pub keys: KeysForm,
+    /// The public keys of the next log, for a link.
+    pub next_keys: Option<KeysForm>,
     /// The outputs that the transaction spends, in the order of its inputs.
     pub spent: Vec<TxOut>,
     /// The newest block of the operator.
@@ -92,16 +95,22 @@ pub enum OfflineError {
     OtherAddress,
     #[error("no transaction of the request makes the {0} coin of the next log")]
     NoCoin(&'static str),
-    #[error("the first log coin of the next log is not at its log address")]
-    CoinElsewhere,
+    #[error("the {0} coin of the next log is not at its address")]
+    CoinElsewhere(&'static str),
+    #[error("the keys of the request do not belong to the address of the next log")]
+    OtherNextKeys,
+    #[error("the next log has other offline keys than this one, and nobody asked for new ones")]
+    OtherOfflineKeys,
     #[error("the operation spends other coins than it has to")]
     OtherCoins,
     #[error("the outputs hold more than the inputs")]
     MoreThanInputs,
     #[error("the log has ended: {0}")]
     Ended(Trouble),
-    #[error("a link of the operator waits for its first block")]
-    LinkWaits,
+    #[error("the link {0} waits for its first block, and only the same link with a higher fee can take its place")]
+    OtherLink(Txid),
+    #[error("the request holds the transaction {found}, and the person has read {read}")]
+    NotRead { found: Txid, read: Txid },
     #[error("the coins hold {} sat, too little for the fee of {fee} sat", coins.to_sat())]
     NoMoney { coins: Amount, fee: u64 },
     #[error("the signatures belong to another transaction")]
@@ -136,11 +145,21 @@ pub struct Made {
 
 /// What an operation of the offline keys needs from the operator.
 struct Parts {
+    /// The logs without the operation.
+    files: LogFiles,
     log: ContractId,
     keys: LogKeys,
     spent: Vec<TxOut>,
-    next: Option<Genesis>,
-    coins: Vec<String>,
+    next: Option<OwnLog>,
+}
+
+/// What a link spends, and where it leads.
+struct LinkParts {
+    next: OwnLog,
+    takes_append_right: bool,
+    /// The link coin, and the log coin that it takes or drops.
+    inputs: Vec<OutPoint>,
+    spent: Vec<TxOut>,
 }
 
 impl Writer {
@@ -155,6 +174,7 @@ impl Writer {
             ));
         }
         Ok(match view.end {
+            End::Open { .. } if self.room(view.log) == 0 => format!("the log {log} is open, but {FULL}"),
             End::Open { coin, value } => format!(
                 "the log {log} is open: nothing spends its last log coin {coin}, and its {} sat pay for more appends: {}",
                 value.to_sat(),
@@ -172,21 +192,57 @@ impl Writer {
         let (keys, log) = (self.network.log(view.log)?.keys, view.log);
         let address = keys.link_address();
         let spent = vec![self.output(view.link_coin)?];
-        let file = self.network.files.log(log).ok_or(OfflineError::Form)?;
+        let files = self.network.files.clone();
+        let file = files.log(log).ok_or(OfflineError::Form)?;
         let make = |value| move_link(file, &[], &address, value);
         let (witness, fee) = self.pay(&spent, &address, &[view.link_coin], fee, &make)?;
-        self.made(&view, Parts { log, keys, spent, next: None, coins: vec![] }, witness, fee, Amount::ZERO)
+        self.made(&view, Parts { files, log, keys, spent, next: None }, witness, fee, Amount::ZERO)
     }
 
-    /// Makes the request for a link to the newest log that is ready. Its form follows from the last log coin.
+    /// Makes the request for a link to the newest log that is ready, or for the same link as the waiting one with
+    /// another fee.
     pub fn make_link(&mut self, fee: Option<u64>) -> Result<Made, OfflineError> {
         let _held = hold(&self.folder)?;
         let (view, _) = self.look()?;
+        let LinkParts { next, takes_append_right, inputs, spent } = match view.end {
+            End::Link(old) => self.same_link(&view, old)?,
+            _ => self.new_link(&view)?,
+        };
+        let (own, mut files) = (self.network.log(view.log)?.clone(), self.network.files.clone());
+        if let Some(waiting) = files.log(view.log).and_then(Log::link).copied() {
+            files.cut(view.log, waiting.at);
+        }
+        let file = files.log(view.log).ok_or(OfflineError::Form)?;
+        let address = next.keys.log_address();
+        let coins = inputs.get(1..).unwrap_or_default();
+        let make = |value| link(file, next.id(), takes_append_right, coins, &address, value);
+        let (witness, fee) = self.pay(&spent, &own.keys.link_address(), &inputs, fee, &make)?;
+        // the link coin of the next log holds as much as the log coin when it has taken the money of this log
+        let [(_, log_coin), (_, link_coin)] = &next.coins;
+        let needed = log_coin.value + spent.iter().map(|output| output.value).sum();
+        let missing = needed.checked_sub(link_coin.value).unwrap_or(Amount::ZERO);
+        self.made(&view, Parts { files, log: view.log, keys: own.keys, spent, next: Some(next) }, witness, fee, missing)
+    }
+
+    /// The parts of the waiting link.
+    fn same_link(&self, view: &View, old: Txid) -> Result<LinkParts, OfflineError> {
+        let linked = self.network.files.log(view.log).and_then(Log::link).ok_or(OfflineError::NoNextLog)?;
+        let old = self.network.journal.operation(&old).ok_or(WriterError::NoOperation(old))?;
+        Ok(LinkParts {
+            next: self.network.log(linked.next_log)?.clone(),
+            takes_append_right: linked.takes.is_some(),
+            inputs: old.tx().input.iter().map(|input| input.previous_output).collect(),
+            spent: old.spent.clone(),
+        })
+    }
+
+    /// The form of a new link follows from the last log coin.
+    fn new_link(&self, view: &View) -> Result<LinkParts, OfflineError> {
         let used = self.network.files.chain();
         let next = self.network.journal.logs.iter().rfind(|log| !used.contains(&log.id()));
         let next = next.ok_or(OfflineError::NoNextLog)?.clone();
-        let own = self.network.log(view.log)?.clone();
-        let last = view.last.map_or(own.coins[0].0, |last| OutPoint::new(last, 1));
+        let first = self.network.log(view.log)?.coins[0].0;
+        let last = view.last.map_or(first, |last| OutPoint::new(last, 1));
         let (takes_append_right, coins) = match view.end {
             End::Open { .. } | End::Trouble(Trouble::Waiting { .. } | Trouble::LinkCoin { height: None, .. }) => {
                 (true, vec![last])
@@ -194,21 +250,11 @@ impl Writer {
             End::Trouble(Trouble::Payment { .. }) => (false, vec![]),
             End::Trouble(Trouble::Unreadable { tx }) => (false, vec![OutPoint::new(tx, 1)]),
             End::Trouble(trouble) => return Err(OfflineError::Ended(trouble)),
-            End::Link(_) => return Err(OfflineError::LinkWaits),
+            End::Link(link) => return Err(OfflineError::OtherLink(link)),
         };
         let inputs = [&[view.link_coin], &coins[..]].concat();
-        let spent = inputs.iter().map(|coin| self.output(*coin)).collect::<Result<Vec<_>, _>>()?;
-        let file = self.network.files.log(view.log).ok_or(OfflineError::Form)?;
-        let address = next.keys.log_address();
-        let make = |value| link(file, next.id(), takes_append_right, &coins, &address, value);
-        let (witness, fee) = self.pay(&spent, &own.keys.link_address(), &inputs, fee, &make)?;
-        // the link coin of the next log holds as much as the log coin when it has taken the money of this log
-        let [(_, log_coin), (_, link_coin)] = &next.coins;
-        let needed = log_coin.value + spent.iter().map(|output| output.value).sum();
-        let missing = needed.checked_sub(link_coin.value).unwrap_or(Amount::ZERO);
-        let coins = vec![encode::serialize_hex(&next.payment)];
-        let parts = Parts { log: view.log, keys: own.keys, spent, next: Some(next.genesis), coins };
-        self.made(&view, parts, witness, fee, missing)
+        let spent = inputs.iter().map(|coin| self.output(*coin)).collect::<Result<_, _>>()?;
+        Ok(LinkParts { next, takes_append_right, inputs, spent })
     }
 
     /// An output that the operation spends. It can be spent already by a transaction that the operation replaces.
@@ -258,19 +304,21 @@ impl Writer {
         fee: u64,
         missing: Amount,
     ) -> Result<Made, OfflineError> {
-        let mut files = self.network.files.clone();
+        let mut files = parts.files;
         files.add(parts.log, &witness)?;
         let chain = files.chain();
         // the chain can go on in the next log, which has a field of its own
         let logs = chain.iter().take_while(|log| **log != parts.log).chain([&parts.log]);
         let logs = logs.filter_map(|log| files.file(*log)).map(|file| Ok(BASE64_STANDARD.encode(file::save(file)?)));
-        let next = parts.next.map(|genesis| file::assemble(&genesis, vec![]).and_then(|next| file::save(&next)));
+        let next = parts.next.as_ref();
+        let next_file = next.map(|next| file::assemble(&next.genesis, vec![]).and_then(|next| file::save(&next)));
         let request = RequestForm {
             logs: logs.collect::<Result<_, FileError>>()?,
             others: files.copy().others.iter().map(OtherForm::from).collect(),
-            next: next.transpose()?.map(|next| BASE64_STANDARD.encode(next)),
-            coins: parts.coins,
+            next: next_file.transpose()?.map(|next| BASE64_STANDARD.encode(next)),
+            coins: next.iter().map(|next| encode::serialize_hex(&next.payment)).collect(),
             keys: parts.keys.into(),
+            next_keys: next.map(|next| next.keys.into()),
             spent: parts.spent,
             height: view.tip,
         };
@@ -288,6 +336,9 @@ impl Writer {
         if signatures.iter().any(|own| own.tx != tx.compute_txid()) {
             return Err(OfflineError::OtherSignatures);
         }
+        // a journal with a link to an unknown log would stop each later step
+        checked.next.map_or(Ok(()), |next| self.network.log(next).map(|_| ()))?;
+        self.check_waiting_link(&view, tx)?;
         let pair = signatures.map(|own| &own.signatures[..]);
         let signed = complete(&checked.keys, tx, &request.spent, Way::Offline, pair)?;
         if let Some(reason) = node::refusal(&self.network.node, &signed)? {
@@ -314,6 +365,16 @@ impl Writer {
     }
 }
 
+impl Writer {
+    /// A waiting link gives its place only to the same link with another value of output 1.
+    fn check_waiting_link(&self, view: &View, tx: &Transaction) -> Result<(), OfflineError> {
+        let End::Link(old) = view.end else { return Ok(()) };
+        let waiting = self.network.journal.operation(&old).ok_or(WriterError::NoOperation(old))?;
+        let is_same = with_value(&unsigned(waiting.tx()), output(tx).value) == unsigned(tx);
+        if is_same { Ok(()) } else { Err(OfflineError::OtherLink(old)) }
+    }
+}
+
 /// A request that passed every check of the offline program.
 pub struct Checked {
     pub witness: WitnessBundle,
@@ -321,6 +382,10 @@ pub struct Checked {
     pub text: String,
     keys: LogKeys,
     genesis: Genesis,
+    /// The log that a link names.
+    next: Option<ContractId>,
+    /// The next log has other offline keys.
+    has_new_offline_keys: bool,
     /// The last append in front of the operation.
     last: Option<Txid>,
 }
@@ -371,15 +436,15 @@ pub fn check(request: &RequestForm, network: ChainNet, root: ContractId) -> Resu
     let newest = last.map(|last| format!(", the newest one is {last}")).unwrap_or_default();
     let (place, count) = (files.chain().len(), log.appends().len());
     let mut text = format!("root {}, log {place}, {count} appends{newest}\n", id_text(root));
-    match (kind, linked) {
-        (Some(MOVE), None) => check_move(log, &keys, tx, &mut text)?,
-        (Some(LINK), Some(linked)) => {
-            check_link(request, log, linked.next_log, linked.takes.is_some(), tx, &files, &mut text)?;
-        }
+    let has_new_offline_keys = match (kind, linked) {
+        (Some(MOVE), None) => check_move(log, &keys, tx, &mut text).map(|()| false)?,
+        (Some(LINK), Some(linked)) => check_link(request, log, &keys, &linked, tx, &files, &mut text)?,
         _ => return Err(OfflineError::OtherOperation),
-    }
+    };
     check_money(request, tx, kind, &mut text)?;
-    Ok(Checked { witness, text, keys, genesis, last })
+    let _ = writeln!(text, "The transaction is {}.", tx.compute_txid());
+    let next = linked.map(|link| link.next_log);
+    Ok(Checked { witness, text, keys, genesis, next, has_new_offline_keys, last })
 }
 
 fn check_move(log: &Log, keys: &LogKeys, tx: &Transaction, text: &mut String) -> Result<(), OfflineError> {
@@ -399,15 +464,17 @@ fn check_move(log: &Log, keys: &LogKeys, tx: &Transaction, text: &mut String) ->
     Ok(())
 }
 
+/// True if the next log has other offline keys.
 fn check_link(
     request: &RequestForm,
     log: &Log,
-    next_id: ContractId,
-    takes_append_right: bool,
+    keys: &LogKeys,
+    linked: &Link,
     tx: &Transaction,
     files: &LogFiles,
     text: &mut String,
-) -> Result<(), OfflineError> {
+) -> Result<bool, OfflineError> {
+    let (next_id, takes_append_right) = (linked.next_log, linked.takes.is_some());
     let content = request.next.as_ref().ok_or(OfflineError::NoNextLog)?;
     let content = file::load(&decode(content)?, MAX_FILE)?;
     let next = Log::new(log.network(), &RULE_SET, &content.genesis).map_err(LogFilesError::from)?;
@@ -423,7 +490,7 @@ fn check_link(
     if output(tx).script_pubkey != *next.address() {
         return Err(OfflineError::OtherAddress);
     }
-    check_coins(request, &next)?;
+    let (next_text, has_new_offline_keys) = check_next(request, &next, keys)?;
     let coins: Vec<_> = tx.input.iter().skip(1).map(|input| input.previous_output).collect();
     let own = link(log, next_id, takes_append_right, &coins, next.address(), output(tx).value)?;
     if own.tx != unsigned(tx) {
@@ -431,11 +498,17 @@ fn check_link(
     }
     let _ = writeln!(text, "LINK: this log ends for ever and goes on in the log {}", id_text(next_id));
     let _ = writeln!(text, "{}", link_text(log, takes_append_right, &coins, files)?);
-    Ok(())
+    text.push_str(&next_text);
+    Ok(has_new_offline_keys)
 }
 
-/// The two coins of the next log exist, as far as a transaction shows it.
-fn check_coins(request: &RequestForm, next: &Log) -> Result<(), OfflineError> {
+/// The next log and its two coins belong to the keys of the request, as far as a transaction shows it. Gives the text
+/// about them, and if its offline keys are other ones than those of this log.
+fn check_next(request: &RequestForm, next: &Log, keys: &LogKeys) -> Result<(String, bool), OfflineError> {
+    let own = request.next_keys.ok_or(OfflineError::OtherNextKeys)?.read().map_err(SettingsError::from)?;
+    if own.log_address() != *next.address() {
+        return Err(OfflineError::OtherNextKeys);
+    }
     let txs: Vec<Transaction> = request
         .coins
         .iter()
@@ -447,9 +520,28 @@ fn check_coins(request: &RequestForm, next: &Log) -> Result<(), OfflineError> {
         let tx = txs.iter().find(|tx| tx.compute_txid() == coin.txid)?;
         tx.output.get(usize::try_from(coin.vout).ok()?)
     };
-    let log_coin = made(next.append_coin()).ok_or(OfflineError::NoCoin("log"))?;
-    made(next.link_coin()).ok_or(OfflineError::NoCoin("link"))?;
-    if log_coin.script_pubkey == *next.address() { Ok(()) } else { Err(OfflineError::CoinElsewhere) }
+    let mut text = String::new();
+    for (name, coin, address) in
+        [("log", next.append_coin(), own.log_address()), ("link", next.link_coin(), own.link_address())]
+    {
+        let (coin, output) = coin.zip(made(coin)).ok_or(OfflineError::NoCoin(name))?;
+        if output.script_pubkey != address {
+            return Err(OfflineError::CoinElsewhere(name));
+        }
+        let _ = writeln!(text, "The {name} coin of the next log is {coin} with {} sat.", output.value.to_sat());
+    }
+    let [first, second, third] = own.daily;
+    let _ = write!(text, "Its daily keys are {first}, {second} and {third}. ");
+    let is_same = has_same_offline_keys(&own, keys);
+    let [first, second, third] = own.offline;
+    text.push_str(&match is_same {
+        true => "Its offline keys are the same as now.\n".into(),
+        false => format!(
+            "It has NEW OFFLINE KEYS: {first}, {second} and {third}. Two of them decide about the next log, and the \
+             present ones do not any more.\n"
+        ),
+    });
+    Ok((text, !is_same))
 }
 
 /// What the link does with the last append.
@@ -466,8 +558,12 @@ fn link_text(
         (true, [coin]) if *coin == last => Ok("It keeps every append.".into()),
         (false, []) => {
             let payment = others.find(|other| !other.pays(log.address())).ok_or(OfflineError::OtherCoins)?;
-            let text = "It keeps every append, because a wrong payment spent the log coin.";
-            Ok(format!("{text} The payment is {}.", payment.id()))
+            Ok(format!(
+                "It keeps every append, because a wrong payment spent the log coin. The payment is {}. This program \
+                 cannot see if it has a block, so look it up before you sign: without it this link does not count, and \
+                 the link right is gone.",
+                payment.id()
+            ))
         }
         (false, [coin]) if *coin == last => {
             let append = log.appends().last().ok_or(OfflineError::OtherCoins)?;
@@ -540,9 +636,13 @@ impl Offline {
         Ok(Offline { network: network_of(&form.network)?.0, root: root_of(&form.root)?, key })
     }
 
-    /// Checks the request and gives the text for the person.
-    pub fn read(&self, request: &RequestForm) -> Result<Checked, OfflineError> {
+    /// Checks the request and gives the text for the person. A next log with other offline keys needs a person who
+    /// expects them.
+    pub fn read(&self, request: &RequestForm, expects_new_offline_keys: bool) -> Result<Checked, OfflineError> {
         let checked = check(request, self.network, self.root)?;
+        if checked.has_new_offline_keys && !expects_new_offline_keys {
+            return Err(OfflineError::OtherOfflineKeys);
+        }
         if checked.keys.offline.contains(&self.key.public()) {
             Ok(checked)
         } else {
@@ -550,9 +650,13 @@ impl Offline {
         }
     }
 
-    /// Signs what the person has read.
-    pub fn sign(&self, request: &RequestForm, checked: &Checked) -> Result<SignaturesForm, OfflineError> {
+    /// Signs the transaction that the person has read.
+    pub fn sign(&self, request: &RequestForm, checked: &Checked, read: Txid) -> Result<SignaturesForm, OfflineError> {
         let tx = &checked.witness.tx;
+        let found = tx.compute_txid();
+        if found != read {
+            return Err(OfflineError::NotRead { found, read });
+        }
         let signatures = self.key.sign(&checked.keys, tx, &request.spent, Way::Offline)?;
         Ok(SignaturesForm { tx: tx.compute_txid(), signatures })
     }

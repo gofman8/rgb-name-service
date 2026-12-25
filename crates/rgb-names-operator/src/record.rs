@@ -44,28 +44,49 @@ fn first(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     (*found == check(record)).then_some((record, rest))
 }
 
-/// A stop during a write leaves these bytes: too few, a last record with a wrong check, or nothing but zeros.
+/// A stop during a write leaves these bytes behind the last whole record: too few, or zeros where the disk has nothing
+/// yet. A record is text, so it holds no zero.
 fn is_half(bytes: &[u8]) -> bool {
     let Some((length, rest)) = bytes.split_first_chunk::<LENGTH>() else { return true };
-    let whole = u32::from_le_bytes(*length) as usize + CHECK;
-    rest.len() <= whole || bytes.iter().all(|byte| *byte == 0)
+    if bytes.iter().all(|byte| *byte == 0) {
+        return true;
+    }
+    // a wrong length hides whole records: the last one, or those behind it
+    let is_last = rest.split_last_chunk::<CHECK>().is_some_and(|(record, found)| *found == check(record));
+    if is_last || (1..bytes.len()).any(|at| bytes.get(at..).and_then(first).is_some()) {
+        return false;
+    }
+    match rest.split_at_checked(u32::from_le_bytes(*length) as usize) {
+        Some((record, found)) if found.len() == CHECK => record.contains(&0) || *found == [0; CHECK],
+        Some((_, found)) => found.len() < CHECK,
+        None => true,
+    }
 }
 
 impl Records {
     /// Opens the file, or makes an empty one, and gives its records.
     pub fn open(path: &Path) -> Result<(Self, Vec<Vec<u8>>), RecordError> {
-        let error = |e| RecordError::File(path.into(), e);
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(error)?;
-        let mut records = Records { path: path.into(), file, end: 0, copy: None };
-        // a new file is only safe with its entry in the folder
-        path.parent().filter(|folder| !folder.as_os_str().is_empty()).map_or(Ok(()), sync_folder).map_err(error)?;
+        let mut records = Records::file(path)?;
         let found = records.news()?;
         Ok((records, found))
     }
 
-    /// No other program writes into this file as long as this one has it open.
-    pub fn lock(&self) -> Result<(), RecordError> {
-        self.file.try_lock().map_err(|e| RecordError::File(self.path.clone(), e.into()))
+    /// The same for a file into which no other program writes as long as this one has it open. An error if another one
+    /// has it.
+    pub fn open_alone(path: &Path) -> Result<(Self, Vec<Vec<u8>>), RecordError> {
+        let mut records = Records::file(path)?;
+        // before the first read, or the other program could still add a record
+        records.file.try_lock().map_err(|e| RecordError::File(path.into(), e.into()))?;
+        let found = records.news()?;
+        Ok((records, found))
+    }
+
+    fn file(path: &Path) -> Result<Self, RecordError> {
+        let error = |e| RecordError::File(path.into(), e);
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(error)?;
+        // a new file is only safe with its entry in the folder
+        path.parent().filter(|folder| !folder.as_os_str().is_empty()).map_or(Ok(()), sync_folder).map_err(error)?;
+        Ok(Records { path: path.into(), file, end: 0, copy: None })
     }
 
     /// Writes each record also into this file. `records` are those of the own file.
@@ -165,27 +186,66 @@ mod tests {
             assert_eq!(records(&path).unwrap(), [b"first", b"other"], "{cut}");
         }
         // the length is there, and the blocks of the disk are not
-        let mut wrong = both.clone();
-        wrong[both.len() - 6] ^= 1;
-        for bytes in [wrong, [&whole[..], &[0; 50]].concat()] {
+        let zeros = |from: usize, to: usize| [&both[..from], &vec![0; to - from], &both[to..]].concat();
+        let end = both.len();
+        for bytes in [zeros(end - 6, end), zeros(end - 4, end), zeros(end - 8, end - 4), zeros(whole.len(), end)] {
             fs::write(&path, bytes).unwrap();
             assert_eq!(records(&path).unwrap(), [b"first"]);
         }
     }
 
+    /// One changed bit anywhere hides no record: a signer that forgets one could sign twice on a coin.
     #[test]
-    fn damage_before_the_last_record_is_an_error() {
+    fn a_changed_bit_is_an_error() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("record");
         let (mut file, _) = Records::open(&path).unwrap();
-        file.add(b"first").unwrap();
-        file.add(b"second").unwrap();
+        let mut starts = vec![];
+        for record in [&b"first"[..], b"the second record is longer", b"third"] {
+            starts.push(fs::read(&path).unwrap().len());
+            file.add(record).unwrap();
+        }
         let good = fs::read(&path).unwrap();
-        assert_eq!(records(&path).unwrap().len(), 2);
-        let mut bytes = good.clone();
-        bytes[5] ^= 1;
-        fs::write(&path, bytes).unwrap();
-        assert!(matches!(records(&path), Err(RecordError::Damaged(_, 0))));
+        assert_eq!(records(&path).unwrap().len(), 3);
+        for bit in 0..good.len() * 8 {
+            let mut bytes = good.clone();
+            bytes[bit / 8] ^= 1 << (bit % 8);
+            fs::write(&path, bytes).unwrap();
+            let start = starts.iter().rfind(|start| **start <= bit / 8).unwrap();
+            let error = records(&path).err();
+            assert!(matches!(error, Some(RecordError::Damaged(_, at)) if at == *start as u64), "{bit} {error:?}");
+        }
+    }
+
+    #[test]
+    fn a_second_program_reads_nothing_before_the_first_one_ends() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("record");
+        let (mut old, _) = Records::open_alone(&path).unwrap();
+        old.add(b"one").unwrap();
+        assert!(matches!(Records::open_alone(&path), Err(RecordError::File(..))));
+        old.add(b"two").unwrap();
+        drop(old);
+        assert_eq!(Records::open_alone(&path).unwrap().1, [b"one", b"two"]);
+
+        // the first program adds a record and ends while the second one still reads a long file
+        let path = folder.path().join("long");
+        let (mut old, _) = Records::open_alone(&path).unwrap();
+        (0..100).for_each(|_| old.add(&[b'a'; 100_000]).unwrap());
+        let found = std::thread::scope(|scope| {
+            let second = scope.spawn(|| {
+                loop {
+                    if let Ok((_, found)) = Records::open_alone(&path) {
+                        return found.len();
+                    }
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            old.add(b"last").unwrap();
+            drop(old);
+            second.join().unwrap()
+        });
+        assert_eq!(found, 101);
     }
 
     #[test]
@@ -207,7 +267,5 @@ mod tests {
         // a copy of other records stays as it is
         fs::write(&copy, b"\x03\0\0\0abc\xba\x78\x16\xbf").unwrap();
         assert!(matches!(two.keep_copy(&copy, &found), Err(RecordError::OtherCopy(_))));
-        one.lock().unwrap();
-        assert!(two.lock().is_err());
     }
 }

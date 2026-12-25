@@ -178,6 +178,12 @@ fn only_the_transaction_that_the_signer_builds() {
         }
     }
 
+    // one coin as two inputs would show more money than there is
+    for coins in [vec![coin, coin], vec![coin, refill, refill]] {
+        let twice = lab.signed(&lab.special(&entries, &coins, value.clone(), lock)).unwrap_err();
+        assert_eq!(twice, format!("the input {} spends the same coin as another one", coins.len() - 1));
+    }
+
     let bare = json!({ "transaction": bitcoin::consensus::encode::serialize_hex(&good.tx) }).to_string();
     let alone = json!({ "logs": [], "others": [json!({ "tx": bitcoin::consensus::encode::serialize_hex(&good.tx), "proof": null })] });
     for body in [bare, alone.to_string()] {

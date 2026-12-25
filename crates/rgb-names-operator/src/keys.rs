@@ -26,6 +26,12 @@ pub enum KeyError {
     Spend(#[from] SpendError),
 }
 
+/// The same three offline keys in any order. Other ones take over the log, so a person has to ask for them.
+pub fn has_same_offline_keys(one: &LogKeys, other: &LogKeys) -> bool {
+    one.offline.iter().all(|key| other.offline.contains(key))
+        && other.offline.iter().all(|key| one.offline.contains(key))
+}
+
 /// The secret key of one program. It signs without a random number, so the same request gives the same signature.
 pub struct OwnKey(Keypair);
 

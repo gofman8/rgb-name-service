@@ -3,16 +3,24 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use bitcoin::Txid;
+use bitcoin::hashes::Hash;
 use common::office::{Office, RATE, TestSales, first_input};
 use common::{HIGHEST, VALUE};
 use rgb_names::audit_log::Line;
+use rgb_names::audit_log::file::{self, MAX_FILE};
+use rgb_names::spec::RULE_SET;
 use rgb_names::token::token_genesis;
 use rgb_names_operator::fees::MAX_WAITING;
 use rgb_names_operator::sales::LogState;
 use rgb_names_operator::writer::Step;
+use rgb_names_testkit::uploads::Uploads;
 use rgb_names_testkit::{NETWORK, first_coin, sale};
+use rgb_names_verify::log_files::LogFiles;
 use rgbstd::Operation;
 
 fn waits(step: &Result<Step, String>, reason: &str) -> bool {
@@ -68,7 +76,183 @@ fn a_stop_at_any_place_gives_the_same_transaction() {
     assert_eq!(office.sent(&mut sales), tx);
     assert_eq!(office.lab.core.waiting().iter().map(|tx| tx.compute_txid()).collect::<Vec<_>>(), [tx]);
     assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
-    assert_eq!(office.journal().len(), 1);
+    assert_eq!((office.journal().len(), sales.answers.len()), (1, 1));
+}
+
+/// Somebody takes the signed append from a publisher and sends it before the program does. The buyer still gets the
+/// answer, and the second publisher gets the append.
+#[test]
+fn a_stranger_sends_the_append_first() {
+    for is_full_disk in [false, true] {
+        let office = Office::usual();
+        let mut sales = TestSales::default();
+        let offer = sales.pay(sale("alice", 1, 150), 1_000);
+        office.publishers[1].shut(!is_full_disk);
+        sales.is_broken = is_full_disk;
+        assert!(!matches!(office.step(&mut sales), Ok(Step::Sent { .. })));
+        let tx = office.publishers[0].file(office.root()).unwrap().bundles.last().unwrap().tx.clone();
+        office.lab.core.send(&tx).unwrap();
+        if is_full_disk {
+            assert!(office.step(&mut sales).unwrap_err().contains("the disk is full"));
+        }
+        office.publishers[1].shut(false);
+        sales.is_broken = false;
+        let mut writer = office.writer();
+        assert_eq!(writer.step(&mut sales).unwrap(), Step::Nothing);
+        writer.close();
+        assert_eq!((sales.answer_of(&offer), office.labels()), (Some(tx.compute_txid()), vec!["alice".to_owned()]));
+        // one answer is enough, also behind a new start
+        office.lab.core.mine();
+        assert_eq!((office.step(&mut sales), sales.answers.len()), (Ok(Step::Nothing), 1));
+    }
+}
+
+/// A block goes away, and the other chain has only the first of its two appends.
+#[test]
+fn a_block_that_is_gone_stays_gone() {
+    let office = Office::usual();
+    let mut sales = TestSales::default();
+    sales.sell("name", 2);
+    office.sent(&mut sales);
+    office.sent(&mut sales);
+    let txs = office.lab.core.waiting();
+    let height = office.lab.core.mine();
+    let block = |sales: &mut TestSales, n: usize| {
+        let mut writer = office.writer();
+        assert_eq!(writer.step(sales).unwrap(), Step::Nothing);
+        writer.board().status().append(&sales.paid[n].offer).unwrap().block
+    };
+    assert_eq!([0, 1].map(|n| block(&mut sales, n)), [Some(height); 2]);
+    office.lab.core.remove(height);
+    office.lab.core.forget();
+    office.lab.core.mine_to(height);
+    office.lab.core.mine_these(&txs[..1]);
+    office.lab.core.send(&txs[1]).unwrap();
+    // each one with a new start
+    assert_eq!([0, 1, 0, 1].map(|n| block(&mut sales, n)), [Some(height + 1), None, Some(height + 1), None]);
+    office.lab.core.mine();
+    assert_eq!(block(&mut sales, 1), Some(height + 2));
+}
+
+/// The other chain takes an older version of the first append, and the program ends before it has written anything.
+#[test]
+fn a_new_start_behind_a_reorganization() {
+    let mut office = Office::usual();
+    let mut sales = TestSales::default();
+    sales.sell("name", 1);
+    office.sent(&mut sales);
+    let old = office.lab.core.waiting();
+    office.set_rate(4);
+    office.sent(&mut sales);
+    sales.sell("other", 1);
+    office.sent(&mut sales);
+    let height = office.lab.core.mine();
+    assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
+    office.lab.core.remove(height);
+    office.lab.core.forget();
+    office.lab.core.mine_to(height);
+    office.lab.core.mine_these(&old);
+    office.lab.signers[1].stop();
+    assert!(matches!(office.step(&mut sales), Ok(Step::Waits(_))));
+    office.start_signer_again(1);
+    let again = office.sent(&mut sales);
+    assert_eq!(first_input(&office.lab.core.waiting()[0]).txid, old[0].compute_txid());
+    assert_eq!(sales.answer_of(&sales.paid[1].offer), Some(again));
+    assert_eq!((office.step(&mut sales), office.labels()), (Ok(Step::Nothing), vec!["name0".into(), "other0".into()]));
+    assert!(office.run("look", &[]).unwrap().contains("is open"));
+}
+
+/// The same, and nothing is written before the lost block is old. The next start still knows that it is lost.
+#[test]
+fn a_new_start_long_behind_a_reorganization() {
+    let mut office = Office::usual();
+    let mut sales = TestSales::default();
+    sales.sell("name", 2);
+    office.sent(&mut sales);
+    office.sent(&mut sales);
+    let txs = office.lab.core.waiting();
+    let height = office.lab.core.mine();
+    assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
+    office.lab.core.remove(height);
+    office.lab.core.forget();
+    office.lab.core.mine_to(height);
+    office.lab.core.mine_these(&txs[..1]);
+    office.lab.signers[1].stop();
+    let block = |sales: &mut TestSales, n: usize| {
+        let mut writer = office.writer();
+        writer.step(sales).unwrap();
+        writer.board().status().append(&sales.paid[n].offer).unwrap().block
+    };
+    assert_eq!([0, 1].map(|n| block(&mut sales, n)), [Some(height + 1), None]);
+    office.lab.core.forget();
+    office.lab.core.mine_to(height + 200);
+    assert_eq!([0, 1].map(|n| block(&mut sales, n)), [Some(height + 1), None]);
+}
+
+/// The address of a server that takes each connection and says nothing.
+fn silent() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || listener.incoming().collect::<Vec<_>>());
+    address
+}
+
+/// The address of a server that passes everything on, the first request after a second.
+fn slow(target: &str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let target = target.trim_start_matches("http://").to_owned();
+    thread::spawn(move || {
+        for (n, near) in listener.incoming().map(Result::unwrap).enumerate() {
+            thread::sleep(Duration::from_secs(u64::from(n == 0)));
+            let far = TcpStream::connect(&target).unwrap();
+            let ways = [(near.try_clone(), far.try_clone()), (Ok(far), Ok(near))];
+            for (from, to) in ways {
+                let (mut from, mut to) = (from.unwrap(), to.unwrap());
+                thread::spawn(move || std::io::copy(&mut from, &mut to));
+            }
+        }
+    });
+    address
+}
+
+/// The settings of the operator get one more publisher, in front of the others.
+fn add_publisher(office: &Office, address: &str) {
+    let path = office.folder.join("settings.json");
+    let mut settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    settings["log"]["publishers"].as_array_mut().unwrap().insert(0, address.into());
+    std::fs::write(&path, settings.to_string()).unwrap();
+}
+
+/// The second append comes while the third publisher still takes the first one.
+#[test]
+fn a_slow_publisher_gets_each_append() {
+    let office = Office::usual();
+    let third = Uploads::new(LogFiles::new(NETWORK, RULE_SET, office.root()));
+    add_publisher(&office, &slow(&third.address));
+    let mut sales = TestSales::default();
+    sales.sell("name", 2);
+    let mut writer = office.writer();
+    while writer.step(&mut sales).unwrap().goes_on() {}
+    writer.close();
+    assert_eq!(third.txs(office.root()), office.publishers[0].txs(office.root()));
+}
+
+/// Two publishers have each append at once. The work for the third one ends with the time for one answer.
+#[test]
+fn a_silent_publisher_holds_up_nothing() {
+    let office = Office::usual();
+    let mut sales = TestSales::default();
+    sales.sell("name", 6);
+    assert!((0..3).all(|_| office.sent(&mut sales) != Txid::all_zeros()));
+    add_publisher(&office, &silent());
+    let start = Instant::now();
+    let mut writer = office.writer();
+    while writer.step(&mut sales).unwrap().goes_on() {}
+    assert_eq!(office.lab.core.waiting().len(), 6);
+    assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
+    writer.close();
+    assert!(start.elapsed() < Duration::from_secs(45), "{:?}", start.elapsed());
 }
 
 #[test]
@@ -263,10 +447,7 @@ fn a_person_gives_a_lost_line_again() {
     let old = office.lab.core.waiting().into_iter().find(|tx| tx.compute_txid() == old).unwrap();
     office.set_rate(4);
     office.sent(&mut sales);
-    // without a permission the signers refuse, and the line stays the next one
-    office.run("line", &["key", &key]).unwrap();
-    assert!(waits(&office.step(&mut sales), "a person"));
-    office.allow(&["key", &key]);
+    office.order(&["key", &key]);
     office.sent(&mut sales);
     office.lab.core.mine_these(&[old]);
     let dropped = office.step(&mut sales);
@@ -279,6 +460,68 @@ fn a_person_gives_a_lost_line_again() {
     writer.step(&mut sales).unwrap();
     let names = writer.board().status().names.clone().unwrap();
     assert_eq!(names.later.keys.len(), 2);
+}
+
+/// A person orders a wrong key and gives no permission. The next sale does not wait for it.
+#[test]
+fn a_line_without_a_permission_holds_up_nothing() {
+    let mut office = Office::usual();
+    let mut sales = TestSales::default();
+    let [wrong, key] = [77, 9].map(|key| rgb_names_testkit::public_key(key).to_string());
+    let dropped = |step: Result<Step, String>| {
+        assert!(matches!(&step, Ok(Step::Dropped { reason }) if reason.contains("has no permission")), "{step:?}");
+    };
+    office.run("line", &["key", &wrong]).unwrap();
+    dropped(office.step(&mut sales));
+    sales.sell("name", 1);
+    office.sent(&mut sales);
+    assert_eq!((office.step(&mut sales), office.labels()), (Ok(Step::Nothing), vec!["name0".into()]));
+    assert_eq!(std::fs::read_dir(office.folder.join("lines")).unwrap().count(), 0);
+
+    // the first signer has signed for it, so the line has to come before any other one
+    let signers = [0, 1].map(|n: usize| office.lab.signers[n].folder.to_str().unwrap().to_owned());
+    common::run(&["allow", "--folder", &signers[0], "key", &key]).unwrap();
+    office.run("line", &["key", &key]).unwrap();
+    sales.sell("other", 1);
+    assert!(waits(&office.step(&mut sales), "only a person can allow"));
+    // the same with the signers in the other order
+    office.lab.signers.reverse();
+    office.write_settings();
+    assert!(waits(&office.step(&mut sales), "only a person can allow"));
+    common::run(&["allow", "--folder", &signers[1], "key", &key]).unwrap();
+    office.sent(&mut sales);
+    office.sent(&mut sales);
+    assert_eq!((office.step(&mut sales), office.labels()), (Ok(Step::Nothing), vec!["name0".into(), "other0".into()]));
+    let mut writer = office.writer();
+    writer.step(&mut sales).unwrap();
+    let names = writer.board().status().names.clone().unwrap();
+    assert_eq!(names.later.keys.len(), 2);
+}
+
+/// The appends end where the reserve for a link begins.
+#[test]
+fn a_full_log() {
+    let office = Office::usual();
+    let mut sales = TestSales::default();
+    sales.sell("name", 10);
+    let mut writer = office.writer();
+    writer.step(&mut sales).unwrap();
+    let size = || file::save(&office.publishers[0].file(office.root()).unwrap()).unwrap().len();
+    writer.reserve = MAX_FILE - size() - 6_000;
+    writer.step(&mut sales).unwrap();
+    assert_eq!(writer.board().status().can_pay, 2);
+    let last = loop {
+        let step = writer.step(&mut sales).unwrap();
+        if !step.goes_on() {
+            break Ok(step);
+        }
+    };
+    assert!(waits(&last, "the log is full: a person has to link it to a next log"), "{last:?}");
+    assert_eq!((writer.board().status().can_pay, sales.returned.len()), (0, 0));
+    assert!((4..8).contains(&office.labels().len()) && size() <= MAX_FILE - writer.reserve, "{:?}", office.labels());
+    // a program with more room goes on
+    writer.reserve = 0;
+    assert!(matches!(writer.step(&mut sales), Ok(Step::Sent { .. })));
 }
 
 #[test]

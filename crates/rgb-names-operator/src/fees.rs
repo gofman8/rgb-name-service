@@ -20,11 +20,6 @@ pub struct Waiting {
 }
 
 impl Waiting {
-    /// The line reaches the rate if a transaction of this size and fee comes behind it.
-    pub fn pays(&self, size: u64, fee: u64, rate: u64) -> bool {
-        self.fees.saturating_add(fee) >= rate.saturating_mul(self.size.saturating_add(size))
-    }
-
     /// The line with a transaction of this size and fee pays more than the rate.
     pub fn pays_above(&self, size: u64, fee: u64, rate: u64) -> bool {
         self.fees.saturating_add(fee) > rate.saturating_mul(self.size.saturating_add(size))
@@ -82,10 +77,9 @@ mod tests {
         let high = Waiting { count: 3, size: 642, fees: 64_200 };
         assert_eq!(high.fee(APPEND, 10), 2_140);
         for (line, rate) in [(nothing, 2), (low, 10), (high, 10)] {
-            let fee = line.fee(APPEND, rate);
-            assert!(line.pays(APPEND, fee, rate));
+            assert!(line.fees + line.fee(APPEND, rate) >= rate * (line.size + APPEND));
         }
-        assert!(low.pays(APPEND, 7_918, 10) && !low.pays(APPEND, 7_917, 10));
+        assert_eq!(low.fee(APPEND, 10), 7_918);
         assert!(!low.pays_above(APPEND, 7_918, 10) && low.pays_above(APPEND, 7_919, 10));
         assert_eq!(Waiting { size: u64::MAX, ..low }.fee(u64::MAX, u64::MAX), u64::MAX);
     }

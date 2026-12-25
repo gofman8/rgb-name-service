@@ -113,13 +113,16 @@ impl Office {
 
     /// The real program makes the log from its payment and writes it into the journal.
     pub fn new_log(&self, log: &OneLog) {
+        assert!(self.try_new_log(log, &[]).unwrap().contains(&super::id_text(log.id())));
+    }
+
+    pub fn try_new_log(&self, log: &OneLog, more: &[&str]) -> Result<String, String> {
         let (public, read) = (log.keys.public(), log.read());
         let key_words = |keys: [bitcoin::XOnlyPublicKey; 3]| keys.map(|key| key.to_string());
         let (daily, offline) = (key_words(public.daily), key_words(public.offline));
         let rules = read.rules().write().to_lower_hex_string();
         let payment = read.append_coin().unwrap().txid.to_string();
-        let id = super::id_text(log.id());
-        let out = self.lab.path(&format!("{id}.rgb"));
+        let out = self.lab.path(&format!("{}.rgb", super::id_text(log.id())));
         let (login, out, folder) = (self.folder.join("login"), out.to_str().unwrap().to_owned(), self.folder.to_str());
         let mut words = vec!["new-log", "--network", "regtest", "--rules", &rules, "--payment", &payment];
         words.extend(["--node", &self.lab.core.url, "--node-login", login.to_str().unwrap(), "--out", &out]);
@@ -127,7 +130,8 @@ impl Office {
         words.extend(daily.iter().map(String::as_str));
         words.push("--offline");
         words.extend(offline.iter().map(String::as_str));
-        assert!(run(&words).unwrap().contains(&id));
+        words.extend(more);
+        run(&words)
     }
 
     /// A next log with other daily keys that lies ready.

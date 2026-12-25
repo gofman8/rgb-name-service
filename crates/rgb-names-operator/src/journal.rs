@@ -1,6 +1,6 @@
 //! The journal: every operation that the program made, with what the chain says about it. A signer keeps its operations
 //! in the same form. A record is JSON.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
@@ -9,6 +9,7 @@ use bitcoin::{Amount, BlockHash, OutPoint, Transaction, TxOut, Txid};
 use rgb_names::audit_log::file::{self, FileError, MAX_FILE};
 use rgb_names::audit_log::schema::{APPEND, ENTRY};
 use rgb_names::audit_log::{Id, Line, LogKeys, Tx, read_entry};
+use rgb_names_resolver::http::Address;
 use rgb_names_verify::log_files::OtherForm;
 use rgbstd::containers::{SpvProof, WitnessBundle};
 use rgbstd::{ContractId, Genesis, Operation as _, TransitionType};
@@ -89,7 +90,9 @@ pub struct BuiltForm {
 
 impl Built {
     pub fn log(&self) -> ContractId {
-        self.genesis.contract_id()
+        // the operation names its log, and the hash of the genesis takes much longer
+        let first = self.witness.bundle.known_transitions.first();
+        first.map_or_else(|| self.genesis.contract_id(), |known| known.transition.contract_id)
     }
 
     pub fn tx(&self) -> &Transaction {
@@ -192,6 +195,11 @@ impl Place {
     }
 }
 
+/// The height of the block of a transaction.
+pub fn height(tx: &Tx) -> u32 {
+    tx.proof.as_ref().map_or(0, |proof| proof.block_height.get())
+}
+
 /// A log whose two coins the operator made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnLog {
@@ -231,6 +239,16 @@ pub enum Entry {
     Place { tx: Txid, place: Place },
     /// A transaction that the program did not make and that spends a coin of a log.
     Other { tx: OtherForm, block: BlockHash },
+    /// A reorganization took the blocks from this height on away.
+    Gone { from: u32 },
+    /// The buyer has this version of the append.
+    Answered {
+        #[serde(with = "hex")]
+        offer: Id,
+        tx: Txid,
+    },
+    /// The signer at this address is asked for an append of this origin.
+    Asked { origin: Origin, signer: String },
     /// The line of this origin is not written again.
     Closed(Origin),
 }
@@ -248,6 +266,10 @@ pub struct Journal {
     pub places: HashMap<Txid, Place>,
     /// The transactions of others that spent a coin of a log, with their blocks.
     pub others: Vec<(Tx, BlockHash)>,
+    /// The version of the append that the buyer of each offer has.
+    pub answered: HashMap<Id, Txid>,
+    /// The signers that can have signed for a line of a person.
+    pub asked: HashMap<Origin, BTreeSet<String>>,
     pub closed: HashSet<Origin>,
 }
 
@@ -268,6 +290,8 @@ impl Journal {
             by_id: HashMap::new(),
             places: HashMap::new(),
             others: vec![],
+            answered: HashMap::new(),
+            asked: HashMap::new(),
             closed: HashSet::new(),
         };
         journal.take_all(&found)?;
@@ -315,6 +339,16 @@ impl Journal {
                 self.others.retain(|(other, _)| other.id() != tx.id());
                 self.others.push((tx, block));
             }
+            Entry::Gone { from } => {
+                self.places.retain(|_, place| place.height() < from);
+                self.others.retain(|(tx, _)| height(tx) < from);
+            }
+            Entry::Answered { offer, tx } => {
+                self.answered.insert(offer, tx);
+            }
+            Entry::Asked { origin, signer } => {
+                self.asked.entry(origin).or_default().insert(signer);
+            }
             Entry::Closed(origin) => {
                 self.closed.insert(origin);
             }
@@ -354,6 +388,15 @@ impl Journal {
         self.add(Entry::Other { tx: tx.into(), block })
     }
 
+    /// Notes that this signer is asked for a line of a person. True: no other one was ever asked for it.
+    pub fn ask(&mut self, origin: Origin, signer: &Address) -> Result<bool, JournalError> {
+        let signer = signer.to_string();
+        if !self.asked.get(&origin).is_some_and(|asked| asked.contains(&signer)) {
+            self.add(Entry::Asked { origin, signer })?;
+        }
+        Ok(self.asked.get(&origin).is_some_and(|asked| asked.len() == 1))
+    }
+
     pub fn operation(&self, tx: &Txid) -> Option<&Built> {
         self.by_id.get(tx).and_then(|at| self.operations.get(*at))
     }
@@ -373,21 +416,58 @@ impl Journal {
         self.operations.iter().rev().filter(wanted)
     }
 
-    /// The versions of the append on this coin.
+    /// The versions of the append on this coin. One that nobody has signed ends with its line.
     pub fn versions(&self, coin: OutPoint) -> impl Iterator<Item = &Built> {
+        let is_open = |built: &Built| built.is_signed() || !built.origin.is_some_and(|own| self.closed.contains(&own));
         let on_coin = move |built: &&Built| built.kind() == Some(APPEND) && built.first_input() == coin;
-        self.operations.iter().filter(on_coin)
+        self.operations.iter().filter(on_coin).filter(move |built| is_open(built))
     }
 
     /// The operation and those in front of it, back to a coin of the genesis, the first one first.
     pub fn line(&self, last: Option<Txid>) -> Vec<Txid> {
         let mut found: Vec<Txid> = vec![];
         let mut next = last.and_then(|last| self.operation(&last));
-        while let Some(built) = next.filter(|built| !found.contains(&built.id())) {
+        // no transaction spends an output of itself or of a later one, so the line ends
+        while let Some(built) = next {
             found.push(built.id());
             next = self.operation(&built.first_input().txid).filter(|before| before.log() == built.log());
         }
         found.reverse();
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use rgb_names::audit_log::writer::{append, genesis};
+    use rgb_names_testkit::{NETWORK, TestKeys, entry, regtest_rules, sale};
+
+    use super::*;
+
+    /// A new start and each step read the whole line, so its time must not grow with the square of its length.
+    #[test]
+    fn a_long_line() {
+        const LENGTH: usize = 60_000;
+        let folder = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(folder.path(), None).unwrap();
+        let address = TestKeys::new([1, 2, 3], [4, 5, 6]).public().log_address();
+        let coins = [0, 1].map(|vout| OutPoint::new(Txid::from_raw_hash(*OutPoint::null().txid.as_raw_hash()), vout));
+        let genesis = genesis(NETWORK, &regtest_rules(2), &address, coins[0], coins[1]).unwrap();
+        let log = rgb_names::audit_log::Log::new(NETWORK, &regtest_rules(2).rule_set, &genesis).unwrap();
+        let witness = append(&log, &[entry(&[sale("a", 1, 9)])], &[], Amount::from_sat(1_000), 5).unwrap();
+        let mut built = Built { genesis, witness, spent: vec![], origin: None, height: 5, behind: None };
+        let mut last = None;
+        for n in 0..LENGTH {
+            last = Some(built.id());
+            journal.by_id.insert(built.id(), n);
+            journal.operations.push(built.clone());
+            built.witness.tx.input[0].previous_output = built.coin();
+        }
+        let start = Instant::now();
+        let line = journal.line(last);
+        assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+        assert!(line.iter().eq(journal.operations.iter().map(Built::id).collect::<Vec<_>>().iter()));
     }
 }

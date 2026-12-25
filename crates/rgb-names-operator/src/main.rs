@@ -13,13 +13,13 @@ use rgb_names::audit_log::{Line, LogKeys, Rules, file};
 use rgb_names::clock::now;
 use rgb_names::root::{ChainNet, bitcoin_network, network};
 use rgb_names::spec::RULE_SET;
-use rgb_names_chain::{Core, Limits, Source};
+use rgb_names_chain::{Core, Source};
 use rgb_names_operator::journal::OwnLog;
 use rgb_names_operator::new_log::{address, check_keys, coins, genesis};
 use rgb_names_operator::numbers::Numbers;
 use rgb_names_operator::offline::{Made, RequestForm, SignaturesForm};
 use rgb_names_operator::sales::NoSales;
-use rgb_names_operator::settings::{SignerForm, read};
+use rgb_names_operator::settings::{SettingsError, SignerForm, connect, read, read_secret};
 use rgb_names_operator::signer::Signer;
 use rgb_names_operator::writer::{Writer, add_log};
 use rgb_names_operator::{lines, offline, signer_http};
@@ -87,9 +87,12 @@ struct Offline {
     /// The file with the request
     #[arg(long, value_name = "FILE")]
     request: PathBuf,
-    /// Sign what the program shows
-    #[arg(long, requires = "out")]
-    yes: bool,
+    /// Show a link to a log with other offline keys too
+    #[arg(long)]
+    new_offline_keys: bool,
+    /// Sign the transaction with this ID, which the program has shown
+    #[arg(long, value_name = "TXID", requires = "out")]
+    yes: Option<Txid>,
     /// The new file with the signatures
     #[arg(long, value_name = "FILE", requires = "yes")]
     out: Option<PathBuf>,
@@ -220,6 +223,9 @@ struct NewLog {
     /// The folder of the operator. The first log is its root, and each later one lies ready for a link
     #[arg(long, value_name = "DIR")]
     folder: Option<PathBuf>,
+    /// The next log gets other offline keys, for example after the loss of one
+    #[arg(long, requires = "folder")]
+    new_offline_keys: bool,
 }
 
 /// The SHA-256 of a file.
@@ -263,11 +269,8 @@ impl RulesOf {
 }
 
 /// A connection to an own node with the login of a file.
-fn core(url: &str, login: &PathBuf, network: Network) -> Result<Core, Box<dyn Error>> {
-    let text = fs::read_to_string(login)?;
-    let (user, password) =
-        text.trim_end().split_once(':').ok_or("the login file does not have the form user:password")?;
-    Ok(Core::new(url, user, password, network, Limits::default()))
+fn core(url: &str, login: &Path, network: Network) -> Result<Core, SettingsError> {
+    connect(url, &read_secret(login)?, network)
 }
 
 impl NewLog {
@@ -282,7 +285,7 @@ impl NewLog {
         write_new(&self.out, &file::save(&file::assemble(&genesis, vec![])?)?)?;
         if let Some(folder) = &self.folder {
             let payment = node.transaction(&self.payment)?.ok_or("the node does not have the payment")?;
-            add_log(folder, &OwnLog::new(genesis.clone(), keys, &coins, payment))?;
+            add_log(folder, &OwnLog::new(genesis.clone(), keys, &coins, payment), self.new_offline_keys)?;
         }
         let mut out = std::io::stdout().lock();
         writeln!(out, "contract ID: {}", genesis.contract_id().to_byte_array().as_hex())?;
@@ -334,14 +337,14 @@ impl Offline {
     fn run(&self) -> Outcome {
         let program = offline::Offline::open(&self.folder.folder)?;
         let request: RequestForm = read(&self.request)?;
-        let checked = program.read(&request)?;
+        let checked = program.read(&request, self.new_offline_keys)?;
         print!("{}", checked.text);
-        match &self.out {
-            Some(out) if self.yes => {
-                write_new(out, &serde_json::to_vec(&program.sign(&request, &checked)?)?)?;
+        match (&self.out, self.yes) {
+            (Some(out), Some(yes)) => {
+                write_new(out, &serde_json::to_vec(&program.sign(&request, &checked, yes)?)?)?;
                 println!("signed with one offline key");
             }
-            _ => println!("nothing is signed: --yes signs it"),
+            _ => println!("nothing is signed: --yes with the transaction ID signs it"),
         }
         Ok(())
     }
@@ -352,8 +355,9 @@ impl Finish {
         let request: RequestForm = read(&self.request)?;
         let [first, second] = &self.signatures[..] else { return Err("two files with signatures are needed".into()) };
         let signatures: [SignaturesForm; 2] = [read(first)?, read(second)?];
-        let step = Writer::open(&self.folder.folder)?.finish(&request, signatures.each_ref())?;
-        println!("{step}");
+        let mut writer = Writer::open(&self.folder.folder)?;
+        println!("{}", writer.finish(&request, signatures.each_ref())?);
+        writer.close();
         Ok(())
     }
 }
@@ -366,6 +370,7 @@ impl Folder {
             let step = writer.step(&mut NoSales)?;
             println!("{step}");
             if !step.goes_on() {
+                writer.close();
                 return Ok(());
             }
         }

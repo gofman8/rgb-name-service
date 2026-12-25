@@ -270,17 +270,29 @@ pub struct Program {
 
 impl Program {
     /// Starts the signer with this folder and waits until it listens.
+    #[track_caller]
     pub fn signer(folder: &Path) -> Self {
+        Program::try_signer(folder).unwrap()
+    }
+
+    /// The same, or the error with which the program ends.
+    pub fn try_signer(folder: &Path) -> Result<Self, String> {
+        let errors = folder.join("errors");
         let mut command = Command::new(env!("CARGO_BIN_EXE_rgb-names-operator"));
         let command = command.arg("signer").arg("--folder").arg(folder).stdout(Stdio::piped());
+        let command = command.stderr(fs::File::create(&errors).unwrap());
         let mut child = command.spawn().unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
         output.read_line(&mut line).unwrap();
-        let url = line.split("http://").nth(1).expect("the address of the signer").trim().to_owned();
+        let Some(url) = line.split("http://").nth(1).map(str::trim) else {
+            child.wait().unwrap();
+            return Err(fs::read_to_string(errors).unwrap());
+        };
+        let url = format!("http://{url}");
         // the program must not wait for a reader of its output
         thread::spawn(move || output.read_to_end(&mut vec![]));
-        Program { child, folder: folder.into(), url: format!("http://{url}"), agent: ureq::Agent::new() }
+        Ok(Program { child, folder: folder.into(), url, agent: ureq::Agent::new() })
     }
 
     /// The status and the body of the answer.

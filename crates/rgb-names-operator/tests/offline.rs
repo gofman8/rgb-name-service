@@ -12,11 +12,13 @@ use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, Txid};
 use common::office::{DEPTH, Office, TestSales, first_input};
 use common::{DAILY, FEE, OFFLINE, OneLog, VALUE, body, key_text, pays, rules, run, secret_file};
 use rgb_names::audit_log::Leaf;
-use rgb_names::audit_log::writer::{append, link, move_link};
+use rgb_names::audit_log::Tx;
+use rgb_names::audit_log::writer::{append, genesis, link, move_link};
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_operator::offline::{RequestForm, check};
 use rgb_names_operator::writer::Step;
 use rgb_names_testkit::{Dice, NETWORK, TestKeys, entry, public_key, sale};
+use rgb_names_verify::log_files::OtherForm;
 use rgbstd::containers::WitnessBundle;
 
 /// The first bytes of the daily keys of the next log.
@@ -28,11 +30,13 @@ const NEXT_VALUES: [u64; 2] = [VALUE / 2, 4 * VALUE];
 struct Desk {
     folder: PathBuf,
     root: String,
+    /// More words for each call of the program.
+    more: &'static [&'static str],
 }
 
 impl Desk {
     fn new(office: &Office) -> Self {
-        let desk = Desk { folder: office.lab.path("offline"), root: office.lab.root() };
+        let desk = Desk { folder: office.lab.path("offline"), root: office.lab.root(), more: &[] };
         desk.machine(OFFLINE[0]);
         desk.machine(OFFLINE[1]);
         desk
@@ -57,14 +61,20 @@ impl Desk {
     /// The program shows the request.
     fn show(&self, request: &str, key: u8) -> Result<String, String> {
         let folder = self.machine(key);
-        run(&["offline", "--folder", folder.to_str().unwrap(), "--request", request])
+        run(&[&["offline", "--folder", folder.to_str().unwrap(), "--request", request], self.more].concat())
     }
 
-    /// The program shows and signs the request. Gives the file with the signatures.
+    /// The program shows the request, and then it signs the transaction that it has shown. Gives the file with the
+    /// signatures.
     fn sign(&self, request: &str, key: u8) -> Result<String, String> {
+        let shown = self.show(request, key).map_or("00".repeat(32), |text| shown_id(&text));
+        self.say_yes(request, key, &shown)
+    }
+
+    fn say_yes(&self, request: &str, key: u8, tx: &str) -> Result<String, String> {
         let (folder, out) = (self.machine(key), format!("{request}.{key}"));
-        let words = ["offline", "--folder", folder.to_str().unwrap(), "--request", request, "--yes", "--out", &out];
-        let result = run(&words).map(|_| out.clone());
+        let words = ["offline", "--folder", folder.to_str().unwrap(), "--request", request, "--yes", tx, "--out", &out];
+        let result = run(&[&words, self.more].concat()).map(|_| out.clone());
         assert_eq!(result.is_ok(), fs::exists(&out).unwrap());
         result
     }
@@ -86,6 +96,12 @@ impl Desk {
     }
 }
 
+/// The transaction ID in the text of the offline program.
+fn shown_id(text: &str) -> String {
+    let id = text.lines().find_map(|line| line.strip_prefix("The transaction is ")).unwrap();
+    id.trim_end_matches('.').to_owned()
+}
+
 /// The request with this operation as the last one of the log, as the operator would write it.
 fn form(office: &Office, new: &WitnessBundle, next: Option<&OneLog>, spent: &[OutPoint]) -> RequestForm {
     let log = office.lab.log();
@@ -100,6 +116,7 @@ fn form(office: &Office, new: &WitnessBundle, next: Option<&OneLog>, spent: &[Ou
         next: next.map(|next| BASE64_STANDARD.encode(next.file(None))),
         coins: next.iter().map(|next| encode::serialize_hex(&payment(next))).collect(),
         keys: log.keys.public().into(),
+        next_keys: next.map(|next| next.keys.public().into()),
         spent: spent.iter().map(|coin| office.lab.output(*coin)).collect(),
         height: office.lab.core.height(),
     }
@@ -120,7 +137,7 @@ fn the_offline_program_signs_a_link_and_a_move() {
     let office = Office::usual();
     let desk = Desk::new(&office);
     let last = write(&office, 11).compute_txid();
-    office.next_log(NEXT, NEXT_VALUES);
+    let next = office.next_log(NEXT, NEXT_VALUES);
     let (moved, linked) = (desk.file("move"), desk.file("link"));
     let made =
         [("move", &moved), ("link", &linked)].map(|(command, out)| office.run(command, &["--out", out]).unwrap());
@@ -128,10 +145,18 @@ fn the_offline_program_signs_a_link_and_a_move() {
     let before = fs::read_dir(&desk.folder).unwrap().count();
     let text = desk.show(&linked, OFFLINE[0]).unwrap();
     let lines: Vec<_> = text.lines().collect();
+    let log = next.read();
+    let coins = [("log", log.append_coin(), NEXT_VALUES[0]), ("link", log.link_coin(), NEXT_VALUES[1])]
+        .map(|(name, coin, value)| format!("The {name} coin of the next log is {} with {value} sat.", coin.unwrap()));
+    let [first, second, third] = next.keys.public().daily;
+    let keys = [first.to_string(), format!("{second} and {third}")];
     let shown = lines[1].starts_with("LINK: this log ends for ever and goes on in the log ")
         && lines[2] == "It keeps every append."
-        && lines[3].starts_with("The fee is 644 sat, and 2998928 sat go to the log address of the next log.")
-        && lines[4] == "nothing is signed: --yes signs it";
+        && lines[3..5] == coins
+        && lines[5] == format!("Its daily keys are {}. Its offline keys are the same as now.", keys.join(", "))
+        && lines[6].starts_with("The fee is 644 sat, and 2998928 sat go to the log address of the next log.")
+        && lines[7].starts_with("The transaction is ")
+        && lines[8] == "nothing is signed: --yes with the transaction ID signs it";
     let is_new = fs::read_dir(&desk.folder).unwrap().count() != before;
     holds(
         "REQ-96",
@@ -140,7 +165,7 @@ fn the_offline_program_signs_a_link_and_a_move() {
         lines.join(" / "),
     );
     // the operator has shown the same words
-    assert!(made[1].starts_with(&lines[..4].join("\n")), "{}", made[1]);
+    assert!(made[1].starts_with(&lines[..8].join("\n")), "{}", made[1]);
 
     let sign = |request: &str| [0, 1].map(|n| desk.sign(request, OFFLINE[n]));
     holds("REQ-96", "move-signed", sign(&moved).iter().all(Result::is_ok), made[0].lines().nth(1).unwrap());
@@ -268,6 +293,157 @@ fn the_offline_program_refuses_everything_else() {
     assert!(desk.try_form("keys", &keys).unwrap_err().contains("do not belong to the address"));
 }
 
+/// The next log and its link coin have to belong to the keys that the person reads.
+#[test]
+fn the_next_log_has_the_keys_of_the_text() {
+    let mut office = Office::usual();
+    let desk = Desk::new(&office);
+    write(&office, 11);
+    office.sync();
+    let log = office.lab.log().read();
+    let coins = [log.link_coin().unwrap(), log.append_coin().unwrap()];
+    let value = coins.iter().map(|coin| office.lab.output(*coin).value).sum::<Amount>() - Amount::from_sat(1_000);
+    let to = |next: &OneLog| {
+        let witness = link(&log, next.id(), true, &coins[1..], next.read().address(), value).unwrap();
+        form(&office, &witness, Some(next), &coins)
+    };
+    let one = |keys: TestKeys| OneLog::new(&office.lab.core, keys, &rules(DEPTH), NEXT_VALUES);
+    const THIEF: [u8; 3] = [91, 92, 93];
+    let refusal = |name: &str, form: &RequestForm| desk.try_form(name, form).unwrap_err();
+
+    // the link coin of a next log with the right log address stands at an address of the thief
+    let (keys, thief) = (TestKeys::new(NEXT, OFFLINE), TestKeys::new(THIEF, [94, 95, 96]));
+    let address = keys.public().log_address();
+    let outputs = [pays(&address, VALUE), pays(&thief.public().link_address(), 4 * VALUE)];
+    let payment = office.lab.core.pay(&outputs);
+    let [first, second] = [0, 1].map(|vout| OutPoint::new(payment, vout));
+    let genesis = genesis(NETWORK, &rules(DEPTH), &address, first, second).unwrap();
+    let bad = to(&OneLog { genesis, keys, bundles: vec![] });
+    assert!(refusal("link-coin", &bad).contains("the link coin of the next log is not at its address"));
+
+    // all keys of the next log belong to the thief, and the request says so or not
+    let stolen = one(thief);
+    let mut bad = to(&stolen);
+    assert!(refusal("all-keys", &bad).contains("has other offline keys"));
+    bad.next_keys = Some(TestKeys::new(NEXT, OFFLINE).public().into());
+    assert!(refusal("false-keys", &bad).contains("do not belong to the address of the next log"));
+    bad.next_keys = None;
+    assert!(refusal("no-keys", &bad).contains("do not belong to the address of the next log"));
+
+    // the journal does not take it either
+    office.lab.core.mine();
+    assert!(office.try_new_log(&stolen, &[]).unwrap_err().contains("has other offline keys than the one before"));
+
+    // the daily keys can be new ones, so the person has to read them
+    let new = one(TestKeys::new(THIEF, OFFLINE));
+    let path = desk.try_form("daily-keys", &to(&new)).unwrap();
+    let text = desk.show(path.trim_end_matches(".4"), OFFLINE[1]).unwrap();
+    assert!(new.keys.public().daily.iter().all(|key| text.contains(&key.to_string())), "{text}");
+}
+
+/// A person who has lost an offline key asks for new ones, and then only these decide about the next log.
+#[test]
+fn a_next_log_with_new_offline_keys() {
+    const ASKED: &[&str] = &["--new-offline-keys"];
+    const NEW: [u8; 3] = [OFFLINE[0], 52, 53];
+    let office = Office::usual();
+    let desk = Desk::new(&office);
+    write(&office, 11);
+    let log = |office: &Office, daily: [u8; 3], more: &[&str]| {
+        let log = OneLog::new(&office.lab.core, TestKeys::new(daily, NEW), &rules(DEPTH), [VALUE, 16 * VALUE]);
+        office.lab.core.mine();
+        office.try_new_log(&log, more).map(|_| log)
+    };
+    assert!(log(&office, NEXT, &[]).err().unwrap().contains("nobody asked for new ones"));
+    let next = log(&office, NEXT, ASKED).unwrap();
+    let path = desk.file("link");
+    office.run("link", &["--out", &path]).unwrap();
+    assert!(desk.show(&path, OFFLINE[1]).unwrap_err().contains("nobody asked for new ones"));
+
+    let desk = Desk { more: ASKED, ..desk };
+    let text = desk.show(&path, OFFLINE[1]).unwrap();
+    assert!(text.contains("NEW OFFLINE KEYS"), "{text}");
+    assert!(next.keys.public().offline.iter().all(|key| text.contains(&key.to_string())), "{text}");
+    // a new key has no vote yet
+    assert!(desk.show(&path, NEW[1]).unwrap_err().contains("offline"));
+    let [first, second] = [OFFLINE[0], OFFLINE[1]].map(|key| desk.sign(&path, key).unwrap());
+    office.run("finish", &["--request", &path, "--signatures", &first, &second]).unwrap();
+    office.lab.core.mine();
+
+    // the log after it has the same offline keys as the next one, so nobody has to ask again
+    log(&office, [61, 62, 63], &[]).unwrap();
+    let (desk, path) = (Desk { more: &[], ..desk }, format!("{path}-2"));
+    office.run("link", &["--out", &path]).unwrap();
+    assert!(desk.show(&path, NEW[2]).unwrap().contains("offline keys are the same as now"));
+    assert!(desk.show(&path, OFFLINE[1]).unwrap_err().contains("offline"));
+    let [first, second] = [NEW[1], NEW[2]].map(|key| desk.sign(&path, key).unwrap());
+    office.run("finish", &["--request", &path, "--signatures", &first, &second]).unwrap();
+}
+
+/// The person says yes to one transaction, and not to what stands in the file by then.
+#[test]
+fn a_yes_belongs_to_one_transaction() {
+    let office = Office::usual();
+    let desk = Desk::new(&office);
+    office.next_log(NEXT, NEXT_VALUES);
+    let (path, other) = (desk.file("link"), desk.file("other"));
+    office.run("link", &["--out", &path]).unwrap();
+    office.run("link", &["--fee", "5000", "--out", &other]).unwrap();
+    let read = shown_id(&desk.show(&path, OFFLINE[0]).unwrap());
+    fs::rename(&other, &path).unwrap();
+    let refusal = desk.say_yes(&path, OFFLINE[0], &read).unwrap_err();
+    assert!(refusal.contains(&format!("and the person has read {read}")), "{refusal}");
+    desk.sign(&path, OFFLINE[0]).unwrap();
+}
+
+/// The log coin is unspent, and the request holds a payment that nobody made.
+#[test]
+fn a_payment_that_the_program_cannot_check() {
+    let mut office = Office::usual();
+    let desk = Desk::new(&office);
+    write(&office, 11);
+    office.sync();
+    let next = office.next_log(NEXT, NEXT_VALUES);
+    let log = office.lab.log().read();
+    let (link_coin, coin) = (log.link_coin().unwrap(), log.append_coin().unwrap());
+    let mut payment = office.lab.core.block(2).txdata[0].clone();
+    payment.input[0].previous_output = coin;
+    payment.output = vec![pays(&ScriptBuf::new(), 5_000)];
+    let id = payment.compute_txid();
+    let value = office.lab.output(link_coin).value - Amount::from_sat(1_000);
+    let witness = link(&log, next.id(), false, &[], next.read().address(), value).unwrap();
+    let mut request = form(&office, &witness, Some(&next), &[link_coin]);
+    request.others = vec![OtherForm::from(&Tx::new(payment, None))];
+    let path = desk.try_form("payment", &request).unwrap();
+    let text = desk.show(path.trim_end_matches(".4"), OFFLINE[0]).unwrap();
+    let warning = format!("The payment is {id}. This program cannot see if it has a block, so look it up");
+    assert!(text.contains(&warning), "{text}");
+}
+
+/// The journal does not hold the next log of the request, so it does not get the link.
+#[test]
+fn a_link_to_an_unknown_log() {
+    let mut office = Office::usual();
+    let desk = Desk::new(&office);
+    write(&office, 11);
+    office.sync();
+    let next = OneLog::new(&office.lab.core, TestKeys::new(NEXT, OFFLINE), &rules(DEPTH), NEXT_VALUES);
+    office.lab.core.mine();
+    let log = office.lab.log().read();
+    let coins = [log.link_coin().unwrap(), log.append_coin().unwrap()];
+    let value = coins.iter().map(|coin| office.lab.output(*coin).value).sum::<Amount>() - Amount::from_sat(1_000);
+    let witness = link(&log, next.id(), true, &coins[1..], next.read().address(), value).unwrap();
+    let path = desk.file("other");
+    fs::write(&path, serde_json::to_vec(&form(&office, &witness, Some(&next), &coins)).unwrap()).unwrap();
+    let files = [0, 1].map(|n| desk.sign(&path, OFFLINE[n]).unwrap());
+    let finish = || office.run("finish", &["--request", &path, "--signatures", &files[0], &files[1]]);
+    assert!(finish().unwrap_err().contains("the journal does not hold the log"));
+    assert_eq!(office.run("step", &[]).unwrap(), "nothing to do\n");
+    // as soon as the journal has it, the same signatures are good
+    office.new_log(&next);
+    assert!(finish().unwrap().contains("is in the network"));
+}
+
 /// Changed bytes give a refusal, or the same transaction.
 #[test]
 fn a_damaged_request_ends_no_program() {
@@ -385,6 +561,85 @@ fn goes_on(office: &mut Office, sales: &mut TestSales, next: OneLog, words: &str
     assert_eq!(office.step(sales), Ok(Step::Nothing));
 }
 
+/// Only the same link with a higher fee takes the place of a waiting one.
+#[test]
+fn a_link_with_a_higher_fee() {
+    let (mut office, mut sales) = three_sales();
+    let desk = Desk::new(&office);
+    let other = office.next_log([17, 18, 19], NEXT_VALUES);
+    let next = office.next_log(NEXT, NEXT_VALUES);
+    let (_, sent) = desk.carry(&office, "link", "link");
+    sent.unwrap();
+    let first = office.lab.core.waiting().pop().unwrap();
+    assert!(office.run("look", &[]).unwrap().contains("waits for its first block"));
+
+    // another next log, and the link right on another coin
+    let log = office.lab.log().read();
+    let coins = [log.link_coin().unwrap(), log.append_coin().unwrap()];
+    assert_eq!(coins.to_vec(), first.input.iter().map(|input| input.previous_output).collect::<Vec<_>>());
+    let value = first.output[1].value - Amount::from_sat(50_000);
+    let to_other = link(&log, other.id(), true, &coins[1..], other.read().address(), value).unwrap();
+    let own = office.lab.log().keys.public().link_address();
+    let moved = move_link(&log, &[], &own, office.lab.output(coins[0]).value - Amount::from_sat(50_000)).unwrap();
+    let forms = [form(&office, &to_other, Some(&other), &coins), form(&office, &moved, None, &coins[..1])];
+    for (name, bad) in ["other", "move"].into_iter().zip(forms) {
+        let path = desk.file(name);
+        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        let files = [0, 1].map(|n| desk.sign(&path, OFFLINE[n]).unwrap());
+        let refused = office.run("finish", &["--request", &path, "--signatures", &files[0], &files[1]]).unwrap_err();
+        assert!(refused.contains("only the same link with a higher fee can take its place"), "{refused}");
+    }
+    assert!(office.run("move", &["--out", &desk.file("no-move")]).is_err());
+    assert_eq!(office.lab.core.waiting().pop(), Some(first.clone()));
+
+    // the old signatures belong to the old fee
+    let path = desk.file("higher");
+    let text = office.run("link", &["--fee", "9000", "--out", &path]).unwrap();
+    assert!(text.contains("It keeps every append.") && text.contains("The fee is 9000 sat"), "{text}");
+    let files = [0, 1].map(|n| desk.sign(&path, OFFLINE[n]).unwrap());
+    let finish =
+        |files: &[String; 2]| office.run("finish", &["--request", &path, "--signatures", &files[0], &files[1]]);
+    let old = [0, 1].map(|n| format!("{}.{}", desk.file("link"), OFFLINE[n]));
+    assert!(finish(&old).unwrap_err().contains("belong to another transaction"));
+    assert!(finish(&files).unwrap().contains("with a fee of 9000 sat"));
+    let second = office.lab.core.waiting().pop().unwrap();
+    assert_eq!((office.lab.core.waiting().len(), &second.input[0].previous_output), (1, &coins[0]));
+    assert_ne!(second.compute_txid(), first.compute_txid());
+    let last = |office: &Office, n: usize| office.publishers[n].txs(office.root()).pop();
+    assert_eq!([0, 1].map(|n| last(&office, n)), [Some(second.compute_txid()); 2]);
+    assert!(matches!(office.step(&mut sales), Ok(Step::Waits(why)) if why.contains("first block")));
+
+    // a block takes the older one, and the log goes on behind it
+    office.lab.core.mine_these(&[first]);
+    go_on(&mut office, next);
+    sales.sell("later", 1);
+    office.sent(&mut sales);
+    assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
+    assert_eq!(office.labels(), ["name0", "name1", "name2", "later0"]);
+}
+
+/// The money of the old log comes into the next one without a person, and only once.
+#[test]
+fn the_money_of_the_old_log_is_no_refill() {
+    let (mut office, mut sales) = three_sales();
+    let desk = Desk::new(&office);
+    // the link coin has room for this money twice
+    let next = office.next_log(NEXT, [VALUE / 2, 8 * VALUE]);
+    let (_, sent) = desk.carry(&office, "link", "link");
+    let id = sent.unwrap().split(' ').nth(2).unwrap().to_owned();
+    office.lab.core.mine();
+    go_on(&mut office, next);
+    let refusal = office.run("refill", &["--coin", &format!("{id}:1")]).unwrap_err();
+    assert!(refusal.contains("is the money of the log before this one"), "{refusal}");
+    // a file that somebody made by hand changes nothing
+    fs::create_dir_all(office.folder.join("refills")).unwrap();
+    fs::write(office.folder.join("refills").join(format!("{id}-1")), "").unwrap();
+    sales.sell("later", 1);
+    office.sent(&mut sales);
+    assert_eq!(office.lab.core.waiting().pop().unwrap().input.len(), 2);
+    assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
+}
+
 /// Three sales in the log, two of them with a block.
 fn three_sales() -> (Office, TestSales) {
     let mut office = Office::usual();
@@ -499,6 +754,8 @@ fn a_link_that_waits_too_long() {
     office.publishers[1].shut(true);
     let (_, sent) = desk.carry(&office, "link", "link");
     assert!(sent.unwrap().contains("fewer than 2 publishers"));
+    // the link is good, so nobody has to make another one
+    assert!(matches!(office.step(&mut sales), Ok(Step::Waits(why)) if why.contains("fewer than 2 publishers")));
     let is_link = |tx: &Transaction| tx.output[1].script_pubkey == *next.read().address();
     assert!(!office.lab.core.waiting().iter().any(is_link));
     office.publishers[1].shut(false);

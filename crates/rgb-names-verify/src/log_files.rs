@@ -142,6 +142,11 @@ impl LogFiles {
         self.copy.logs.get(&log)
     }
 
+    /// The bytes for more operations of a log.
+    pub fn room(&self, log: ContractId) -> usize {
+        MAX_FILE.saturating_sub(self.sizes.get(&log).and_then(|sizes| sizes.last()).copied().unwrap_or_default())
+    }
+
     /// The logs from the root on, each one behind the link that names it. A log that no link names is left out.
     pub fn chain(&self) -> Vec<ContractId> {
         let mut found = vec![];

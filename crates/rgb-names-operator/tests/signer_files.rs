@@ -5,7 +5,7 @@ use std::thread;
 
 use bitcoin::Transaction;
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
-use common::{DAILY, FEE, Lab, body, pays};
+use common::{DAILY, FEE, Lab, Program, body, pays};
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_operator::keys::{OwnKey, Way};
 use rgb_names_operator::signer::Request;
@@ -160,6 +160,35 @@ fn damage(seed: u64) -> usize {
     let again = lab.signers[0].sign(&common::body(&lab.request(&last.witness)));
     assert_eq!(again, Ok(sign(last.tx())), "seed {seed}");
     signed
+}
+
+/// A record that the program cannot read is no record that it may forget.
+#[test]
+fn a_damaged_record_starts_no_signer() {
+    let mut lab = Lab::with_signers(100, 2);
+    for (n, label) in (1..).zip(["alice", "bob"]) {
+        lab.write_line(sale(label, n, 130)).unwrap();
+    }
+    let folder = lab.signers[0].folder.clone();
+    let second = Program::try_signer(&folder).err().unwrap();
+    assert!(second.contains("signed: "), "another program has the record: {second}");
+    lab.signers[0].stop();
+    let path = folder.join("signed");
+    let good = std::fs::read(&path).unwrap();
+    let first = 4 + u32::from_le_bytes(good[..4].try_into().unwrap()) as usize + 4;
+    // the length, the text and the check of the first record, and of the last one
+    for (at, start) in [(1, 0), (9, 0), (first - 1, 0), (first + 1, first), (first + 9, first), (good.len() - 1, first)]
+    {
+        let mut bytes = good.clone();
+        bytes[at] ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        let error = Program::try_signer(&folder).err().unwrap();
+        assert!(error.contains(&format!("signed is damaged at the byte {start}")), "{at}: {error}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    std::fs::write(&path, &good[..good.len() - 9]).unwrap();
+    lab.signers[0].start_again();
+    assert_eq!(lab.signers[0].record().len(), 1);
 }
 
 #[test]

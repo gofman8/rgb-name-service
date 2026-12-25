@@ -1,10 +1,10 @@
 //! Finds where the operations of the journal stand: in the chain, in the network, or nowhere, and who else spent a coin
 //! of the log. It keeps the files of the logs as they stand there.
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use bitcoin::{Amount, OutPoint, Transaction, Txid};
 use rgb_names::audit_log::schema::{APPEND, LINK, MOVE};
-use rgb_names::audit_log::{LogError, Tx};
+use rgb_names::audit_log::{Append, LogError, Tx};
 use rgb_names::clock::now;
 use rgb_names::spec::RULE_SET;
 use rgb_names_chain::{Core, Source, SourceError, at_newest_block};
@@ -13,11 +13,13 @@ use rgb_names_verify::log_files::{LogFiles, LogFilesError};
 use rgb_names_verify::logs::{Known, Names, ReadError, read};
 use rgbstd::{ChainNet, ContractId, TransitionType};
 
-use crate::journal::{Built, Entry, Journal, JournalError, OwnLog, Place};
+use crate::journal::{Built, Entry, Journal, JournalError, OwnLog, Place, height};
 use crate::node;
 
 /// How often a look starts again because a new block came.
 const LOOKS: usize = 5;
+/// A look asks again for each block of the journal that is less deep than this.
+const RECHECKED: u32 = 100;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkError {
@@ -122,12 +124,28 @@ pub struct View {
     pub money: Option<OutPoint>,
 }
 
+/// A block at this height has the confirmation depth.
+pub fn is_deep(names: &Names, height: u32) -> bool {
+    names.tip.saturating_add(1) >= height.saturating_add(names.rules.depth.into())
+}
+
 /// Where an operation stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stand {
     Chain,
     Waits,
     Nowhere,
+}
+
+/// What can still become of an append that does not count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    /// It waits for a block, or a reorganization can bring it back.
+    Open,
+    /// Anybody can still send it, this transaction first.
+    Missing(Txid),
+    /// It never counts: another transaction with the confirmation depth took its coin, or nobody has signed it.
+    Gone,
 }
 
 /// The journal, the node, and the files of the logs.
@@ -170,7 +188,7 @@ impl Network {
 
     fn view(&mut self) -> Result<View, NetworkError> {
         let tip = u32::try_from(self.node.newest(now())?.0.height).unwrap_or(u32::MAX);
-        self.drop_old_places()?;
+        self.drop_old_places(tip)?;
         let (mut log, mut money) = (self.root, None);
         // each log has another ID, so the links end
         loop {
@@ -217,21 +235,21 @@ impl Network {
         Ok(View { tip, log, last, end, link_coin, lost, money })
     }
 
-    /// A reorganization took these blocks away.
-    fn drop_old_places(&mut self) -> Result<(), NetworkError> {
-        while let Some(newest) = self.journal.places.values().max_by_key(|place| place.height()).cloned() {
-            if self.is_active(newest.height(), &newest.block)? {
+    /// Forgets the blocks that a reorganization took away, and everything above them. The journal keeps this, so it
+    /// also holds after the next start.
+    fn drop_old_places(&mut self, tip: u32) -> Result<(), NetworkError> {
+        let others = self.journal.others.iter().map(|(tx, block)| (height(tx), *block));
+        let blocks = self.journal.places.values().map(|place| (place.height(), place.block)).chain(others);
+        let blocks: BTreeSet<_> = blocks.collect();
+        let mut lost = None;
+        for (height, block) in blocks.iter().rev() {
+            if !self.is_active(*height, block)? {
+                lost = Some(*height);
+            } else if height.saturating_add(RECHECKED) <= tip {
                 break;
             }
-            self.journal.places.retain(|_, place| place.height() < newest.height());
         }
-        for (tx, block) in std::mem::take(&mut self.journal.others) {
-            let height = tx.proof.as_ref().map_or(0, |proof| proof.block_height.get());
-            if self.is_active(height, &block)? {
-                self.journal.others.push((tx, block));
-            }
-        }
-        Ok(())
+        lost.map_or(Ok(()), |from| Ok(self.journal.add(Entry::Gone { from })?))
     }
 
     fn is_active(&self, height: u32, block: &bitcoin::BlockHash) -> Result<bool, SourceError> {
@@ -476,6 +494,43 @@ impl Network {
         path.sort_by_key(|tx| self.journal.order(tx));
         path.push(tx);
         self.write_file(log, &path)
+    }
+
+    /// The appends of all logs in the order of the list, without those that a link drops.
+    pub fn appends(&self) -> Vec<&Append> {
+        let mut found: Vec<&Append> = vec![];
+        for log in self.files.chain().into_iter().filter_map(|log| self.files.log(log)) {
+            found.extend(log.appends());
+            // the link drops the append whose log coin it spends without the append right
+            let link = log.txs().last().filter(|_| log.link().is_some_and(|link| link.takes.is_none()));
+            found.pop_if(|last| link.is_some_and(|link| link.spends(last.coin())));
+        }
+        found
+    }
+
+    /// What can still become of an append that the list does not count.
+    pub fn fate(&mut self, tx: Txid, names: &Names) -> Result<Fate, NetworkError> {
+        if node::entry(&self.node, tx)?.is_some() {
+            return Ok(Fate::Open);
+        }
+        let mut missing = None;
+        for tx in self.journal.line(Some(tx)) {
+            if !self.journal.places.contains_key(&tx) && node::entry(&self.node, tx)?.is_none() {
+                missing = self.journal.operation(&tx).map(|built| (built.first_input(), tx));
+                break;
+            }
+        }
+        // the first missing one lost its coin, or the append stands in the chain and lost the log coin behind it
+        let (coin, first) = missing.unwrap_or((OutPoint::new(tx, 1), tx));
+        if !self.is_spent_in_chain(coin)? {
+            let is_signed = self.journal.operation(&tx).is_some_and(Built::is_signed);
+            return Ok(if is_signed { Fate::Missing(first) } else { Fate::Gone });
+        }
+        let log = self.journal.operation(&tx).and_then(|built| self.journal.log(built.log()));
+        let start = log.map_or(0, |log| log.height);
+        let from = self.journal.places.get(&coin.txid).map_or(start, Place::height);
+        let (_, height) = self.spender(coin, from, names.tip)?;
+        Ok(if is_deep(names, height) { Fate::Gone } else { Fate::Open })
     }
 
     /// The operations of the file of a log.

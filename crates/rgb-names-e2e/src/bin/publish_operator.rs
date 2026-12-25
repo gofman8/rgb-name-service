@@ -122,7 +122,7 @@ fn new_log(stack: &Stack, folder: &Path, keys: &TestKeys) -> ContractId {
     let genesis = genesis(NETWORK, &rules, &public, &coins).expect("the genesis of a log");
     let log = OwnLog::new(genesis, public, &coins, payment);
     fs::create_dir_all(folder).expect("a folder");
-    add_log(folder, &log).expect("the journal takes the log");
+    add_log(folder, &log, true).expect("the journal takes the log");
     log.id()
 }
 
@@ -268,7 +268,8 @@ fn refused_by_a_node(test: &mut Test) {
     assert_eq!((&first[..first.len() - 1], &second), (&before[0][..], &before[1]));
     assert!(!test.stack.mempool().contains(&refused));
     // the same question to both publishers, with the word of the answer
-    let missing = Publishers::new(addresses.to_vec()).give(&test.files(), test.root, refused);
+    let missing =
+        Publishers::new(addresses.to_vec()).give(&test.files(), test.root, refused, 2).expect_err("one refuses");
     let found: Vec<_> = missing.iter().map(|missing| (&missing.address, missing.is_by_node())).collect();
     assert_eq!(found, [(&addresses[1], true)], "{missing:?}");
 
@@ -314,8 +315,8 @@ fn link(test: &mut Test) {
             Some(key),
         );
         let offline = Offline::open(&folder).expect("an offline program");
-        let checked = offline.read(&made.request).expect("a good request");
-        offline.sign(&made.request, &checked).expect("the signatures")
+        let checked = offline.read(&made.request, true).expect("a good request");
+        offline.sign(&made.request, &checked, made.tx).expect("the signatures")
     });
     let step = writer.finish(&made.request, signatures.each_ref()).expect("the link");
     assert_eq!(step, Step::Sent { tx: made.tx, fee: made.fee });

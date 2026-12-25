@@ -1,6 +1,6 @@
 //! The program that holds one daily key. It gets the complete log with a new append at its end, reads it as a payer
 //! does, and signs the append only if its line does exactly what it says.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use bitcoin::absolute::LockTime;
@@ -27,6 +27,9 @@ use crate::settings::{SettingsError, SignerForm, network_of, read_secret, root_o
 
 /// The file of a signer with every append that it signed.
 pub const SIGNED: &str = "signed";
+
+/// The refusal of a signer that has signed nothing for this line. The writer knows it by its text.
+pub const NOT_ALLOWED: &str = "only a person can allow this line on the computer of this signer";
 
 /// Why the program does not start.
 #[derive(Debug, thiserror::Error)]
@@ -72,12 +75,14 @@ pub enum Refusal {
     OneLine,
     #[error("the line does not do what it says: {0}")]
     Line(#[from] NoEffect),
-    #[error("only a person can allow this line on the computer of this signer")]
+    #[error("{NOT_ALLOWED}")]
     NotAllowed,
     #[error(transparent)]
     Permission(#[from] LineError),
     #[error("the input {0} is no output at the log address with a block")]
     Input(usize),
+    #[error("the input {0} spends the same coin as another one")]
+    SameCoin(usize),
     #[error("the outputs hold more than the inputs")]
     MoreThanInputs,
     #[error("the waiting appends would pay more than {0} sat/vB")]
@@ -138,7 +143,7 @@ pub struct Signer {
 }
 
 /// The transaction with another value of output 1.
-fn with_value(tx: &Transaction, value: Amount) -> Transaction {
+pub(crate) fn with_value(tx: &Transaction, value: Amount) -> Transaction {
     let mut tx = tx.clone();
     tx.output.iter_mut().skip(1).take(1).for_each(|output| output.value = value);
     tx
@@ -161,8 +166,7 @@ impl Signer {
         if !keys.daily.contains(&key.public()) {
             return Err(KeyError::OtherKey("daily").into());
         }
-        let (record, found) = Records::open(&folder.join(SIGNED))?;
-        record.lock()?;
+        let (record, found) = Records::open_alone(&folder.join(SIGNED))?;
         let mut signed: HashMap<OutPoint, Vec<Built>> = HashMap::new();
         for (n, bytes) in (1..).zip(&found) {
             let Ok(Entry::Operation(entry)) = serde_json::from_slice(bytes) else { return Err(StartError::Form(n)) };
@@ -289,15 +293,20 @@ impl Signer {
         Ok(())
     }
 
-    /// The outputs that the inputs spend. Check 8: each one behind the log coin is at the log address in the chain.
+    /// The outputs that the inputs spend. Check 8: each one behind the log coin is at the log address in the chain, and
+    /// no two inputs spend the same one.
     fn spent(&self, tx: &Transaction, coin: OutPoint) -> Result<Vec<TxOut>, Refusal> {
         let address = self.keys.log_address();
+        let inputs: Vec<_> = tx.input.iter().map(|input| input.previous_output).collect();
+        let mut seen = HashSet::new();
+        if let Some(n) = inputs.iter().position(|input| !seen.insert(input)) {
+            return Err(Refusal::SameCoin(n));
+        }
         let output = |(n, input): (usize, &OutPoint)| {
             let found = node::coin(&self.node, *input, *input == coin)?;
             let found = found.filter(|found| found.output.script_pubkey == address);
             found.map(|found| found.output).ok_or(Refusal::Input(n))
         };
-        let inputs: Vec<_> = tx.input.iter().map(|input| input.previous_output).collect();
         inputs.iter().enumerate().map(output).collect()
     }
 

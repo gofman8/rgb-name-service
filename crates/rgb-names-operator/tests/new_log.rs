@@ -1,5 +1,6 @@
 //! The commands that make a log, with a node whose answers the check chooses.
-use std::fs;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -92,7 +93,9 @@ impl Payment {
             _ => Err(json!({ "code": -5, "message": "No such mempool transaction. Use -txindex" })),
         });
         let folder = TempDir::new().unwrap();
-        fs::write(folder.path().join("login"), "user:password\n").unwrap();
+        let login = folder.path().join("login");
+        fs::write(&login, "user:password\n").unwrap();
+        fs::set_permissions(login, Permissions::from_mode(0o600)).unwrap();
         Payment { folder, node, chain }
     }
 
@@ -264,6 +267,9 @@ fn a_payment_has_to_have_both_coins_in_a_block() {
     fails(Payment::of(900, 900, TIP - 1), "the log coin has 2 confirmations, and the rules field asks for 3");
     assert!(Payment::of(900, 900, TIP - 2).log(&field, "log").is_ok());
     assert!(Payment::of(900, 901, TIP - 2).log(&field, "log").is_ok());
+    let open = Payment::of(900, 900, 100);
+    fs::set_permissions(open.path("login"), Permissions::from_mode(0o644)).unwrap();
+    fails(open, "it needs the mode 0600");
 }
 
 #[test]
