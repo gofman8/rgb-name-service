@@ -11,7 +11,7 @@ use rgb_names::address::TreeLeaf;
 use rgb_names::numbers::Numbers;
 use rgb_names::root::layout::{self, LabelPage, RootNumbers, RuleSet};
 use rgb_names::root::{ChainNet, FreeRoot, MAX_FILE, PaidRoot, Parameters, RootError, network_name};
-use rgb_names::spec::RULE_SET;
+use rgb_names::spec::{FREE_RULE_SET, RULE_SET};
 use rgbstd::containers::{ConsignmentExt, Contract, FileContent};
 use rgbstd::stl::TokenData;
 use rgbstd::validation::ValidationConfig;
@@ -471,7 +471,7 @@ fn the_program_shows_the_free_root() {
     let folder = TempDir::new().unwrap();
     let (root, file) = FreeRoot::issue(NETWORK).unwrap();
     let id = root.contract_id().to_lower_hex_string();
-    let rules = RULE_SET.as_hex();
+    let rules = FREE_RULE_SET.as_hex();
     let time = "1798000000 (2026-12-23 04:26:40 UTC)";
     let expected =
         format!("root: free\ncontract ID: {id}\nnetwork: regtest\ntimestamp: {time}\nrule-set hash: {rules}\n");

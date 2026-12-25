@@ -7,8 +7,8 @@ use std::sync::LazyLock;
 use amplify::confinement::{Confined, SmallBlob, TinyOrdMap, U8, U16};
 use amplify::{Bytes32, From, Wrapper, none, zero};
 use rgbstd::schema::{GenesisSchema, GlobalStateSchema, Occurrences, Schema};
-use rgbstd::stl::{AssetSpec, ContractTerms, StandardTypes, TokenData, bitcoin_stl, rgb_contract_stl};
-use rgbstd::validation::{SchemaDefinition, SchemaRules};
+use rgbstd::stl::{AssetSpec, ContractTerms, TokenData, bitcoin_stl, rgb_contract_stl};
+use rgbstd::validation::{SchemaDefinition, SchemaRules, TypeLibs};
 use rgbstd::{GlobalDetails, GlobalStateType, Precision};
 use serde::{Deserialize, Serialize};
 use strict_encoding::stl::AsciiPrintable;
@@ -17,7 +17,7 @@ use strict_encoding::{
     StrictType, TypeName, impl_ident_type, libname,
 };
 use strict_types::stl::std_stl;
-use strict_types::{LibBuilder, TypeLib};
+use strict_types::{LibBuilder, SystemBuilder, TypeLib};
 
 const LIB: &str = "RGBNames";
 
@@ -152,7 +152,13 @@ pub struct RuleSet(Bytes32);
 impl StrictSerialize for RuleSet {}
 impl StrictDeserialize for RuleSet {}
 
-fn type_library() -> TypeLib {
+/// The library of the free root. It has one type and needs no other library.
+fn free_library() -> TypeLib {
+    LibBuilder::with(libname!(LIB), None).transpile::<RuleSet>().compile().expect("one type forms a library")
+}
+
+/// The library of the paid root.
+fn paid_library() -> TypeLib {
     LibBuilder::with(
         libname!(LIB),
         [
@@ -172,11 +178,16 @@ fn type_library() -> TypeLib {
 
 type Field = (GlobalStateType, &'static str, &'static str, Occurrences);
 
-fn definition(name: &'static str, fields: &[Field]) -> SchemaDefinition {
-    let types = StandardTypes::with(type_library());
+/// RGB refuses a schema with a library that it does not need, so `libraries` has only the needed ones.
+fn definition(name: &'static str, libraries: Vec<TypeLib>, fields: &[Field]) -> SchemaDefinition {
+    let mut system = SystemBuilder::new();
+    for library in &libraries {
+        system = system.import(library.clone()).expect("no library stands twice");
+    }
+    let types = system.finalize().expect("the libraries are complete");
     let (mut global_types, mut globals) = (TinyOrdMap::new(), TinyOrdMap::new());
     for (id, field, ty, occurrences) in fields {
-        let ty = types.get(ty);
+        let ty = *types.resolve(*ty).expect("a library has the type");
         let global_state_schema = match occurrences {
             Occurrences::Once => GlobalStateSchema::once(ty),
             _ => GlobalStateSchema::many(ty),
@@ -196,13 +207,15 @@ fn definition(name: &'static str, fields: &[Field]) -> SchemaDefinition {
         transitions: none!(),
         default_assignment: None,
     };
-    SchemaDefinition::new(schema, types.libs(), none!())
+    let libraries = TypeLibs::from_iter_checked(libraries.into_iter().map(|library| (library.id(), library)));
+    SchemaDefinition::new(schema, libraries, none!())
 }
 
 /// The schema of a paid root with its types.
 pub static PAID: LazyLock<SchemaDefinition> = LazyLock::new(|| {
     definition(
         "NamesPaidRoot",
+        vec![std_stl(), bitcoin_stl(), rgb_contract_stl(), paid_library()],
         &[
             (RULE_SET, "ruleSet", "RGBNames.RuleSet", Occurrences::Once),
             (ROOT_KEY, "rootKey", "RGBNames.RootKey", Occurrences::Once),
@@ -214,8 +227,10 @@ pub static PAID: LazyLock<SchemaDefinition> = LazyLock::new(|| {
 });
 
 /// The schema of a free root with its types.
-pub static FREE: LazyLock<SchemaDefinition> =
-    LazyLock::new(|| definition("NamesFreeRoot", &[(RULE_SET, "ruleSet", "RGBNames.RuleSet", Occurrences::Once)]));
+pub static FREE: LazyLock<SchemaDefinition> = LazyLock::new(|| {
+    let rule_set = (RULE_SET, "ruleSet", "RGBNames.RuleSet", Occurrences::Once);
+    definition("NamesFreeRoot", vec![free_library()], &[rule_set])
+});
 
 /// The rules that RGB validation applies to a paid root.
 pub static PAID_RULES: LazyLock<SchemaRules> = LazyLock::new(|| PAID.verify().expect("the schema is consistent"));

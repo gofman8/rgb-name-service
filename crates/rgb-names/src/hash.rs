@@ -6,6 +6,7 @@ pub const TAG_RENEWAL: &str = "rgb-names/1/renewal";
 pub const TAG_COMMIT: &str = "rgb-names/1/commit";
 pub const TAG_RECORD: &str = "rgb-names/1/record";
 pub const TAG_DELEGATION: &str = "rgb-names/1/delegation";
+pub const TAG_OFFER: &str = "rgb-names/1/offer";
 
 /// `SHA256(SHA256(tag) || SHA256(tag) || message)` of BIP 340; the message is the parts one after another.
 pub fn tagged(tag: &str, parts: &[&[u8]]) -> [u8; 32] {

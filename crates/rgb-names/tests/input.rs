@@ -1,11 +1,11 @@
-//! The name that a user types, with the aliases of `spec/v1/aliases.json`.
+//! The name that a user types, with the aliases of `spec/free-v1/aliases.json`.
 use rgb_names::alias::{self, AliasError};
 use rgb_names::input::{Input, InputError, Name, read};
 use rgb_names::label::LabelError;
 use serde_json::Value;
 
 fn golden() -> Value {
-    serde_json::from_str(include_str!("../../../spec/v1/aliases.json")).unwrap()
+    serde_json::from_str(include_str!("../../../spec/free-v1/aliases.json")).unwrap()
 }
 
 fn at_domain(name: &str) -> Result<Input, InputError> {

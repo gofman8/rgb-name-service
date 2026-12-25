@@ -647,7 +647,7 @@ fn records_that_are_no_instruction(test: &Test) {
 
 /// The texts of the test vectors with 60 characters that start with k1 and are no alias.
 fn aliases(test: &Test) {
-    let vectors: Value = serde_json::from_str(include_str!("../../../../spec/v1/aliases.json")).unwrap();
+    let vectors: Value = serde_json::from_str(include_str!("../../../../spec/free-v1/aliases.json")).unwrap();
     let right = vectors["aliases"][0]["alias"].as_str().unwrap();
     let uri = invoice_uri(now() + DAY, 20);
     let zone = test.dns.zone("names.example");

@@ -1,5 +1,4 @@
 spec/operator-v1/* -text
 spec/free-v1/* -text
-spec/v1/* -text
 vendor/** -text linguist-vendored
 patches/* -text

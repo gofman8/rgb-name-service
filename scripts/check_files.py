@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """RUN-04: no mark of unfinished work and no path of a user directory in the files of the project.
 
-It also fails if a file without `test` in its path holds a secret key or a seed. The vectors of the rules are test keys too.
+It also fails if a file without `test` in its path holds a secret key or a seed. The vectors of the free rules and
+the examples of the messages have test keys too.
 """
 import re
 import subprocess
@@ -19,7 +20,7 @@ PATHS = re.compile(rb"/(?:Us" rb"ers|ho" rb"me)/[A-Za-z0-9_.-]+|[A-Za-z]:\\Us" r
 SECRETS = re.compile(rb"(?i)(?:secret|private|seed|entropy|password)[^\n]{0,40}?"
                      rb"\b(?:[0-9a-f]{64}|[A-Za-z0-9+/]{43}=)(?![0-9A-Za-z])"
                      rb"|BEGIN [A-Z ]*PRIVATE" rb" KEY|\b[KLc][1-9A-HJ-NP-Za-km-z]{51}\b")
-VECTORS = {f"spec/{folder}/{name}.json" for folder in ("v1", "free-v1") for name in ("aliases", "records")}
+VECTORS = {"spec/free-v1/aliases.json", "spec/free-v1/records.json", "spec/messages.json"}
 
 
 def main():

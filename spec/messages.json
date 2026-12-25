@@ -1,0 +1,388 @@
+{
+  "keys": {
+    "daily": [
+      {
+        "secret": "0101010101010101010101010101010101010101010101010101010101010101",
+        "public": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
+      },
+      {
+        "secret": "0202020202020202020202020202020202020202020202020202020202020202",
+        "public": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+      },
+      {
+        "secret": "0303030303030303030303030303030303030303030303030303030303030303",
+        "public": "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337"
+      }
+    ],
+    "offline": [
+      {
+        "secret": "0404040404040404040404040404040404040404040404040404040404040404",
+        "public": "462779ad4aad39514614751a71085f2f10e1c7a593e4e030efb5b8721ce55b0b"
+      },
+      {
+        "secret": "0505050505050505050505050505050505050505050505050505050505050505",
+        "public": "62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7"
+      },
+      {
+        "secret": "0606060606060606060606060606060606060606060606060606060606060606",
+        "public": "f006a18d5653c4edf5391ff23a61f03ff83d237e880ee61187fa9f379a028e0a"
+      }
+    ],
+    "offer": [
+      {
+        "secret": "0707070707070707070707070707070707070707070707070707070707070707",
+        "public": "989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6f"
+      }
+    ]
+  },
+  "scripts": {
+    "log": "51204ffb8e597e450e38a09355dd63f8ea4d58ddb93754fa19ee86b2826b95a00165",
+    "link": "5120c54ed98bf9d152f2ccef56e76988aaf657a59217c40be7d982eda8f72ec91615"
+  },
+  "offers": [
+    {
+      "text": "rgb-names/1/offer\nroot:bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19\nname:alice\ntoken:3271a6863bf42b74046411729322280560607283820c9bea786de319f295d167\nend:256\ncurrency:bitcoin\namount:20000\npay-to:bcrt1pavwhj0em38gdhk5yhxxc53ncwhe59r58j0sd99z3gyrqvnh3lmms2j20n4\nrefund:bcrt1pr3uhqg3ck5zxjjjnjz3t608l6mxxrnv6s6w0zwq6mjfxnujqxr7qyny8wu\npay-until:206\nappend-until:212",
+      "digest": "b73b8c9b42f98c8c0c9e8aca45b9b03854fe7c993c45761cbe1ed4dc1c65afe3",
+      "signature": "4607c68e1f6ae95fce08acdf728070fdf3a05a7f8e0eb62585a37750e9dc0579669838e555a36ec54ef01daf886629ef7aebc9fc924dd8366bd1accb68fddcac"
+    },
+    {
+      "text": "rgb-names/1/offer\nroot:bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19\nname:alice\ntoken:3271a6863bf42b74046411729322280560607283820c9bea786de319f295d167\nend:311\ncurrency:41bb2072fd6add3cbdd0bd68109e822a5a502c032ce7b235856c9dbb5de90ee7\namount:20\npay-to:rgb:Qbsgcv1q-3Ty90L1-oEJ6CKl-pQLAMs5-7I1hWyd-u13pDuc/8bXZ1WTxWbsiG6iaHXJppEOlTPV46BWbtyc4mHCOBIk/cF/bcrt:wvout:BdSo3UrJ-8FYwAY0-nhBoimG-OmlKuuU-hZXRPJ4-HxWaN~Y-xYz8~8g?assignment_name=assetOwner&expiry=1831536000&pk=1ea7eb115ee1c08f1104918a1a1179db1eeb2ad041d958d3ec5ee2d493ea8f92\nrefund:rgb:Qbsgcv1q-3Ty90L1-oEJ6CKl-pQLAMs5-7I1hWyd-u13pDuc/8bXZ1WTxWbsiG6iaHXJppEOlTPV46BWbtyc4mHCOBIk/~/bcrt:wvout:BS5jN3Gj-_CNz1UD-Y2P5WvK-PHjKnDZ-SLOMPyJ-8CS3Vak-iZA4ObA?assignment_name=assetOwner&expiry=1831536000&pk=953a83a5a070d6fc3c3dbea31e07ed185c3dcc70d56ed10444ef2c15023596e9\npay-until:236\nappend-until:242",
+      "digest": "2ddc2536012d81b9cf6f1d2a7c889f858fea3606c8fd44b591327e7807432bb1",
+      "signature": "c2cc8276782721b85146be914557d792ade60227c79c48c84bd523d052360159adabbbff0405835221197ba9af1c79f1448f0e8c8cce2b209e0d4b863b52dffb"
+    }
+  ],
+  "messages": [
+    {
+      "request": "POST /v1/price",
+      "question": {
+        "root": "bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19",
+        "name": "alice",
+        "term": 55,
+        "renewal": false
+      },
+      "answers": [
+        {
+          "status": 200,
+          "body": {
+            "amounts": {
+              "bitcoin": "20000",
+              "41bb2072fd6add3cbdd0bd68109e822a5a502c032ce7b235856c9dbb5de90ee7": "20"
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "no": "taken"
+          }
+        }
+      ]
+    },
+    {
+      "request": "POST /v1/order",
+      "question": {
+        "root": "bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19",
+        "name": "alice",
+        "term": 55,
+        "currency": "bitcoin",
+        "refund": "bcrt1pr3uhqg3ck5zxjjjnjz3t608l6mxxrnv6s6w0zwq6mjfxnujqxr7qyny8wu",
+        "first": {
+          "txid": "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100",
+          "vout": 1,
+          "time": 1800000000,
+          "random": "72623859790382856"
+        }
+      },
+      "answers": [
+        {
+          "status": 200,
+          "body": {
+            "offer": "rgb-names/1/offer\nroot:bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19\nname:alice\ntoken:3271a6863bf42b74046411729322280560607283820c9bea786de319f295d167\nend:256\ncurrency:bitcoin\namount:20000\npay-to:bcrt1pavwhj0em38gdhk5yhxxc53ncwhe59r58j0sd99z3gyrqvnh3lmms2j20n4\nrefund:bcrt1pr3uhqg3ck5zxjjjnjz3t608l6mxxrnv6s6w0zwq6mjfxnujqxr7qyny8wu\npay-until:206\nappend-until:212\nsig:4607c68e1f6ae95fce08acdf728070fdf3a05a7f8e0eb62585a37750e9dc0579669838e555a36ec54ef01daf886629ef7aebc9fc924dd8366bd1accb68fddcac"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "no": "first-coin"
+          }
+        }
+      ]
+    },
+    {
+      "request": "POST /v1/order",
+      "question": {
+        "root": "bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19",
+        "name": "alice",
+        "term": 55,
+        "currency": "41bb2072fd6add3cbdd0bd68109e822a5a502c032ce7b235856c9dbb5de90ee7",
+        "refund": "rgb:Qbsgcv1q-3Ty90L1-oEJ6CKl-pQLAMs5-7I1hWyd-u13pDuc/8bXZ1WTxWbsiG6iaHXJppEOlTPV46BWbtyc4mHCOBIk/~/bcrt:wvout:BS5jN3Gj-_CNz1UD-Y2P5WvK-PHjKnDZ-SLOMPyJ-8CS3Vak-iZA4ObA?assignment_name=assetOwner&expiry=1831536000&pk=953a83a5a070d6fc3c3dbea31e07ed185c3dcc70d56ed10444ef2c15023596e9",
+        "token": "3271a6863bf42b74046411729322280560607283820c9bea786de319f295d167"
+      },
+      "answers": [
+        {
+          "status": 200,
+          "body": {
+            "offer": "rgb-names/1/offer\nroot:bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19\nname:alice\ntoken:3271a6863bf42b74046411729322280560607283820c9bea786de319f295d167\nend:311\ncurrency:41bb2072fd6add3cbdd0bd68109e822a5a502c032ce7b235856c9dbb5de90ee7\namount:20\npay-to:rgb:Qbsgcv1q-3Ty90L1-oEJ6CKl-pQLAMs5-7I1hWyd-u13pDuc/8bXZ1WTxWbsiG6iaHXJppEOlTPV46BWbtyc4mHCOBIk/cF/bcrt:wvout:BdSo3UrJ-8FYwAY0-nhBoimG-OmlKuuU-hZXRPJ4-HxWaN~Y-xYz8~8g?assignment_name=assetOwner&expiry=1831536000&pk=1ea7eb115ee1c08f1104918a1a1179db1eeb2ad041d958d3ec5ee2d493ea8f92\nrefund:rgb:Qbsgcv1q-3Ty90L1-oEJ6CKl-pQLAMs5-7I1hWyd-u13pDuc/8bXZ1WTxWbsiG6iaHXJppEOlTPV46BWbtyc4mHCOBIk/~/bcrt:wvout:BS5jN3Gj-_CNz1UD-Y2P5WvK-PHjKnDZ-SLOMPyJ-8CS3Vak-iZA4ObA?assignment_name=assetOwner&expiry=1831536000&pk=953a83a5a070d6fc3c3dbea31e07ed185c3dcc70d56ed10444ef2c15023596e9\npay-until:236\nappend-until:242\nsig:c2cc8276782721b85146be914557d792ade60227c79c48c84bd523d052360159adabbbff0405835221197ba9af1c79f1448f0e8c8cce2b209e0d4b863b52dffb"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "no": "other-token"
+          }
+        }
+      ]
+    },
+    {
+      "request": "POST /v1/payment",
+      "question": {
+        "offer": "b73b8c9b42f98c8c0c9e8aca45b9b03854fe7c993c45761cbe1ed4dc1c65afe3",
+        "transaction": "02000000000101fd01fc725a80952fbb73db4f37b6c2a5bb5eeb2eff03dd4c366f363463ccbc1f0000000000fdffffff02204e000000000000225120eb1d793f3b89d0dbda84b98d8a467875f3428e8793e0d294514106064ef1fef73075000000000000225120035cdfc139319b17836f751c6f6c4e4fa6afdb28d744b9e6350a4800fed014e30140226a15e030f097ff32dddf37bc769398c2bbad552d0f69c7334f68b49531bc7ddcabf158ce7b21d024bcdbb1c64c0c1952840dac0d3e9fbfca09e9382a23e7f000000000"
+      },
+      "answers": [
+        {
+          "status": 200,
+          "body": {
+            "yes": true
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "yes": true,
+            "append": {
+              "txid": "cd0ac5613689e264f12e5e941d000e20850fbcc264ab5805cbd3749f9b25404d",
+              "file": "ZXhhbXBsZSBwYXJ0IG9mIGEgbG9n"
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "yes": true,
+            "refund": {
+              "txid": "cb080b827c705ea65ea2c901f887c1ded47eeef2421bb7ab7da6ad1ae6d8d1d4"
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "no": "late"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "no": "late",
+            "refund": {
+              "txid": "cb080b827c705ea65ea2c901f887c1ded47eeef2421bb7ab7da6ad1ae6d8d1d4"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "request": "POST /v1/payment",
+      "question": {
+        "offer": "2ddc2536012d81b9cf6f1d2a7c889f858fea3606c8fd44b591327e7807432bb1",
+        "transaction": "02000000000101dd267450d55e45962c79918d4636299f52967136f0e3c06dd21fec7dd08e84310000000000fdffffff030000000000000000226a20b13a389dcb5abf1de1d86087b669bcef6b12f3116b97b28f98df7a64dd755fcc5802000000000000225120eb1d793f3b89d0dbda84b98d8a467875f3428e8793e0d294514106064ef1fef72823000000000000225120035cdfc139319b17836f751c6f6c4e4fa6afdb28d744b9e6350a4800fed014e301403481f35f7e456198d693428ed3fa4fcc1f3a5d6e5b24cba0a9e8b9a0cf47625ff5ee93c42fb32ba6ca09512f4587b8948e8140d8c2bdc5153e986a4c1dce101c00000000",
+        "consignment": "ZXhhbXBsZSB0cmFuc2ZlciBmaWxl"
+      },
+      "answers": [
+        {
+          "status": 200,
+          "body": {
+            "yes": true
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "yes": true,
+            "append": {
+              "txid": "cd0ac5613689e264f12e5e941d000e20850fbcc264ab5805cbd3749f9b25404d",
+              "file": "ZXhhbXBsZSBwYXJ0IG9mIGEgbG9n"
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "yes": true,
+            "refund": {
+              "txid": "cb080b827c705ea65ea2c901f887c1ded47eeef2421bb7ab7da6ad1ae6d8d1d4",
+              "consignment": "ZXhhbXBsZSByZWZ1bmQgZmlsZQ=="
+            }
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "no": "consignment"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "no": "late",
+            "refund": {
+              "txid": "cb080b827c705ea65ea2c901f887c1ded47eeef2421bb7ab7da6ad1ae6d8d1d4",
+              "consignment": "ZXhhbXBsZSByZWZ1bmQgZmlsZQ=="
+            }
+          }
+        }
+      ]
+    },
+    {
+      "request": "POST /v1/sign",
+      "question": {
+        "logs": [
+          "ZXhhbXBsZSBsb2cgZmlsZQ=="
+        ],
+        "others": [
+          {
+            "tx": "02000000000101d687591eb68a39be8a70476615f0e88530d0291683888d41bcab6b9f745ab4500000000000fdffffff018813000000000000225120a0304475fdd66eee112d02c6ab9553aeee137fc98a588ba1f0e8be7e2daf8bf001405cafe09bbea8965bad68baacb065e7e841143ef341b8100aa4fe54dd52dbb9bf58bbfb4c003756cd2dc44e126119eb430b78cb41188e9140a7aa156f71d7536200000000",
+            "proof": {
+              "height": 190,
+              "pos": 1,
+              "merkle": [
+                "1a7695015e5b6eef5c2302533109ec487d2c2f62d38c638adaadd4e7d4722ba1"
+              ]
+            }
+          }
+        ]
+      },
+      "answers": [
+        {
+          "status": 200,
+          "body": {
+            "signatures": [
+              "fb6f6c453e8004e351b3aa969e1f4c4e775f23f2f9bec8144a4caf2563395cfa2fb3b58b8d72eab2f814cf16c6416620308821fe826dedee2425e160e011d20b"
+            ]
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "no": "label"
+          }
+        },
+        {
+          "status": 200,
+          "body": {
+            "later": "newest-block"
+          }
+        }
+      ]
+    },
+    {
+      "request": "GET /v1/root",
+      "path": "/v1/root",
+      "answers": [
+        {
+          "status": 200,
+          "body": {
+            "root": "bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19",
+            "network": "regtest",
+            "logs": [
+              "bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19",
+              "4e09f1fa59764e5233bf809ba7a9a62d4b134136fd2e5054e613920621a25c78"
+            ],
+            "others": [
+              {
+                "tx": "02000000000101d687591eb68a39be8a70476615f0e88530d0291683888d41bcab6b9f745ab4500000000000fdffffff018813000000000000225120a0304475fdd66eee112d02c6ab9553aeee137fc98a588ba1f0e8be7e2daf8bf001405cafe09bbea8965bad68baacb065e7e841143ef341b8100aa4fe54dd52dbb9bf58bbfb4c003756cd2dc44e126119eb430b78cb41188e9140a7aa156f71d7536200000000",
+                "proof": {
+                  "height": 190,
+                  "pos": 1,
+                  "merkle": [
+                    "1a7695015e5b6eef5c2302533109ec487d2c2f62d38c638adaadd4e7d4722ba1"
+                  ]
+                }
+              }
+            ],
+            "tip": {
+              "height": 230,
+              "hash": "a20082bbf9c7c0603767978e85a30d82d18fb7bfcb97741fa857b48621e17652"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "request": "GET /v1/logs/{id}?after={txid}",
+      "path": "/v1/logs/bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19?after=cd0ac5613689e264f12e5e941d000e20850fbcc264ab5805cbd3749f9b25404d",
+      "answers": [
+        {
+          "status": 200,
+          "body": "ZXhhbXBsZSBwYXJ0IG9mIGEgbG9n"
+        },
+        {
+          "status": 404,
+          "body": {
+            "error": "no-place",
+            "reason": "the log does not hold this transaction"
+          }
+        }
+      ]
+    },
+    {
+      "request": "POST /v1/logs/{id}",
+      "path": "/v1/logs/bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19",
+      "question": "ZXhhbXBsZSBwYXJ0IG9mIGEgbG9n",
+      "answers": [
+        {
+          "status": 200,
+          "body": {
+            "taken": 1
+          }
+        },
+        {
+          "status": 409,
+          "body": {
+            "error": "no-place",
+            "reason": "the part does not follow the log"
+          }
+        },
+        {
+          "status": 409,
+          "body": {
+            "error": "refused-by-node",
+            "reason": "bad-txns-inputs-missingorspent"
+          }
+        },
+        {
+          "status": 409,
+          "body": {
+            "error": "refused",
+            "reason": "RGB refuses an operation"
+          }
+        },
+        {
+          "status": 404,
+          "body": {
+            "error": "no-log",
+            "reason": "the publisher does not have this log"
+          }
+        }
+      ]
+    },
+    {
+      "request": "GET /v1/names/{name}",
+      "path": "/v1/names/alice",
+      "answers": [
+        {
+          "status": 200,
+          "body": {
+            "root": "bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19",
+            "name": "alice",
+            "consignment": null,
+            "texts": [
+              "rgb-names/1/record\nroot:bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19\nname:alice\nsigner:utxo:1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100:1\nseq:1\nexpires:1802592000\nuri:bitcoin:?rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D1802592000%26pk%3D3776db34bebb2f17b4fee15c140b1c926eadb5efe2f9fea501d9f80fca281292%26endpoints%3Drpcs%3A%2F%2Fproxy.example%2F1\nsig:smpAUCNxWze+zzSy65Fk+o1pj2PsYUdpVJzDn1Mlx7UxfQZL5bkHcROaiw2we0VpZdVBIEHLKUkkFWG1jXmdQlLgvjj"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

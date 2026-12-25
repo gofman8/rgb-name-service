@@ -1,20 +1,23 @@
-//! The rule set that this software implements and its free roots.
+//! The rule sets that this software implements and the free roots.
 //! `cargo run -p rgb-names --example rule_set` writes the hashes of this file.
 use rgbstd::ChainNet;
 
-/// SHA-256 of `spec/v1/MANIFEST`.
-pub const RULE_SET: [u8; 32] = hex32("0949bf37cefff68430ff700496b24882bae6d06b28733d369c928509cf99faac");
+/// The rule set of a root for readable names: SHA-256 of `spec/operator-v1/MANIFEST`.
+pub const RULE_SET: [u8; 32] = hex32("e8e2a131360508922998942a9287afe9cb8605c3ae52c0642e9d55f6f866896d");
+
+/// The rule set of the free root and of all records: SHA-256 of `spec/free-v1/MANIFEST`.
+pub const FREE_RULE_SET: [u8; 32] = hex32("a58d4afd3c8c3af70229205a757f75586a014734a838e9371013287566e5d492");
 
 /// The timestamp of the genesis of every free root.
 pub const FREE_ROOT_TIMESTAMP: i64 = 1_798_000_000;
 
 /// The contract ID of the free root of each network.
 pub const FREE_ROOT_IDS: [(ChainNet, [u8; 32]); 5] = [
-    (ChainNet::BitcoinMainnet, hex32("a2d001d620f549750cefd2b1a87ffc97045074419519adf120cdd9a06d4ff5df")),
-    (ChainNet::BitcoinTestnet3, hex32("45fa2ab327d83dab5b0acbcd7b1dd6ced45dcdcc35509ba0a8b7e726df53af9f")),
-    (ChainNet::BitcoinTestnet4, hex32("0613a1f0e701c27a731fd036a1ae02e29312f559ddea46d03b97385126e43f15")),
-    (ChainNet::BitcoinSignet, hex32("ae92a00fc273b1d91a23ef249b1bae336a6ba77b3298025b9cc0269178fbc5a3")),
-    (ChainNet::BitcoinRegtest, hex32("5f949bac75579964d7fd3375e053ca0ae88ec4a0dc9cc0fd49d4cd75af172512")),
+    (ChainNet::BitcoinMainnet, hex32("8115e7a688919e3a4fc84e085ff9c0515f8511a1db96d0a8023314da425a8800")),
+    (ChainNet::BitcoinTestnet3, hex32("9a8a94f069b710320ba4d6f6f30fc049595eb83682208c2e2b28cf7638c41f0b")),
+    (ChainNet::BitcoinTestnet4, hex32("636f04133a61cacac13ad889807ea5c693ba450ea2250e738bbccaee0cd689ce")),
+    (ChainNet::BitcoinSignet, hex32("2d562e34b764b466d870306936dcc729305af84f116bcb78b89bc8f1bf100ca8")),
+    (ChainNet::BitcoinRegtest, hex32("70cbbc9e9cd80fc0ebd706c7718081972b94f8a1086b176a627a3752dad2be5d")),
 ];
 
 /// The contract ID of the free root of a network, if the rule set has one for it.

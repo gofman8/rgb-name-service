@@ -1,5 +1,7 @@
 //! Both roots as RGB contracts, and files that no honest program writes.
+use amplify::Wrapper;
 use bitcoin::ScriptBuf;
+use bitcoin::hashes::{Hash, sha256};
 use bitcoin::hex::{DisplayHex, FromHex};
 use rgb_names::address::TreeLeaf;
 use rgb_names::label::LabelError;
@@ -73,12 +75,15 @@ fn the_paid_root_is_a_genesis_only() {
 
 #[test]
 fn the_free_root_is_a_genesis_only() {
+    let manifest = sha256::Hash::hash(include_bytes!("../../../spec/free-v1/MANIFEST"));
     let mut accepted = Vec::new();
     for (network, name) in NETWORKS {
         let (root, file) = FreeRoot::issue(network).unwrap();
         let contract = Contract::load(&file[..]).unwrap();
         assert_eq!(beyond_genesis(&contract, &layout::FREE), (0, 0, 0, 0));
         assert_eq!((contract.genesis.globals.len(), contract.genesis.timestamp), (1, 1_798_000_000));
+        let [rule_set] = &contract.genesis.globals[&layout::RULE_SET][..] else { panic!("not one rule set") };
+        assert_eq!(rule_set.as_inner().as_slice(), manifest.as_byte_array());
         let valid = validate(contract, &layout::FREE_RULES).unwrap();
         let id = valid.genesis.contract_id().to_byte_array();
         let good = valid.validation_status().validity() == Validity::Valid && Some(id) == free_root_id(network);

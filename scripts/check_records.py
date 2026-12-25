@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Computes spec/v1/aliases.json and spec/v1/records.json again, without the Rust code, and compares every byte.
+"""Computes spec/free-v1/aliases.json and spec/free-v1/records.json again, without the Rust code, and compares every
+byte. Computes the keys, the address scripts and the signed offers of spec/messages.json from its secret keys.
 
-  python3 -I scripts/check_records.py          checks the two files
-  python3 -I scripts/check_records.py --write  writes them; the mnemonic comes from aliases.json
+  python3 -I scripts/check_records.py          checks the three files
+  python3 -I scripts/check_records.py --write  writes the first two; the mnemonic comes from aliases.json
 
 Own code for BIP 32, 143, 322, 340, 341, 350, RFC 6979 and RFC 8032, checked first against the vectors of these
 documents, and an own parser and an own selection of records.
@@ -20,7 +21,8 @@ TOP = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOP / "scripts"))
 import cases  # noqa: E402
 
-SPEC = TOP / "spec/v1"
+SPEC = TOP / "spec/free-v1"
+MESSAGES = TOP / "spec/messages.json"
 BIP322 = TOP / "crates/rgb-names/tests/vectors/bip-0322-basic-test-vectors.json"
 ED25519 = TOP / "tests/ed25519-test-key.json"
 NOW, MONTH, YEAR, LAST = 1_800_000_000, 1_802_592_000, 1_831_536_000, 2**53 - 1
@@ -451,13 +453,12 @@ def write_uri(invoice, more=""):
 
 
 def alias_vectors(mnemonic):
-    def keys(kind):
-        for network, n in (("mainnet", 0), ("test networks", 1)):
-            for index in range(2):
-                path = f"m/827883'/{n}'/{kind}'/{index}'"
-                yield {"network": network, "index": index, "path": path, "key": xonly(derive(mnemonic, path)).hex()}
-
-    rows = [dict(row, alias=alias(bytes.fromhex(row["key"]))) for row in keys(0)]
+    rows = []
+    for network, n in (("mainnet", 0), ("test networks", 1)):
+        for index in range(2):
+            path = f"m/827883'/{n}'/0'/{index}'"
+            key = xonly(derive(mnemonic, path))
+            rows.append({"network": network, "index": index, "path": path, "key": key.hex(), "alias": alias(key)})
     good, raw = rows[0]["alias"], bytes.fromhex(rows[0]["key"])
     fives = to_fives(raw)
     refused = {
@@ -477,7 +478,16 @@ def alias_vectors(mnemonic):
         except ValueError:
             continue
         sys.exit(f"the alias is accepted: {why}")
-    return {"mnemonic": mnemonic, "aliases": rows, "commit_keys": list(keys(2)), "refused": refused}
+    return {"mnemonic": mnemonic, "aliases": rows, "refused": refused}
+
+
+def check_unused_path(mnemonic):
+    """No vector has a key at the path number 2', which the rules never use."""
+    unused = [xonly(derive(mnemonic, f"m/827883'/{n}'/2'/{i}'")) for n in range(2) for i in range(2)]
+    for name in ("aliases.json", "records.json"):
+        text = (SPEC / name).read_text("utf-8")
+        if re.search(r"m/827883'/[01]'/2'", text) or any(k.hex() in text or alias(k) in text for k in unused):
+            sys.exit(f"spec/free-v1/{name} has a key at the path number 2'")
 
 
 INVOICE = ("rgb:~/~/~/{}:wvout:BfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg?expiry={}"
@@ -712,6 +722,43 @@ def refused_texts(texts):
     return out
 
 
+# The offers and the address scripts of spec/messages.json
+NO_KEY = bytes.fromhex("50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0")
+RECEIVER = "[!-~]+"
+OFFER = re.compile(
+    rf"rgb-names/1/offer\nroot:{HEX}\nname:[a-z0-9-]{{1,63}}\ntoken:{HEX}\nend:{NUMBER}\ncurrency:(?:bitcoin|{HEX})\n"
+    rf"amount:{NUMBER}\npay-to:{RECEIVER}\nrefund:{RECEIVER}\npay-until:{NUMBER}\nappend-until:{NUMBER}")
+
+
+def tree_script(*groups):
+    """The output script of tr(NO_KEY, tree) with one leaf multi_a(2, ...) for each of one or two groups of keys."""
+    leaves = []
+    for keys in groups:
+        script = b"".join(b"\x20" + key + (b"\xba" if i else b"\xac") for i, key in enumerate(keys)) + b"\x52\x9c"
+        leaves.append(tagged("TapLeaf", b"\xc0" + bytes([len(script)]) + script))
+    root = leaves[0] if len(leaves) == 1 else tagged("TapBranch", b"".join(sorted(leaves)))
+    return b"\x51\x20" + b32(add(lift(num(NO_KEY)), mul(num(tagged("TapTweak", NO_KEY + root))))[0])
+
+
+def check_messages():
+    """The values of spec/messages.json that follow from its secret keys and its texts."""
+    given = json.loads(MESSAGES.read_text("utf-8"))
+    secrets = {who: [bytes([n]) * 32 for n in numbers] for who, numbers in
+               (("daily", (1, 2, 3)), ("offline", (4, 5, 6)), ("offer", (7,)))}
+    keys = {who: [{"secret": s.hex(), "public": xonly(num(s)).hex()} for s in found] for who, found in secrets.items()}
+    public = {who: [xonly(num(s)) for s in found] for who, found in secrets.items()}
+    scripts = {"log": tree_script(public["daily"], public["offline"]).hex(), "link": tree_script(public["offline"]).hex()}
+    offers = []
+    for text in (offer["text"] for offer in given["offers"]):
+        need(OFFER.fullmatch(text), "form of an offer")
+        signature = schnorr_sign(num(secrets["offer"][0]), digest(text))
+        need(schnorr_ok(public["offer"][0], digest(text), signature), "signature of an offer")
+        offers.append({"text": text, "digest": digest(text).hex(), "signature": signature.hex()})
+    for name, computed in (("keys", keys), ("scripts", scripts), ("offers", offers)):
+        if given[name] != computed:
+            sys.exit(f"spec/messages.json does not have the computed {name}: {json.dumps(computed, indent=2)}")
+
+
 def main():
     check_code()
     mnemonic = json.loads((SPEC / "aliases.json").read_text("utf-8"))["mnemonic"]
@@ -721,10 +768,12 @@ def main():
         if sys.argv[1:] == ["--write"]:
             (SPEC / name).write_bytes(data)
         elif (SPEC / name).read_bytes() != data:
-            sys.exit(f"spec/v1/{name} does not have the computed bytes")
+            sys.exit(f"spec/free-v1/{name} does not have the computed bytes")
     aliases, records = files.values()
     if sys.argv[1:]:
         return
+    check_unused_path(mnemonic)
+    check_messages()
     texts = records["texts"]
     fact = f"{len(texts)} texts, {len(records['selection'])} selections, {len(records['refused'])} refusals, in Python"
     cases.holds("REQ-56", "golden-texts-equal", len({t["digest"] for t in texts}) == len(texts), fact)

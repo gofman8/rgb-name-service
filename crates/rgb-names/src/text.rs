@@ -139,6 +139,12 @@ impl RecordKey {
     }
 }
 
+/// The signature of a BIP 340 key without a random number, in hex digits.
+pub(crate) fn sign_bip340(key: &Keypair, digest: &[u8; 32]) -> String {
+    let signature = Secp256k1::new().sign_schnorr_no_aux_rand(&Message::from_digest(*digest), key);
+    signature.serialize().to_lower_hex_string()
+}
+
 pub fn verify_bip340(key: &XOnlyPublicKey, digest: &[u8; 32], signature: &str) -> Result<(), SignatureError> {
     let signature = schnorr::Signature::from_slice(&hex64(signature)?).map_err(|_| SignatureError::Key)?;
     let message = Message::from_digest(*digest);
@@ -169,21 +175,21 @@ fn is_lower_hex(text: &str) -> bool {
     text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn hex32(text: &str) -> Result<[u8; 32], TextError> {
+pub(crate) fn hex32(text: &str) -> Result<[u8; 32], TextError> {
     if !is_lower_hex(text) {
         return Err(TextError::Hex);
     }
     <[u8; 32]>::from_hex(text).map_err(|_| TextError::Hex)
 }
 
-fn hex64(text: &str) -> Result<[u8; 64], SignatureError> {
+pub(crate) fn hex64(text: &str) -> Result<[u8; 64], SignatureError> {
     if !is_lower_hex(text) {
         return Err(SignatureError::Hex);
     }
     <[u8; 64]>::from_hex(text).map_err(|_| SignatureError::Hex)
 }
 
-fn number(text: &str, max: u64) -> Result<u64, TextError> {
+pub(crate) fn number(text: &str, max: u64) -> Result<u64, TextError> {
     let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
     if !digits || (text.len() > 1 && text.starts_with('0')) {
         return Err(TextError::Number);
@@ -191,7 +197,26 @@ fn number(text: &str, max: u64) -> Result<u64, TextError> {
     u64::from_str(text).ok().filter(|n| *n <= max).ok_or(TextError::Number)
 }
 
-fn field<'a>(line: &'a str, name: &'static str) -> Result<&'a str, TextError> {
+/// The lines of a text, which has at most `MAX_SIGNED` bytes of printable ASCII.
+pub(crate) fn lines(text: &str) -> Result<Vec<&str>, TextError> {
+    if text.len() > MAX_SIGNED {
+        return Err(TextError::TooLong);
+    }
+    if !text.bytes().all(|b| matches!(b, b'\n' | b' '..=b'~')) {
+        return Err(TextError::Byte);
+    }
+    Ok(text.split('\n').collect())
+}
+
+/// The text and the signature of a signed text.
+pub(crate) fn split(signed: &str) -> Result<(&str, &str), TextError> {
+    if signed.len() > MAX_SIGNED {
+        return Err(TextError::TooLong);
+    }
+    signed.rsplit_once("\nsig:").ok_or(TextError::NoSignature)
+}
+
+pub(crate) fn field<'a>(line: &'a str, name: &'static str) -> Result<&'a str, TextError> {
     line.strip_prefix(name).and_then(|rest| rest.strip_prefix(':')).ok_or(TextError::Field(name))
 }
 
@@ -243,14 +268,7 @@ impl Statement {
     }
 
     pub fn parse(text: &str) -> Result<Self, TextError> {
-        if text.len() > MAX_SIGNED {
-            return Err(TextError::TooLong);
-        }
-        if !text.bytes().all(|b| matches!(b, b'\n' | b' '..=b'~')) {
-            return Err(TextError::Byte);
-        }
-        let lines: Vec<&str> = text.split('\n').collect();
-        let [tag, root, name, by, fifth, sixth, seventh] = lines[..] else { return Err(TextError::Lines) };
+        let [tag, root, name, by, fifth, sixth, seventh] = lines(text)?[..] else { return Err(TextError::Lines) };
         let (body, seq, expires) = match tag {
             TAG_RECORD => {
                 let uri = field(seventh, "uri")?;
@@ -299,8 +317,8 @@ impl Statement {
 
     /// Signs with a name key or with a BIP 340 record key.
     pub fn sign_bip340(self, key: &Keypair) -> Result<Signed, TextError> {
-        let signature = Secp256k1::new().sign_schnorr_no_aux_rand(&Message::from_digest(self.digest()), key);
-        Signed::new(self, signature.serialize().to_lower_hex_string())
+        let signature = sign_bip340(key, &self.digest());
+        Signed::new(self, signature)
     }
 
     /// Signs with an Ed25519 record key.
@@ -351,10 +369,7 @@ impl Signed {
     }
 
     pub fn parse(text: &str) -> Result<Self, TextError> {
-        if text.len() > MAX_SIGNED {
-            return Err(TextError::TooLong);
-        }
-        let (statement, signature) = text.rsplit_once("\nsig:").ok_or(TextError::NoSignature)?;
+        let (statement, signature) = split(text)?;
         let characters = signature.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b));
         if !characters || signature.is_empty() || signature.len() > bip322::MAX_SIGNATURE {
             return Err(TextError::SignatureForm);

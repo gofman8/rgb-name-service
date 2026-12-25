@@ -125,6 +125,26 @@ A part of a log is a file with the genesis and the operations behind a transacti
 | `GET /v1/names/{name}` | JSON: `root`, `name`, `consignment`, `texts`. `consignment` is `null` for a token that never moved |
 
 - `others` holds the transactions that spent a log coin and that no file of the log shows.
+- A refusal is JSON with `error`, a word of the table, and `reason`, a text for a person.
 - A hash of `merkle` has 64 hexadecimal digits in the order of the double SHA-256 hash, from the leaf to the root.
 - A client asks behind the last transaction of its copy that has the confirmation depth, cuts its copy there and adds what comes. 1,000 operations mean that there can be more.
 - Anybody can upload an operation. The Bitcoin Core node of the publisher refuses a transaction without the signatures of the keys, and an append that waits has no effect on a name that is held.
+
+## 6. The examples
+
+`messages.json` has examples for regtest with test keys. Everybody knows these keys, so they protect nothing.
+
+| Keys | Secret keys |
+| --- | --- |
+| Daily keys D1, D2, D3 | 32 times the byte 01, 02 and 03 |
+| Offline keys O1, O2, O3 | 32 times the byte 04, 05 and 06 |
+| Offer key | 32 times the byte 07 |
+
+`scripts` has the output scripts of two addresses. H is `50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0`, the key of BIP 341 for which nobody knows a secret key.
+
+- **`log`** is the log address `tr(H,{multi_a(2,D1,D2,D3),multi_a(2,O1,O2,O3)})`. Two daily keys or two offline keys spend a log coin.
+- **`link`** is the link address `tr(H,multi_a(2,O1,O2,O3))`. Two offline keys spend a link coin.
+
+`offers` has an offer of a sale for bitcoin and an offer of a renewal for an asset, each with its text, its digest and its signature with the offer key.
+
+`messages` has the questions and the answers of sections 2, 3 and 5, each answer with its status. A body that is a file stands there as Base64 text. An answer 400, 413, 429 or 503 has no example. The root, the name, the token and the first coin are the ones of `operator-v1/tokens.json`. The other IDs, transactions and signatures are made up, and a file is a short ASCII text in the place of an RGB file.

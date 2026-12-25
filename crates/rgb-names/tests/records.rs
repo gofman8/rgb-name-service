@@ -1,4 +1,4 @@
-//! Records and delegations: the texts of `spec/v1/records.json`, the selection and the numbers of the wallet.
+//! Records and delegations: the texts of `spec/free-v1/records.json`, the selection and the numbers of the wallet.
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::secp256k1::{Keypair, Secp256k1, SecretKey};
 use bitcoin::{Network, NetworkKind, OutPoint, ScriptBuf, Txid, hashes::Hash};
@@ -6,6 +6,7 @@ use ed25519_dalek::{SigningKey, Verifier, VerifyingKey};
 use rgb_names::alias::AliasError;
 use rgb_names::keys::NameKeys;
 use rgb_names::label::LabelError;
+use rgb_names::offer::{Currency, Offer, OfferError, SignedOffer};
 use rgb_names::select::{Context, Known, MAX_STEP, NoAnswer, NoNumber, Refused, Selected, Text, parse_all};
 use rgb_names::text::{Body, MAX_NUMBER, RecordKey, SignatureError, Signed, Signer, Statement, TextError};
 use rgb_names::uri::{self, UriError};
@@ -14,8 +15,8 @@ use rgbcore::ChainNet;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-const RECORDS: &str = include_str!("../../../spec/v1/records.json");
-const ALIASES: &str = include_str!("../../../spec/v1/aliases.json");
+const RECORDS: &str = include_str!("../../../spec/free-v1/records.json");
+const ALIASES: &str = include_str!("../../../spec/free-v1/aliases.json");
 const NOW: u64 = 1_800_000_000;
 const LATER: u64 = NOW + 1000;
 
@@ -575,39 +576,87 @@ fn a_changed_byte_is_refused() {
     }
 }
 
+/// An offer for the name `alice` of the root, signed with this key.
+fn offer(root: [u8; 32], key: &Keypair) -> SignedOffer {
+    let (label, currency) = ("alice".to_owned(), Currency::Bitcoin);
+    let (pay_to, refund) = ("bcrt1qoperator".to_owned(), "bcrt1qbuyer".to_owned());
+    let (end, amount, pay_until, append_until) = (256, 20_000, 206, 212);
+    let offer = Offer { root, label, token: [3; 32], end, currency, amount, pay_to, refund, pay_until, append_until };
+    offer.sign(key).unwrap()
+}
+
+/// One key signs a text of each kind for one root, so only the kind can be the reason of a refusal.
 #[test]
 fn a_text_of_one_kind_is_no_other_kind() {
-    let (paid, free, key) = (paid(), free(), keys().record(1).unwrap());
-    let (of_paid, of_free) = (paid.record(1, LATER, "a"), free.record(1, LATER, "a"));
-    assert!(paid.select(&[&of_paid]).is_ok() && free.select(&[&of_free]).is_ok());
-    let output_signer = paid.context.signer();
-    let root = *free.context.root();
+    let paid = paid();
+    let (root, key, network) = (*paid.context.root(), paid.holder, ChainNet::BitcoinRegtest);
+    let public = key.x_only_public_key().0;
+    let free = Party { context: Context::free(root, network, public), holder: key };
+    let (record, delegation) = (|p: &Party| p.record(1, LATER, "a"), |p: &Party| p.delegation(1, LATER, &key));
+    let (of_paid, of_free, to_key, offer) = (record(&paid), record(&free), delegation(&paid), offer(root, &key));
+    let texts = [of_paid.encode(), of_free.encode(), to_key.encode(), delegation(&free).encode(), offer.write()];
 
-    // the paid name has the alias as its label and the ID of the free root
-    let network = ChainNet::BitcoinRegtest;
-    let as_paid = Context::paid(root, network, free.context.name(), output(9, 1), script(&paid.holder));
-    assert_eq!(paid.context.check_record(None, &of_free), Err(Refused::OtherRoot));
-    let relabeled = Statement { name: "alice".into(), root: [1; 32], ..of_free.statement().clone() };
-    assert_eq!(relabeled.sign_bip340(&free.holder), Err(TextError::KeyOfLabel));
+    // reads a signed text as the kind with this place in `texts`
+    let read = |signed: &str, kind: usize| -> Result<(), String> {
+        if kind == 4 {
+            let offer = SignedOffer::parse(signed).map_err(|e| e.to_string())?;
+            return offer.verify(&public.serialize()).map_err(|e| e.to_string());
+        }
+        let text = Signed::parse(signed).map_err(|e| e.to_string())?;
+        let context = if kind.is_multiple_of(2) { &paid.context } else { &free.context };
+        let found = if kind < 2 { context.check_record(None, &text) } else { context.check_delegation(&text) };
+        found.map_err(|e| e.to_string())
+    };
+    let kinds = |text: &dyn Fn(usize, usize) -> (String, usize)| -> [Vec<usize>; 5] {
+        let accepted = |i: usize, j: usize| {
+            let (signed, kind) = text(i, j);
+            read(&signed, kind).is_ok()
+        };
+        std::array::from_fn(|i| (0..5).filter(|j| accepted(i, *j)).collect())
+    };
+    let parts = texts.each_ref().map(|signed| signed.rsplit_once("\nsig:").unwrap());
+    let found = (
+        kinds(&|text, kind| (texts[text].clone(), kind)),
+        kinds(&|text, signature| (format!("{}\nsig:{}", parts[text].0, parts[signature].1), text)),
+    );
+    let itself: [Vec<usize>; 5] = std::array::from_fn(|i| vec![i]);
+    let fact = format!(
+        "a readable record, a free record, their delegations and an offer, by number: read as {:?}, signature of {:?}",
+        found.0, found.1
+    );
+    equal("REQ-61", "each-kind-as-itself-ok", found, (itself.clone(), itself), fact);
+
+    // the readable name has the text of the alias as its label
+    let as_paid = Context::paid(root, network, free.context.name(), output(9, 1), script(&key));
     refused("REQ-61", "free-record-as-paid-refused", as_paid.check_record(None, &of_free), "names another holder");
+    let relabeled = Statement { name: "alice".into(), ..of_free.statement().clone() };
+    refused("REQ-61", "free-record-as-paid-refused", relabeled.sign_bip340(&key), "of a readable name is a name key");
 
-    assert_eq!(free.context.check_record(None, &of_paid), Err(Refused::OtherRoot));
-    let as_free = Statement { signer: output_signer, ..of_free.statement().clone() };
+    refused("REQ-61", "paid-record-as-free-refused", free.context.check_record(None, &of_paid), "for another name");
+    let as_free = Statement { name: free.context.name().into(), ..of_paid.statement().clone() };
     let signed = format!("{}\nsig:{}", as_free.text(), of_paid.signature());
     refused("REQ-61", "paid-record-as-free-refused", Signed::parse(&signed), "the signer of a free name is an output");
 
     for party in [&paid, &free] {
-        let delegation = party.delegation(1, LATER, &key);
-        assert_eq!(party.context.check_delegation(&delegation), Ok(()));
-        assert_eq!(party.context.check_delegation(&party.record(1, LATER, "a")), Err(Refused::NotDelegation));
+        let delegation = delegation(party);
+        refused(
+            "REQ-61",
+            "delegation-as-record-refused",
+            party.context.check_record(None, &delegation),
+            "not a record",
+        );
+        assert_eq!(party.context.check_delegation(&record(party)), Err(Refused::NotDelegation));
         assert!(party.gives_none(&[&delegation], NoAnswer::NoRecord));
-        // the signature of the delegation on a record
-        let record = party.record(1, LATER, "a").statement().clone();
-        let mixed = Signed::new(record, delegation.signature().into()).unwrap();
-        assert!(matches!(party.context.check_record(None, &mixed), Err(Refused::Signature(_))));
-        let found = party.context.check_record(None, &delegation);
-        refused("REQ-61", "delegation-as-record-refused", found, "not a record");
+
+        let mixed = Signed::new(record(party).statement().clone(), offer.signature().into()).unwrap();
+        let found = party.context.check_record(None, &mixed);
+        assert!(matches!(found, Err(Refused::Signature(_))), "{found:?}");
+        // the lines of a record under the tag of an offer
+        let tagged = record(party).encode().replacen("rgb-names/1/record", "rgb-names/1/offer", 1);
+        refused("REQ-61", "offer-as-record-refused", Signed::parse(&tagged), "not the type tag of a record");
     }
+    refused("REQ-61", "offer-as-record-refused", Signed::parse(&offer.write()), "does not have seven lines");
+    assert_eq!(SignedOffer::parse(&of_paid.encode()), Err(OfferError::Tag));
 }
 
 // The numbers of the wallet

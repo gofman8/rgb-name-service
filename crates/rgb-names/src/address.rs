@@ -1,7 +1,6 @@
-//! The claim address and the renewal address of a label, and the keys that spend them.
-use bitcoin::key::{Keypair, TapTweak};
+//! The claim address and the renewal address of a label.
 use bitcoin::secp256k1::{Scalar, Secp256k1};
-use bitcoin::taproot::{ControlBlock, LeafVersion, TapNodeHash, TaprootBuilder, TaprootBuilderError, TaprootSpendInfo};
+use bitcoin::taproot::{LeafVersion, TapNodeHash, TaprootBuilder, TaprootBuilderError, TaprootSpendInfo};
 use bitcoin::{ScriptBuf, XOnlyPublicKey};
 
 use crate::hash::{TAG_CLAIM, TAG_RENEWAL, label_hash, tagged};
@@ -28,10 +27,6 @@ pub enum TreeError {
 pub enum AddressError {
     #[error("the root key has no valid tweak for this label")]
     Tweak,
-    #[error("the key pair does not hold the root key")]
-    OtherKey,
-    #[error("the script tree of the root does not have this leaf")]
-    NoLeaf,
 }
 
 /// The two addresses of a label.
@@ -87,37 +82,6 @@ impl RootKey {
     fn script(&self, contract_id: &[u8; 32], label: &str, address: Use) -> Result<ScriptBuf, AddressError> {
         let internal = self.internal_key(contract_id, label, address)?;
         Ok(ScriptBuf::new_p2tr(&Secp256k1::verification_only(), internal, self.merkle_root))
-    }
-
-    /// The key pair of the root authority that spends an address of the label by the key path.
-    pub fn keypair(
-        &self,
-        root: &Keypair,
-        contract_id: &[u8; 32],
-        label: &str,
-        address: Use,
-    ) -> Result<Keypair, AddressError> {
-        if root.x_only_public_key().0 != self.key {
-            return Err(AddressError::OtherKey);
-        }
-        let secp = Secp256k1::verification_only();
-        let tweak = self.tweak(contract_id, label, address)?;
-        let internal = root.add_xonly_tweak(&secp, &tweak).map_err(|_| AddressError::Tweak)?;
-        Ok(internal.tap_tweak(&secp, self.merkle_root).to_keypair())
-    }
-
-    /// The control block that spends an address of the label by a leaf. The leaf is the same for every label.
-    pub fn control_block(
-        &self,
-        leaf: &TreeLeaf,
-        contract_id: &[u8; 32],
-        label: &str,
-        address: Use,
-    ) -> Result<ControlBlock, AddressError> {
-        let version = LeafVersion::from_consensus(leaf.version).map_err(|_| AddressError::NoLeaf)?;
-        let internal = self.internal_key(contract_id, label, address)?;
-        let info = spend_info(&self.tree, internal).map_err(|_| AddressError::NoLeaf)?;
-        info.control_block(&(leaf.script.clone(), version)).ok_or(AddressError::NoLeaf)
     }
 }
 

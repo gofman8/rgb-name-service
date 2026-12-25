@@ -14,7 +14,7 @@ use rgb_names::numbers::Numbers;
 use rgb_names::root::{
     ChainNet, FreeRoot, Header, Kind, MAX_FILE, NETWORKS, PaidRoot, Parameters, RootError, TokenTemplate, network_name,
 };
-use rgb_names::spec::{FREE_ROOT_TIMESTAMP, RULE_SET};
+use rgb_names::spec::{FREE_ROOT_TIMESTAMP, FREE_RULE_SET};
 use serde::Deserialize;
 
 use crate::Outcome;
@@ -244,7 +244,7 @@ fn free_fields(root: &FreeRoot) -> Fields {
         field("contract ID", root.contract_id().as_hex()),
         network_field(root.network()),
         field("timestamp", UnixTime(FREE_ROOT_TIMESTAMP.into())),
-        field("rule-set hash", RULE_SET.as_hex()),
+        field("rule-set hash", FREE_RULE_SET.as_hex()),
     ]
 }
 

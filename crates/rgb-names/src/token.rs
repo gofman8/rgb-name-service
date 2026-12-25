@@ -98,8 +98,6 @@ mod tests {
     use crate::numbers::Numbers;
     use crate::root::Parameters;
 
-    const VECTORS: &str = include_str!("../../../spec/v1/tokens.json");
-
     fn root() -> PaidRoot {
         let key = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
         let key = FromHex::from_hex(key).unwrap();
@@ -111,25 +109,6 @@ mod tests {
     fn owner(vout: u32) -> OutPoint {
         let txid: [u8; 32] = std::array::from_fn(|i| i as u8);
         OutPoint::new(bitcoin::consensus::deserialize(&txid).unwrap(), vout)
-    }
-
-    #[test]
-    fn the_token_equals_the_golden_vectors() {
-        let vectors: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
-        let network = crate::root::network(vectors["network"].as_str().unwrap()).unwrap();
-        let template = TokenTemplate::of_rule_set(vectors["timestamp"].as_i64().unwrap());
-        let tokens = vectors["tokens"].as_array().unwrap();
-        assert_eq!(tokens.len(), 7);
-        for token in tokens {
-            let text = |field: &str| token[field].as_str().unwrap();
-            let root = FromHex::from_hex(text("root")).unwrap();
-            assert_eq!(details(&root, text("label")), text("details"));
-            let owner = text("owner").parse().unwrap();
-            let contract = from_template(&root, network, &template, text("label"), owner).unwrap();
-            let genesis = contract.genesis.to_strict_serialized::<65_535>().unwrap();
-            assert_eq!(genesis.to_lower_hex_string(), text("genesis"));
-            assert_eq!(contract.contract_id().to_byte_array().to_lower_hex_string(), text("contractId"));
-        }
     }
 
     fn global<T: StrictDeserialize>(genesis: &Genesis, ty: GlobalStateType) -> T {

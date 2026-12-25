@@ -12,7 +12,7 @@ use strict_encoding::{StreamWriter, StrictDeserialize, StrictEncode};
 use crate::address::{RootKey, TreeError, TreeLeaf};
 use crate::label::{self, LabelError, MAX_LABEL};
 use crate::numbers::Numbers;
-use crate::spec::{FREE_ROOT_TIMESTAMP, RULE_SET, free_root_id};
+use crate::spec::{FREE_ROOT_TIMESTAMP, FREE_RULE_SET, RULE_SET, free_root_id};
 pub use layout::TokenTemplate;
 use layout::{Label, LabelPage, RootNumbers, RuleSet};
 
@@ -74,8 +74,8 @@ pub enum RootError {
     Schema,
     #[error("RGB validation refuses the genesis: {0}")]
     Validation(String),
-    #[error("the root names the rule set {}, and this software implements {}", hex(.0), hex(&RULE_SET))]
-    RuleSet([u8; 32]),
+    #[error("the root names the rule set {}, and this software implements {}", hex(.found), hex(.expected))]
+    RuleSet { found: [u8; 32], expected: [u8; 32] },
     #[error("the confirmation depth is not in the range 1 to 255")]
     Depth,
     #[error("the confirmation depth is above the term unit")]
@@ -132,6 +132,14 @@ impl Kind {
         match self {
             Kind::Paid => &layout::PAID_RULES,
             Kind::Free => &layout::FREE_RULES,
+        }
+    }
+
+    /// The hash that a root of this kind names.
+    fn rule_set(self) -> [u8; 32] {
+        match self {
+            Kind::Paid => RULE_SET,
+            Kind::Free => FREE_RULE_SET,
         }
     }
 }
@@ -196,9 +204,9 @@ fn validated(file: &[u8], kind: Kind, contract_id: &[u8; 32], network: ChainNet)
         return Err(RootError::Validation(format!("{:?}", valid.validation_status().warnings)));
     }
     let genesis = valid.into_consignment().genesis;
-    let rule_set = one::<RuleSet>(&genesis, layout::RULE_SET)?.to_byte_array();
-    if rule_set != RULE_SET {
-        return Err(RootError::RuleSet(rule_set));
+    let (found, expected) = (one::<RuleSet>(&genesis, layout::RULE_SET)?.to_byte_array(), kind.rule_set());
+    if found != expected {
+        return Err(RootError::RuleSet { found, expected });
     }
     Ok(genesis)
 }
@@ -498,7 +506,7 @@ impl FreeRoot {
 
     /// Gives the free root of a network with the bytes of its contract file.
     pub fn issue(network: ChainNet) -> Result<(Self, Vec<u8>), RootError> {
-        let file = free_root_file(&RULE_SET, network)?;
+        let file = free_root_file(&FREE_RULE_SET, network)?;
         Ok((Self::read(&file, network)?, file))
     }
 

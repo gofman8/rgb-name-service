@@ -1,29 +1,24 @@
-//! The alias of a free name and its keys, with the values of `spec/v1/aliases.json`.
+//! The alias of a free name and its keys, with the values of `spec/free-v1/aliases.json`.
 use bitcoin::hex::DisplayHex;
-use bitcoin::key::Keypair;
 use bitcoin::{Network, XOnlyPublicKey};
 use rgb_names::alias::{self, AliasError};
-use rgb_names::keys::{KeyError, NameKeys};
+use rgb_names::keys::NameKeys;
 use rgb_names_check::{equal, holds, refused};
 use serde_json::Value;
 
 fn golden() -> Value {
-    serde_json::from_str(include_str!("../../../spec/v1/aliases.json")).unwrap()
+    serde_json::from_str(include_str!("../../../spec/free-v1/aliases.json")).unwrap()
 }
 
-/// The keys for the entries of a golden list, from the mnemonic alone.
-fn keys_of_the_seed(
-    golden: &Value,
-    list: &str,
-    derive: impl Fn(&NameKeys, u32) -> Result<Keypair, KeyError>,
-) -> Vec<XOnlyPublicKey> {
+/// The aliases of the golden entries, from the mnemonic alone.
+fn aliases_of_the_seed(golden: &Value) -> Vec<String> {
     let restore = |entry: &Value| {
         let network = if entry["network"] == "mainnet" { Network::Bitcoin } else { Network::Regtest };
         let keys = NameKeys::from_mnemonic(golden["mnemonic"].as_str().unwrap(), network).unwrap();
         let index = u32::try_from(entry["index"].as_u64().unwrap()).unwrap();
-        derive(&keys, index).unwrap().x_only_public_key().0
+        alias::encode(&keys.name(index).unwrap().x_only_public_key().0)
     };
-    golden[list].as_array().unwrap().iter().map(restore).collect()
+    golden["aliases"].as_array().unwrap().iter().map(restore).collect()
 }
 
 #[test]
@@ -37,19 +32,10 @@ fn the_alias_is_the_text_of_the_name_key() {
         assert_eq!(alias::decode(alias), Ok(key));
         assert!(alias.len() == 60 && alias.starts_with("k1") && *alias == alias.to_lowercase());
     }
-    let restored = || keys_of_the_seed(&golden, "aliases", NameKeys::name).iter().map(alias::encode).collect();
-    let (first, second): (Vec<String>, Vec<String>) = (restored(), restored());
-    assert_eq!(first, second);
+    let first = aliases_of_the_seed(&golden);
+    assert_eq!(first, aliases_of_the_seed(&golden));
     let fact = format!("{} from the mnemonic alone, {} of {} aliases", first[0], first.len(), expected.len());
     equal("REQ-62", "restored-from-seed", first.iter().map(String::as_str).collect(), expected, fact);
-}
-
-#[test]
-fn the_keys_of_commit_outputs() {
-    let golden = golden();
-    let entries = golden["commit_keys"].as_array().unwrap();
-    let expected: Vec<XOnlyPublicKey> = entries.iter().map(|e| e["key"].as_str().unwrap().parse().unwrap()).collect();
-    assert_eq!((keys_of_the_seed(&golden, "commit_keys", NameKeys::commit), expected.len()), (expected, 4));
 }
 
 #[test]

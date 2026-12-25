@@ -1,4 +1,4 @@
-//! Writes `spec/v1/MANIFEST` and the hashes of `src/spec.rs` from the files of the rule set.
+//! Writes the manifests of both rule sets and the hashes of `src/spec.rs` from the files of `spec/`.
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -6,10 +6,21 @@ use std::path::Path;
 use bitcoin::hashes::{Hash, sha256};
 use rgb_names::root::{Header, NETWORKS, free_root_file, layout};
 
-const FILES: [&str; 6] = ["RULES.md", "addresses.json", "commits.json", "aliases.json", "tokens.json", "records.json"];
+const FREE: [&str; 3] = ["RULES.md", "aliases.json", "records.json"];
+const OPERATOR: [&str; 5] = ["RULES.md", "entries.json", "tokens.json", "worked-cases.json", "../free-v1/MANIFEST"];
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Writes the manifest of a folder and gives its hash.
+fn manifest(folder: &Path, files: &[&str]) -> Result<[u8; 32], Box<dyn Error>> {
+    let mut text = String::new();
+    for file in files {
+        text += &format!("{:x}  {file}\n", sha256::Hash::hash(&fs::read(folder.join(file))?));
+    }
+    fs::write(folder.join("MANIFEST"), &text)?;
+    Ok(sha256::Hash::hash(text.as_bytes()).to_byte_array())
 }
 
 /// Puts the hash between the quotation marks that follow `place`.
@@ -21,26 +32,24 @@ fn put(text: &mut String, place: &str, hash: &str) -> Result<(), String> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let spec = package.join("../../spec/v1");
-    let mut manifest = String::new();
-    for file in FILES {
-        manifest += &format!("{:x}  {file}\n", sha256::Hash::hash(&fs::read(spec.join(file))?));
-    }
-    fs::write(spec.join("MANIFEST"), &manifest)?;
-    let rule_set = sha256::Hash::hash(manifest.as_bytes()).to_byte_array();
+    let spec = package.join("../../spec");
+    // the manifest of the operator names the free one
+    let free_rule_set = manifest(&spec.join("free-v1"), &FREE)?;
+    let rule_set = manifest(&spec.join("operator-v1"), &OPERATOR)?;
 
     let source = package.join("src/spec.rs");
     let mut text = fs::read_to_string(&source)?;
-    let mut report = format!("rule set {}\n", hex(&rule_set));
-    put(&mut text, "RULE_SET: [u8; 32] = hex32(\"", &hex(&rule_set))?;
+    let mut report = String::new();
+    for (name, hash) in [("RULE_SET", rule_set), ("FREE_RULE_SET", free_rule_set)] {
+        put(&mut text, &format!("const {name}: [u8; 32] = hex32(\""), &hex(&hash))?;
+        report += &format!("{name} {}\n", hex(&hash));
+    }
     for (network, name) in NETWORKS {
-        let id = Header::read(&free_root_file(&rule_set, network)?)?.contract_id;
+        let id = Header::read(&free_root_file(&free_rule_set, network)?)?.contract_id;
         put(&mut text, &format!("(ChainNet::{network:?}, hex32(\""), &hex(&id))?;
         report += &format!("free root on {name} {}\n", hex(&id));
     }
     fs::write(source, text)?;
-    report += &format!("schema of a paid root {}\n", hex(&layout::PAID.schema_id().to_byte_array()));
-    report += &format!("schema of a free root {}", hex(&layout::FREE.schema_id().to_byte_array()));
-    println!("{report}");
+    println!("{report}schema of a free root {}", hex(&layout::FREE.schema_id().to_byte_array()));
     Ok(())
 }
