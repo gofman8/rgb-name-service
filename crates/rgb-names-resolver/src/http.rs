@@ -253,13 +253,29 @@ impl Client {
         self.send_bytes(method, url, "application/json", json.as_bytes()).map(|_| ())
     }
 
+    /// Sends a JSON question and reads at most `limit` bytes of the answer.
+    pub fn post(&self, address: &Address, path: &str, json: &str, limit: u64) -> Result<Vec<u8>, HttpError> {
+        self.send_and_read("POST", &format!("{address}{path}"), "application/json", json.as_bytes(), limit)
+    }
+
     /// Uploads the bytes and gives the answer.
     pub(crate) fn send_bytes(&self, method: &str, url: &str, kind: &str, bytes: &[u8]) -> Result<Vec<u8>, HttpError> {
-        let time = self.upload_limit.saturating_add(more_time(bytes.len() as u64));
+        self.send_and_read(method, url, kind, bytes, MAX_DOCUMENT)
+    }
+
+    fn send_and_read(
+        &self,
+        method: &str,
+        url: &str,
+        kind: &str,
+        bytes: &[u8],
+        limit: u64,
+    ) -> Result<Vec<u8>, HttpError> {
+        let time = self.upload_limit.saturating_add(more_time(bytes.len() as u64 + limit));
         let request = self.uploads.request(method, url).timeout(time).set("Content-Type", kind);
         let response = answered(request.send_bytes(bytes))?;
         match response.status() {
-            200 => body(response, MAX_DOCUMENT),
+            200 => body(response, limit),
             _ => Err(problem(response)),
         }
     }

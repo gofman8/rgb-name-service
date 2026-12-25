@@ -35,7 +35,7 @@ impl Command {
             Command::Add(Change { folder, publisher }) => {
                 let mut wallet = folder.open()?;
                 status(&wallet.add_publisher(&address(&publisher)?)?)?;
-                advance(&folder, wallet).map(|_| ())
+                advance(wallet).map(|_| ())
             }
             Command::Remove(Change { folder, publisher }) => {
                 let mut wallet = folder.open()?;
@@ -46,7 +46,7 @@ impl Command {
                     "{publisher}: the wallet does not use this publisher any more, which can still show the last records \
                      that it has until they end"
                 ))?;
-                advance(&folder, wallet).map(|_| ())
+                advance(wallet).map(|_| ())
             }
         }
     }

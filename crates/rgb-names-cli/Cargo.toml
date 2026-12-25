@@ -13,6 +13,7 @@ rgb-names.workspace = true
 rgb-names-chain.workspace = true
 rgb-names-publisher.workspace = true
 rgb-names-resolver.workspace = true
+rgb-names-verify.workspace = true
 rgb-names-wallet.workspace = true
 rgb-ops.workspace = true
 serde.workspace = true
@@ -22,6 +23,7 @@ tokio.workspace = true
 [dev-dependencies]
 rgb-names-check.workspace = true
 rgb-names-testkit.workspace = true
+rgb-names-verify.workspace = true
 tempfile.workspace = true
 
 [[bin]]

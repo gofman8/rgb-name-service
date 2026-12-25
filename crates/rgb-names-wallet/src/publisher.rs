@@ -220,7 +220,7 @@ impl Wallet {
     fn roots_of(&self, publisher: &dyn Publisher) -> Result<Roots, PublisherError> {
         let roots = publisher.roots()?;
         let takes = |id: Option<[u8; 32]>| roots.as_ref().is_none_or(|roots| id.is_some_and(|id| roots.contains(&id)));
-        Ok(Roots { paid: takes(Some(self.root.contract_id())), free: takes(free_root_id(self.root.network())) })
+        Ok(Roots { paid: takes(Some(self.settings.root_id)), free: takes(free_root_id(self.settings.network)) })
     }
 
     /// Adds a publisher to the settings. The next [`Wallet::advance`] sends it every record. It must answer and serve a
@@ -287,8 +287,7 @@ mod tests {
     use std::thread;
 
     use bitcoin::hex::DisplayHex;
-    use rgb_names::numbers::Numbers;
-    use rgb_names::root::{ChainNet, PaidRoot, Parameters};
+    use rgb_names::root::ChainNet;
     use rgb_names_chain::Limits;
     use serde_json::json;
 
@@ -457,27 +456,27 @@ mod tests {
     #[test]
     fn the_list_of_publishers_changes() {
         let files = tempfile::tempdir().expect("a folder");
-        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
-        let key = bitcoin::hex::FromHex::from_hex(key).expect("a key");
-        let parameters = Parameters::new(REGTEST, 1_750_000_000, key, Numbers::regtest());
-        let (root, contract) = PaidRoot::issue(&parameters, REGTEST).expect("a root");
+        let root = [1; 32];
         let server = Server::new();
         let (web, one) = (server.address.to_string(), files.path().join("one"));
         fs::create_dir(&one).expect("a folder");
         let one = one.to_str().expect("a path in UTF-8").to_owned();
         let mut settings = Settings {
-            root_id: root.contract_id(),
+            root_id: root,
+            network: REGTEST,
             electrum: "127.0.0.1:1".into(),
             trust_electrum: true,
             core: None,
+            operator: None,
+            chains: [].into(),
             rgb_proxy: None,
             publishers: vec!["http://publisher.example".into()],
         };
         let folder = files.path().join("wallet");
-        let wrong = Wallet::create(&folder, &contract, &settings, None);
+        let wrong = Wallet::create(&folder, &settings, None);
         assert!(matches!(wrong, Err(WalletError::PublisherAddress { .. })), "{wrong:?}");
         settings.publishers = vec![one.clone(), web.clone()];
-        Wallet::create(&folder, &contract, &settings, None).expect("a wallet");
+        Wallet::create(&folder, &settings, None).expect("a wallet");
         let open = || Wallet::open(&folder, Limits::default()).expect("a wallet");
 
         let mut wallet = open();
@@ -497,7 +496,7 @@ mod tests {
         let both = Roots { paid: true, free: true };
         assert_eq!(wallet.publishers(), [PublisherStatus { address: one.clone(), roots: Ok(both) }]);
 
-        let (paid, free) = (root.contract_id().to_lower_hex_string(), free_root_id(REGTEST).expect("a free root"));
+        let (paid, free) = (root.to_lower_hex_string(), free_root_id(REGTEST).expect("a free root"));
         let serves = |paid: Option<&str>, free: Option<[u8; 32]>| {
             let free = free.map(|id| id.to_lower_hex_string());
             let document = json!({ "interface": web, "paidRoot": paid, "freeRoot": free });

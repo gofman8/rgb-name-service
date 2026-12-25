@@ -1,4 +1,5 @@
 //! A publisher of logs that takes everything RGB accepts and asks no node.
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -6,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use bitcoin::hex::{DisplayHex, FromHex};
 use rgb_names::audit_log::file;
 use rgb_names::root::network_name;
+use rgb_names_verify::Proof;
 use rgb_names_verify::log_files::{LogFiles, OtherForm};
 use rgbstd::ContractId;
 use serde_json::{Value, json};
@@ -18,6 +20,8 @@ pub struct TestPublisher {
     /// `http://host:port`.
     pub address: String,
     files: Arc<Mutex<LogFiles>>,
+    /// The answers that a check chose for these paths.
+    fixed: Arc<Mutex<BTreeMap<String, Answer>>>,
     /// The requests so far, as `<method> <path>`.
     requests: Arc<Mutex<Vec<String>>>,
 }
@@ -33,18 +37,31 @@ impl TestPublisher {
     /// Starts it with these logs. A part has at most `most` operations.
     pub fn new(files: LogFiles, most: usize) -> Self {
         let (files, requests) = (Arc::new(Mutex::new(files)), Arc::new(Mutex::new(vec![])));
-        let own = files.clone();
+        let fixed = Arc::<Mutex<BTreeMap<String, Answer>>>::default();
+        let (own, chosen) = (files.clone(), fixed.clone());
         let give = move |method: &str, path: &str, body: &[u8]| {
-            answer(method, path, body, &mut own.lock().expect("no panic"), most)
+            let chosen = chosen.lock().expect("no panic").get(path).cloned();
+            chosen.unwrap_or_else(|| answer(method, path, body, &mut own.lock().expect("no panic"), most))
         };
-        TestPublisher { address: listen(give, requests.clone()), files, requests }
+        TestPublisher { address: listen(give, requests.clone()), files, fixed, requests }
     }
 
     /// Starts one that answers a path as this function says. It has only the root ID.
     pub fn false_one(root: ContractId, give: impl Fn(&str) -> Answer + Send + Sync + 'static) -> Self {
         let (files, requests) = (LogFiles::new(NETWORK, RULE_SET, root), Arc::new(Mutex::new(vec![])));
         let address = listen(move |_: &str, path: &str, _: &[u8]| give(path), requests.clone());
-        TestPublisher { address, files: Arc::new(Mutex::new(files)), requests }
+        TestPublisher { address, files: Arc::new(Mutex::new(files)), fixed: Arc::default(), requests }
+    }
+
+    /// Gives this answer for the path from now on, whatever the logs hold.
+    pub fn set(&self, path: &str, answer: Answer) {
+        self.fixed.lock().expect("no panic").insert(path.into(), answer);
+    }
+
+    /// Serves the proof of a name.
+    pub fn set_proof(&self, proof: &Proof) {
+        let json = proof.to_json().expect("a short proof");
+        self.set(&format!("/v1/names/{}", proof.name), (200, json.into_bytes()));
     }
 
     /// The logs that it has.

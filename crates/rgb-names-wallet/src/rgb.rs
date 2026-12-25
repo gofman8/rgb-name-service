@@ -3,9 +3,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use bitcoin::bip32::{ChildNumber, Xpub};
-use bitcoin::key::Secp256k1;
-use bitcoin::{OutPoint, Psbt, Script, ScriptBuf, Transaction, Txid};
+use bitcoin::{OutPoint, Psbt, Transaction, Txid};
 use rgb_lib::bdk_wallet::SignOptions;
 use rgb_lib::keys::{WitnessVersion, generate_keys, restore_keys};
 use rgb_lib::wallet::{
@@ -20,7 +18,7 @@ use rgb_lib::{
 
 use crate::error::WalletError;
 use crate::report::Move;
-use crate::transactions::{Coin, OWNER_VALUE};
+use crate::transactions::{ASSET_VALUE, Coin};
 
 pub mod check;
 pub mod sale;
@@ -31,19 +29,13 @@ const ALLOCATIONS: u32 = 1;
 const LOOKBACK: u32 = 20;
 /// How long the script of a failed receive stays in the sync, in seconds.
 const RECEIVE_GRACE: u32 = 3_600;
-/// How long a receive protects the owner output, in seconds.
+/// How long the receive of a sale stays open, in seconds.
 const RECEIVE_TIME: u64 = 365 * 24 * 60 * 60;
-/// How long a receive of a revealed script stays open after a stop, in seconds.
-const REVEAL_TIME: u64 = 600;
 /// A deep scan ends after this number of scripts in a row without a history, behind the last script that rgb-lib gave
 /// out.
 const DEEP_GAP: usize = 1_000;
-/// The scripts of the coloured account that can have the owner output of an own claim.
-const SCRIPTS: u32 = 10_000;
-/// The branch of the account whose scripts take tokens.
-const RECEIVES: ChildNumber = ChildNumber::Normal { index: 0 };
 /// The value of a free coloured output in satoshis.
-pub(crate) const SPARE_VALUE: u64 = 3 * OWNER_VALUE;
+pub(crate) const SPARE_VALUE: u64 = 3 * ASSET_VALUE;
 
 /// The confirmations after which rgb-lib counts a transfer as settled.
 const CONFIRMATIONS: u8 = 1;
@@ -130,8 +122,6 @@ pub struct Rgb {
     /// The other chains on which an asset is locked, by their chain IDs.
     chains: HashMap<u64, EvmChain>,
     online: Option<Online>,
-    /// The first scripts of the coloured account with their indices, as far as a search needed them.
-    scripts: HashMap<ScriptBuf, u32>,
 }
 
 /// A new mnemonic in English.
@@ -172,7 +162,7 @@ impl Rgb {
             wallet => wallet?,
         };
         let electrum = format!("tcp://{electrum}");
-        Ok(Rgb { wallet, electrum, chains: HashMap::new(), online: None, scripts: HashMap::new() })
+        Ok(Rgb { wallet, electrum, chains: HashMap::new(), online: None })
     }
 
     /// Names the server of each other chain on which an asset is locked. It counts from the next connection on.
@@ -233,19 +223,6 @@ impl Rgb {
         self.wallet.get_address()
     }
 
-    /// A new coloured script and the receive that keeps rgb-lib from spending its output. It sends no request.
-    pub fn owner_script(&mut self, now: u64) -> Result<(ScriptBuf, i32), WalletError> {
-        self.new_script(now.saturating_add(RECEIVE_TIME))
-    }
-
-    fn new_script(&mut self, expiry: u64) -> Result<(ScriptBuf, i32), WalletError> {
-        let any = (Assignment::Any, ReceiveAmountPolicy::Whatever);
-        let receive = self.wallet.witness_receive(None, None, any.0, any.1, expiry, vec![], 1, None, None, None)?;
-        let address = receive.address.ok_or(WalletError::Network)?;
-        let address = bitcoin::Address::from_str(&address).map_err(|_| WalletError::Network)?;
-        Ok((address.assume_checked().script_pubkey(), receive.batch_transfer_idx))
-    }
-
     pub fn balance(&mut self) -> Result<BtcBalance, Error> {
         let online = self.online()?;
         self.wallet.get_btc_balance(Some(online), false)
@@ -302,11 +279,6 @@ impl Rgb {
         }))
     }
 
-    /// True if the Electrum server shows the coloured output.
-    pub fn has_output(&mut self, outpoint: &OutPoint) -> Result<bool, Error> {
-        Ok(self.coloured()?.any(|(found, _)| found == *outpoint))
-    }
-
     /// The coloured outputs that hold no asset that rgb-lib knows.
     pub fn free_outputs(&mut self) -> Result<Vec<OutPoint>, Error> {
         let free = self.coloured()?.filter(|(_, unspent)| unspent.rgb_allocations.is_empty());
@@ -320,63 +292,6 @@ impl Rgb {
             unspent.rgb_allocations.iter().any(|held| held.settled && held.asset_id.as_deref() == Some(asset_id))
         };
         Ok(coloured.find(|(_, unspent)| holds(unspent)).map(|(outpoint, _)| outpoint))
-    }
-
-    /// The index of a script in the coloured account of the seed. It sends no request.
-    pub fn script_index(&mut self, script: &Script) -> Result<Option<u32>, WalletError> {
-        if let Some(index) = self.scripts.get(script) {
-            return Ok(Some(*index));
-        }
-        let derived = |_| WalletError::Network;
-        let secp = Secp256k1::verification_only();
-        let account = Xpub::from_str(&self.wallet.get_keys().account_xpub_colored).map_err(derived)?;
-        let branch = account.derive_pub(&secp, &[RECEIVES]).map_err(derived)?;
-        let known = u32::try_from(self.scripts.len()).unwrap_or(SCRIPTS);
-        for index in known..SCRIPTS {
-            let key = branch.derive_pub(&secp, &[ChildNumber::Normal { index }]).map_err(derived)?;
-            let found = ScriptBuf::new_p2tr(&secp, key.to_x_only_pub(), None);
-            let same = *found == *script;
-            self.scripts.insert(found, index);
-            if same {
-                return Ok(Some(index));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Makes rgb-lib use every script up to this index, so that it finds an output behind a gap of unused scripts. It
-    /// shows an output whose transaction it knows already only after the wallet is opened again.
-    pub fn reveal(&mut self, index: u32, now: u64) -> Result<(), WalletError> {
-        let online = self.online()?;
-        let mut receives = vec![];
-        loop {
-            let (script, receive) = self.new_script(now.saturating_add(REVEAL_TIME))?;
-            receives.push(receive);
-            if self.script_index(&script)?.is_none_or(|revealed| revealed >= index) {
-                break;
-            }
-        }
-        // an open receive would keep its output from an import
-        for receive in receives {
-            self.wallet.fail_transfers(online, Some(receive), true, true)?;
-        }
-        Ok(())
-    }
-
-    /// Ends a receive, so that rgb-lib can use its output.
-    pub fn end_receive(&mut self, receive: i32) -> Result<(), Error> {
-        let online = self.online()?;
-        match self.wallet.fail_transfers(online, Some(receive), false, false) {
-            // the receive ended before a stop of the program
-            Ok(_) | Err(Error::CannotFailBatchTransfer) => Ok(()),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Ends the receives without an asset whose time is over.
-    pub fn end_expired(&mut self) -> Result<(), Error> {
-        let online = self.online()?;
-        self.wallet.fail_transfers(online, None, true, false).map(|_| ())
     }
 
     pub fn knows(&self, contract: ContractId) -> Result<bool, Error> {
@@ -414,11 +329,6 @@ impl Rgb {
         Ok(known.iter().any(|tx| tx.txid == txid && tx.confirmation_time.is_some()))
     }
 
-    /// The spendable units of an asset, which is 1 for the token of an own name.
-    pub fn asset_balance(&self, asset_id: &str) -> Result<u64, Error> {
-        Ok(self.units(asset_id)?.0)
-    }
-
     /// The units of an asset that the wallet can send now, and all that it has after its open transfers.
     pub fn units(&self, asset_id: &str) -> Result<(u64, u64), Error> {
         match self.wallet.get_asset_balance(asset_id.to_owned()) {
@@ -432,7 +342,7 @@ impl Rgb {
         self.wallet.list_assets(vec![])
     }
 
-    /// All transfers with another wallet, so without the receives of owner outputs.
+    /// All transfers through an RGB proxy, so without those of a sale.
     pub fn transfers(&self) -> Result<Vec<Moving>, Error> {
         self.list(AssetFilter::AnyOrNone)
     }
@@ -540,30 +450,5 @@ impl Rgb {
             Err(Error::AllocationsAlreadyAvailable) => Ok(0),
             result => result,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_scripts_of_receives_are_found_by_their_index() {
-        let folder = tempfile::tempdir().expect("a folder");
-        let network = BitcoinNetwork::Regtest;
-        let open = |name: &str| {
-            let folder = folder.path().join(name);
-            std::fs::create_dir(&folder).expect("a folder");
-            Rgb::open(&folder, network, &new_mnemonic(network), "127.0.0.1:1").expect("a wallet")
-        };
-        let (mut wallet, mut other) = (open("one"), open("two"));
-        for index in 0..3 {
-            let (script, _) = wallet.owner_script(1_900_000_000).expect("a script");
-            assert_eq!(wallet.script_index(&script), Ok(Some(index)));
-            assert_eq!(wallet.script_index(&script), Ok(Some(index)));
-        }
-        let (foreign, _) = other.owner_script(1_900_000_000).expect("a script");
-        assert_eq!(wallet.script_index(&foreign), Ok(None));
-        assert_eq!(wallet.scripts.len(), SCRIPTS as usize);
     }
 }

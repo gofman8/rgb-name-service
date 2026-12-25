@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 
 use crate::proxy::ElectrumLine;
 
-pub(crate) const USER: &str = "user";
-pub(crate) const PASSWORD: &str = "default_password";
+pub const USER: &str = "user";
+pub const PASSWORD: &str = "default_password";
 const WALLET: &str = "wallet/miner";
 /// The services of the stack take the ports below this distance from the first one.
 const FIRST_PROXY: u16 = 20;

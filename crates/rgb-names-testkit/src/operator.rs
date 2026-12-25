@@ -9,6 +9,7 @@ use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxOut, Txid};
 use rgb_names::audit_log::schema::{APPEND_RIGHT, LINK_RIGHT};
 use rgb_names::audit_log::writer::{self, Rights, Step};
 use rgb_names::audit_log::{Leaf, LogKeys, Rules, Tx, file};
+use rgb_names_verify::log_files::LogFiles;
 use rgb_names_verify::logs::{Names, Says};
 use rgbstd::containers::{Transfer, WitnessBundle};
 use rgbstd::rgbcore::seals::txout::TxPtr;
@@ -439,6 +440,15 @@ impl Operator {
             logs: self.logs.iter().map(|log| log.file(&self.chain)).collect(),
             others: others.collect(),
         }
+    }
+
+    /// Everything that there is, as a program keeps it.
+    pub fn log_files(&self) -> LogFiles {
+        let files = self.files();
+        let mut kept = LogFiles::new(files.network, self.rules.rule_set, files.root);
+        files.logs.iter().for_each(|log| assert_eq!(kept.add_part(log).expect("a log"), log.bundles.len()));
+        files.others.into_iter().for_each(|tx| kept.add_other(tx).expect("a transaction beside the logs"));
+        kept
     }
 
     /// The names with everything that there is.

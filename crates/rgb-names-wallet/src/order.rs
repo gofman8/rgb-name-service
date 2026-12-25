@@ -1,0 +1,507 @@
+//! An order for a name to the operator program: what stands in its file, the next step, and what the log shows of it.
+use std::fmt;
+
+use bitcoin::consensus::serde::{Hex, With};
+use bitcoin::{OutPoint, Transaction, Txid};
+use rgb_names::audit_log::{Held, Line, State, file, read_entry};
+use rgb_names::offer::{Currency, Offer, OfferError, SignedOffer};
+use rgb_names::token::{Sale, sold_token_id};
+use rgb_names_verify::log_files::LogFiles;
+use rgb_names_verify::logs::Names;
+use serde::{Deserialize, Serialize};
+
+use crate::rgb::check::asset_id;
+use crate::service::{Reason, Written};
+use crate::store::hex_id;
+
+/// One order as its file shows it. A field is on the disk before the step behind it begins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Order {
+    pub name: String,
+    /// The wanted blocks.
+    pub term: u32,
+    /// The order is for more blocks of the name that its token has.
+    pub renewal: bool,
+    #[serde(with = "currency_text")]
+    pub currency: Currency,
+    /// The fee rate that the user set, in sat/vB.
+    pub fee_rate: Option<u64>,
+    /// The user pays no more than this amount.
+    pub at_most: Option<u64>,
+    pub token: Option<Token>,
+    pub question: Option<Asked>,
+    pub offer: Option<Offered>,
+    /// The signed payment. The transfer file of an asset stands in a file beside this one.
+    pub payment: Option<Payment>,
+    pub answer: Option<Answer>,
+    /// The append with the line of the offer.
+    pub append: Option<Txid>,
+    /// The height of the block with the payment, although the answer was no yes.
+    pub sent_anyway: Option<u32>,
+    /// The transaction that pays the money back.
+    pub refund: Option<Txid>,
+    /// How the order ended.
+    pub end: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Token {
+    /// The contract ID.
+    #[serde(with = "hex_id")]
+    pub id: [u8; 32],
+    /// The values of a token that this wallet made. A renewal has none.
+    pub first: Option<First>,
+}
+
+impl Token {
+    pub fn asset_id(&self) -> String {
+        asset_id(&self.id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct First {
+    pub coin: OutPoint,
+    pub time: i64,
+    pub random: u64,
+}
+
+impl From<Sale> for First {
+    fn from(Sale { first_coin: coin, time, random_number: random }: Sale) -> Self {
+        First { coin, time, random }
+    }
+}
+
+impl From<First> for Sale {
+    fn from(First { coin: first_coin, time, random: random_number }: First) -> Self {
+        Sale { first_coin, time, random_number }
+    }
+}
+
+/// What the wallet asked the operator for beside the name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Asked {
+    /// The price that the operator told.
+    pub price: u64,
+    /// The address or the invoice of the wallet for a refund.
+    pub refund: String,
+    /// The receive of rgb-lib for this invoice.
+    pub receive: Option<i32>,
+    /// The newest block at the first try.
+    pub at: u32,
+}
+
+/// The signed offer in its text form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Offered(pub SignedOffer);
+
+impl TryFrom<String> for Offered {
+    type Error = OfferError;
+
+    fn try_from(text: String) -> Result<Self, OfferError> {
+        SignedOffer::parse(&text).map(Offered)
+    }
+}
+
+impl From<Offered> for String {
+    fn from(offer: Offered) -> Self {
+        offer.0.write()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Payment {
+    pub txid: Txid,
+    #[serde(with = "With::<Hex>")]
+    pub transaction: Transaction,
+    pub paid_from: PaidFrom,
+}
+
+/// Where rgb-lib keeps the payment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PaidFrom {
+    /// The number of the transfer.
+    Transfer(i32),
+    /// The signed PSBT of a payment in bitcoin.
+    Bitcoin(String),
+}
+
+/// What the operator program said to the payment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Answer {
+    Yes,
+    No(Reason),
+    /// No clear answer came up to the last payment block. It counts as a no.
+    Silence,
+}
+
+/// What an open order needs next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Step {
+    /// A token, a price and an offer.
+    Ask,
+    /// A payment of the offer.
+    Pay,
+    /// A clear answer to the payment.
+    HandIn,
+    /// The entry in the log, or a refund.
+    Follow,
+    /// The end of a refused payment, which somebody else can still send.
+    Watch,
+}
+
+impl Order {
+    pub fn new(name: &str, term: u32, renewal: bool, currency: Currency) -> Self {
+        Order {
+            name: name.to_owned(),
+            term,
+            renewal,
+            currency,
+            fee_rate: None,
+            at_most: None,
+            token: None,
+            question: None,
+            offer: None,
+            payment: None,
+            answer: None,
+            append: None,
+            sent_anyway: None,
+            refund: None,
+            end: None,
+        }
+    }
+
+    /// The next step. None: the order has ended.
+    pub fn next(&self) -> Option<Step> {
+        if self.end.is_some() {
+            return None;
+        }
+        Some(match (&self.payment, &self.answer) {
+            (None, _) if self.offer.is_none() => Step::Ask,
+            (None, _) => Step::Pay,
+            (Some(_), None) => Step::HandIn,
+            (Some(_), Some(Answer::Yes)) => Step::Follow,
+            (Some(_), Some(Answer::No(_) | Answer::Silence)) => Step::Watch,
+        })
+    }
+
+    /// The transaction whose bitcoin no other one may spend.
+    pub(crate) fn held_transaction(&self) -> Option<&Transaction> {
+        let payment = self.payment.as_ref()?;
+        let is_held = matches!(self.next(), Some(Step::HandIn | Step::Follow));
+        (is_held && matches!(payment.paid_from, PaidFrom::Bitcoin(_))).then_some(&payment.transaction)
+    }
+
+    /// The order as it was before the wallet asked for an offer. Its token stays.
+    pub(crate) fn forget_offer(&mut self) {
+        (self.question, self.offer) = (None, None);
+    }
+}
+
+impl fmt::Display for Order {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} of {} blocks for {}: ",
+            if self.renewal { "renewal" } else { "purchase" },
+            self.term,
+            self.currency
+        )?;
+        if let Some(end) = &self.end {
+            return f.write_str(end);
+        }
+        let Some(Payment { txid, .. }) = &self.payment else {
+            return f.write_str(if self.offer.is_none() { "no offer yet" } else { "the offer is not paid yet" });
+        };
+        match &self.answer {
+            None => write!(f, "the payment {txid} has no answer yet")?,
+            Some(Answer::Yes) => write!(f, "the operator accepted the payment {txid}")?,
+            Some(Answer::No(why)) => write!(f, "the operator refused the payment {txid}: {why}")?,
+            Some(Answer::Silence) => write!(f, "the payment {txid} got no answer in time")?,
+        }
+        self.sent_anyway.iter().try_for_each(|height| write!(f, ", and somebody sent it: it is in block {height}"))?;
+        self.append.iter().try_for_each(|txid| write!(f, ", and the append {txid} has its entry"))?;
+        self.refund.iter().try_for_each(|txid| write!(f, ", and the operator paid back with {txid}"))
+    }
+}
+
+/// What the log shows of an offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// No append has a line for it.
+    Missing,
+    /// The append waits for the confirmation depth.
+    Waiting,
+    /// The line has the confirmation depth.
+    Works,
+    /// The next append has it too.
+    Final,
+    /// The log gives the name to this token.
+    OtherToken([u8; 32]),
+    EarlierEnd(u32),
+    /// A link dropped this append with the line.
+    Dropped(Txid),
+}
+
+impl Entry {
+    /// The log has the line that the offer names.
+    pub fn is_right(&self) -> bool {
+        matches!(self, Entry::Waiting | Entry::Works | Entry::Final)
+    }
+}
+
+/// Compares the log with an offer. `term`: the wanted blocks. `seen`: an append that had the line at an earlier look.
+pub fn entry(names: &Names, files: &LogFiles, offer: &Offer, term: u32, seen: Option<Txid>) -> Entry {
+    let label = offer.label.as_bytes();
+    let token = |held: &Held| names.token(label, held).map(|id| id.to_byte_array()).ok();
+    let is_right = |state: &State| {
+        let held = state.names.get(label);
+        held.is_some_and(|held| held.end >= offer.end && token(held) == Some(offer.token))
+    };
+    if is_right(&names.now) {
+        return if names.is_final(label) { Entry::Final } else { Entry::Works };
+    }
+    if is_right(&names.later) {
+        return Entry::Waiting;
+    }
+    if let Some(held) = names.later.names.get(label).filter(|held| !held.is_over(u64::from(names.tip) + 1)) {
+        match token(held) {
+            Some(id) if id != offer.token => return Entry::OtherToken(id),
+            // the line before a renewal has this end or an earlier one
+            Some(_) if held.end > offer.end.saturating_sub(term) => return Entry::EarlierEnd(held.end),
+            _ => {}
+        }
+    }
+    let is_dropped = |txid: &Txid| {
+        let mut logs = files.chain().into_iter().filter_map(|id| files.log(id));
+        logs.any(|log| log.link().is_some() && log.appends().iter().any(|append| append.tx == *txid))
+    };
+    seen.filter(is_dropped).map_or(Entry::Missing, Entry::Dropped)
+}
+
+/// What the append of the operator says about the name of an offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineOf {
+    Right,
+    OtherToken([u8; 32]),
+    EarlierEnd(u32),
+    /// The append has no line for the name.
+    None,
+}
+
+/// Compares the append that the operator shows with its offer. None: the part does not follow the logs of the wallet,
+/// or it does not have this append.
+pub fn line_of(files: &LogFiles, written: &Written, offer: &Offer) -> Option<LineOf> {
+    let part = file::load(&written.file, file::MAX_FILE).ok()?;
+    let mut files = files.clone();
+    files.add_part(&part).ok()?;
+    let mut appends = files.chain().into_iter().filter_map(|id| files.log(id)).flat_map(|log| log.appends());
+    let append = appends.find(|append| append.tx == written.txid)?;
+    let lines = append.entries.iter().filter_map(|entry| read_entry(entry)).flatten();
+    let mut of_name = lines.filter_map(|line| match line {
+        Line::Sale { label, first, end } if label == offer.label.as_bytes() => {
+            Some((sold_token_id(&offer.root, files.network(), &offer.label, &first).ok()?, end))
+        }
+        Line::Renewal { label, token, end } if label == offer.label.as_bytes() => Some((token, end)),
+        _ => None,
+    });
+    Some(match of_name.next_back() {
+        None => LineOf::None,
+        Some((token, _)) if token != offer.token => LineOf::OtherToken(token),
+        Some((_, end)) if end < offer.end => LineOf::EarlierEnd(end),
+        Some(_) => LineOf::Right,
+    })
+}
+
+/// The append in the logs with the line of an offer.
+pub fn append_of(files: &LogFiles, offer: &Offer) -> Option<Txid> {
+    let is_right = |line: Line| match line {
+        Line::Sale { label, first, end } if label == offer.label.as_bytes() && end >= offer.end => {
+            sold_token_id(&offer.root, files.network(), &offer.label, &first) == Ok(offer.token)
+        }
+        Line::Renewal { label, token, end } => {
+            label == offer.label.as_bytes() && token == offer.token && end >= offer.end
+        }
+        _ => false,
+    };
+    let appends = files.chain().into_iter().filter_map(|id| files.log(id)).flat_map(|log| log.appends());
+    let mut right =
+        appends.filter(|append| append.entries.iter().filter_map(|entry| read_entry(entry)).flatten().any(is_right));
+    right.next_back().map(|append| append.tx)
+}
+
+mod currency_text {
+    use rgb_names::offer::Currency;
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(currency: &Currency, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_str(currency)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Currency, D::Error> {
+        Currency::parse(&String::deserialize(from)?).map_err(D::Error::custom)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use bitcoin::absolute::LockTime;
+    use bitcoin::hashes::Hash;
+    use bitcoin::{TxIn, transaction};
+    use rgb_names_testkit::operator::key_pair;
+    use rgb_names_testkit::{
+        Form, NETWORK, OFFER_KEY, Operator, Takes, entry as write, first_coin, regtest_rules, renewal, sale,
+    };
+
+    use super::*;
+
+    const START: u32 = 1_000;
+    const ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    const TERM: u32 = 11;
+    const END: u32 = START + 1 + TERM;
+
+    pub fn files_of(operator: &Operator) -> LogFiles {
+        let files = operator.files();
+        let mut found = LogFiles::new(NETWORK, operator.rules.rule_set, files.root);
+        for log in &files.logs {
+            found.add_part(log).unwrap();
+        }
+        found
+    }
+
+    fn offer(operator: &Operator, end: u32) -> Offer {
+        let root = operator.root().to_byte_array();
+        Offer {
+            root,
+            label: "alice".into(),
+            token: sold_token_id(&root, NETWORK, "alice", &first_coin(1)).unwrap(),
+            end,
+            currency: Currency::Bitcoin,
+            amount: 1,
+            pay_to: ADDRESS.into(),
+            refund: ADDRESS.into(),
+            pay_until: START + 6,
+            append_until: START + 12,
+        }
+    }
+
+    /// What the log shows of an offer with this end.
+    fn seen(operator: &Operator, end: u32, seen: Option<Txid>) -> Entry {
+        entry(&operator.names(), &files_of(operator), &offer(operator, end), TERM, seen)
+    }
+
+    #[test]
+    fn an_entry_waits_and_works_and_is_final() {
+        let mut operator = Operator::new(regtest_rules(2), START);
+        assert_eq!(seen(&operator, END, None), Entry::Missing);
+        let txid = operator.append(&[write(&[sale("alice", 1, END)])]);
+        assert_eq!(seen(&operator, END, None), Entry::Waiting);
+        assert_eq!(append_of(&files_of(&operator), &offer(&operator, END)), Some(txid));
+        operator.chain.mine();
+        assert_eq!(seen(&operator, END, None), Entry::Works);
+        operator.append(&[write(&[sale("bob", 2, END)])]);
+        assert_eq!(seen(&operator, END, None), Entry::Works);
+        operator.chain.mine();
+        assert_eq!(seen(&operator, END, None), Entry::Final);
+    }
+
+    #[test]
+    fn a_wrong_entry_is_none_that_the_offer_promises() {
+        let of = |line| {
+            let mut operator = Operator::new(regtest_rules(2), START);
+            operator.append(&[write(&[line])]);
+            seen(&operator, END, None)
+        };
+        assert_eq!(of(sale("alice", 1, END + 1)), Entry::Waiting);
+        assert_eq!(of(sale("alice", 1, END - 1)), Entry::EarlierEnd(END - 1));
+        assert!(matches!(of(sale("alice", 2, END)), Entry::OtherToken(_)));
+        assert_eq!(of(sale("bob", 1, END)), Entry::Missing);
+    }
+
+    #[test]
+    fn the_end_before_a_renewal_is_no_wrong_entry() {
+        let mut operator = Operator::new(regtest_rules(2), START);
+        operator.append(&[write(&[sale("alice", 1, END)])]);
+        assert_eq!(seen(&operator, END + TERM, None), Entry::Missing);
+        let mut short = operator.clone();
+        let root = operator.root();
+        short.append(&[write(&[renewal(root, "alice", 1, END + TERM - 1)])]);
+        assert_eq!(seen(&short, END + TERM, None), Entry::EarlierEnd(END + TERM - 1));
+        operator.append(&[write(&[renewal(root, "alice", 1, END + TERM)])]);
+        assert_eq!(seen(&operator, END + TERM, None), Entry::Waiting);
+    }
+
+    #[test]
+    fn a_link_that_drops_the_append_is_seen() {
+        let mut operator = Operator::new(regtest_rules(2), START);
+        let txid = operator.append(&[write(&[sale("alice", 1, END)])]);
+        let mut keeps = operator.clone();
+        keeps.link(Takes::Right);
+        assert_eq!(seen(&keeps, END, Some(txid)), Entry::Works);
+        operator.link(Takes::Coin);
+        assert_eq!(seen(&operator, END, Some(txid)), Entry::Dropped(txid));
+        assert_eq!(seen(&operator, END, None), Entry::Missing);
+    }
+
+    #[test]
+    fn the_append_that_the_operator_shows_is_compared() {
+        let line = |line: Line| {
+            let mut operator = Operator::new(regtest_rules(2), START);
+            let own = files_of(&operator);
+            let tx = operator.write(&[write(&[line])], &Form::default());
+            let part = file::save(&operator.files().logs[0]).unwrap();
+            let written = Written { txid: tx.compute_txid(), file: part };
+            let other = Written { txid: Txid::from_byte_array([1; 32]), ..written.clone() };
+            assert_eq!(line_of(&own, &other, &offer(&operator, END)), None);
+            line_of(&own, &written, &offer(&operator, END)).unwrap()
+        };
+        assert_eq!(line(sale("alice", 1, END)), LineOf::Right);
+        assert_eq!(line(sale("alice", 1, END - 1)), LineOf::EarlierEnd(END - 1));
+        assert!(matches!(line(sale("alice", 2, END)), LineOf::OtherToken(_)));
+        assert_eq!(line(sale("bob", 1, END)), LineOf::None);
+        let operator = Operator::new(regtest_rules(2), START);
+        let damaged = Written { txid: Txid::from_byte_array([1; 32]), file: vec![0; 40] };
+        assert_eq!(line_of(&files_of(&operator), &damaged, &offer(&operator, END)), None);
+    }
+
+    #[test]
+    fn the_next_step_follows_from_the_file() {
+        let operator = Operator::new(regtest_rules(2), START);
+        let signed = offer(&operator, END).sign(&key_pair(OFFER_KEY)).unwrap();
+        let (version, lock_time) = (transaction::Version::TWO, LockTime::ZERO);
+        let transaction = Transaction { version, lock_time, input: vec![TxIn::default()], output: vec![] };
+        let paid_from = PaidFrom::Bitcoin("a PSBT".into());
+        let payment = Payment { txid: transaction.compute_txid(), transaction, paid_from };
+        let mut order = Order::new("alice", TERM, false, Currency::Bitcoin);
+        let mut steps = vec![order.next()];
+        order.offer = Some(Offered(signed));
+        steps.push(order.next());
+        order.payment = Some(payment);
+        steps.push(order.next());
+        assert!(order.held_transaction().is_some());
+        for answer in [Answer::No("late".to_owned().into()), Answer::Silence, Answer::Yes] {
+            order.answer = Some(answer);
+            steps.push(order.next());
+        }
+        let expected = [Step::Ask, Step::Pay, Step::HandIn, Step::Watch, Step::Watch, Step::Follow];
+        assert_eq!(steps, expected.map(Some));
+        assert!(order.held_transaction().is_some());
+        // the coins of a refused payment are free
+        order.answer = Some(Answer::Silence);
+        assert!(order.held_transaction().is_none());
+
+        let text = serde_json::to_string(&order).unwrap();
+        assert_eq!(serde_json::from_str::<Order>(&text).unwrap(), order);
+        order.end = Some("done".into());
+        assert_eq!(order.next(), None);
+    }
+}

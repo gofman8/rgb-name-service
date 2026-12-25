@@ -23,7 +23,7 @@ pub enum ResolveError {
     Input(#[from] InputError),
     #[error(
         "this name can be the alias of a free name that lost or gained a character, and then it belongs to another \
-         party: confirm the name first"
+         party: compare each character with the name that you were given, and then confirm it (--confirmed)"
     )]
     AskFirst,
     #[error("no connection to the DNS server: {0}")]
@@ -92,9 +92,8 @@ impl Resolver {
         Resolver { limit, ..self }
     }
 
-    /// Reads `name@domain` and gives its payment instruction for the network. `clock` gives the Unix seconds.
-    ///
-    /// A wrong alias is refused, and a name that is nearly an alias needs `confirmed`, both before any query.
+    /// Reads `name@domain` as [`read`] does and gives its payment instruction for the network. `clock` gives the Unix
+    /// seconds.
     pub fn resolve(
         &self,
         name: &str,
@@ -145,8 +144,9 @@ impl Resolver {
     }
 }
 
-/// Reads the text of the user before any query.
-pub(crate) fn read(name: &str, confirmed: bool) -> Result<Input, ResolveError> {
+/// Reads the text of the user before any query. A wrong alias is refused, and a name that is nearly an alias needs
+/// `confirmed`.
+pub fn read(name: &str, confirmed: bool) -> Result<Input, ResolveError> {
     let input = input::read(name)?;
     if input.ask_first && !confirmed { Err(ResolveError::AskFirst) } else { Ok(input) }
 }

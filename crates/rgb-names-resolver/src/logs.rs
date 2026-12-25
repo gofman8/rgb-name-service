@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 use bitcoin::Txid;
 use bitcoin::hex::{DisplayHex, FromHex};
 use rgb_names::audit_log::file::{self, MAX_FILE};
+use rgb_names_chain::{Chain, Source, at_newest_block};
 use rgb_names_verify::log_files::{LogFiles, LogFilesError, OtherForm};
+use rgb_names_verify::logs::{self, Known, Names, ReadError};
 use rgbstd::containers::Transfer;
 use rgbstd::{ContractId, Operation};
 use serde::{Deserialize, Serialize};
@@ -55,6 +57,57 @@ pub enum FetchError {
     Part,
     #[error(transparent)]
     Files(#[from] LogFilesError),
+}
+
+/// The best copy of the logs that the publishers and the program have, and what it says at one newest block.
+#[derive(Debug)]
+pub struct Asked {
+    pub files: LogFiles,
+    pub names: Names,
+    /// It is the copy of the program.
+    pub is_own: bool,
+    /// So many publishers gave logs of the root.
+    pub answers: usize,
+    /// The publishers without a usable answer.
+    pub silent: Vec<(Address, FetchError)>,
+}
+
+/// Why nobody gave a log that a program can read.
+#[derive(Debug, thiserror::Error)]
+#[error("{why}{}", silent.iter().map(|(address, why)| format!("; {address}: {why}")).collect::<String>())]
+pub struct AskError {
+    pub why: ReadError,
+    pub silent: Vec<(Address, FetchError)>,
+}
+
+/// Reads every copy at one newest block and takes the one with the most appends in the chain, so a longer file with
+/// false waiting appends wins nothing. Of equal ones it takes the first one whose last log coin nothing spends. A copy
+/// that cannot be read does not count.
+pub fn newest_copy(
+    source: &dyn Source,
+    copies: &[LogFiles],
+    known: &Known,
+    now: u64,
+) -> Result<(usize, Names), ReadError> {
+    at_newest_block(source, now, |chain| best(copies, known, chain))
+}
+
+/// The place of the best copy at the newest block of this chain.
+fn best(copies: &[LogFiles], known: &Known, chain: &impl Chain) -> Result<(usize, Names), ReadError> {
+    let (mut best, mut fault) = (None::<(usize, Names)>, ReadError::NoRoot);
+    for (at, files) in copies.iter().enumerate() {
+        match logs::read(files.network(), files.root(), files.rule_set(), files.copy(), None, known, chain) {
+            Ok(names) => {
+                let rank = |names: &Names| (names.all, names.coin.is_some());
+                if best.as_ref().is_none_or(|(_, before)| rank(before) < rank(&names)) {
+                    best = Some((at, names));
+                }
+            }
+            Err(ReadError::NoRoot) => {}
+            Err(e) => fault = e,
+        }
+    }
+    best.ok_or(fault)
 }
 
 /// The text of a contract ID in the messages.
@@ -110,6 +163,34 @@ impl Client {
         let url = format!("{address}/v1/logs/{}", id_text(log));
         let answer = self.send_bytes("POST", &url, "application/octet-stream", part)?;
         serde_json::from_slice(&answer).map(|Taken { taken }| taken).map_err(|_| HttpError::Document)
+    }
+
+    /// Asks each publisher for its logs and gives the best copy, which can be the own one. See [`newest_copy`].
+    pub fn newest_logs(
+        &self,
+        publishers: &[Address],
+        own: LogFiles,
+        source: &dyn Source,
+        known: &Known,
+        now: u64,
+    ) -> Result<Asked, AskError> {
+        let failed = |why| AskError { why, silent: vec![] };
+        let settled = at_newest_block(source, now, |chain| own.settled(chain)).map_err(|e| failed(e.into()))?;
+        // of equal copies the own one stays
+        let (mut copies, mut silent) = (vec![own], vec![]);
+        for address in publishers {
+            match self.fetch_logs(address, &settled) {
+                Ok(files) if files.log(files.root()).is_some() => copies.push(files),
+                Ok(_) => silent.push((address.clone(), FetchError::OtherRoot)),
+                Err(e) => silent.push((address.clone(), e)),
+            }
+        }
+        let answers = copies.len() - 1;
+        let (at, names) = match newest_copy(source, &copies, known, now) {
+            Ok(best) => best,
+            Err(why) => return Err(AskError { why, silent }),
+        };
+        Ok(Asked { is_own: at == 0, files: copies.swap_remove(at), names, answers, silent })
     }
 
     /// The logs that a publisher has. `own` are the own logs up to the confirmation depth ([`LogFiles::settled`]), and
@@ -176,9 +257,12 @@ struct Room {
 
 #[cfg(test)]
 mod tests {
-    use rgb_names_testkit::{NETWORK, Operator, RULE_SET, TestPublisher, entry, regtest_rules, sale};
+    use rgb_names_testkit::{Form, NETWORK, Operator, RULE_SET, Takes, TestPublisher, entry, regtest_rules, sale};
+    use rgb_names_verify::logs::Says;
 
     use super::*;
+
+    const START: u32 = 1_000;
 
     #[test]
     fn a_fetch_has_a_limit_of_bytes_and_time() {
@@ -201,5 +285,73 @@ mod tests {
         assert_eq!(fetch(bytes, soon).unwrap(), 3);
         assert!(matches!(fetch(bytes - 1, soon), Err(FetchError::Http(HttpError::TooLong(_)))));
         assert!(matches!(fetch(bytes, now), Err(FetchError::Http(HttpError::TimeLimit))));
+    }
+
+    fn files_of(operator: &Operator) -> LogFiles {
+        let files = operator.files();
+        let mut found = LogFiles::new(NETWORK, RULE_SET, files.root);
+        for log in &files.logs {
+            found.add_part(log).unwrap();
+        }
+        files.others.into_iter().for_each(|tx| found.add_other(tx).unwrap());
+        found
+    }
+
+    fn sell(operator: &mut Operator, name: &str, token: u64) {
+        operator.append(&[entry(&[sale(name, token, START + 50)])]);
+    }
+
+    /// The place of the best copy, which is the same one in the other order, and what it says about carol.
+    fn choice(operator: &Operator, copies: [&LogFiles; 2]) -> (usize, Says) {
+        let read = |copies: &[LogFiles]| best(copies, &Known::default(), &operator.chain).unwrap();
+        let (at, names) = read(&copies.map(LogFiles::clone));
+        assert_eq!(read(&[copies[1].clone(), copies[0].clone()]).0, 1 - at);
+        (at, names.says(b"carol"))
+    }
+
+    #[test]
+    fn the_copy_with_the_most_appends_in_the_chain_counts() {
+        let mut operator = Operator::new(regtest_rules(2), START);
+        sell(&mut operator, "alice", 1);
+        let (old, mut liar) = (files_of(&operator), operator.clone());
+        sell(&mut operator, "bob", 2);
+        let new = files_of(&operator);
+        assert_eq!(choice(&operator, [&old, &new]), (1, Says::Free));
+
+        // no node has these appends, and with them the old copy is the longer one
+        for n in 0..3 {
+            liar.write(&[entry(&[sale("carol", 7 + n, START + 50)])], &Form::default());
+        }
+        let longer = files_of(&liar);
+        let count = |files: &LogFiles| files.log(operator.root()).unwrap().txs().len();
+        assert_eq!((count(&new), count(&longer)), (2, 4));
+        assert_eq!(choice(&operator, [&longer, &new]), (1, Says::Free));
+    }
+
+    #[test]
+    fn of_equal_copies_the_one_with_an_unspent_log_coin_counts() {
+        let mut operator = Operator::new(regtest_rules(2), START);
+        sell(&mut operator, "alice", 1);
+        sell(&mut operator, "bob", 2);
+        let before = files_of(&operator);
+        // the link drops the last append, so each copy has one append in the chain
+        operator.link(Takes::Coin);
+        let after = files_of(&operator);
+        let read = |files: &LogFiles| best(std::slice::from_ref(files), &Known::default(), &operator.chain).unwrap().1;
+        assert_eq!(
+            [&before, &after].map(|files| (read(files).all, read(files).coin.is_some())),
+            [(1, false), (1, true)]
+        );
+        assert_eq!(choice(&operator, [&before, &after]), (1, Says::Free));
+    }
+
+    #[test]
+    fn a_copy_of_another_root_does_not_count() {
+        let operator = Operator::new(regtest_rules(2), START);
+        let nothing = LogFiles::new(NETWORK, RULE_SET, operator.root());
+        let read = |copies: &[LogFiles]| best(copies, &Known::default(), &operator.chain).map(|(at, _)| at);
+        assert_eq!(read(&[nothing.clone(), files_of(&operator)]), Ok(1));
+        assert_eq!(read(&[nothing]), Err(ReadError::NoRoot));
+        assert_eq!(read(&[]), Err(ReadError::NoRoot));
     }
 }

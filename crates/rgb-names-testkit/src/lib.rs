@@ -4,9 +4,11 @@
 pub mod bitcoin_core;
 pub mod chain;
 pub mod dice;
+pub mod dns;
 pub mod export;
 pub mod files;
 pub mod forge;
+pub mod free_name;
 pub mod node;
 pub mod operator;
 pub mod publisher;
@@ -20,9 +22,11 @@ pub mod worked;
 
 pub use chain::{Question, TestChain};
 pub use dice::Dice;
+pub use dns::TestZone;
 pub use export::export;
 pub use files::Files;
 pub use forge::Forger;
+pub use free_name::FreeName;
 pub use operator::{Form, Next, Operator, OwnLog, Takes, TestKeys};
 pub use publisher::TestPublisher;
 pub use source::{Asked, TestSource};

@@ -52,7 +52,7 @@ impl Publish {
         let (mut wallet, valid) = (folder.open()?, seconds(self.hours)?);
         let asset_id = self.asset.as_deref();
         wallet.publish(&PublishRequest { name, asset_id, valid, accept_jump: *accept_jump }, now()?)?;
-        advance(folder, wallet).map(|_| ())
+        advance(wallet).map(|_| ())
     }
 }
 
@@ -67,7 +67,7 @@ impl Withdraw {
         let Of { folder, name, accept_jump } = &self.of;
         let mut wallet = folder.open()?;
         wallet.withdraw(name, *accept_jump, now()?)?;
-        advance(folder, wallet).map(|_| ())
+        advance(wallet).map(|_| ())
     }
 }
 

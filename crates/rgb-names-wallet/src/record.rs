@@ -242,7 +242,7 @@ impl Wallet {
         let pause = if complete { LOOK_PAUSE } else { SEND_PAUSE };
         let guards = record.live || !complete || now < record.delegated_until();
         let rests = !due && (!guards || now < record.looked.saturating_add(pause));
-        // a new block can change the holder of a paid name
+        // a new block can change the holder of a readable name
         let is_checked = record.live && !label::has_alias_form(name);
         let tip = if is_checked { Some(self.tip(now)?.hash) } else { None };
         if rests && (tip.is_none() || record.held_at == tip) {
@@ -253,9 +253,9 @@ impl Wallet {
             Ok(signing) => signing,
             // a complete withdrawal needs the holder only against a thief
             Err(e) if !due && complete && !record.live && !e.stops_all() => return Ok(vec![]),
-            Err(WalletError::Unknown(why)) => return Ok(vec![News::Waits(Wait::Unknown(why.to_string()))]),
-            Err(WalletError::NotHeld(state)) => return Ok(vec![News::Waits(Wait::State(state))]),
-            Err(WalletError::OtherHolder(claim)) => return Ok(vec![News::Waits(Wait::Holder(claim))]),
+            Err(WalletError::Logs(why)) => return Ok(vec![News::Waits(Wait::NoLog(why))]),
+            Err(WalletError::NotHeld(says)) => return Ok(vec![News::Waits(Wait::Log(says))]),
+            Err(WalletError::OtherHolder(token)) => return Ok(vec![News::Waits(Wait::Holder(token))]),
             Err(WalletError::Shallow { at }) => return Ok(vec![News::Waits(Wait::Depth { at })]),
             Err(e) => return Err(e),
         };
@@ -485,7 +485,7 @@ impl Wallet {
     /// An invoice that takes many payments.
     fn new_invoice(&mut self, record: &Record, expires: u64) -> Result<Invoice, WalletError> {
         let proxy = self.settings.rgb_proxy.clone().ok_or(WalletError::NoProxy)?;
-        self.before_building()?;
+        self.check()?;
         let order = ReceiveOrder {
             asset_id: record.asset_id.clone(),
             assignment: Assignment::Any,

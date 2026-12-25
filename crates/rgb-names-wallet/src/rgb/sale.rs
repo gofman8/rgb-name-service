@@ -187,6 +187,18 @@ impl Rgb {
         Ok(found.first().map(|transfer| transfer.status))
     }
 
+    /// The units that a receive brought, or None before rgb-lib counts it as settled.
+    pub fn received(&self, batch: i32) -> Result<Option<u64>, Error> {
+        let found = self.wallet.list_transfers(AssetFilter::AnyOrNone, TransferScope::BatchTransfer(batch))?;
+        let mut settled = found.iter().filter(|transfer| transfer.status == TransferStatus::Settled).peekable();
+        let is_settled = settled.peek().is_some();
+        let units = settled.flat_map(|transfer| &transfer.assignments).map(|assignment| match assignment {
+            Assignment::Fungible(units) => *units,
+            _ => 0,
+        });
+        Ok(is_settled.then_some(units.fold(0, u64::saturating_add)))
+    }
+
     /// Makes a payment in bitcoin and gives the signed PSBT. Its coins are held until [`Rgb::end_bitcoin`] or
     /// [`Rgb::free_bitcoin`].
     pub fn begin_bitcoin(&mut self, address: &str, satoshis: u64, fee_rate: u64) -> Result<String, Error> {

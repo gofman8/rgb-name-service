@@ -7,6 +7,7 @@ use bitcoin::{Address, Amount, FeeRate, Network, OutPoint, ScriptBuf, Transactio
 use rgb_names_chain::{OutputState, Source, SourceError, Tip, at_one_tip};
 
 use crate::error::WalletError;
+use crate::order::Order;
 use crate::report::{Deed, End, News, Wait};
 use crate::rgb::Rgb;
 use crate::store::{Fate, Gone, Sent};
@@ -19,7 +20,7 @@ pub(crate) fn placeholder() -> ScriptBuf {
 }
 
 /// The version of a transaction that is confirmed, with its height.
-pub(crate) fn confirmed(source: &dyn Source, sent: &Sent, tip: &Tip) -> Result<Option<(Txid, u64)>, SourceError> {
+fn confirmed(source: &dyn Source, sent: &Sent, tip: &Tip) -> Result<Option<(Txid, u64)>, SourceError> {
     for txid in sent.versions() {
         if let Some(place) = source.place(&txid, tip)? {
             return Ok(Some((txid, place.height)));
@@ -55,28 +56,18 @@ fn fate_of(source: &dyn Source, rgb: &Rgb, sent: &Sent, input: &OutPoint, tip: &
 }
 
 impl Wallet {
-    /// The transactions of all open work.
-    fn open_transactions(&self) -> impl Iterator<Item = &Sent> {
-        let names = self.state.names.values();
-        let named = names.flat_map(|name| {
-            let attempt = name.attempt.iter();
-            let attempt = attempt.flat_map(|a| [&a.commit].into_iter().chain(&a.claim).chain(&a.cancel));
-            attempt.chain(name.renewal.iter().filter_map(|renewal| Some(&renewal.payment.as_ref()?.tx)))
-        });
-        named.chain(&self.state.sends)
-    }
-
     /// The confirmed bitcoin that no open transaction spends.
     pub(crate) fn free_coins(&mut self) -> Result<Vec<Coin>, WalletError> {
         let mut coins = self.rgb.coins()?;
-        let used: BTreeSet<OutPoint> =
-            self.open_transactions().flat_map(|sent| &sent.tx.input).map(|input| input.previous_output).collect();
+        let sends = self.state.sends.iter().map(|sent| &sent.tx);
+        let used = sends.chain(self.orders.values().filter_map(Order::held_transaction));
+        let used: BTreeSet<OutPoint> = used.flat_map(|tx| &tx.input).map(|input| input.previous_output).collect();
         coins.retain(|coin| !used.contains(&coin.outpoint));
         Ok(coins)
     }
 
     /// The outputs that the inputs spend.
-    pub(crate) fn coins_of(&mut self, inputs: &[TxIn]) -> Result<Vec<Coin>, WalletError> {
+    fn coins_of(&mut self, inputs: &[TxIn]) -> Result<Vec<Coin>, WalletError> {
         let source = self.source()?;
         let coin = |output: OutPoint| {
             let parent = source.transaction(&output.txid)?.ok_or(SourceError::NoTransaction(output.txid))?;
@@ -99,7 +90,7 @@ impl Wallet {
 
     /// Signs a payment to the outputs. Without outputs all bitcoin of the version before goes back to the wallet. The
     /// new version has the inputs of the one before, or if one is unknown those that every version has.
-    pub(crate) fn pay(
+    fn pay(
         &mut self,
         outputs: &[TxOut],
         rate: Option<FeeRate>,
@@ -127,7 +118,7 @@ impl Wallet {
         tip: u64,
         before: Option<(&Sent, u64)>,
     ) -> Result<Sent, WalletError> {
-        self.before_building()?;
+        self.check()?;
         let (before, replaced) = before.unzip();
         let coins = self.coins_for(outputs, rate, inputs, replaced)?;
         let change = match before.and_then(Sent::change) {
@@ -135,26 +126,18 @@ impl Wallet {
             None => self.script()?,
         };
         let tx = transactions::payment(&coins, outputs, &change, rate, replaced)?;
-        self.sign(tx, outputs.len(), &coins, None, tip, before)
+        self.sign(tx, outputs.len(), &coins, tip, before)
     }
 
-    /// The next version of a payment. None if the source does not know its inputs any more.
-    pub(crate) fn next_version(
-        &mut self,
-        outputs: &[TxOut],
-        rate: Option<FeeRate>,
-        tip: u64,
-        before: &Sent,
-    ) -> Result<Option<Sent>, WalletError> {
-        match self.pay(outputs, rate, tip, Some(before)) {
-            Err(WalletError::Source(SourceError::NoTransaction(_))) => Ok(None),
-            next => next.map(Some),
-        }
+    /// A new script of the wallet for bitcoin.
+    fn script(&mut self) -> Result<ScriptBuf, WalletError> {
+        let address: Address<NetworkUnchecked> = self.rgb.address()?.parse().map_err(|_| WalletError::Address)?;
+        Ok(address.assume_checked().script_pubkey())
     }
 
     /// The same payment without the inputs that only the last versions have. It conflicts with every version. If the
     /// bitcoin does not pay the same fee rate any more, the fee is the lowest one that a node takes.
-    pub(crate) fn rebuild(&mut self, sent: &Sent, tip: u64) -> Result<Sent, WalletError> {
+    fn rebuild(&mut self, sent: &Sent, tip: u64) -> Result<Sent, WalletError> {
         let inputs = self.coins_of(sent.shared_inputs())?;
         let before = Some((sent, sent.shared_fee));
         match self.pay_from(inputs.clone(), sent.outputs(), Some(sent.rate()), tip, before) {
@@ -165,21 +148,17 @@ impl Wallet {
         }
     }
 
-    /// Signs all inputs. An input that spends the output of a commit is the first one, and the commit key signs it.
-    pub(crate) fn sign(
+    /// Signs all inputs.
+    fn sign(
         &self,
         tx: Transaction,
         paid: usize,
         coins: &[Coin],
-        commit_key: Option<u32>,
         tip: u64,
         before: Option<&Sent>,
     ) -> Result<Sent, WalletError> {
         let fee = transactions::fee(&tx, coins).ok_or(BuildError::Amount)?;
-        let mut tx = self.rgb.sign(tx, coins)?;
-        if let Some(index) = commit_key {
-            tx = transactions::sign_first(tx, coins, &self.keys.commit(index)?)?;
-        }
+        let tx = self.rgb.sign(tx, coins)?;
         if tx.input.iter().any(|input| input.witness.is_empty()) {
             return Err(WalletError::Psbt);
         }
@@ -193,24 +172,9 @@ impl Wallet {
         Ok(Sent { tx, fee, paid, tip, replaced, shared, shared_fee, old })
     }
 
-    /// The rate for the next version of a transaction, if its fee has to rise. Without a rate of the user the fee
-    /// follows the estimate only up to `most`, and the wait tells that the estimate is higher.
-    pub(crate) fn raised(&mut self, fee_rate: Option<u64>, sent: &Sent, most: u64) -> Result<Option<FeeRate>, Wait> {
-        let Some(wanted) = self.fee_rate(fee_rate).ok().flatten() else {
-            return Ok(None);
-        };
-        let limit = transactions::rate_of(most, sent.tx.weight());
-        let rate = if fee_rate.is_some() { wanted } else { wanted.min(limit) };
-        if sent.is_raised_by(rate) {
-            return Ok(Some(rate));
-        }
-        let estimate = wanted.to_sat_per_vb_ceil();
-        if sent.is_raised_by(wanted) { Err(Wait::HighFee { txid: sent.txid(), estimate }) } else { Ok(None) }
-    }
-
     /// Sends a transaction again. Another fate than [`Fate::Open`] is final: the source showed it up to the
     /// confirmation depth.
-    pub(crate) fn repeat(&mut self, sent: &Sent, now: u64) -> Result<Fate, WalletError> {
+    fn repeat(&mut self, sent: &Sent, now: u64) -> Result<Fate, WalletError> {
         let txid = sent.txid();
         let refused = match self.broadcast(&sent.tx) {
             Err(e @ WalletError::Source(SourceError::Refused { .. })) => e,
@@ -247,8 +211,8 @@ impl Wallet {
         Err(refused)
     }
 
-    /// Forgets every version of a transaction whose work is over, so that rgb-lib counts none of them.
-    pub(crate) fn evict(&mut self, sent: &Sent) -> Result<(), WalletError> {
+    /// Forgets every version of a transaction that can never confirm, so that rgb-lib counts none of them.
+    fn evict(&mut self, sent: &Sent) -> Result<(), WalletError> {
         for txid in sent.versions() {
             if self.rgb.transaction(&txid).is_some() {
                 self.rgb.evict(txid)?;
@@ -259,7 +223,7 @@ impl Wallet {
 
     /// The chain tip at which a transaction of this height has the confirmation depth.
     pub(crate) fn depth(&self, height: u64) -> u64 {
-        height.saturating_add(self.root.numbers().confirmations.saturating_sub(1))
+        height.saturating_add(self.confirmations().saturating_sub(1))
     }
 
     /// Pays bitcoin to an address. While the same payment has no confirmation, a second call only raises its fee.
@@ -341,7 +305,9 @@ impl Wallet {
         if !self.rgb.unconfirmed().is_empty() {
             // the sync shows which of them are confirmed now
             self.rgb.coins()?;
-            let known: BTreeSet<Txid> = self.open_transactions().flat_map(Sent::versions).collect();
+            let sends = self.state.sends.iter().flat_map(Sent::versions);
+            let orders = self.orders.values().filter_map(|order| Some(order.payment.as_ref()?.txid));
+            let known: BTreeSet<Txid> = sends.chain(orders).collect();
             for tx in self.rgb.unconfirmed() {
                 if !known.contains(&tx.compute_txid()) {
                     add(self.advance_unknown(Sent::of_rgb_lib(tx), now))?;
@@ -382,7 +348,7 @@ impl Wallet {
         }
         let fate = self.repeat(sent, now)?;
         match fate {
-            Fate::Open => return Ok(Some(News::Waits(Wait::Cancel(sent.txid())))),
+            Fate::Open => return Ok(Some(News::Waits(Wait::Payment(sent.txid())))),
             Fate::Rebuild => {
                 let next = self.rebuild(sent, tip.height)?;
                 self.evict(sent)?;
@@ -398,6 +364,6 @@ impl Wallet {
 }
 
 /// The end of a transaction with this final fate.
-pub(crate) fn gone(sent: &Sent, fate: Fate) -> End {
+fn gone(sent: &Sent, fate: Fate) -> End {
     if fate == Fate::Spent { End::Gone(sent.txid()) } else { End::Unseen(sent.txid()) }
 }

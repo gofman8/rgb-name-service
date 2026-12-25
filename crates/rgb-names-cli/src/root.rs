@@ -11,9 +11,7 @@ use clap::{Args, Subcommand};
 use rgb_names::audit_log::file::{self, FileError};
 use rgb_names::audit_log::{FORMAT, Limits, Log};
 use rgb_names::clock::UnixTime;
-use rgb_names::root::{
-    ChainNet, FreeRoot, Header, Kind, MAX_FILE, NETWORKS, PaidRoot, RootError, bitcoin_network, network_name,
-};
+use rgb_names::root::{ChainNet, FreeRoot, Header, Kind, MAX_FILE, NETWORKS, RootError, bitcoin_network, network_name};
 use rgb_names::spec::{FREE_ROOT_TIMESTAMP, FREE_RULE_SET, RULE_SET};
 use rgbstd::Genesis;
 
@@ -52,25 +50,6 @@ fn contract_file(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
     Ok(file)
 }
 
-/// A paid root in a local file.
-#[derive(Args)]
-pub struct RootFile {
-    /// Contract file of the paid root
-    #[arg(long = "root", value_name = "FILE")]
-    file: PathBuf,
-    #[command(flatten)]
-    expected: Expected,
-}
-
-impl RootFile {
-    /// The root and the content of its file.
-    pub fn read_with_bytes(&self) -> Result<(PaidRoot, Vec<u8>), Box<dyn Error>> {
-        let file = contract_file(&self.file)?;
-        let (contract_id, network) = self.expected.or(&Header::read(&file)?);
-        Ok((PaidRoot::read(&file, &contract_id, network)?, file))
-    }
-}
-
 /// What the user knows about the root from another source.
 #[derive(Args)]
 struct Expected {
@@ -88,10 +67,6 @@ impl Expected {
             Some(expected) if expected != found => Err(RootError::ContractId { found, expected }),
             _ => Ok(()),
         }
-    }
-
-    fn or(&self, header: &Header) -> ([u8; 32], ChainNet) {
-        (self.root_id.unwrap_or(header.contract_id), self.network.unwrap_or(header.network))
     }
 }
 

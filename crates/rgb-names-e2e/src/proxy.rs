@@ -273,7 +273,7 @@ fn serve_web(client: TcpStream, server: &str, shared: &Mutex<Shared>) -> io::Res
 }
 
 /// The head and the body of a message with a known length.
-fn read_http(stream: &mut BufReader<TcpStream>) -> io::Result<(String, Vec<u8>)> {
+pub(crate) fn read_http(stream: &mut BufReader<TcpStream>) -> io::Result<(String, Vec<u8>)> {
     let (mut head, mut length) = (String::new(), 0);
     loop {
         let mut line = String::new();

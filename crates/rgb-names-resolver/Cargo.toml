@@ -19,5 +19,6 @@ thiserror.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
+rgb-names-check.workspace = true
 rgb-names-testkit.workspace = true
 tempfile.workspace = true

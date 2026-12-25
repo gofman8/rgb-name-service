@@ -134,7 +134,7 @@ impl AssetWallet {
     }
 }
 
-fn recipient(invoice: &str, assignment: Assignment) -> Recipient {
+pub fn recipient(invoice: &str, assignment: Assignment) -> Recipient {
     let data = Invoice::new(invoice.trim().into()).expect("an invoice").invoice_data();
     let witness = script_buf_from_recipient_id(data.recipient_id.clone()).expect("a receiver");
     Recipient {
@@ -148,7 +148,7 @@ fn recipient(invoice: &str, assignment: Assignment) -> Recipient {
     }
 }
 
-pub(crate) fn endpoint(servers: &Servers) -> String {
+pub fn endpoint(servers: &Servers) -> String {
     format!("rpc://{}/json-rpc", servers.rgb_proxy)
 }
 

@@ -8,6 +8,7 @@ pub mod servers;
 pub mod stack;
 pub mod test_dns;
 pub mod test_operator;
+pub mod test_service;
 
 pub use asset_wallet::AssetWallet;
 pub use dns_proxy::{DnsProxy, DnsReply};
@@ -17,6 +18,7 @@ pub use servers::Servers;
 pub use stack::Stack;
 pub use test_dns::TestDns;
 pub use test_operator::TestOperator;
+pub use test_service::TestService;
 
 use rgb_lib_released as _;
 use rgb_names_wallet as _;

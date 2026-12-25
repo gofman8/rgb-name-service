@@ -26,8 +26,9 @@ pub struct Pay {
 impl Pay {
     pub fn run(self) -> Outcome {
         let Pay { query, folder, asset, amount, fee } = self;
+        query.check_name()?;
         // the wallet is free for its other work while the servers answer
-        let network = folder.open()?.root().network();
+        let network = folder.open()?.network();
         let invoice = query.answer(network)?.invoice;
         if matches!(invoice.amount, Some(InvoiceState::Data(_))) {
             return Err("the invoice is for an asset that exists once and not for an amount".into());
@@ -46,7 +47,7 @@ impl Pay {
         let SentAsset { txid, fee } = match wallet.send_asset(&request, now()?) {
             Err(error @ WalletError::NoFreeOutput) => {
                 // the work that creates the output says which bitcoin is missing
-                let (_, reports) = work(&folder, wallet)?;
+                let (_, reports) = work(wallet)?;
                 let money = reports.iter().find(|report| matches!(report.news, News::Waits(Wait::SpareMoney { .. })));
                 return Err(money.map_or(error.to_string(), |report| format!("{error}: {}", report.news)).into());
             }

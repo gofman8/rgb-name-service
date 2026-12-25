@@ -1,4 +1,4 @@
-//! `rgb-names wallet name`: the purchase, the sale and the proof of a name.
+//! `rgb-names wallet name`: the purchase of a name from another wallet, its sale and its proof.
 use std::fs;
 use std::io::{Write, stderr};
 use std::path::PathBuf;
@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 use rgb_names_wallet::{PurchaseRequest, store::Purchase};
 
-use super::{Fee, Folder, advance, line, now, seconds, sent_asset};
+use super::{Fee, Folder, advance, line, now, seconds, sent_asset, stage};
 use crate::Outcome;
 
 #[derive(Subcommand)]
@@ -52,16 +52,15 @@ impl Invoice {
     fn run(self) -> Outcome {
         let mut wallet = self.folder.open()?;
         let request = PurchaseRequest { hidden: self.blind, valid: seconds(self.hours)?, fee_rate: self.fee.fee_rate };
-        let purchase = wallet.buy(&self.name, &request, now()?)?;
-        let (Purchase { token, expiry, .. }, tip) = (&purchase, wallet.tip(now()?)?.height);
-        let left = expiry.saturating_sub(tip);
+        let Purchase { token, end, is_final, invoice, .. } = wallet.token_invoice(&self.name, &request, now()?)?;
+        let left = u64::from(end).saturating_sub(wallet.tip(now()?)?.height);
         writeln!(
             stderr(),
-            "{}: the claim {} resolves until height {expiry}, which is {left} blocks away",
+            "{}: the token {token} has the name until height {end}, which is {left} blocks away, {}",
             self.name,
-            token.holder
+            stage(is_final)
         )?;
-        line(purchase.invoice.text)
+        line(invoice.text)
     }
 }
 
@@ -75,7 +74,7 @@ pub struct Accept {
 
 impl Accept {
     fn run(self) -> Outcome {
-        advance(&self.folder, self.folder.open()?)?.accept(&self.name, now()?)?;
+        advance(self.folder.open()?)?.accept(&self.name, now()?)?;
         line(format_args!("{}: this wallet holds the name", self.name))
     }
 }

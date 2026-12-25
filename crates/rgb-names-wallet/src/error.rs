@@ -5,19 +5,17 @@ use bitcoin::{OutPoint, Txid};
 use rgb_names::bip322::Bip322Error;
 use rgb_names::keys::KeyError;
 use rgb_names::label::LabelError;
-use rgb_names::replay::NameState;
-use rgb_names::root::RootError;
 use rgb_names::select::Refused;
 use rgb_names::text::TextError;
 use rgb_names::token::TokenError;
 use rgb_names::uri::{MAX_PUBLISHED_URI, UriError};
-use rgb_names_chain::{SourceError, Unknown};
+use rgb_names_chain::SourceError;
 use rgb_names_resolver::http::plain;
 use rgb_names_verify::Refusal;
+use rgb_names_verify::logs::Says;
 
+use crate::names::PUBLISHERS;
 use crate::publisher::PublisherError;
-use crate::report::Wait;
-use crate::rules::RenewalRefusal;
 use crate::transactions::BuildError;
 use crate::wallet::MAX_ESTIMATE;
 
@@ -37,18 +35,14 @@ pub enum WalletError {
     InUse,
     #[error("{} has no user:password", .0.display())]
     Login(PathBuf),
-    #[error("the network of the root is not supported")]
+    #[error("the network is not supported")]
     Network,
     #[error(transparent)]
     Key(#[from] KeyError),
     #[error(transparent)]
-    Root(#[from] RootError),
-    #[error(transparent)]
     Label(#[from] LabelError),
     #[error(transparent)]
     Token(#[from] TokenError),
-    #[error("the state of the name is unknown: {0}")]
-    Unknown(#[from] Unknown),
     #[error("{0}")]
     Source(#[from] SourceError),
     // the RGB proxy of a stranger can write a part of the text
@@ -66,16 +60,30 @@ pub enum WalletError {
     FeeRate(u64),
     #[error("the source has no fee estimate up to {MAX_ESTIMATE} sat/vB: set a fee rate")]
     NoFeeRate,
-    #[error("the name is held and its last block is {expiry}: a claim is possible from height {free_since} on")]
-    Held { expiry: u64, free_since: u64 },
-    #[error("a claim for the name waits for its confirmation depth")]
-    Pending,
-    #[error("the wallet already registers or holds this name")]
-    Known,
-    #[error("the wallet has no open registration of this name")]
-    NotOpen,
-    #[error("a renewal of this name still runs: the same order with a higher fee rate raises its fee")]
-    RenewalRuns,
+    #[error("no log of the root is there that the wallet can read: {0}")]
+    Logs(String),
+    #[error("the settings of the wallet have no publisher with the address of an interface, so no log is there")]
+    NoLogs,
+    #[error("a payment for a name needs the log from {PUBLISHERS} publishers, and {answers} gave it{silent}")]
+    FewLogs { answers: usize, silent: String },
+    #[error("the settings of the wallet have no operator, whose program sells names")]
+    NoOperator,
+    #[error(
+        "the address of an operator starts with https://, or with http:// on this computer, and it has no slash at the \
+         end: {0}"
+    )]
+    OperatorAddress(String),
+    /// Why the wallet makes no order now.
+    #[error("{0}")]
+    NotNow(String),
+    #[error("this wallet does not hold the name: name its token, which is {0}")]
+    OtherToken(String),
+    #[error("an order needs at least one block")]
+    NoTerm,
+    #[error("the wallet has paid the order {0} for this name and goes on with it")]
+    OrderRuns(u32),
+    #[error("the wallet has no order for this name that is not paid yet")]
+    NoOrder,
     #[error("the address is damaged or belongs to another network")]
     Address,
     #[error("the nodes refuse an output of this address below {0} sat")]
@@ -94,12 +102,6 @@ pub enum WalletError {
     PaymentConfirmed { txid: Txid, confirmations: u64 },
     #[error("the wallet has no open payment {0}")]
     NoPayment(Txid),
-    #[error("this wallet does not hold the name: name its holder, which is {0}")]
-    NameHolder(OutPoint),
-    #[error(transparent)]
-    Renewal(#[from] RenewalRefusal),
-    #[error("the token of {0} is not imported yet, and another transaction could spend its output")]
-    ImportFirst(String),
     #[error("the Electrum server is at height {server} and the source of the names at height {tip}: try again later")]
     ServerLate { server: u64, tip: u64 },
     #[error("{} exists already", .0.display())]
@@ -110,12 +112,8 @@ pub enum WalletError {
     OtherRoot,
     #[error("the backup file is older than a send of an asset: restore a newer file into a new folder")]
     OldBackup,
-    #[error("the transaction {0} can bring a name to this wallet: no asset moves before its token is imported")]
-    ClaimOnItsWay(Txid),
     #[error("the wallet was not restored, or its restore is complete")]
     NotRestored,
-    #[error("the wallet can hold the name {label}, but its state is unknown: {why}")]
-    NameUnknown { label: String, why: Unknown },
     #[error("each of these outputs can hold an asset that the wallet does not know: {}. Accept their loss first, or restore a newer backup file", list(.0))]
     Locked(Vec<OutPoint>),
     #[error("the token of the name {0} never leaves the wallet as an ordinary asset: only `name sell` sends it")]
@@ -146,14 +144,16 @@ pub enum WalletError {
          wallet, which creates one with {0} sat, and repeat the call"
     )]
     SmallOutputs(u64),
-    #[error("{}, so nobody can sell, buy or publish it now", Wait::State(*.0))]
-    NotHeld(NameState),
-    #[error("this wallet does not hold the token of the name, whose last claim has the owner output {0}")]
-    OtherHolder(OutPoint),
+    #[error("the log says {0} for this name, so nobody can sell, buy or publish it now")]
+    NotHeld(Says),
+    #[error("this wallet does not hold the token of the name, which is {0}")]
+    OtherHolder(String),
+    #[error("this wallet already holds the name")]
+    Known,
+    #[error("the seed of this wallet has the token of the name: `name accept` imports it")]
+    OwnToken,
     #[error("nobody accepts the proof of the token of the name: {0}")]
     BadToken(#[from] Refusal),
-    #[error("the seed of this wallet has the owner output of the name: `find` imports its token")]
-    OwnClaim,
     #[error("the token of the name is on its way to another wallet")]
     SaleRuns,
     #[error("the purchase of the name is not finished: advance the work of the wallet first")]

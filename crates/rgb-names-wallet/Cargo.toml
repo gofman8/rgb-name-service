@@ -17,3 +17,9 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+rgb-invoicing.workspace = true
+rgb-names-check.workspace = true
+rgb-names-testkit.workspace = true
+rgb-ops.workspace = true

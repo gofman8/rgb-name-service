@@ -1,19 +1,21 @@
 //! `rgb-names resolve`: the payment instruction of a name, checked in light or in full mode.
 use std::error::Error;
-use std::io::{StdoutLock, Write, stdout};
+use std::io::{self, Write, stdout};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use bitcoin::hex::DisplayHex;
 use clap::Args;
 use rgb_names::clock::{UnixTime, now};
+use rgb_names::input::Name;
 use rgb_names::root::{ChainNet, network_name};
 use rgb_names_publisher::config::SourceConfig;
 use rgb_names_publisher::open_source;
-use rgb_names_resolver::{Anchor, Answer, Checked, Domains, Full, FullAnswer, Resolver};
+use rgb_names_resolver::http::Address;
+use rgb_names_resolver::{Anchor, Answer, Checked, Domains, Entry, Full, FullAnswer, ResolveError, Resolver, light};
 
 use crate::Outcome;
-use crate::root::network;
+use crate::root::{hex32, network};
 
 #[derive(Args)]
 pub struct Resolve {
@@ -42,26 +44,55 @@ pub struct Query {
     /// Print the DNSSEC proof in hexadecimal digits
     #[arg(long)]
     show_proof: bool,
-    /// Also check the proof of the name with the roots in this local JSON file, which names the root of each domain
-    #[arg(long, value_name = "FILE")]
-    full: Option<PathBuf>,
+    #[command(flatten)]
+    root: Root,
+    /// Folder that keeps the logs of the roots, so that the next check gets only what is new
+    #[arg(long, value_name = "FOLDER", requires = "full_mode")]
+    logs: Option<PathBuf>,
     #[command(flatten)]
     source: Source,
+}
+
+/// What the user knows about the root of the domain. Each of these arguments chooses the full mode.
+#[derive(Args)]
+#[group(id = "full_mode", multiple = true)]
+struct Root {
+    /// Also check who holds the name, with the root ID of the domain and the publishers in this local JSON file
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["root_id", "publishers"])]
+    full: Option<PathBuf>,
+    /// Also check who holds the name, under the root with this ID
+    #[arg(long, value_name = "HEX", value_parser = hex32)]
+    root_id: Option<[u8; 32]>,
+    /// Publisher or mirror that gives the logs and the proof; repeat it for each one. Without it the domain names one
+    #[arg(long = "publisher", value_name = "URL", id = "publishers")]
+    publishers: Vec<Address>,
+}
+
+impl Root {
+    /// None: the user chose the light mode.
+    fn domains(self) -> Result<Option<Domains>, Box<dyn Error>> {
+        let Root { full, root_id: root, publishers } = self;
+        Ok(match full {
+            Some(file) => Some(Domains::read(&file)?),
+            None if root.is_none() && publishers.is_empty() => None,
+            None => Some(Domains::One(Entry { root, publishers })),
+        })
+    }
 }
 
 /// The own source of Bitcoin data for a readable name.
 #[derive(Args)]
 struct Source {
-    /// RPC interface of an own Bitcoin Core with -txindex and -blockfilterindex
-    #[arg(long, value_name = "URL", requires = "core_login", requires = "full", conflicts_with = "electrum")]
+    /// RPC interface of an own Bitcoin Core
+    #[arg(long, value_name = "URL", requires = "core_login", requires = "full_mode", conflicts_with = "electrum")]
     core: Option<String>,
     /// File with user:password for Bitcoin Core, such as its cookie file
     #[arg(long, value_name = "FILE", requires = "core")]
     core_login: Option<PathBuf>,
     /// Electrum server
-    #[arg(long, value_name = "HOST:PORT", requires = "full")]
+    #[arg(long, value_name = "HOST:PORT", requires = "full_mode")]
     electrum: Option<String>,
-    /// Trust the Electrum server to show that a name is free
+    /// Trust the Electrum server that it hides no spend and no block; without it the answer is unknown
     #[arg(long, requires = "electrum")]
     trust_electrum: bool,
 }
@@ -81,31 +112,42 @@ impl Resolve {
 }
 
 impl Query {
+    /// Reads the name and asks nobody. A name that is nearly an alias needs the confirmation of the user.
+    pub fn check_name(&self) -> Result<(), ResolveError> {
+        light::read(&self.name, self.confirmed).map(|_| ())
+    }
+
     /// Finds the payment instruction for this network, and prints it with what was checked.
     pub fn answer(self, network: ChainNet) -> Result<Answer, Box<dyn Error>> {
+        self.check_name()?;
         let (name, confirmed, show_proof) = (&self.name, self.confirmed, self.show_proof);
         let mut resolver = Resolver::new(self.server);
         if !self.anchors.is_empty() {
             resolver = resolver.with_anchors(self.anchors);
         }
-        let Some(file) = self.full else {
+        let Some(domains) = self.root.domains()? else {
             let answer = resolver.resolve(name, confirmed, network, now)?;
             let mut out = stdout().lock();
             print(&mut out, &answer, show_proof)?;
-            writeln!(out, "checked: only the DNS, not the root and the holder of the name")?;
+            print_light(&mut out, &answer)?;
             return Ok(answer);
         };
-        let full = Full::new(resolver, Domains::read(&file)?);
         let config = self.source.config();
         let open = config.as_ref().map(|config| || open_source(config, network));
         let source = open.as_ref().map(|open| open as rgb_names_resolver::full::Open);
+        let mut full = Full::new(resolver, domains);
+        if let Some(folder) = self.logs {
+            full = full.with_logs(folder);
+        }
         let found = full.resolve(name, confirmed, network, source, now)?;
-        print_full(&found, show_proof)?;
+        let mut out = stdout().lock();
+        print(&mut out, &found.answer, show_proof)?;
+        print_full(&mut out, &found)?;
         Ok(found.answer)
     }
 }
 
-fn print(out: &mut StdoutLock, answer: &Answer, show_proof: bool) -> Outcome {
+fn print(out: &mut impl Write, answer: &Answer, show_proof: bool) -> io::Result<()> {
     writeln!(out, "name: {}@{}", answer.input.name.text(), answer.input.domain)?;
     writeln!(out, "URI: {}", answer.uri)?;
     // the text comes from the network and can hold characters that control a terminal
@@ -115,13 +157,23 @@ fn print(out: &mut StdoutLock, answer: &Answer, show_proof: bool) -> Outcome {
     writeln!(out, "invoice expiry: {expiry}")?;
     writeln!(out, "cache until: {}", UnixTime(answer.cache_until.into()))?;
     let proof = if show_proof { answer.proof.to_lower_hex_string() } else { "checked".into() };
-    writeln!(out, "DNSSEC proof: {proof}")?;
-    Ok(())
+    writeln!(out, "DNSSEC proof: {proof}")
 }
 
-fn print_full(FullAnswer { answer, root, checked }: &FullAnswer, show_proof: bool) -> Outcome {
-    let mut out = stdout().lock();
-    print(&mut out, answer, show_proof)?;
+/// What the light mode checked, and whom its answer trusts.
+fn print_light(out: &mut impl Write, answer: &Answer) -> io::Result<()> {
+    let domain = &answer.input.domain;
+    writeln!(out, "checked: the signatures of the DNS from its root key down to this record")?;
+    writeln!(out, "trust: the operator of {domain}, who can put any invoice here; nothing shows who holds the name")?;
+    let end = match answer.input.name {
+        Name::Alias(_) => "none",
+        Name::Label(_) => "not checked, only the full mode shows it",
+    };
+    writeln!(out, "end of the name: {end}")
+}
+
+/// What the full mode checked, whom its answer trusts, and the end of the name.
+fn print_full(out: &mut impl Write, FullAnswer { answer: _, root, checked, faults }: &FullAnswer) -> io::Result<()> {
     writeln!(out, "root: {}", root.as_hex())?;
     let record = checked.selected().record.statement();
     writeln!(out, "record: {}", record.digest().as_hex())?;
@@ -132,16 +184,36 @@ fn print_full(FullAnswer { answer, root, checked }: &FullAnswer, show_proof: boo
         None => writeln!(out, "signed by: the holder")?,
     }
     match checked {
-        Checked::Paid(verified) => {
-            writeln!(out, "holder: utxo:{}", verified.output.outpoint)?;
-            writeln!(out, "expiry height: {}", verified.held.holder.expiry)?;
-            writeln!(out, "on trust of: {}", verified.on_trust_of.as_deref().unwrap_or("no server"))?;
-            writeln!(out, "checked: the DNS, and the proof of the name against the local root file")?;
+        Checked::Readable(verified) => {
+            let holder = &verified.holder;
+            writeln!(out, "holder: utxo:{}", holder.output.outpoint)?;
+            writeln!(
+                out,
+                "checked: the signatures of the DNS, the log of the root, the token of the name and the record; the \
+                 holder of the name signed this invoice"
+            )?;
+            let server = holder.on_trust_of.as_ref();
+            let source = server.map_or("only your own node".into(), |server| {
+                format!("the server {server}, which can hide a spend or a new block")
+            });
+            let operator = if holder.is_final {
+                ""
+            } else {
+                "; and the operator of the root, who can still take back the newest sale or renewal of the name"
+            };
+            writeln!(out, "trust: {source}{operator}")?;
+            let (end, newest) = (holder.held.end, holder.newest.height);
+            writeln!(out, "end of the name: block {end}; the newest block is {newest}")?;
         }
         Checked::Free(_) => {
             writeln!(out, "holder: the key of the alias")?;
-            writeln!(out, "checked: the DNS, and the record against the key in the alias")?;
+            writeln!(
+                out,
+                "checked: the signatures of the DNS and the record; the key in the alias signed this invoice"
+            )?;
+            writeln!(out, "trust: nobody else")?;
+            writeln!(out, "end of the name: none")?;
         }
     }
-    Ok(())
+    faults.0.iter().try_for_each(|(address, why)| writeln!(out, "publisher without a good answer: {address}: {why}"))
 }

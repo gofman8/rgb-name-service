@@ -1,17 +1,16 @@
-//! The sale of a name: the buyer makes an invoice for exactly the token of the name, and the seller sends the token.
+//! The sale of a name between two holders: the buyer makes an invoice for exactly the token of the name, and the seller sends the token.
+use bitcoin::Transaction;
 use rgb_lib::wallet::Invoice as RgbInvoice;
-use rgb_lib::{Assignment, ConsignmentExt, ReceiveAmountPolicy, TransferStatus};
-use rgb_names::replay::{Holder, NameState};
-use rgb_names::token::name_token;
+use rgb_lib::{Assignment, ReceiveAmountPolicy, TransferStatus};
 use rgb_names_chain::{OutputState, at_one_tip};
-use rgb_names_verify::{check, read_name};
+use rgb_names_verify::check;
+use rgb_names_verify::logs::Says;
 
 use crate::assets::{INVOICE_MARGIN, LEAST_TIME, Payment, SentAsset};
 use crate::error::WalletError;
-use crate::holding::holder;
 use crate::report::{Deed, End, News, Wait};
 use crate::rgb::{Moving, ReceiveOrder, SPARE_VALUE, Target};
-use crate::store::{Invoice, Purchase, Record, Token};
+use crate::store::{Invoice, Purchase, Record};
 use crate::wallet::Wallet;
 
 /// What the buyer of a name wants.
@@ -28,23 +27,16 @@ pub struct PurchaseRequest {
 impl Wallet {
     /// Gives an invoice for the token of a name that another wallet holds now. [`Wallet::advance`] takes the token and
     /// checks the name again. A second call gives the same invoice while it is valid.
-    pub fn buy(&mut self, label: &str, request: &PurchaseRequest, now: u64) -> Result<Purchase, WalletError> {
-        self.root.check_label(label)?;
+    pub fn token_invoice(&mut self, label: &str, request: &PurchaseRequest, now: u64) -> Result<Purchase, WalletError> {
         Self::check_fee_rate(request.fee_rate)?;
         let proxy = self.settings.rgb_proxy.clone().ok_or(WalletError::NoProxy)?;
-        let name = self.state.names.get(label).cloned().unwrap_or_default();
-        if name.wanted || name.attempt.is_some() {
-            return Err(WalletError::Known);
-        }
         self.check()?;
-        let source = self.source()?;
-        let reading = read_name(&*source, &self.root, label, now)?;
-        let Holder { owner: claim, expiry, .. } = holder(&reading)?;
-        let contract = name_token(&self.root, label, claim.outpoint)?.contract_id();
-        let token = Token { holder: claim.outpoint, asset_id: contract.to_string() };
-        if self.token_output(&token.asset_id)?.is_some() {
+        let (held, token) = self.holder(label, now)?;
+        let is_final = self.names(now)?.is_final(label.as_bytes());
+        if self.token_output(&token)?.is_some() {
             return Err(WalletError::Known);
         }
+        let name = self.state.names.get(label).cloned().unwrap_or_default();
         if let Some(purchase) = name.purchase.filter(|purchase| purchase.token == token) {
             // nobody can pay the invoice of a failed receive any more
             let open = self.payment(&purchase)?.filter(|payment| payment.status != TransferStatus::Failed);
@@ -58,10 +50,9 @@ impl Wallet {
         if request.valid < INVOICE_MARGIN + LEAST_TIME {
             return Err(WalletError::InvoiceTime);
         }
-        // rgb-lib imports a contract only once, so after this call the token of an own claim could never follow
-        let output = at_one_tip(&*source, now, |tip| source.output(&claim.outpoint, tip))?.1;
-        if !matches!(output, OutputState::Spent(_)) && self.rgb.script_index(&claim.script)?.is_some() {
-            return Err(WalletError::OwnClaim);
+        // rgb-lib imports a contract only once, so after this call the token of an own sale could never follow
+        if self.rgb.free_outputs()?.contains(&held.first.first_coin) {
+            return Err(WalletError::OwnToken);
         }
 
         let target = if request.hidden { Target::Hidden } else { Target::New };
@@ -69,15 +60,15 @@ impl Wallet {
         if request.hidden {
             self.before_moving(now)?;
         } else {
-            self.before_building()?;
+            self.check()?;
         }
-        if !self.rgb.knows(contract)? {
-            let file = self.write_contract(label, claim.outpoint)?;
+        if self.rgb.check_asset(&token).is_err() {
+            let (file, _) = self.write_contract(label, &held.first)?;
             self.rgb.import_contract(&file)?;
         }
         let expires = now.saturating_add(request.valid);
         let order = ReceiveOrder {
-            asset_id: Some(token.asset_id.clone()),
+            asset_id: Some(token.clone()),
             assignment: Assignment::NonFungible,
             policy: ReceiveAmountPolicy::Whatever,
             expiry: expires,
@@ -85,7 +76,7 @@ impl Wallet {
         };
         let received = self.rgb.receive(order, target);
         let (text, receive) = self.with_free_output(received, request.fee_rate, SPARE_VALUE)?;
-        let purchase = Purchase { token, invoice: Invoice { text, expires }, expiry: *expiry, receive };
+        let purchase = Purchase { token, invoice: Invoice { text, expires }, end: held.end, is_final, receive };
         self.change_name(label, |name| (name.purchase, name.end) = (Some(purchase.clone()), None))?;
         Ok(purchase)
     }
@@ -127,12 +118,13 @@ impl Wallet {
         let payment = self.payment(&purchase)?;
         let Purchase { token, invoice, .. } = purchase;
         // the token can also arrive on an older invoice
-        let arrived = self.token_output(&token.asset_id)?.is_some();
+        let arrived = self.token_output(&token)?.is_some();
         // only a receive with an accepted transaction has its ID
         let accepted = payment.as_ref().and_then(|payment| payment.txid.clone());
         let ended = payment.as_ref().is_some_and(|payment| !payment.is_open());
         if let (Some(payment), Some(txid)) = (payment.as_ref().filter(|_| ended && !arrived), &accepted)
-            && self.is_outspent(payment, now)?
+            && let Some(tx) = payment.received_transaction()
+            && self.is_outspent(&tx, now)?
         {
             return self.end_purchase(label, End::Outspent(txid.clone()));
         }
@@ -144,9 +136,9 @@ impl Wallet {
                     return Ok(vec![News::Waits(Wait::LateToken(txid))]);
                 }
                 let found = payment.as_ref().and_then(Moving::received_contract);
-                let end = match found.filter(|found| *found != token.asset_id) {
+                let end = match found.filter(|found| *found != token) {
                     None if now >= invoice.expires => End::NoToken,
-                    found => End::Refused { found, expected: token.asset_id },
+                    found => End::Refused { found, expected: token },
                 };
                 return self.end_purchase(label, end);
             }
@@ -155,16 +147,15 @@ impl Wallet {
         }
         let held = match self.held(label, now) {
             Ok(held) => held,
-            Err(WalletError::Unknown(why)) => return Ok(vec![News::Waits(Wait::Unknown(why.to_string()))]),
-            Err(WalletError::NotHeld(NameState::Free)) => {
-                return self.end_purchase(label, End::BoughtLate(NameState::Free));
+            Err(WalletError::NotHeld(Says::Free)) => {
+                return self.end_purchase(label, End::BoughtLate(Says::Free));
             }
             // a renewal can still save a name in its grace period
-            Err(WalletError::NotHeld(state)) => return Ok(vec![News::Waits(Wait::State(state))]),
-            Err(WalletError::OtherHolder(claim)) if claim != token.holder => {
-                return self.end_purchase(label, End::BoughtLate(NameState::Held));
+            Err(WalletError::NotHeld(says)) => return Ok(vec![News::Waits(Wait::Log(says))]),
+            Err(WalletError::OtherHolder(other)) if other != token => {
+                return self.end_purchase(label, End::NewToken(other));
             }
-            Err(WalletError::OtherHolder(_)) => return Ok(vec![News::Waits(Wait::OwnerOutput)]),
+            Err(WalletError::OtherHolder(_)) => return Ok(vec![News::Waits(Wait::TokenOutput)]),
             Err(e) => return Err(e),
         };
         if held.check_depth().is_err() {
@@ -173,29 +164,26 @@ impl Wallet {
         // publishers and payers accept the holder only with this proof
         if let Err(refusal) = self.check_token(&held, now)? {
             if refusal.is_unknown() || refusal.check != check::TOKEN {
-                return Ok(vec![News::Waits(Wait::Unknown(refusal.to_string()))]);
+                return Ok(vec![News::Waits(Wait::NoLog(refusal.to_string()))]);
             }
             let end = End::NoProof(refusal.to_string());
             let text = Some(end.to_string());
             self.change_name(label, |name| (name.purchase, name.token, name.end) = (None, Some(token), text))?;
             return Ok(vec![News::Ended(end)]);
         }
-        let (asset_id, expiry) = (held.asset_id, held.expiry);
+        let (asset_id, end) = (held.asset_id, held.end);
         self.change_name(label, |name| (name.purchase, name.token, name.end) = (None, Some(token), None))?;
-        Ok(vec![News::Did(Deed::Bought { asset_id, expiry })])
+        Ok(vec![News::Did(Deed::Bought { asset_id, end })])
     }
 
     /// The receive of the invoice of a purchase.
     fn payment(&self, purchase: &Purchase) -> Result<Option<Moving>, WalletError> {
-        let transfers = self.rgb.transfers_of(&purchase.token.asset_id)?;
+        let transfers = self.rgb.transfers_of(&purchase.token)?;
         Ok(transfers.into_iter().find(|transfer| transfer.batch == purchase.receive))
     }
 
-    /// True if the accepted transaction can never confirm, because a confirmed one spends one of its inputs.
-    fn is_outspent(&mut self, payment: &Moving, now: u64) -> Result<bool, WalletError> {
-        let Some(tx) = payment.received_transaction() else {
-            return Ok(false);
-        };
+    /// True if the transaction can never confirm, because a confirmed one spends one of its inputs.
+    pub(crate) fn is_outspent(&mut self, tx: &Transaction, now: u64) -> Result<bool, WalletError> {
         let source = self.source()?;
         let (_, outspent) = at_one_tip(&*source, now, |tip| {
             if source.place(&tx.compute_txid(), tip)?.is_some() {
@@ -222,13 +210,13 @@ impl Wallet {
             return Ok(vec![]);
         };
         // a sale that failed can be later than the one that confirmed
-        let mut last = self.rgb.transfers_of(&token.asset_id)?.into_iter();
+        let mut last = self.rgb.transfers_of(&token)?.into_iter();
         let last = last.rfind(|transfer| transfer.status != TransferStatus::Failed);
         let Some(last) = last.filter(|last| !last.incoming && last.status == TransferStatus::Settled) else {
             return Ok(vec![]);
         };
         // a transfer can go to an own invoice
-        if self.token_output(&token.asset_id)?.is_some() {
+        if self.token_output(&token)?.is_some() {
             return Ok(vec![]);
         }
         let deed = Deed::Sold { txid: last.txid.unwrap_or_default() };

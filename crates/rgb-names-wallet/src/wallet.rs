@@ -1,34 +1,36 @@
 //! The wallet in its folder: how it opens, what it shows, and the one call that advances all open work.
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use bitcoin::{Amount, FeeRate, OutPoint, Transaction, TxOut};
-use rgb_lib::{BitcoinNetwork, ConsignmentExt, TransferStatus};
+use bitcoin::{Amount, BlockHash, FeeRate, OutPoint, Transaction, TxOut};
+use rgb_lib::{BitcoinNetwork, TransferStatus};
 use rgb_names::keys::NameKeys;
-use rgb_names::replay::NameState;
-use rgb_names::root::{Header, PaidRoot};
-use rgb_names::token::name_token;
+use rgb_names::root::ChainNet;
 use rgb_names_chain::{Core, Electrum, Limits, Source, SourceError, Tip};
-use rgb_names_verify::read_name;
+use rgb_names_verify::log_files::LogFiles;
+use rgb_names_verify::logs::{Known, Names, Says};
 
+use crate::buy;
 use crate::error::WalletError;
+use crate::names;
+use crate::order::Order;
 use crate::payments::placeholder;
 use crate::publisher::{self, Publisher};
 use crate::record::Asked;
 use crate::report::{Deed, Move, News, Report, Wait};
 use crate::rgb::{self, Moving, Rgb, SPARE_VALUE};
-use crate::store::{self, Name, Settings, Spare, State, StateFile, Store};
+use crate::service::Service;
+use crate::store::{self, Name, Settings, Spare, State};
 use crate::transactions::{BuildError, Coin};
 
 const SEED: &str = "seed";
-const ROOT: &str = "root.rgb";
 pub(crate) const SETTINGS: &str = "settings.json";
 pub(crate) const STATE: &str = "state.json";
 pub(crate) const RGB: &str = "rgb-lib";
-const ONLY_OWNER: u32 = 0o700;
+pub(crate) const ONLY_OWNER: u32 = 0o700;
 /// The highest fee rate of a user in sat/vB. Bitcoin Core refuses to send above it by default.
 const MAX_FEE_RATE: u64 = 10_000;
 /// The highest estimate in sat/vB that counts without a question to the user. A wrong one costs bitcoin.
@@ -39,14 +41,19 @@ pub struct Wallet {
     pub(crate) settings: Settings,
     pub(crate) limits: Limits,
     pub(crate) network: BitcoinNetwork,
-    pub(crate) root: PaidRoot,
     pub(crate) keys: NameKeys,
     pub(crate) rgb: Rgb,
-    source: Option<Arc<dyn Source>>,
-    store: Box<dyn Store>,
+    pub(crate) source: Option<Arc<dyn Source>>,
     pub(crate) publishers: Vec<Box<dyn Publisher>>,
     pub(crate) asked: Asked,
+    pub(crate) service: Option<Service>,
     pub(crate) state: State,
+    /// The orders for names by their numbers.
+    pub(crate) orders: BTreeMap<u32, Order>,
+    pub(crate) logs: LogFiles,
+    pub(crate) known: Known,
+    /// What the logs said at this newest block.
+    pub(crate) names: Option<(BlockHash, Arc<Names>)>,
 }
 
 /// Bitcoin of the wallet in satoshis.
@@ -58,39 +65,44 @@ pub struct Money {
     pub pending: u64,
     /// On the outputs that hold tokens or can take one.
     pub coloured: u64,
-    /// In commits that no claim or cancel spends yet.
-    pub commits: u64,
 }
 
-/// What the wallet knows about one of its names at the present tip.
+/// What the wallet knows about one of its names at the newest block.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NameStatus {
     pub label: String,
-    /// The state, or why it is unknown.
-    pub state: Result<NameState, String>,
-    /// The last holder with the confirmation depth, and the height until which the name resolves.
-    pub holder: Option<(OutPoint, u64)>,
-    /// The token, if the chain and rgb-lib both show that this wallet holds the name.
-    pub own: Option<String>,
-    /// The token has moved to the wallet, so the seed alone does not bring it back.
-    pub moved: bool,
+    /// The answer of the log, or why there is none.
+    pub says: Result<Says, String>,
+    /// The next append has the entry too. Else a held name works, and its sale is not final yet.
+    pub is_final: bool,
+    /// The end of the last term and the last grace block, by all appends that the log has.
+    pub term: Option<(u32, u64)>,
+    /// The token, if the log and rgb-lib both show that this wallet holds the name.
+    pub own: Option<Own>,
     /// The server that can hide a payment.
     pub on_trust_of: Option<String>,
     /// The open work, or how the last work ended.
     pub work: Vec<String>,
 }
 
+/// A name that this wallet holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Own {
+    pub asset_id: String,
+    pub end: u32,
+    /// The token has moved to the wallet, so the seed alone does not bring it back.
+    pub moved: bool,
+}
+
 impl Wallet {
-    /// Creates a wallet in a new or empty folder. `root` is the contract file of the paid root. Without a seed file
-    /// it makes a new seed.
-    pub fn create(folder: &Path, root: &[u8], settings: &Settings, seed: Option<&Path>) -> Result<(), WalletError> {
-        let (_, network) = read_root(root, settings)?;
-        publisher::open_all(&settings.publishers)?;
+    /// Creates a wallet in a new or empty folder. Without a seed file it makes a new seed.
+    pub fn create(folder: &Path, settings: &Settings, seed: Option<&Path>) -> Result<(), WalletError> {
+        let network = check_settings(settings)?;
         let mnemonic = match seed {
             Some(seed) => store::read_seed(seed)?,
             None => rgb::new_mnemonic(network),
         };
-        new_folder(folder, root, network, &mnemonic)?;
+        new_folder(folder, network, &mnemonic)?;
         Rgb::open(&folder.join(RGB), network, &mnemonic, &settings.electrum)?;
         store::write_json(&folder.join(STATE), &State::default())?;
         store::write_json(&folder.join(SETTINGS), settings)
@@ -99,37 +111,32 @@ impl Wallet {
     /// Opens a wallet. Its folder stays locked for other programs until the value is dropped.
     pub fn open(folder: &Path, limits: Limits) -> Result<Self, WalletError> {
         let settings: Settings = store::read_json(&folder.join(SETTINGS))?;
-        let (root, network) = read_root(&store::read_file(&folder.join(ROOT))?, &settings)?;
+        let network = check_settings(&settings)?;
         let mnemonic = store::read_seed(&folder.join(SEED))?;
-        let keys = NameKeys::from_mnemonic(&mnemonic, bitcoin::Network::from(network))?;
-        // the lock of rgb-lib also protects the state file
-        let rgb = Rgb::open(&folder.join(RGB), network, &mnemonic, &settings.electrum)?;
-        let path = folder.join(STATE);
-        let state: State = store::read_json(&path)?;
-        let folder = folder.to_owned();
-        let store = Box::new(StateFile(path));
-        let publishers = publisher::open_all(&settings.publishers)?;
-        let (source, asked) = (None, Asked::default());
-        Ok(Wallet { folder, settings, limits, network, root, keys, rgb, source, store, publishers, asked, state })
+        // the lock of rgb-lib also protects the other files
+        let mut rgb = Rgb::open(&folder.join(RGB), network, &mnemonic, &settings.electrum)?;
+        rgb.set_chains(&settings.chains.clone().into_iter().collect());
+        Ok(Wallet {
+            folder: folder.to_owned(),
+            limits,
+            network,
+            keys: NameKeys::from_mnemonic(&mnemonic, bitcoin::Network::from(network))?,
+            rgb,
+            source: None,
+            publishers: publisher::open_all(&settings.publishers)?,
+            asked: Asked::default(),
+            service: buy::service(&settings)?,
+            state: store::read_json(&folder.join(STATE))?,
+            orders: buy::read_orders(folder)?,
+            logs: names::open(folder, &settings)?,
+            known: Known::default(),
+            names: None,
+            settings,
+        })
     }
 
-    /// Reads names from another source than the one of the settings.
-    pub fn use_source(&mut self, source: Arc<dyn Source>) {
-        self.source = Some(source);
-    }
-
-    /// Writes the state to another place than the file in the folder.
-    pub fn use_store(&mut self, store: Box<dyn Store>) {
-        self.store = store;
-    }
-
-    /// Publishes the records at other publishers than those of the settings.
-    pub fn use_publishers(&mut self, publishers: Vec<Box<dyn Publisher>>) {
-        self.publishers = publishers;
-    }
-
-    pub fn root(&self) -> &PaidRoot {
-        &self.root
+    pub fn network(&self) -> ChainNet {
+        self.settings.network
     }
 
     pub fn state(&self) -> &State {
@@ -169,7 +176,7 @@ impl Wallet {
         let mut next = self.state.clone();
         change(&mut next);
         if next != self.state {
-            self.store.save(&next)?;
+            store::write_json(&self.folder.join(STATE), &next)?;
             self.state = next;
         }
         Ok(())
@@ -218,26 +225,18 @@ impl Wallet {
             }
             checked => checked?,
         }
-        let found = self.advance_restore(now)?;
-        let mut reports = found.clone();
+        let mut reports = self.advance_restore(now)?;
         let mut add = |label: Option<&str>, news: Result<Vec<News>, WalletError>| {
             let news = news.or_else(|e| if e.stops_all() { Err(e) } else { Ok(vec![News::Failed(e)]) })?;
             let news = news.into_iter().map(|news| Report { label: label.map(str::to_owned), news });
-            // a restore and a registration can wait for the same height
-            reports.extend(news.filter(|report| !found.contains(report)));
+            reports.extend(news);
             Ok::<_, WalletError>(())
         };
         for news in self.advance_payments(now)? {
             add(None, Ok(vec![news]))?;
         }
-        let mut labels: Vec<String> = self.state.names.keys().cloned().collect();
-        let importing = self.state.importing.as_ref().map(|importing| importing.label.clone());
-        labels.sort_by_key(|label| importing.as_ref() != Some(label));
-        for label in &labels {
-            add(Some(label), self.advance_registration(label, now))?;
-        }
-        for label in &labels {
-            add(Some(label), self.advance_renewal(label, now))?;
+        for Report { label, news } in self.advance_orders(now)? {
+            add(label.as_deref(), Ok(vec![news]))?;
         }
         match self.advance_transfers(now) {
             Ok(moved) => {
@@ -247,6 +246,7 @@ impl Wallet {
             }
             Err(e) => add(None, Err(e))?,
         }
+        let labels: Vec<String> = self.state.names.keys().cloned().collect();
         for label in &labels {
             add(Some(label), self.advance_purchase(label, now))?;
             add(Some(label), self.advance_sale(label))?;
@@ -263,20 +263,11 @@ impl Wallet {
         Ok(reports)
     }
 
-    /// Creates the free coloured output for the next transfer, and ends the receives that nobody waits for.
+    /// Creates the free coloured output for the next transfer.
     fn advance_outputs(&mut self) -> Result<Vec<News>, WalletError> {
-        // a new free output looks like an unknown one to a wallet that is locked
-        let locked = self.state.restore.as_ref().is_some_and(|restore| restore.locked);
-        let spare = self.state.spare.clone().filter(|_| !locked);
-        let news = spare.map(|spare| self.create_spare(&spare)).transpose()?.flatten();
-        // the call sends the hash of each coloured script, so it waits for the open claims
-        if !self.state.old_receives.is_empty() && self.state.names.values().all(|name| name.attempt.is_none()) {
-            for receive in self.state.old_receives.clone() {
-                self.rgb.end_receive(receive)?;
-            }
-            self.change(|state| state.old_receives.clear())?;
-        }
-        Ok(news.into_iter().collect())
+        // a new free output looks like an unknown one to a restored wallet
+        let spare = self.state.spare.clone().filter(|_| self.state.restore.is_none());
+        Ok(spare.map(|spare| self.create_spare(&spare)).transpose()?.flatten().into_iter().collect())
     }
 
     fn create_spare(&mut self, spare: &Spare) -> Result<Option<News>, WalletError> {
@@ -293,18 +284,6 @@ impl Wallet {
         Ok((count > 0).then_some(News::Did(Deed::Spare { fee })))
     }
 
-    /// Comes before each call that builds a transaction. An output whose token is not imported would be free.
-    pub(crate) fn before_building(&mut self) -> Result<(), WalletError> {
-        self.check()?;
-        if let Some(importing) = &self.state.importing {
-            let label = importing.label.clone();
-            if !self.finish_import()? {
-                return Err(WalletError::ImportFirst(label));
-            }
-        }
-        Ok(())
-    }
-
     /// A new address for bitcoin. Only a restored wallet needs its server, to find its last used address.
     pub fn address(&mut self) -> Result<String, WalletError> {
         self.check()?;
@@ -315,38 +294,22 @@ impl Wallet {
         self.check()?;
         let confirmed = self.free_coins()?.iter().map(|coin| coin.output.value.to_sat()).fold(0, u64::saturating_add);
         let balance = self.rgb.balance()?;
-        let open = self.state.names.values().filter_map(|name| name.attempt.as_ref());
-        let open = open.filter(|attempt| attempt.claim.is_none() && attempt.cancel.is_none());
-        let open = open.filter(|attempt| !self.state.gone.contains_key(&attempt.commit.txid()));
-        let commits = open.filter_map(|attempt| Some(attempt.coin()?.output.value.to_sat()));
         Ok(Money {
             confirmed,
             pending: balance.vanilla.future.saturating_sub(balance.vanilla.settled),
             coloured: balance.colored.future,
-            commits: commits.fold(0, u64::saturating_add),
         })
     }
 
-    /// Creates free coloured outputs.
-    pub fn create_outputs(&mut self, count: u8, fee_rate: Option<u64>) -> Result<u8, WalletError> {
-        Self::check_fee_rate(fee_rate)?;
-        let rate = self.fee_rate(fee_rate)?.ok_or(WalletError::NoFeeRate)?;
-        // a new output would look like an unknown one
-        if self.state.restore.as_ref().is_some_and(|restore| restore.locked) {
-            return Err(WalletError::Locked(self.unknown_outputs()?));
-        }
-        Ok(self.make_outputs(count, SPARE_VALUE, false, rate)?.0)
-    }
-
     /// Creates coloured outputs, with `up_to` only until `count` are free. Gives the number of new ones and the fee.
-    fn make_outputs(
+    pub(crate) fn make_outputs(
         &mut self,
         count: u8,
         value: u64,
         up_to: bool,
         rate: FeeRate,
     ) -> Result<(u8, Option<u64>), WalletError> {
-        self.before_building()?;
+        self.check()?;
         let output = TxOut { value: Amount::from_sat(value), script_pubkey: placeholder() };
         let least = TxOut { value: output.script_pubkey.minimal_non_dust(), ..output.clone() };
         let mut outputs = vec![output; count.into()];
@@ -369,74 +332,71 @@ impl Wallet {
         }
     }
 
-    /// The names that the wallet works for or whose token it has. It shows a name as its own only while the chain
-    /// confirms the claim and the output with the token, or no block has the transaction that sends the token away.
+    /// The names whose token the wallet has or had. It shows a name as its own only while the log gives the name to the
+    /// token and an unspent output of the wallet holds it, or no block has the transaction that sends the token away.
     pub fn status(&mut self, now: u64) -> Result<Vec<NameStatus>, WalletError> {
         self.check()?;
-        let source = self.source()?;
-        let labels: BTreeSet<String> = self.state.names.keys().cloned().collect();
-        let mut names = vec![];
-        for label in labels {
-            let name = self.state.names.get(&label).cloned().unwrap_or_default();
-            let mut work = open_work(&name);
-            work.extend(name.end);
-            let reading = read_name(&*source, &self.root, &label, now);
-            let (state, holder, on_trust_of) = match reading {
-                Ok(reading) => {
-                    let holder = reading.standing.settled.state.holder.map(|h| (h.owner.outpoint, h.expiry));
-                    (Ok(reading.standing.state), holder, reading.on_trust_of)
-                }
-                Err(e) => (Err(e.to_string()), None, None),
-            };
-            // the wallet shows a bought name only after its last check
-            let shown = matches!(state, Ok(NameState::Held | NameState::Grace)) && name.purchase.is_none();
-            let (mut own, mut moved) = (None, false);
-            if let Some((holder, _)) = holder.filter(|_| shown) {
-                let asset_id = name_token(&self.root, &label, holder)?.contract_id().to_string();
-                let transfers = self.rgb.transfers_of(&asset_id)?;
-                let sent = transfers.last().filter(|last| !last.incoming && last.can_confirm());
-                let txid = sent.and_then(|sent| sent.txid.as_deref());
-                let left = txid.map(|txid| self.rgb.is_confirmed(txid)).transpose()?.unwrap_or_default();
-                if !left && self.token_output(&asset_id)?.is_some() {
-                    let bought = |transfer: &Moving| transfer.incoming && transfer.status == TransferStatus::Settled;
-                    (own, moved) = (Some(asset_id), transfers.iter().any(bought));
-                    work.extend(sent.map(|sent| Move::from(sent.clone()).to_string()));
-                }
-            }
-            if own.is_none() && state.is_ok() && name.token.is_some() {
-                work.push("this wallet had the token of the name, and the chain does not show it as the holder".into());
-            }
-            names.push(NameStatus { label, state, holder, own, moved, on_trust_of, work });
+        let labels: Vec<(String, Name)> = self.state.names.clone().into_iter().collect();
+        if labels.is_empty() {
+            return Ok(vec![]);
         }
-        Ok(names)
+        let on_trust_of = self.source()?.server().map(str::to_owned);
+        let names = self.names(now);
+        let mut found = vec![];
+        for (label, name) in labels {
+            let held = names.as_ref().ok().and_then(|names| names.later.names.get(label.as_bytes()));
+            let term = held.map(|held| (held.end, held.last));
+            let is_final = names.as_ref().is_ok_and(|names| names.is_final(label.as_bytes()));
+            let says = names.as_ref().map(|names| names.says(label.as_bytes())).map_err(ToString::to_string);
+            let mut work: Vec<String> = name.end.into_iter().collect();
+            work.extend(name.purchase.as_ref().map(|_| "the wallet waits for the token of the name".into()));
+            // the wallet shows a bought name only after its last check
+            let own = match (&says, &name.purchase, &names) {
+                (Ok(Says::Held(held)), None, Ok(names)) => {
+                    let asset_id = names.token(label.as_bytes(), held)?.to_string();
+                    let own = self.own_token(asset_id, &mut work)?;
+                    own.map(|(asset_id, moved)| Own { asset_id, end: held.end, moved })
+                }
+                _ => None,
+            };
+            if own.is_none() && matches!(says, Ok(Says::Held(_))) && name.token.is_some() {
+                work.push("this wallet had the token of the name, and it does not hold the name any more".into());
+            }
+            found.push(NameStatus { label, says, is_final, term, own, on_trust_of: on_trust_of.clone(), work });
+        }
+        Ok(found)
     }
 
-    /// The unspent output of this wallet that holds a token. After a transfer it is not the output of the claim.
-    pub fn token_output(&mut self, asset_id: &str) -> Result<Option<OutPoint>, WalletError> {
+    /// The token if an output of this wallet holds it, and true if it has moved to the wallet.
+    fn own_token(&mut self, asset_id: String, work: &mut Vec<String>) -> Result<Option<(String, bool)>, WalletError> {
+        let transfers = self.rgb.transfers_of(&asset_id)?;
+        let sent = transfers.last().filter(|last| !last.incoming && last.can_confirm());
+        let txid = sent.and_then(|sent| sent.txid.as_deref());
+        let left = txid.map(|txid| self.rgb.is_confirmed(txid)).transpose()?.unwrap_or_default();
+        if left || self.token_output(&asset_id)?.is_none() {
+            return Ok(None);
+        }
+        work.extend(sent.map(|sent| Move::from(sent.clone()).to_string()));
+        let bought = |transfer: &Moving| transfer.incoming && transfer.status == TransferStatus::Settled;
+        Ok(Some((asset_id, transfers.iter().any(bought))))
+    }
+
+    /// The unspent output of this wallet that holds a token. After a transfer it is not the first coin of the token.
+    pub(crate) fn token_output(&mut self, asset_id: &str) -> Result<Option<OutPoint>, WalletError> {
         self.check()?;
         Ok(self.rgb.token_output(asset_id)?)
     }
-
-    /// The units of an asset that the wallet can send, which is 1 for the token of its name.
-    pub fn token_balance(&self, asset_id: &str) -> Result<u64, WalletError> {
-        Ok(self.rgb.asset_balance(asset_id)?)
-    }
 }
 
-/// The paid root in a contract file, and its network.
-pub(crate) fn read_root(root: &[u8], settings: &Settings) -> Result<(PaidRoot, BitcoinNetwork), WalletError> {
-    let root = PaidRoot::read(root, &settings.root_id, Header::read(root)?.network)?;
-    let network = BitcoinNetwork::try_from(root.network())?;
-    Ok((root, network))
+/// Checks every address of the settings and gives the network of rgb-lib.
+pub(crate) fn check_settings(settings: &Settings) -> Result<BitcoinNetwork, WalletError> {
+    publisher::open_all(&settings.publishers)?;
+    buy::service(settings)?;
+    BitcoinNetwork::try_from(settings.network).map_err(|_| WalletError::Network)
 }
 
-/// Writes the seed and the root into a new or empty folder, after a check of the seed.
-pub(crate) fn new_folder(
-    folder: &Path,
-    root: &[u8],
-    network: BitcoinNetwork,
-    mnemonic: &str,
-) -> Result<(), WalletError> {
+/// Writes the seed into a new or empty folder, after a check of the seed.
+pub(crate) fn new_folder(folder: &Path, network: BitcoinNetwork, mnemonic: &str) -> Result<(), WalletError> {
     NameKeys::from_mnemonic(mnemonic, bitcoin::Network::from(network))?;
     let file = |error: std::io::Error| WalletError::File { path: folder.to_owned(), error: error.to_string() };
     DirBuilder::new().recursive(true).mode(ONLY_OWNER).create(folder).map_err(file)?;
@@ -444,7 +404,6 @@ pub(crate) fn new_folder(
         return Err(WalletError::NotEmpty(folder.to_owned()));
     }
     store::write_seed(&folder.join(SEED), mnemonic)?;
-    store::write_file(&folder.join(ROOT), root)?;
     DirBuilder::new().mode(ONLY_OWNER).create(folder.join(RGB)).map_err(file)
 }
 
@@ -466,28 +425,4 @@ fn fee(tx: &Transaction, coins: &[Coin]) -> Option<u64> {
 /// The fee rate for rgb-lib, which takes whole satoshis.
 pub(crate) fn whole(rate: FeeRate) -> u64 {
     rate.to_sat_per_vb_ceil().max(1)
-}
-
-fn open_work(name: &Name) -> Vec<String> {
-    let mut work = vec![];
-    match &name.attempt {
-        Some(attempt) => {
-            work.push(format!("commit {}", attempt.commit.txid()));
-            work.extend(attempt.claim.iter().map(|claim| format!("claim {}", claim.txid())));
-            work.extend(attempt.cancel.iter().map(|cancel| format!("cancel {}", cancel.txid())));
-        }
-        None if name.wanted => work.push("the registration has no commit yet".into()),
-        None => (),
-    }
-    let claimed = name.attempt.as_ref().is_some_and(|attempt| attempt.claim.is_some() && attempt.cancel.is_none());
-    if claimed || name.purchase.is_some() {
-        work.push("the wallet waits for the token of the name".into());
-    }
-    if let Some(renewal) = &name.renewal {
-        work.push(match &renewal.payment {
-            Some(payment) => format!("renewal {}", payment.tx.txid()),
-            None => "the renewal is not signed yet".into(),
-        });
-    }
-    work
 }

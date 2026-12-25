@@ -1,21 +1,24 @@
-//! `rgb-names wallet`: a wallet in a folder that registers, renews, buys and sells names and publishes their records.
+//! `rgb-names wallet`: a wallet in a folder that buys, renews and sells names and publishes their records.
 use std::fs;
 use std::io::{Write, stderr, stdout};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use bitcoin::{BlockHash, OutPoint, Txid};
+use bitcoin::{BlockHash, Txid};
 use clap::{Args, Subcommand};
-use rgb_names::replay::NameState;
+use rgb_names::offer::Currency;
+use rgb_names::root::ChainNet;
 use rgb_names_chain::Limits;
+use rgb_names_verify::logs::Says;
 use rgb_names_wallet::{
-    Asset, CoreLogin, NameStatus, News, Pause, ReceiveRequest, RenewalRequest, Report, RestoreOrder, SendRequest,
-    SentAsset, Settings, Wait, Wallet, WalletError, store::Sent,
+    Asset, CoreLogin, Kind, NameStatus, News, OrderRequest, OrderStatus, Own, Pause, ReceiveRequest, Report,
+    RestoreOrder, SendRequest, SentAsset, Settings, Wallet, WalletError, store::Sent,
 };
+use rgbstd::ContractId;
 
 use crate::Outcome;
-use crate::root::RootFile;
+use crate::root::{hex32, network};
 
 mod name;
 mod publishers;
@@ -32,8 +35,6 @@ pub enum Command {
     Create(Create),
     /// Create a wallet in a new folder from its seed or its newest backup file, and look for its names
     Restore(Restore),
-    /// Look for names and old commits of the seed that the wallet does not know
-    Find(Find),
     /// Give up the assets that unknown outputs can hold, so that a restored wallet moves assets again
     AcceptLoss(Folder),
     /// Write a new encrypted backup file. Only the newest one is good, and the seed is not in it
@@ -46,13 +47,13 @@ pub enum Command {
     Send(Send),
     /// Take a payment of bitcoin back that has no confirmation: its bitcoin goes to the wallet with a higher fee
     TakeBack(TakeBack),
-    /// Register a readable name that nobody holds: send its commit now; the claim and the token follow with `advance` or `run`
-    Register(Register),
-    /// End the registration of a name before its claim is confirmed, and take the bitcoin of its commit back
+    /// Buy a free name from the operator; the steps that wait for an answer or a block follow with `advance` or `run`
+    Buy(Buy),
+    /// End an order for a name that is not paid yet
     GiveUp(GiveUp),
-    /// Pay more term units for a name, also for the name of another wallet
+    /// Pay the operator for more blocks of a name, also of the name of another wallet
     Renew(Renew),
-    /// The purchase, the sale and the proof of a name
+    /// The purchase from another wallet, the sale and the proof of a name
     #[command(subcommand)]
     Name(name::Command),
     /// Print a free name of the wallet. It is a public key, costs nothing and never ends
@@ -63,9 +64,9 @@ pub enum Command {
     /// The publishers that keep the records of the wallet
     #[command(subcommand)]
     Publishers(publishers::Command),
-    /// Print the names that this wallet holds, with the height until which each one resolves
+    /// Print the names that this wallet holds, with the height at which each term ends
     Names(Folder),
-    /// Print the state of each name and record of the wallet and its open work
+    /// Print the state of each name, order and record of the wallet and its open work
     Status(Folder),
     /// Print the other RGB assets of the wallet
     Assets(Folder),
@@ -84,14 +85,13 @@ impl Command {
         match self {
             Command::Create(create) => create.run(),
             Command::Restore(restore) => restore.run(),
-            Command::Find(find) => find.run(),
             Command::AcceptLoss(folder) => accept_loss(&folder),
             Command::Backup(backup) => backup.run(),
             Command::Address(folder) => line(folder.open()?.address()?),
             Command::Balance(folder) => balance(&folder),
             Command::Send(send) => send.run(),
             Command::TakeBack(back) => back.run(),
-            Command::Register(register) => register.run(),
+            Command::Buy(buy) => buy.run(),
             Command::GiveUp(end) => end.run(),
             Command::Renew(renew) => renew.run(),
             Command::Name(command) => command.run(),
@@ -103,7 +103,7 @@ impl Command {
             Command::Assets(folder) => assets(&folder),
             Command::Receive(receive) => receive.run(),
             Command::SendAsset(send) => send.run(),
-            Command::Advance(folder) => advance(&folder, folder.open()?).map(|_| ()),
+            Command::Advance(folder) => advance(folder.open()?).map(|_| ()),
             Command::Run(run) => run.run(),
         }
     }
@@ -161,19 +161,13 @@ fn sent_asset(wallet: &Wallet, SentAsset { txid, fee }: &SentAsset) -> Outcome {
 }
 
 /// Advances all open work and prints what the wallet did and what it waits for. Gives the wallet for more calls.
-fn advance(folder: &Folder, wallet: Wallet) -> Result<Wallet, Box<dyn std::error::Error>> {
-    work(folder, wallet).map(|(wallet, _)| wallet)
+fn advance(wallet: Wallet) -> Result<Wallet, Box<dyn std::error::Error>> {
+    work(wallet).map(|(wallet, _)| wallet)
 }
 
 /// Advances as `advance` does, and gives the printed reports too.
-pub fn work(folder: &Folder, mut wallet: Wallet) -> Result<(Wallet, Vec<Report>), Box<dyn std::error::Error>> {
-    let mut reports = wallet.advance(now()?)?;
-    if reports.iter().any(|report| report.news == News::Waits(Wait::Start)) {
-        // the lock of the folder ends before the second start
-        drop(wallet);
-        wallet = folder.open()?;
-        reports = wallet.advance(now()?)?;
-    }
+pub fn work(mut wallet: Wallet) -> Result<(Wallet, Vec<Report>), Box<dyn std::error::Error>> {
+    let reports = wallet.advance(now()?)?;
     reports.iter().try_for_each(line)?;
     remind(&wallet, &reports)?;
     Ok((wallet, reports))
@@ -188,17 +182,37 @@ pub fn ask_for_backup(wallet: &Wallet) -> Outcome {
     if wallet.needs_backup()? { line("wallet: an asset moved, so make a new backup file") } else { Ok(()) }
 }
 
+/// A contract ID as hex digits, or as the wallet prints the ID of an asset.
+fn contract(text: &str) -> Result<[u8; 32], String> {
+    let id = |_| text.parse::<ContractId>().map(|id| id.to_byte_array());
+    hex32(text).or_else(id).map_err(|_| "expected a contract ID".into())
+}
+
+fn currency(text: &str) -> Result<Currency, String> {
+    Currency::parse(text).or_else(|_| contract(text).map(Currency::Asset)).map_err(|e| format!("{e}, or bitcoin"))
+}
+
+/// A server of another chain as `CHAIN=URL`.
+fn chain(text: &str) -> Result<(u64, String), String> {
+    let (id, url) = text.split_once('=').ok_or("expected CHAIN=URL")?;
+    Ok((id.parse().map_err(|_| "expected the number of a chain")?, url.to_owned()))
+}
+
 /// The root of a new wallet and the servers that it uses.
 #[derive(Args)]
 struct NewWallet {
     #[command(flatten)]
     folder: Folder,
-    #[command(flatten)]
-    root: RootFile,
+    /// Contract ID of the root, which is the first log of the operator
+    #[arg(long, value_name = "HEX", value_parser = hex32)]
+    root_id: [u8; 32],
+    /// Network of the root
+    #[arg(long, value_name = "NAME", value_parser = network)]
+    network: ChainNet,
     /// Electrum server
     #[arg(long, value_name = "HOST:PORT")]
     electrum: String,
-    /// Trust the Electrum server to show that a name is free
+    /// Trust the Electrum server to show every payment of a log coin
     #[arg(long)]
     trust_electrum: bool,
     /// RPC interface of an own Bitcoin Core with -txindex and -blockfilterindex, which shows the state of names
@@ -207,29 +221,37 @@ struct NewWallet {
     /// File with user:password for Bitcoin Core, such as its cookie file
     #[arg(long, value_name = "FILE", requires = "core")]
     core_login: Option<PathBuf>,
+    /// Address of the program of the operator, which sells names
+    #[arg(long, value_name = "URL")]
+    operator: Option<String>,
+    /// Server of another chain on which an asset is locked, as CHAIN=URL; repeat it for each chain
+    #[arg(long = "chain", value_name = "CHAIN=URL", value_parser = chain)]
+    chains: Vec<(u64, String)>,
     /// RGB proxy that passes transfers on
     #[arg(long, value_name = "URL")]
     rgb_proxy: Option<String>,
-    /// Publisher for the records of the wallet: the address of its interface, or a folder; repeat it for each publisher
+    /// Publisher for the logs and for the records of the wallet: the address of its interface, or a folder for the
+    /// records only; repeat it for each publisher. A payment to an operator needs the logs from two publishers
     #[arg(long = "publisher", value_name = "URL|FOLDER")]
     publishers: Vec<String>,
 }
 
 impl NewWallet {
-    /// The contract file of the root and the settings.
-    fn read(self) -> Result<(Folder, Vec<u8>, Settings), Box<dyn std::error::Error>> {
-        let (root, contract) = self.root.read_with_bytes()?;
+    fn read(self) -> Result<(Folder, Settings), Box<dyn std::error::Error>> {
         let core = self.core.zip(self.core_login);
         let core = core.map(|(url, login)| Ok::<_, std::io::Error>(CoreLogin { url, login: fs::canonicalize(login)? }));
         let settings = Settings {
-            root_id: root.contract_id(),
+            root_id: self.root_id,
+            network: self.network,
             electrum: self.electrum,
             trust_electrum: self.trust_electrum,
             core: core.transpose()?,
+            operator: self.operator,
+            chains: self.chains.into_iter().collect(),
             rgb_proxy: self.rgb_proxy,
             publishers: self.publishers.iter().map(|text| publishers::address(text)).collect::<Result<_, _>>()?,
         };
-        Ok((self.folder, contract, settings))
+        Ok((self.folder, settings))
     }
 }
 
@@ -244,9 +266,9 @@ pub struct Create {
 
 impl Create {
     fn run(self) -> Outcome {
-        let (folder, root, settings) = self.new.read()?;
+        let (folder, settings) = self.new.read()?;
         let folder: &Path = &folder.path;
-        Wallet::create(folder, &root, &settings, self.seed.as_deref())?;
+        Wallet::create(folder, &settings, self.seed.as_deref())?;
         line(format_args!("created the wallet in {}. Keep a copy of its file seed", folder.display()))
     }
 }
@@ -258,57 +280,29 @@ pub struct Restore {
     /// File with the mnemonic of the wallet, which only its owner can read
     #[arg(long, value_name = "FILE")]
     seed: PathBuf,
-    /// A name of the wallet, without a domain; repeat it for each name, because the seed does not show them
-    #[arg(long = "name", value_name = "NAME")]
-    names: Vec<String>,
-    /// The newest backup file; without it only names that the wallet claimed and never moved come back
+    /// The newest backup file; without it only names come back that the wallet bought from the operator and never moved
     #[arg(long, value_name = "FILE", requires = "password")]
     backup: Option<PathBuf>,
     /// File with the password of the backup file in its first line, which only its owner can read
     #[arg(long = "password-file", value_name = "FILE", requires = "backup", id = "password")]
     password: Option<PathBuf>,
-    #[command(flatten)]
-    fee: Fee,
 }
 
 impl Restore {
     fn run(self) -> Outcome {
-        let (folder, root, settings) = self.new.read()?;
+        let (folder, settings) = self.new.read()?;
         let backup = self.backup.as_deref().zip(self.password.as_deref());
-        let order = RestoreOrder { seed: &self.seed, labels: &self.names, backup, fee_rate: self.fee.fee_rate };
-        Wallet::restore(&folder.path, &root, &settings, &order, now()?)?;
+        Wallet::restore(&folder.path, &settings, &RestoreOrder { seed: &self.seed, backup })?;
         line(format_args!("created the wallet in {}. Use only this folder from now on", folder.path.display()))?;
-        let (mut wallet, reports) = work(&folder, folder.open()?)?;
+        let (mut wallet, reports) = work(folder.open()?)?;
         // a wallet that waits for its server has nothing to show yet
         let waits = |report: &Report| matches!(report.news, News::Failed(WalletError::ServerLate { .. }));
         if reports.iter().any(waits) { Ok(()) } else { status(&mut wallet) }
     }
 }
 
-#[derive(Args)]
-pub struct Find {
-    #[command(flatten)]
-    folder: Folder,
-    /// Names without a domain
-    names: Vec<String>,
-    #[command(flatten)]
-    fee: Fee,
-}
-
-impl Find {
-    fn run(self) -> Outcome {
-        let mut wallet = self.folder.open()?;
-        wallet.find(&self.names, self.fee.fee_rate, now()?)?;
-        advance(&self.folder, wallet).map(|_| ())
-    }
-}
-
 fn accept_loss(folder: &Folder) -> Outcome {
-    let loss = folder.open()?.accept_loss(now()?)?;
-    for label in &loss.labels {
-        line(format_args!("{label}: its state is unknown, and the wallet does not look for it any more"))?;
-    }
-    for output in &loss.outputs {
+    for output in folder.open()?.accept_loss(now()?)? {
         line(format_args!("the wallet can spend the output {output} now"))?;
     }
     line("the wallet moves assets again")
@@ -340,8 +334,7 @@ fn balance(folder: &Folder) -> Outcome {
     let money = folder.open()?.balance()?;
     line(format_args!("confirmed: {} sat", money.confirmed))?;
     line(format_args!("not confirmed: {} sat", money.pending))?;
-    line(format_args!("on coloured outputs: {} sat", money.coloured))?;
-    line(format_args!("in open commits: {} sat", money.commits))
+    line(format_args!("on coloured outputs: {} sat", money.coloured))
 }
 
 #[derive(Args)]
@@ -402,23 +395,44 @@ struct HigherFee {
     fee_rate: Option<u64>,
 }
 
+/// The wanted blocks and what the wallet pays for them.
 #[derive(Args)]
-pub struct Register {
-    #[command(flatten)]
-    folder: Folder,
-    /// The name to register, without a domain
-    name: String,
+struct Order {
+    /// Blocks to pay
+    #[arg(long, value_name = "BLOCKS")]
+    term: u32,
+    /// `bitcoin`, or the contract ID of the asset
+    #[arg(long, value_name = "bitcoin|ID", value_parser = currency)]
+    currency: Currency,
+    /// Pay no more than this amount, in satoshis or in the smallest unit of the asset
+    #[arg(long, value_name = "AMOUNT")]
+    at_most: Option<u64>,
     #[command(flatten)]
     fee: Fee,
 }
 
-impl Register {
+impl Order {
+    fn open(self, folder: &Folder, name: &str, kind: Kind) -> Outcome {
+        let mut wallet = folder.open()?;
+        let Order { term, currency, at_most, fee: Fee { fee_rate } } = self;
+        wallet.order(&OrderRequest { name, term, currency, kind, fee_rate, at_most }, now()?)?;
+        advance(wallet).map(|_| ())
+    }
+}
+
+#[derive(Args)]
+pub struct Buy {
+    #[command(flatten)]
+    folder: Folder,
+    /// The name to buy, without a domain
+    name: String,
+    #[command(flatten)]
+    order: Order,
+}
+
+impl Buy {
     fn run(self) -> Outcome {
-        let (mut wallet, now) = (self.folder.open()?, now()?);
-        if let Some(payment) = wallet.register(&self.name, self.fee.fee_rate, now)? {
-            line(format_args!("the claim pays at most {payment} sat"))?;
-        }
-        advance(&self.folder, wallet).map(|_| ())
+        self.order.open(&self.folder, &self.name, Kind::Sale)
     }
 }
 
@@ -426,17 +440,14 @@ impl Register {
 pub struct GiveUp {
     #[command(flatten)]
     folder: Folder,
-    /// The name whose registration ends, without a domain
+    /// The name of the order, without a domain
     name: String,
-    #[command(flatten)]
-    fee: HigherFee,
 }
 
 impl GiveUp {
     fn run(self) -> Outcome {
-        let mut wallet = self.folder.open()?;
-        wallet.give_up(&self.name, self.fee.fee_rate)?;
-        advance(&self.folder, wallet).map(|_| ())
+        self.folder.open()?.give_up(&self.name)?;
+        line(format_args!("{}: the order has ended, and the wallet paid nothing", self.name))
     }
 }
 
@@ -446,32 +457,16 @@ pub struct Renew {
     folder: Folder,
     /// The name to renew, without a domain
     name: String,
-    /// Term units to pay
-    #[arg(long, value_name = "NUMBER")]
-    units: u64,
-    /// Output of the holder; a name of another wallet needs it
-    #[arg(long, value_name = "TXID:VOUT")]
-    holder: Option<OutPoint>,
-    /// Pay also if the payment can confirm too late and is lost then
-    #[arg(long)]
-    accept_late: bool,
+    /// Contract ID of the token of the name; the name of another wallet needs it
+    #[arg(long, value_name = "ID", value_parser = contract)]
+    token: Option<[u8; 32]>,
     #[command(flatten)]
-    fee: Fee,
+    order: Order,
 }
 
 impl Renew {
     fn run(self) -> Outcome {
-        let (mut wallet, now) = (self.folder.open()?, now()?);
-        let Renew { units, holder, accept_late, .. } = self;
-        let request = RenewalRequest { units, holder, accept_late, fee_rate: self.fee.fee_rate };
-        let quote = wallet.renew(&self.name, &request, now)?;
-        if quote.units < units {
-            line(format_args!("{} of {units} term units are paid, because more units buy nothing", quote.units))?;
-        }
-        if quote.cut > 0 {
-            line(format_args!("the maximum term ahead cuts {} blocks of the last term unit", quote.cut))?;
-        }
-        advance(&self.folder, wallet).map(|_| ())
+        self.order.open(&self.folder, &self.name, Kind::Renewal { token: self.token })
     }
 }
 
@@ -487,11 +482,16 @@ pub struct Alias {
 /// The seed alone does not bring back a name whose token has moved.
 const MOVED: &str = "the seed alone does not bring this name back, only a new backup file does";
 
+/// How far the sale or the renewal of a held name is.
+fn stage(is_final: bool) -> &'static str {
+    if is_final { "final" } else { "working, final with the next append" }
+}
+
 fn names(folder: &Folder) -> Outcome {
     let mut wallet = folder.open()?;
-    for NameStatus { label, holder, own, moved, .. } in wallet.status(now()?)? {
-        if let Some((asset_id, (_, expiry))) = own.zip(holder) {
-            line(format_args!("{label}: until height {expiry}, token {asset_id}"))?;
+    for NameStatus { label, is_final, own, .. } in wallet.status(now()?)? {
+        if let Some(Own { asset_id, end, moved }) = own {
+            line(format_args!("{label}: until height {end}, {}, token {asset_id}", stage(is_final)))?;
             if moved {
                 line(format_args!("{label}: {MOVED}"))?;
             }
@@ -569,27 +569,27 @@ impl SendAsset {
 }
 
 fn status(wallet: &mut Wallet) -> Outcome {
-    for NameStatus { label, state, holder, own, moved, on_trust_of, work } in wallet.status(now()?)? {
-        let state = match (state, holder) {
-            (Ok(NameState::Held), Some((holder, expiry))) => format!("held by {holder} until height {expiry}"),
-            (Ok(NameState::Grace), Some((holder, expiry))) => {
-                format!("in the grace period of {holder} after height {expiry}")
-            }
-            (Ok(NameState::Free), _) => "free".into(),
-            (Ok(_), _) => "pending".into(),
-            (Err(why), _) => format!("unknown: {why}"),
+    for NameStatus { label, says, is_final, term, own, on_trust_of, work } in wallet.status(now()?)? {
+        let says = match says {
+            Ok(says @ Says::Held(_)) => format!("{says}, {}", stage(is_final)),
+            Ok(says) => says.to_string(),
+            Err(why) => format!("unknown: {why}"),
         };
-        let trust = on_trust_of.map(|server| format!(", on trust of {server}")).unwrap_or_default();
-        line(format_args!("{label}: {state}{trust}"))?;
-        if let Some(asset_id) = own {
+        let term = term.map(|(end, last)| format!(", term until height {end}, grace period until height {last}"));
+        let trust = on_trust_of.map(|server| format!(", on trust of {server}"));
+        line(format_args!("{label}: {says}{}{}", term.unwrap_or_default(), trust.unwrap_or_default()))?;
+        if let Some(Own { asset_id, moved, .. }) = own {
             line(format_args!("{label}: this wallet holds the name with the token {asset_id}"))?;
-        }
-        if moved {
-            line(format_args!("{label}: {MOVED}"))?;
+            if moved {
+                line(format_args!("{label}: {MOVED}"))?;
+            }
         }
         for work in work {
             line(format_args!("{label}: {work}"))?;
         }
+    }
+    for OrderStatus { number, name, state } in wallet.orders() {
+        line(format_args!("{name}: order {number}, {state}"))?;
     }
     let unchecked: Vec<String> = wallet.unchecked_labels()?.into_iter().collect();
     if !unchecked.is_empty() {

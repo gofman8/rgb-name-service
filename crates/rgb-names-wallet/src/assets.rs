@@ -5,13 +5,13 @@ use bitcoin::{Amount, Psbt, Txid};
 use rgb_lib::no_wallet::script_buf_from_recipient_id;
 use rgb_lib::wallet::{Invoice, InvoiceData, Recipient, WitnessData};
 use rgb_lib::{Assignment, ReceiveAmountPolicy, TransferStatus};
-use rgb_names::token;
+use rgb_names::{label, token};
 
 use crate::error::WalletError;
 use crate::report::{Deed, Move, News, Report, Wait};
 use crate::rgb::{Moving, ReceiveOrder, SPARE_VALUE, Target};
 use crate::store::Spare;
-use crate::transactions::OWNER_VALUE;
+use crate::transactions::ASSET_VALUE;
 use crate::wallet::{Wallet, whole};
 
 /// The details of the token of a name start with this text, for every root.
@@ -118,11 +118,19 @@ impl Wallet {
     /// The labels of received assets that look like tokens of names of the root and that no work of this wallet asked
     /// for. Anybody can issue such an asset, so only [`Wallet::accept`] tells if one is the token of the name.
     pub fn unchecked_labels(&self) -> Result<BTreeSet<String>, WalletError> {
-        let own = token::details(&self.root.contract_id(), "");
+        let own = token::details(&self.settings.root_id, "");
         let tokens = self.rgb.assets()?.uda.unwrap_or_default();
-        let labels = tokens.iter().filter_map(|uda| uda.details.as_deref()?.strip_prefix(&own));
-        let labels = labels.filter(|label| self.root.check_label(label).is_ok());
-        Ok(labels.filter(|label| !self.state.names.contains_key(*label)).map(str::to_owned).collect())
+        let mut labels = BTreeSet::new();
+        for uda in tokens {
+            let Some(label) = uda.details.as_deref().and_then(|details| details.strip_prefix(&own)) else { continue };
+            let is_ordered = self.orders.values().any(|order| order.name == label);
+            // the wallet makes a token before the log gives it a name
+            let is_known = self.state.names.contains_key(label) || is_ordered;
+            if !is_known && label::check_form(label).is_ok() && uda.balance.settled > 0 {
+                labels.insert(label.to_owned());
+            }
+        }
+        Ok(labels)
     }
 
     /// Gives an invoice for another asset. [`Wallet::advance`] takes the transfer further.
@@ -134,7 +142,7 @@ impl Wallet {
         if blind {
             self.before_moving(now)?
         } else {
-            self.before_building()?
+            self.check()?
         }
         // for the output that the wallet creates when the asset arrives
         self.change(|state| state.receive_rate = fee_rate.or(state.receive_rate))?;
@@ -199,7 +207,7 @@ impl Wallet {
         let witness = script_buf_from_recipient_id(invoice.recipient_id.clone())?;
         let to = Recipient {
             recipient_id: invoice.recipient_id,
-            witness_data: witness.map(|_| WitnessData { amount_sat: OWNER_VALUE, blinding: None }),
+            witness_data: witness.map(|_| WitnessData { amount_sat: ASSET_VALUE, blinding: None }),
             assignment,
             transport_endpoints: invoice.transport_endpoints,
             public_key: invoice.public_key,
@@ -207,7 +215,7 @@ impl Wallet {
             expiration_timestamp: invoice.expiration_timestamp,
         };
         let rate = whole(rate);
-        let needed = TRANSFER_SIZE.saturating_mul(rate).saturating_add(OWNER_VALUE).max(SPARE_VALUE);
+        let needed = TRANSFER_SIZE.saturating_mul(rate).saturating_add(ASSET_VALUE).max(SPARE_VALUE);
         let begun = self.rgb.begin_transfer(asset_id.clone(), to, expiry, proxy, rate);
         if matches!(begun, Err(rgb_lib::Error::InsufficientAssignments { .. })) {
             return Err(self.missing_units(&asset_id)?);
@@ -226,7 +234,7 @@ impl Wallet {
     }
 
     /// Why the wallet cannot send so many units of an asset now.
-    fn missing_units(&self, asset_id: &str) -> Result<WalletError, WalletError> {
+    pub(crate) fn missing_units(&self, asset_id: &str) -> Result<WalletError, WalletError> {
         let (free, all) = self.rgb.units(asset_id)?;
         let transfers = self.rgb.transfers_of(asset_id)?;
         let mut open = transfers.iter().filter(|transfer| transfer.is_open() && transfer.txid.is_some());
@@ -310,7 +318,7 @@ impl Wallet {
         if published.is_empty() && !before.iter().any(Moving::can_confirm) {
             return Ok(reports);
         }
-        // a wrong clock would end the receives that protect the owner outputs
+        // a wrong clock would end an open transfer too early
         self.tip(now)?;
         let result = self.rgb.refresh()?;
         let labels = self.labels_of_transfers()?;
@@ -351,7 +359,7 @@ impl Wallet {
         for (label, name) in &self.state.names {
             let bought = name.purchase.as_ref().map(|purchase| &purchase.token);
             for token in name.token.iter().chain(bought) {
-                let transfers = self.rgb.transfers_of(&token.asset_id)?;
+                let transfers = self.rgb.transfers_of(token)?;
                 labels.extend(transfers.into_iter().map(|transfer| (transfer.batch, label.clone())));
             }
         }

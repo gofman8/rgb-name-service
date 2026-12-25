@@ -4,13 +4,15 @@ use std::fmt;
 use bitcoin::{OutPoint, Txid};
 use rgb_lib::TransferStatus;
 use rgb_names::clock::UnixTime;
-use rgb_names::replay::{NameState, NoEffect};
 use rgb_names::select::NoNumber;
+use rgb_names_verify::logs::Says;
 
-use crate::decide::Reason;
 use crate::error::{WalletError, list};
+use crate::offer::OfferFault;
+use crate::order::{Entry, LineOf};
 use crate::publisher::PublisherError;
-use crate::rules::RenewalRefusal;
+use crate::rgb::check::asset_id;
+use crate::service::{NoAnswer, Reason};
 
 /// One line about one name, or about the whole wallet if it has no label.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,72 +33,40 @@ pub enum News {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Deed {
-    Commit {
-        txid: Txid,
-        fee: u64,
-    },
-    Claim {
-        txid: Txid,
-        value: u64,
-        fee: u64,
-    },
-    Cancel {
-        txid: Txid,
-        fee: u64,
-        reason: Reason,
-    },
-    /// The token is in the wallet.
-    Import {
-        asset_id: String,
-        expiry: u64,
-    },
+    /// The token of a name of the seed is in the wallet again.
+    Import { asset_id: String, end: u32 },
+    /// The wallet made a token for a name that it orders.
+    Token { asset_id: String },
+    /// The wallet keeps a signed offer.
+    Offer { amount: u64, currency: String, end: u32, pay_until: u32 },
+    /// The operator took the payment.
+    Accepted(Txid),
+    /// The operator refused the payment, so its money is free again.
+    Refused { txid: Txid, why: Reason },
+    /// The operator gave no clear answer in time, so the money of the payment is free again.
+    Silence { txid: Txid, until: u32 },
+    /// The entry has the confirmation depth.
+    Works { asset_id: String, end: u32 },
+    /// The next append has the entry too.
+    Final { end: u32 },
+    /// The operator paid the money back.
+    Refunded(Txid),
     /// The wallet has a free coloured output for the next transfer.
-    Spare {
-        fee: Option<u64>,
-    },
-    Renewal {
-        txid: Txid,
-        units: u64,
-        value: u64,
-        fee: u64,
-    },
-    Renewed {
-        expiry: u64,
-    },
+    Spare { fee: Option<u64> },
     /// The transaction that took a payment back is confirmed.
     Back(Txid),
     /// A payment without the input that is gone.
-    Rebuilt {
-        txid: Txid,
-        before: Txid,
-        fee: u64,
-    },
-    /// The bitcoin of a commit from before the restore goes back to the wallet.
-    Sweep {
-        txid: Txid,
-        value: u64,
-        fee: u64,
-    },
+    Rebuilt { txid: Txid, before: Txid, fee: u64 },
     /// The transfer of an asset has a new status.
     Transfer(Move),
     /// The token of a bought name arrived, and the state of the name is good.
-    Bought {
-        asset_id: String,
-        expiry: u64,
-    },
+    Bought { asset_id: String, end: u32 },
     /// The token of the name is on an output of another wallet.
-    Sold {
-        txid: String,
-    },
+    Sold { txid: String },
     /// At least one publisher keeps the new record.
-    Published {
-        seq: u64,
-        expires: u64,
-    },
+    Published { seq: u64, expires: u64 },
     /// At least one publisher keeps a record that ends all earlier ones.
-    Withdrawn {
-        seq: u64,
-    },
+    Withdrawn { seq: u64 },
 }
 
 /// A transfer of an asset between this wallet and another one.
@@ -110,56 +80,76 @@ pub struct Move {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Wait {
-    /// The commit has no confirmation.
-    Commit(Txid),
-    /// The claim can be sent at this chain tip.
-    Age {
-        from: u64,
+    /// The answer of the log about the name.
+    Log(Says),
+    /// No publisher or too few of them gave the log.
+    NoLog(String),
+    /// The payment has no confirmation.
+    Payment(Txid),
+    /// The operator program gave no clear answer.
+    Operator(NoAnswer),
+    /// The same order can be good later.
+    Later(Reason),
+    /// The answer to a payment is not clear. At this height it counts as a no.
+    Answer {
+        until: u32,
+        why: NoAnswer,
     },
-    State(NameState),
-    Unknown(String),
-    Claim(Txid),
-    Cancel(Txid),
+    /// No append has the entry yet.
+    Entry {
+        until: u32,
+    },
+    /// The append with the entry waits for the confirmation depth.
+    Append(Txid),
+    /// The name works until this height, and its sale is final with the next append.
+    NextAppend {
+        end: u32,
+    },
+    /// The last append block has passed without the entry and without a refund.
+    Broken {
+        until: u32,
+    },
+    /// The log does not have what the offer promises.
+    WrongEntry(Entry),
+    /// The operator shows an append without the line of the offer.
+    WrongAppend {
+        txid: Txid,
+        line: LineOf,
+    },
+    /// Somebody can still send the refused payment.
+    Refused(Txid),
+    /// Somebody sent the refused payment, and the operator has not paid it back. Without a height it has no block yet.
+    SentAnyway {
+        txid: Txid,
+        height: Option<u32>,
+    },
+    /// The refund is not in the wallet yet.
+    Refund(Txid),
+    /// The operator paid less back than it got.
+    SmallRefund {
+        txid: Txid,
+        amount: u64,
+        wanted: u64,
+    },
     /// The confirmation depth is reached at this chain tip.
     Depth {
         at: u64,
     },
     FeeRate,
-    Money {
-        needed: u64,
-        available: u64,
-    },
-    /// The same for the free coloured output of the next transfer.
+    /// The bitcoin is missing for the free coloured output of the next transfer.
     SpareMoney {
         needed: u64,
         available: u64,
     },
-    /// The Electrum server does not show the owner output yet.
-    OwnerOutput,
-    Renewal(Txid),
-    /// Without a rate of the user the fee of the transaction does not follow the estimate, in sat/vB, any further.
-    HighFee {
-        txid: Txid,
-        estimate: u64,
-    },
-    /// The source does not show the bitcoin that the commit spends.
-    Unseen(Txid),
-    /// The renewal can confirm too late.
-    Confirmation {
-        left: u64,
-        last: u64,
-    },
-    /// The owner output lies behind unused scripts, and rgb-lib shows it after the next [`crate::Wallet::open`].
-    Start,
-    /// The transaction spends a commit from before the restore, so it can be a claim of this wallet.
-    ClaimOnItsWay(Txid),
+    /// The Electrum server does not show the output with the token yet.
+    TokenOutput,
     /// Each output can hold an asset that the wallet does not know.
     UnknownOutputs(Vec<OutPoint>),
     Transfer(Move),
     /// The accepted transaction with the token is not in the mempool any more.
     LateToken(String),
-    /// The chain does not show this wallet as the holder, so it signs no record.
-    Holder(OutPoint),
+    /// The log gives the name to this token of another wallet, so the wallet signs no record.
+    Holder(String),
     /// The user has to accept the number of the next text.
     Jump {
         seq: u64,
@@ -183,16 +173,38 @@ pub enum Wait {
 impl News {
     /// True if an asset came or left, so that an older backup file is not good any more.
     pub fn moves_asset(&self) -> bool {
-        matches!(self, News::Did(Deed::Import { .. } | Deed::Transfer(_) | Deed::Bought { .. } | Deed::Sold { .. }))
+        matches!(
+            self,
+            News::Did(
+                Deed::Import { .. }
+                    | Deed::Transfer(_)
+                    | Deed::Bought { .. }
+                    | Deed::Sold { .. }
+                    | Deed::Accepted(_)
+                    | Deed::Refunded(_)
+            )
+        )
     }
 
     /// What can take the work further.
     pub fn pause(&self) -> Pause {
         match self {
-            News::Waits(Wait::Unknown(_) | Wait::FeeRate | Wait::OwnerOutput | Wait::Start) => Pause::None,
-            News::Waits(Wait::Publisher { .. } | Wait::Publishers(_) | Wait::Round | Wait::Record { .. }) => {
-                Pause::Minute
-            }
+            News::Waits(Wait::FeeRate | Wait::TokenOutput | Wait::Answer { .. }) => Pause::None,
+            News::Waits(
+                Wait::Publisher { .. }
+                | Wait::Publishers(_)
+                | Wait::Round
+                | Wait::Record { .. }
+                | Wait::NoLog(_)
+                | Wait::Operator(_)
+                | Wait::Later(_)
+                | Wait::Entry { .. }
+                | Wait::Broken { .. }
+                | Wait::WrongAppend { .. }
+                | Wait::WrongEntry(_)
+                | Wait::SentAnyway { .. }
+                | Wait::SmallRefund { .. },
+            ) => Pause::Minute,
             News::Waits(Wait::Transfer(transfer)) if transfer.status != TransferStatus::WaitingConfirmations => {
                 Pause::None
             }
@@ -215,39 +227,36 @@ pub enum Pause {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum End {
-    /// The name is held by another wallet.
-    Held {
-        expiry: u64,
+    /// The log does not say that the name is free, so the wallet pays nothing.
+    Taken(Says),
+    /// The name has another token or its last grace block has passed, so the wallet pays no renewal.
+    NotRenewable(Says),
+    /// The operator refuses the order.
+    Operator(Reason),
+    /// The operator does not take this currency.
+    NoCurrency(String),
+    /// The price is above the limit of the user.
+    Price {
+        price: u64,
+        most: u64,
     },
-    /// Another claim took effect after the commit.
-    Rival,
-    /// Someone held the name since the order, so the premium starts again.
-    Released,
-    /// The claim confirmed without an effect.
-    Claim(NoEffect),
-    /// The claim took effect, but its term and the grace period are over.
-    Over,
-    /// The bitcoin of the commit does not exist any more.
-    Commit(Txid),
+    Offer(OfferFault),
+    /// The operator named the invoice of an earlier offer again.
+    UsedInvoice,
+    /// The refused payment can never confirm.
+    Free(Txid),
     /// The bitcoin that the transaction spends does not exist any more.
     Gone(Txid),
     /// The source does not show the bitcoin that the transaction spends, which proves nothing.
     Unseen(Txid),
-    /// The same for the commit of a registration that the user gave up.
-    UnseenCommit(Txid),
     /// The payment confirmed, and not the transaction that takes it back.
     Paid(Txid),
     /// Another transaction spent the bitcoin of a payment from the backup file.
     OldPayment(Txid),
-    /// The user gave the registration up.
+    /// The user gave the order up.
     GivenUp,
-    Renewal(RenewalRefusal),
-    /// The renewal confirmed without an effect.
-    RenewalLost(NoEffect),
     /// The lost wallet may have carried out the order of the backup file.
     OldOrder,
-    /// The owner output of the last claim is spent or belongs to another wallet.
-    Moved,
     /// Nobody paid the invoice for the token in time.
     NoToken,
     /// Another transaction spent the token before the one that the wallet accepted.
@@ -258,8 +267,10 @@ pub enum End {
         found: Option<String>,
         expected: String,
     },
-    /// The token arrived, but the name has another holder or none.
-    BoughtLate(NameState),
+    /// The token arrived, but the log does not give it the name any more.
+    BoughtLate(Says),
+    /// The token arrived, but the log gives the name to this one.
+    NewToken(String),
     /// The token arrived with a history that a verifier refuses.
     NoProof(String),
     Number(NoNumber),
@@ -291,41 +302,43 @@ impl fmt::Display for News {
 impl fmt::Display for Deed {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Deed::Commit { txid, fee } => write!(f, "sent the commit {txid} with a fee of {fee} sat"),
-            Deed::Claim { txid, value, fee } => {
-                write!(f, "sent the claim {txid}, which pays {value} sat, with a fee of {fee} sat")
+            Deed::Import { asset_id, end } => {
+                write!(f, "the wallet has the token {asset_id} of the name again, whose term ends at height {end}")
             }
-            Deed::Cancel { txid, fee, reason } => {
-                write!(f, "sent {txid} with a fee of {fee} sat, which takes the bitcoin of the commit back: {reason}")
+            Deed::Token { asset_id } => write!(f, "made the token {asset_id} for the name"),
+            Deed::Offer { amount, currency, end, pay_until } => write!(
+                f,
+                "the operator offers the name up to height {end} for {amount} {}, to pay before block {pay_until}",
+                unit(currency)
+            ),
+            Deed::Accepted(txid) => write!(f, "the operator accepted the payment {txid}"),
+            Deed::Refused { txid, why } => {
+                write!(f, "the operator refused the payment {txid}: {why}. The wallet can spend its money again")
             }
-            Deed::Import { asset_id, expiry } => {
-                write!(f, "the name is registered until height {expiry}, and the wallet holds its token {asset_id}")
+            Deed::Silence { txid, until } => write!(
+                f,
+                "no answer to the payment {txid} came before the last payment block {until}. The wallet can spend its \
+                 money again"
+            ),
+            Deed::Works { asset_id, end } => {
+                write!(f, "the name works until height {end}, and the wallet holds its token {asset_id}")
             }
+            Deed::Final { end } => write!(f, "the term up to height {end} is final"),
+            Deed::Refunded(txid) => write!(f, "the operator paid the money back with {txid}"),
             Deed::Spare { fee } => {
                 f.write_str("created a free coloured output for the next transfer")?;
                 fee.iter().try_for_each(|fee| write!(f, ", with a fee of {fee} sat"))
             }
-            Deed::Renewal { txid, units, value, fee } => {
-                write!(
-                    f,
-                    "sent the renewal {txid}, which pays {value} sat for {units} term units, with a fee of {fee} sat"
-                )
-            }
-            Deed::Renewed { expiry } => write!(f, "the renewal took effect: the name resolves until height {expiry}"),
             Deed::Back(txid) => write!(f, "the transaction {txid} brought the bitcoin of a payment back"),
             Deed::Rebuilt { txid, before, fee } => write!(
                 f,
                 "sent {txid} with a fee of {fee} sat in the place of {before}, which can never confirm: one of its \
                  inputs does not exist any more"
             ),
-            Deed::Sweep { txid, value, fee } => write!(
-                f,
-                "sent {txid} with a fee of {fee} sat, which takes {value} sat of a commit from before the restore back"
-            ),
             Deed::Transfer(transfer) => write!(f, "{transfer}"),
-            Deed::Bought { asset_id, expiry } => write!(
+            Deed::Bought { asset_id, end } => write!(
                 f,
-                "the wallet bought the name, which resolves until height {expiry}, and holds its token {asset_id}. The \
+                "the wallet bought the name, which works until height {end}, and holds its token {asset_id}. The \
                  seed alone does not bring this name back: only a new backup file does"
             ),
             Deed::Sold { txid } => write!(f, "the name is sold: its token left the wallet with {txid}"),
@@ -365,42 +378,69 @@ impl fmt::Display for Move {
 impl fmt::Display for Wait {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Wait::Commit(txid) => write!(f, "the commit {txid} has no confirmation"),
-            Wait::Age { from } => write!(f, "the commit is too young, the claim follows at height {from}"),
-            Wait::State(NameState::Free) => f.write_str("the name is free"),
-            Wait::State(NameState::Pending) => f.write_str("the state of the name is pending"),
-            Wait::State(NameState::Held) => f.write_str("the name is held"),
-            Wait::State(NameState::Grace) => f.write_str("the name is in its grace period"),
-            Wait::Unknown(why) => write!(f, "the state of the name is unknown: {why}"),
-            Wait::Claim(txid) => write!(f, "the claim {txid} has no confirmation"),
-            Wait::Cancel(txid) => write!(f, "the transaction {txid} has no confirmation"),
+            Wait::Log(says) => write!(f, "the log says {says} for this name"),
+            Wait::NoLog(why) => f.write_str(why),
+            Wait::Payment(txid) => write!(f, "the payment {txid} has no confirmation"),
+            Wait::Operator(why) => write!(f, "{why}"),
+            Wait::Later(why) => write!(f, "the operator does not sell the name now: {why}"),
+            Wait::Answer { until, why } => {
+                write!(f, "the payment has no clear answer, and at height {until} this counts as a no: {why}")
+            }
+            Wait::Entry { until } => write!(f, "the operator has time up to block {until} to write the entry"),
+            Wait::Append(txid) => write!(f, "the append {txid} has the entry and waits for the confirmation depth"),
+            Wait::NextAppend { end } => {
+                write!(f, "the name works until height {end}, and this is final with the next append")
+            }
+            Wait::Broken { until } => write!(
+                f,
+                "the operator broke its promise: up to block {until} neither the entry nor a refund came. The wallet \
+                 goes on asking"
+            ),
+            Wait::WrongEntry(entry) => match entry {
+                Entry::OtherToken(token) => {
+                    write!(f, "the operator broke its promise: the log gives the name to the token {}", asset_id(token))
+                }
+                Entry::EarlierEnd(end) => {
+                    write!(f, "the operator broke its promise: the log gives the name the earlier end {end}")
+                }
+                Entry::Dropped(txid) => {
+                    write!(f, "the operator broke its promise: a link dropped the append {txid} with the entry")
+                }
+                _ => f.write_str("the log does not have the entry"),
+            },
+            Wait::WrongAppend { txid, line } => {
+                write!(f, "the operator broke its promise: its append {txid} ")?;
+                match line {
+                    LineOf::OtherToken(token) => write!(f, "gives the name to the token {}", asset_id(token)),
+                    LineOf::EarlierEnd(end) => write!(f, "gives the name the earlier end {end}"),
+                    LineOf::Right | LineOf::None => f.write_str("has no entry for the name"),
+                }
+            }
+            Wait::Refused(txid) => write!(
+                f,
+                "somebody can still send the refused payment {txid}, until another transaction spends one of its coins"
+            ),
+            Wait::SentAnyway { txid, height: None } => {
+                write!(f, "somebody sent the refused payment {txid}, which has no confirmation yet")
+            }
+            Wait::SentAnyway { txid, height: Some(height) } => write!(
+                f,
+                "somebody sent the refused payment {txid}, which is in block {height}. The wallet asks the operator for \
+                 the refund"
+            ),
+            Wait::Refund(txid) => write!(f, "the refund {txid} has no confirmation"),
+            Wait::SmallRefund { txid, amount, wanted } => write!(
+                f,
+                "the operator broke its promise: its refund {txid} has the amount {amount}, and the payment had {wanted}"
+            ),
             Wait::Depth { at } => write!(f, "the confirmation depth is reached at height {at}"),
             Wait::FeeRate => write!(f, "{}", WalletError::NoFeeRate),
-            Wait::Money { needed, available } => {
-                write!(f, "{needed} sat are needed, and {available} sat are confirmed and free")
-            }
             Wait::SpareMoney { needed, available } => write!(
                 f,
                 "a free coloured output for the next transfer takes {needed} sat, and {available} sat are confirmed \
                  and free"
             ),
-            Wait::OwnerOutput => f.write_str("the Electrum server does not show the owner output yet"),
-            Wait::Start => f.write_str("the next start of the wallet imports the token"),
-            Wait::Renewal(txid) => write!(f, "the renewal {txid} has no confirmation"),
-            Wait::HighFee { txid, estimate } => write!(
-                f,
-                "the transaction {txid} has no confirmation, and its fee does not follow the estimate of {estimate} \
-                 sat/vB: repeat the call with a fee rate to raise it"
-            ),
-            Wait::Unseen(txid) => {
-                write!(f, "the source does not show the bitcoin of the commit {txid}, which can still confirm")
-            }
-            Wait::Confirmation { left, last } => {
-                write!(f, "only {left} blocks up to height {last} can confirm the renewal: confirm that it may be lost")
-            }
-            Wait::ClaimOnItsWay(txid) => {
-                write!(f, "the transaction {txid} can be a claim from before the restore, so no asset moves")
-            }
+            Wait::TokenOutput => f.write_str("the Electrum server does not show the output with the token yet"),
             Wait::UnknownOutputs(outputs) => write!(
                 f,
                 "each of these outputs can hold an asset that the wallet does not know: {}. No asset moves until you \
@@ -413,7 +453,7 @@ impl fmt::Display for Wait {
                 "the seller sent the token with {txid}, which is not in the mempool any more. The wallet takes the \
                  token if it still confirms, and you can already ask for a new invoice"
             ),
-            Wait::Holder(claim) => write!(f, "{}, so it signs no record", WalletError::OtherHolder(*claim)),
+            Wait::Holder(token) => write!(f, "{}, so it signs no record", WalletError::OtherHolder(token.clone())),
             Wait::Jump { seq } => write!(
                 f,
                 "a publisher has a text of this holder with a number far above the last one of this wallet, so the \
@@ -434,15 +474,21 @@ impl fmt::Display for Wait {
 impl fmt::Display for End {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            End::Held { expiry } => write!(f, "another wallet holds the name until height {expiry}"),
-            End::Rival => f.write_str("another claim took the name first, and the bitcoin of the commit is back"),
-            End::Released => {
-                f.write_str("the name was held and released since the order, so its premium is higher now")
+            End::Taken(says) => write!(f, "the log says {says} for this name, so the wallet pays nothing"),
+            End::NotRenewable(says) => write!(
+                f,
+                "the log says {says} for this name and does not have it for the token of the order any more, so the \
+                 wallet pays nothing"
+            ),
+            End::Operator(why) => write!(f, "the operator refuses the order: {why}"),
+            End::NoCurrency(currency) => write!(f, "the operator does not sell the name for {currency}"),
+            End::Price { price, most } => write!(f, "the price is {price}, which is above your limit of {most}"),
+            End::Offer(fault) => write!(f, "the wallet does not pay the offer: {fault}"),
+            End::UsedInvoice => {
+                f.write_str("the wallet does not pay the offer: its invoice stands in an earlier offer too")
             }
-            End::Claim(why) => write!(f, "the claim has no effect: {why}"),
-            End::Over => f.write_str("the claim took effect, but its term and the grace period are over"),
-            End::Commit(txid) => {
-                write!(f, "the commit {txid} can never confirm: its bitcoin is spent or does not exist any more")
+            End::Free(txid) => {
+                write!(f, "another transaction spent a coin of the refused payment {txid}, which can never confirm now")
             }
             End::Gone(txid) => {
                 write!(f, "the transaction {txid} can never confirm: its bitcoin is spent or does not exist any more")
@@ -452,26 +498,16 @@ impl fmt::Display for End {
                 "the source does not show the bitcoin that the transaction {txid} spends. This transaction can still \
                  confirm, so look for it with another source before you pay again"
             ),
-            End::UnseenCommit(txid) => write!(
-                f,
-                "the source does not show the bitcoin of the commit {txid}. If it still confirms, `find` with the name \
-                 takes its bitcoin back"
-            ),
             End::Paid(txid) => write!(f, "the payment {txid} confirmed before it could be taken back"),
             End::OldPayment(txid) => write!(
                 f,
                 "another transaction spent the bitcoin of the payment {txid} after the backup. It can be a later \
                  version of the same payment, so ask the recipient before you pay again"
             ),
-            End::GivenUp => f.write_str("you gave the registration up"),
-            End::Renewal(refusal) => write!(f, "{refusal}"),
-            End::RenewalLost(why) => write!(f, "the renewal has no effect: {why}"),
+            End::GivenUp => f.write_str("you gave the order up"),
             End::OldOrder => f.write_str(
-                "the lost wallet may have carried out this order after the backup: look at the state of the name \
-                 before you order again",
-            ),
-            End::Moved => f.write_str(
-                "the token of the name was moved or belongs to another wallet: only a backup file can hold it",
+                "the lost wallet may have paid this order after the backup: look at the state of the name before you \
+                 order again",
             ),
             End::NoToken => f.write_str("the invoice for the token ended, and no token came"),
             End::Outspent(txid) => {
@@ -481,11 +517,11 @@ impl fmt::Display for End {
                 write!(f, "the wallet refused the transfer to the invoice for the token {expected}")?;
                 found.iter().try_for_each(|found| write!(f, ": its consignment is for the contract {found}"))
             }
-            End::BoughtLate(NameState::Held) => {
-                f.write_str("the token of the name arrived, but it is worthless: a later claim holds the name")
+            End::NewToken(token) => {
+                write!(f, "the token of the name arrived, but it is worthless: the log gives the name to {token}")
             }
-            End::BoughtLate(state) => {
-                write!(f, "the token of the name arrived, but it is worthless: {}", Wait::State(*state))
+            End::BoughtLate(says) => {
+                write!(f, "the token of the name arrived, but it is worthless: the log says {says} for this name")
             }
             End::NoProof(why) => {
                 write!(f, "the token of the name arrived, but nobody accepts the proof of its holder: {why}")
@@ -497,6 +533,11 @@ impl fmt::Display for End {
             ),
         }
     }
+}
+
+/// The unit of an amount in this currency.
+fn unit(currency: &str) -> &str {
+    if currency == "bitcoin" { "sat" } else { "units of the asset" }
 }
 
 #[cfg(test)]

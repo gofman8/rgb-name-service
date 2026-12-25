@@ -1,4 +1,4 @@
-//! The files of the wallet folder: the seed, the settings and the state of all open work.
+//! The files of the wallet folder: the seed, the settings and the state of the wallet.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -6,13 +6,13 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use bitcoin::consensus::serde::{Hex, With};
-use bitcoin::{Amount, BlockHash, FeeRate, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
+use bitcoin::{Amount, BlockHash, FeeRate, ScriptBuf, Transaction, TxIn, TxOut, Txid};
+use rgb_names::root::ChainNet;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::decide::Reason;
 use crate::error::WalletError;
-use crate::transactions::{self, COMMIT_OUTPUT, Coin};
+use crate::transactions;
 
 const PRIVATE: u32 = 0o600;
 const PUBLIC: u32 = 0o644;
@@ -106,22 +106,29 @@ pub(crate) fn write_seed(path: &Path, mnemonic: &str) -> Result<(), WalletError>
     write_file(path, format!("{mnemonic}\n").as_bytes())
 }
 
-/// The servers of a wallet and its root.
+/// The root of a wallet and the servers that it uses.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
-    /// The contract ID of the paid root.
+    /// The contract ID of the first log of the operator.
     #[serde(with = "hex_id")]
     pub root_id: [u8; 32],
+    #[serde(with = "network_name")]
+    pub network: ChainNet,
     /// `host:port` of the Electrum server that rgb-lib uses.
     pub electrum: String,
-    /// The user trusts the Electrum server to show that a name is free.
+    /// The user trusts the Electrum server to show everything that it has.
     pub trust_electrum: bool,
     /// The own node that shows the state of names. Without it the Electrum server shows them.
     pub core: Option<CoreLogin>,
+    /// The address of the program that sells names.
+    pub operator: Option<String>,
+    /// The server of each other chain on which an asset is locked, by its chain ID.
+    pub chains: BTreeMap<u64, String>,
     /// `rpc://host:port/json-rpc` of the proxy that passes transfers on.
     pub rgb_proxy: Option<String>,
-    /// The publishers of the records of this wallet, as [`crate::publisher::open`] takes them.
+    /// The publishers of the records of this wallet, as [`crate::publisher::open`] takes them. Those with the address
+    /// of an interface also give the logs.
     pub publishers: Vec<String>,
 }
 
@@ -148,17 +155,26 @@ pub(crate) mod hex_id {
     }
 }
 
-/// All open work of the wallet, and what it needs to know about its names.
+pub(crate) mod network_name {
+    use rgb_names::root::{ChainNet, network, network_name};
+    use serde::de::Error as _;
+    use serde::ser::Error as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(net: &ChainNet, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(network_name(*net).ok_or_else(|| S::Error::custom("the network has no name"))?)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<ChainNet, D::Error> {
+        network(&String::deserialize(from)?).ok_or_else(|| D::Error::custom("the network is unknown"))
+    }
+}
+
+/// The open work of the wallet without its orders, and what it needs to know about its names.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct State {
-    /// The index of the next commit key.
-    pub next_key: u32,
     pub names: BTreeMap<String, Name>,
-    /// The token of an owner output that no receive of rgb-lib protects any more.
-    pub importing: Option<Importing>,
-    /// The receives of rgb-lib whose owner output never came.
-    pub old_receives: Vec<i32>,
     /// A later transfer needs one more free coloured output.
     pub spare: Option<Spare>,
     /// The last fee rate of the user for an asset that arrives, in sat/vB.
@@ -169,7 +185,7 @@ pub struct State {
     pub gone: BTreeMap<Txid, Gone>,
     /// The signed transfers of assets, as PSBTs, whose consignment is perhaps not at the RGB proxy yet.
     pub unsent: Vec<String>,
-    /// The wallet comes from a seed or a backup file and can miss names, commits and assets.
+    /// The wallet comes from a seed or a backup file and can miss names and assets.
     pub restore: Option<Restore>,
     /// The published records by label or alias.
     pub records: BTreeMap<String, Record>,
@@ -199,59 +215,39 @@ pub struct Gone {
     pub fate: Fate,
 }
 
-/// What a restored wallet still looks for.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The lock of a restored wallet. No asset moves until each coloured output is known or the user accepts the loss.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Restore {
-    /// The clock at the restore in Unix seconds.
-    pub started: u64,
     /// The wallet comes from a backup file, which can be older than a send.
     pub from_file: bool,
-    pub labels: BTreeSet<String>,
-    /// The fee rate that the user set for the return of old commits, in sat/vB.
-    pub fee_rate: Option<u64>,
-    /// The transactions that take the bitcoin of old commits back.
-    pub sweeps: Vec<Sent>,
-    /// The highest index of an owner script that the wallet made rgb-lib look for.
-    pub revealed: Option<u32>,
     /// The wallet has looked behind many unused scripts once.
     pub scanned: bool,
-    /// The chain tip of the last look, if it found no open work.
-    pub seen: Option<BlockHash>,
-    /// No earlier commit or claim can appear any more.
-    pub looked: bool,
-    /// An unknown coloured output can hold an asset. No asset moves until there is none or the user accepts the loss.
-    pub locked: bool,
 }
 
-/// The work for one label, and its token.
+/// What the wallet knows about one label.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Name {
-    /// The user wants the name, and the wallet does not hold it yet.
-    pub wanted: bool,
-    /// The height since which the name was free at the order. Another height means another premium.
-    pub free_since: u64,
-    /// The fee rate that the user set for the registration, in sat/vB.
-    pub fee_rate: Option<u64>,
-    pub attempt: Option<Attempt>,
-    pub token: Option<Token>,
-    pub renewal: Option<Renewal>,
+    /// The asset ID of the token that this wallet holds.
+    pub token: Option<String>,
     /// The wallet waits for the token of the name from its seller.
     pub purchase: Option<Purchase>,
     /// How the last work for the name ended, if it did not end with the name in this wallet.
     pub end: Option<String>,
 }
 
-/// An invoice for the token of a name.
+/// An invoice for the token of a name of another holder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Purchase {
-    /// The token that the root, the label and the holder of the replay give.
-    pub token: Token,
+    /// The asset ID of the token that the log gives the name.
+    pub token: String,
     pub invoice: Invoice,
-    /// The name resolved until this height when the wallet made the invoice.
-    pub expiry: u64,
+    /// The end of the name when the wallet made the invoice.
+    pub end: u32,
+    /// The entry of the seller was final then.
+    pub is_final: bool,
     /// The receive of rgb-lib for the invoice.
     pub receive: i32,
 }
@@ -314,30 +310,6 @@ pub enum RecordOrder {
     Withdraw,
 }
 
-/// One commit with its claim or its cancel.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Attempt {
-    /// The index of the commit key.
-    pub key: u32,
-    /// The receive of rgb-lib that protects the owner output.
-    pub receive: i32,
-    pub owner: ScriptBuf,
-    /// The script of the wallet that takes the change of the claim or the bitcoin of a cancel.
-    pub change: ScriptBuf,
-    pub commit: Sent,
-    pub claim: Option<Sent>,
-    pub cancel: Option<Sent>,
-    pub reason: Option<Reason>,
-}
-
-impl Attempt {
-    /// The output of the commit that the claim or the cancel spends. None after the wallet took the commit back.
-    pub fn coin(&self) -> Option<Coin> {
-        Coin::of(&self.commit.tx, COMMIT_OUTPUT)
-    }
-}
-
 /// A transaction that is written to the disk before it is sent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -367,11 +339,6 @@ impl Sent {
     /// The IDs of all versions.
     pub fn versions(&self) -> impl Iterator<Item = Txid> {
         self.replaced.iter().copied().chain([self.txid()])
-    }
-
-    /// True if a node takes `next` for this transaction.
-    pub(crate) fn yields_to(&self, next: &Sent) -> bool {
-        transactions::replaces(next.fee, next.tx.weight(), self.fee)
     }
 
     /// True if the fee at this rate is high enough for the next version.
@@ -406,25 +373,6 @@ impl Sent {
     }
 }
 
-/// The token of a name of this wallet.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Token {
-    /// The owner output, which is the holder of the name in the replay.
-    pub holder: OutPoint,
-    /// The contract ID in the form of rgb-lib.
-    pub asset_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Importing {
-    pub label: String,
-    /// The receive of rgb-lib that protects the output. A restored wallet has none.
-    pub receive: Option<i32>,
-    pub token: Token,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Spare {
@@ -432,43 +380,6 @@ pub struct Spare {
     pub fee_rate: Option<u64>,
     /// A refused call needs one more output of at least this value in satoshis. None if one free output is enough.
     pub value: Option<u64>,
-}
-
-/// What the user wants to pay, and the payment once it is signed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Renewal {
-    pub units: u64,
-    pub holder: OutPoint,
-    pub accept_late: bool,
-    /// The fee rate that the user set, in sat/vB.
-    pub fee_rate: Option<u64>,
-    pub payment: Option<Payment>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Payment {
-    pub tx: Sent,
-    pub units: u64,
-    pub value: u64,
-    /// The source took the transaction.
-    pub sent: bool,
-}
-
-/// Where the state goes. A test puts its own in the place of the file.
-pub trait Store: Send {
-    /// Writes the whole state or changes nothing.
-    fn save(&mut self, state: &State) -> Result<(), WalletError>;
-}
-
-/// The state in a JSON file.
-pub struct StateFile(pub PathBuf);
-
-impl Store for StateFile {
-    fn save(&mut self, state: &State) -> Result<(), WalletError> {
-        write_json(&self.0, state)
-    }
 }
 
 #[cfg(test)]
@@ -480,25 +391,25 @@ mod tests {
     fn a_state_file_is_whole_and_private() {
         let folder = tempfile::tempdir().expect("a folder");
         let path = folder.path().join("state.json");
-        let mut state = State { next_key: 7, ..State::default() };
-        state.names.insert("alice".into(), Name { wanted: true, ..Name::default() });
+        let mut state = State { receive_rate: Some(7), ..State::default() };
+        state.names.insert("alice".into(), Name { token: Some("rgb:token".into()), ..Name::default() });
         write_json(&path, &state).expect("a file");
         assert_eq!(read_json::<State>(&path), Ok(state.clone()));
         assert_eq!(fs::metadata(&path).expect("the file").mode() & 0o777, PRIVATE);
 
         // the rest of a stopped write does not disturb the next one
-        fs::write(folder.path().join("state.new"), b"{\"nextKey\"").expect("a file");
+        fs::write(folder.path().join("state.new"), b"{\"receiveRate\"").expect("a file");
         assert_eq!(read_json::<State>(&path), Ok(state.clone()));
-        state.next_key = 8;
+        state.receive_rate = Some(8);
         write_json(&path, &state).expect("a file");
-        assert_eq!(read_json::<State>(&path).map(|s| s.next_key), Ok(8));
+        assert_eq!(read_json::<State>(&path).map(|s| s.receive_rate), Ok(Some(8)));
 
         // a write that fails leaves the old content
         fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o500)).expect("the mode");
-        state.next_key = 9;
+        state.receive_rate = Some(9);
         assert!(matches!(write_json(&path, &state), Err(WalletError::Save { .. })));
         fs::set_permissions(folder.path(), fs::Permissions::from_mode(0o700)).expect("the mode");
-        assert_eq!(read_json::<State>(&path).map(|s| s.next_key), Ok(8));
+        assert_eq!(read_json::<State>(&path).map(|s| s.receive_rate), Ok(Some(8)));
     }
 
     #[test]
@@ -507,7 +418,7 @@ mod tests {
         let path = folder.path().join("state.json");
         write_json(&path, &State::default()).expect("a file");
         let text = fs::read_to_string(&path).expect("the file");
-        for wrong in ["", &text[..text.len() / 2], &text.replace("nextKey", "lastKey")] {
+        for wrong in ["", &text[..text.len() / 2], &text.replace("receiveRate", "lastRate")] {
             fs::write(&path, wrong).expect("a file");
             assert!(matches!(read_json::<State>(&path), Err(WalletError::File { .. })), "{wrong}");
         }

@@ -1,29 +1,36 @@
-//! The full mode: the user has the root in an own file, checks the proof of the name with an own source of Bitcoin data
-//! and compares the record of the proof with the answer of the DNS.
-use std::collections::BTreeMap;
-use std::fs::File;
+//! The full mode: the user has the root ID, gets the logs and the proof of the name from publishers, checks them with
+//! an own source of Bitcoin data and compares the record that counts with the answer of the DNS.
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use bitcoin::hex::{DisplayHex, FromHex};
+use bitcoin::hex::FromHex;
 use rgb_names::clock::UnixTime;
 use rgb_names::input::{self, Input, Name};
-use rgb_names::root::{ChainNet, MAX_FILE, PaidRoot, RootError};
+use rgb_names::root::ChainNet;
 use rgb_names::select::Selected;
-use rgb_names::spec::free_root_id;
+use rgb_names::spec::{RULE_SET, free_root_id};
 use rgb_names_chain::{Source, SourceError};
-use rgb_names_verify::{
-    MAX_CONSIGNMENT, MAX_PROOF, Proof, ProofFormError, Refusal, Verified, verify_free, verify_under,
-};
+use rgb_names_verify::log_files::{LogFiles, LogFilesError};
+use rgb_names_verify::logs::{Known, ReadError, Says};
+use rgb_names_verify::readable::{self, Logs, Verified};
+use rgb_names_verify::{MAX_CONSIGNMENT, MAX_PROOF, Proof, Refusal, verify_free};
+use rgbstd::ContractId;
 use serde::Deserialize;
 
-use crate::http::{Address, Client, Document, HttpError};
+use crate::http::{Address, Client, Document, HttpError, plain};
 use crate::light::{self, Answer, ResolveError, Resolver};
+use crate::logs::{AskError, Asked, FetchError, id_text};
 
 /// The most bytes of the local file about the domains.
 const MAX_DOMAINS: u64 = 1 << 20;
 /// The most bytes of the proof of a free name, which has no consignment.
 pub const MAX_FREE_PROOF: usize = MAX_PROOF - MAX_CONSIGNMENT.div_ceil(3) * 4;
+/// The time for the start of an answer of a publisher, so that a silent one does not hold up the others.
+const ANSWER_LIMIT: Duration = Duration::from_secs(20);
 
 /// Opens the source of Bitcoin data that the user chose. Only a readable name needs it.
 pub type Open<'a> = &'a dyn Fn() -> Result<Box<dyn Source>, SourceError>;
@@ -38,44 +45,61 @@ pub enum FileError {
     Form { file: PathBuf, why: serde_json::Error },
     #[error("{0} is no domain, or the file names it twice")]
     Domain(String),
-    #[error("the ID of the paid root for {0} has no 64 hexadecimal digits")]
+    #[error("the root ID for {0} has no 64 hexadecimal digits")]
     RootId(String),
     #[error("{domain}: {why}")]
     Address { domain: String, why: HttpError },
+}
+
+/// The publishers without a usable answer, and why. The text has no control characters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Faults(pub Vec<(Address, String)>);
+
+impl Faults {
+    fn add(&mut self, address: &Address, why: impl fmt::Display) {
+        self.0.push((address.clone(), plain(&why.to_string())));
+    }
+}
+
+impl From<Vec<(Address, FetchError)>> for Faults {
+    fn from(silent: Vec<(Address, FetchError)>) -> Self {
+        let mut faults = Faults::default();
+        silent.iter().for_each(|(address, why)| faults.add(address, why));
+        faults
+    }
+}
+
+impl fmt::Display for Faults {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|(address, why)| write!(f, "; {address}: {why}"))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum FullError {
     #[error(transparent)]
     Light(#[from] ResolveError),
-    #[error("the local file has no paid root for the domain {0}")]
+    #[error("the user names no root ID for the domain {0}, and a readable name needs one")]
     NoEntry(String),
     #[error("a readable name needs a source of Bitcoin data")]
     NoSource,
-    #[error(transparent)]
-    File(#[from] FileError),
-    #[error("the file of the paid root: {0}")]
-    RootFile(#[from] RootError),
+    #[error("the folder with the logs: {0}")]
+    Logs(#[from] LogFilesError),
     #[error("this network has no free root")]
     NoFreeRoot,
-    #[error(transparent)]
-    Http(#[from] HttpError),
+    #[error("the domain {domain} does not say where its publisher is: {why}")]
+    Document { domain: String, why: HttpError },
     /// Another computer sends the user to an address of this computer, or to one without encryption.
     #[error("the domain {0} names an interface that does not start with https:// or that is on this computer")]
     Interface(String),
-    #[error(
-        "the domain {domain} serves the root {}, and the root that counts is {}",
-        found.map_or("none".into(), |id| id.to_lower_hex_string()), expected.as_hex()
-    )]
-    OtherRoot { domain: String, found: Option<[u8; 32]>, expected: [u8; 32] },
-    #[error("the publisher gives an answer that is no proof: {0}")]
-    Form(#[from] ProofFormError),
-    #[error("the publisher gives the proof of another name")]
-    OtherName,
-    #[error("the source of Bitcoin data: {0}")]
-    Source(#[from] SourceError),
-    #[error(transparent)]
-    Refused(#[from] Refusal),
+    #[error("the domain {domain} serves another root than {expected}, which the user names{faults}")]
+    OtherRoot { domain: String, expected: String, faults: Faults },
+    /// There is no sure answer that somebody holds the name.
+    #[error("the answer for {name} is \"{says}\": {}, so nobody is paid ({why}{faults})", sentence(says))]
+    NotHeld { name: String, says: Box<Says>, why: String, faults: Faults },
+    /// The root, the label or the record is the fault.
+    #[error("{}{faults}", plain(&refusal.to_string()))]
+    Refused { refusal: Box<Refusal>, faults: Faults },
     #[error("the record or its invoice ended during the check")]
     Ended,
     /// The zone is wrong, or a cache of the DNS still has an older record. `ask_again` is the end of the answer of the
@@ -87,29 +111,41 @@ pub enum FullError {
     OtherUri { dns: String, signed: String, ask_again: u64 },
 }
 
-/// The local file of the user: which root a domain serves and where a publisher or a mirror gives the proofs.
-///
-/// ```json
-/// { "domains": { "names.example": {
-///     "paidRoot": { "id": "64 hexadecimal digits", "file": "root.rgb" },
-///     "publisher": "https://mirror.example"
-/// } } }
-/// ```
-///
-/// A relative path counts from the folder of the file. Without `publisher` the domain itself names its interface.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Domains(BTreeMap<String, Entry>);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Entry {
-    paid_root: Option<RootFile>,
-    publisher: Option<Address>,
+/// What an answer about a name means for a payer.
+fn sentence(says: &Says) -> &'static str {
+    match says {
+        Says::Held(_) => "somebody holds the name",
+        Says::Pending => "a sale or a renewal waits for its confirmations, ask again in some blocks",
+        Says::Free => "nobody holds the name",
+        Says::Ended => "the term of the name has ended and nobody has renewed it",
+        Says::NotProven => "nothing proves who holds the name now, ask another publisher too",
+        Says::Unknown => "the source of Bitcoin data gives no sure answer, ask again later",
+    }
 }
 
+/// The root of a domain and the publishers of its names, as the user knows them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Entry {
+    /// The root ID for readable names.
+    pub root: Option<[u8; 32]>,
+    /// Without a publisher the domain itself names its interface.
+    pub publishers: Vec<Address>,
+}
+
+/// Which root counts for a domain.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RootFile {
-    id: [u8; 32],
-    file: PathBuf,
+pub enum Domains {
+    /// The entries of a local file:
+    ///
+    /// ```json
+    /// { "domains": { "names.example": {
+    ///     "root": "64 hexadecimal digits",
+    ///     "publishers": ["https://publisher.example", "https://mirror.example"]
+    /// } } }
+    /// ```
+    File(BTreeMap<String, Entry>),
+    /// One entry for the domain of the question.
+    One(Entry),
 }
 
 #[derive(Deserialize)]
@@ -119,17 +155,11 @@ struct Form {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct EntryForm {
-    paid_root: Option<RootForm>,
-    publisher: Option<String>,
-}
-
-#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RootForm {
-    id: String,
-    file: PathBuf,
+struct EntryForm {
+    root: Option<String>,
+    #[serde(default)]
+    publishers: Vec<String>,
 }
 
 /// The bytes of a file, which can also be an endless device.
@@ -142,43 +172,47 @@ fn read_file(file: &Path, limit: u64) -> Result<Vec<u8>, FileError> {
 }
 
 impl Domains {
-    /// Reads the file and no root yet.
     pub fn read(file: &Path) -> Result<Self, FileError> {
         let json = read_file(file, MAX_DOMAINS)?;
         let form: Form = serde_json::from_slice(&json).map_err(|why| FileError::Form { file: file.into(), why })?;
-        let folder = file.parent().unwrap_or(Path::new(""));
         let mut domains = BTreeMap::new();
         for (text, entry) in form.domains {
             // the domain of a name goes through the same rules
             let Ok(Input { domain, .. }) = input::read(&format!("a@{text}")) else {
                 return Err(FileError::Domain(text));
             };
-            let paid_root = entry.paid_root.map(|root| {
-                let id = <[u8; 32]>::from_hex(&root.id).map_err(|_| FileError::RootId(domain.clone()))?;
-                Ok::<_, FileError>(RootFile { id, file: folder.join(root.file) })
-            });
-            let publisher = entry.publisher.map(|address| address.parse()).transpose();
-            let publisher = publisher.map_err(|why| FileError::Address { domain: domain.clone(), why })?;
-            if domains.insert(domain, Entry { paid_root: paid_root.transpose()?, publisher }).is_some() {
+            let root = entry.root.map(|id| <[u8; 32]>::from_hex(&id)).transpose();
+            let root = root.map_err(|_| FileError::RootId(domain.clone()))?;
+            let publishers = entry.publishers.iter().map(|address| address.parse()).collect::<Result<_, _>>();
+            let publishers = publishers.map_err(|why| FileError::Address { domain: domain.clone(), why })?;
+            if domains.insert(domain, Entry { root, publishers }).is_some() {
                 return Err(FileError::Domain(text));
             }
         }
-        Ok(Domains(domains))
+        Ok(Domains::File(domains))
+    }
+
+    fn entry(&self, domain: &str) -> Option<&Entry> {
+        match self {
+            Domains::File(entries) => entries.get(domain),
+            Domains::One(entry) => Some(entry),
+        }
     }
 }
 
-/// What the six checks gave.
+/// What the checks gave.
 #[derive(Clone, Debug)]
 pub enum Checked {
-    Paid(Box<Verified>),
-    /// No source and no root file took part.
+    /// The six checks of a readable name.
+    Readable(Box<Verified>),
+    /// No source and no log took part.
     Free(Box<Selected>),
 }
 
 impl Checked {
     pub fn selected(&self) -> &Selected {
         match self {
-            Checked::Paid(verified) => &verified.selected,
+            Checked::Readable(verified) => &verified.selected,
             Checked::Free(selected) => selected,
         }
     }
@@ -189,9 +223,10 @@ impl Checked {
 pub struct FullAnswer {
     /// `cache_until` also ends with the record and its delegation.
     pub answer: Answer,
-    /// The contract ID of the root.
+    /// The root ID.
     pub root: [u8; 32],
     pub checked: Checked,
+    pub faults: Faults,
 }
 
 /// The Unix second in which the record stops to count: the earliest end of the record, its delegation and its invoice.
@@ -201,32 +236,25 @@ pub fn live_until(selected: &Selected) -> u64 {
     [delegation, invoice].into_iter().flatten().fold(selected.record.statement().expires, u64::min)
 }
 
-/// The full mode for the domains of one local file.
+/// The full mode for the roots that one user knows.
 #[derive(Clone, Debug)]
 pub struct Full {
     resolver: Resolver,
     domains: Domains,
     client: Client,
+    logs: Option<PathBuf>,
 }
 
-/// The root that counts for a name. The user has it, and no domain can change it.
-enum Root {
-    Paid(Box<PaidRoot>),
-    Free([u8; 32]),
-}
-
-impl Root {
-    fn id(&self) -> [u8; 32] {
-        match self {
-            Root::Paid(root) => root.contract_id(),
-            Root::Free(id) => *id,
-        }
-    }
+/// What all publishers together have for a name. Nothing of it is checked but the root ID and the name.
+struct Given {
+    /// The histories of the token. The first one is that of a token that never moved.
+    consignments: BTreeSet<Option<Vec<u8>>>,
+    texts: Vec<String>,
 }
 
 impl Full {
     pub fn new(resolver: Resolver, domains: Domains) -> Self {
-        Full { resolver, domains, client: Client::default() }
+        Full { resolver, domains, client: Client::default().answers_in(ANSWER_LIMIT), logs: None }
     }
 
     /// Uses this client for the questions to a publisher.
@@ -234,10 +262,15 @@ impl Full {
         Full { client, ..self }
     }
 
-    /// Reads `name@domain` as [`Resolver::resolve`] does. Then it fetches the proof of the name from the publisher or
-    /// the mirror, runs the six checks and compares the record that counts with the answer of the DNS.
+    /// Keeps the logs of each root in this folder, so that a publisher sends only what is new.
+    pub fn with_logs(self, folder: PathBuf) -> Self {
+        Full { logs: Some(folder), ..self }
+    }
+
+    /// Reads `name@domain` as [`Resolver::resolve`] does. Then it checks the name with the data of the publishers, and
+    /// the answer of the DNS has to be the URI of the record that counts.
     ///
-    /// A readable name needs an entry in the local file and a source. A free name needs neither.
+    /// A readable name needs a root ID and a source. A free name needs neither.
     pub fn resolve(
         &self,
         name: &str,
@@ -247,53 +280,12 @@ impl Full {
         clock: impl Fn() -> u64,
     ) -> Result<FullAnswer, FullError> {
         let input = light::read(name, confirmed)?;
-        let root = self.root(&input, network)?;
-        if matches!(root, Root::Paid(_)) && source.is_none() {
-            return Err(FullError::NoSource);
-        }
-        self.check(self.resolver.answer(input, network, &clock)?, &root, network, source, &clock)
-    }
-
-    fn root(&self, input: &Input, network: ChainNet) -> Result<Root, FullError> {
-        match input.name {
-            Name::Alias(_) => free_root_id(network).map(Root::Free).ok_or(FullError::NoFreeRoot),
-            Name::Label(_) => {
-                let entry = self.domains.0.get(&input.domain).and_then(|entry| entry.paid_root.as_ref());
-                let RootFile { id, file } = entry.ok_or_else(|| FullError::NoEntry(input.domain.clone()))?;
-                Ok(Root::Paid(Box::new(PaidRoot::read(&read_file(file, MAX_FILE)?, id, network)?)))
-            }
-        }
-    }
-
-    /// Fetches the proof, checks it and compares its record with the answer of the DNS.
-    fn check(
-        &self,
-        mut answer: Answer,
-        root: &Root,
-        network: ChainNet,
-        source: Option<Open>,
-        clock: &dyn Fn() -> u64,
-    ) -> Result<FullAnswer, FullError> {
-        let input = &answer.input;
-        let interface = self.interface(input, root)?;
-        let name = input.name.text();
-        let limit = if matches!(root, Root::Free(_)) { MAX_FREE_PROOF } else { MAX_PROOF };
-        // the JSON form of a large proof does not stay in memory during the check
-        let proof = Proof::from_json(&self.client.get(&interface, &format!("/v1/names/{name}"), limit as u64)?)?;
-        if proof.name != name {
-            return Err(FullError::OtherName);
-        }
-        let checked = match root {
-            Root::Paid(root) => {
-                let source = source.ok_or(FullError::NoSource)?()?;
-                Checked::Paid(Box::new(verify_under(source.as_ref(), root, &proof, clock())?))
-            }
-            Root::Free(id) if proof.root != *id => {
-                return Err(other_root(input, Some(proof.root), root));
-            }
-            Root::Free(_) => Checked::Free(Box::new(verify_free(network, &name, &proof.texts, clock())?)),
+        let (root, checked, faults) = match &input.name {
+            Name::Alias(_) => self.free(&input, network, &clock)?,
+            Name::Label(_) => self.readable(&input, network, source, &clock)?,
         };
-        // the checks can take longer than the rest of the time of an invoice
+        let mut answer = self.resolver.answer(input, network, &clock)?;
+        // the DNS can take longer than the rest of the time of an invoice
         let end = live_until(checked.selected());
         if clock() >= end {
             return Err(FullError::Ended);
@@ -304,30 +296,126 @@ impl Full {
             return Err(FullError::OtherUri { dns, signed, ask_again: answer.cache_until });
         }
         answer.cache_until = answer.cache_until.min(end);
-        Ok(FullAnswer { answer, root: root.id(), checked })
+        Ok(FullAnswer { answer, root, checked, faults })
     }
 
-    /// The interface that gives the proof. It has to serve the root that counts for the name.
-    fn interface(&self, input: &Input, root: &Root) -> Result<Address, FullError> {
-        let chosen = self.domains.0.get(&input.domain).and_then(|entry| entry.publisher.clone());
-        let address = match &chosen {
-            Some(address) => address.clone(),
-            None => format!("https://{}", input.domain).parse()?,
-        };
-        let document = self.client.document(&address)?;
-        let found = match root {
-            Root::Paid(_) => document.paid_root,
-            Root::Free(_) => document.free_root,
-        };
-        if found != Some(root.id()) {
-            return Err(other_root(input, found, root));
+    /// Checks a free name. It asks only for the texts of the name.
+    fn free(
+        &self,
+        input: &Input,
+        network: ChainNet,
+        clock: &dyn Fn() -> u64,
+    ) -> Result<([u8; 32], Checked, Faults), FullError> {
+        let root = free_root_id(network).ok_or(FullError::NoFreeRoot)?;
+        let (name, mut faults) = (input.name.text(), Faults::default());
+        let given = self.given(&self.publishers(input)?, &root, &name, MAX_FREE_PROOF, &mut faults);
+        match verify_free(network, &name, &given.texts, clock()) {
+            Ok(selected) => Ok((root, Checked::Free(Box::new(selected)), faults)),
+            Err(refusal) => Err(refused(name, refusal, faults)),
         }
-        chosen.map_or_else(|| remote_interface(input, &document), Ok)
+    }
+
+    /// Takes the best copy of the logs, and runs the six checks with what the publishers have for the name.
+    fn readable(
+        &self,
+        input: &Input,
+        network: ChainNet,
+        source: Option<Open>,
+        clock: &dyn Fn() -> u64,
+    ) -> Result<([u8; 32], Checked, Faults), FullError> {
+        let root = self.domains.entry(&input.domain).and_then(|entry| entry.root);
+        let root = root.ok_or_else(|| FullError::NoEntry(input.domain.clone()))?;
+        let (open, id, name) = (source.ok_or(FullError::NoSource)?, ContractId::from(root), input.name.text());
+        let not_held =
+            |says, why: String, faults| FullError::NotHeld { name: name.clone(), says: Box::new(says), why, faults };
+        let mut publishers = self.publishers(input)?;
+        let source = open().map_err(|e| not_held(Says::Unknown, e.to_string(), Faults::default()))?;
+        let (folder, known) = (self.logs.as_ref().map(|folder| folder.join(id_text(id))), Known::default());
+        let own = match &folder {
+            Some(folder) => {
+                fs::create_dir_all(folder).map_err(LogFilesError::from)?;
+                LogFiles::load(network, RULE_SET, id, folder)?
+            }
+            None => LogFiles::new(network, RULE_SET, id),
+        };
+        let asked = self.client.newest_logs(&publishers, own, source.as_ref(), &known, clock());
+        let Asked { files, names, is_own, silent, .. } = asked.map_err(|AskError { why, silent }| {
+            let is_other = silent.iter().any(|(_, why)| matches!(why, FetchError::OtherRoot));
+            match (&why, Faults::from(silent)) {
+                (ReadError::NoRoot, faults) if is_other => {
+                    FullError::OtherRoot { domain: input.domain.clone(), expected: id_text(id), faults }
+                }
+                (ReadError::NoRoot, faults) => not_held(Says::NotProven, why.to_string(), faults),
+                (ReadError::Source(_), faults) => not_held(Says::Unknown, why.to_string(), faults),
+            }
+        })?;
+        if let Some(folder) = folder.filter(|_| !is_own) {
+            files.save(&folder)?;
+        }
+        let mut faults = Faults::from(silent);
+        match names.says(name.as_bytes()) {
+            Says::Held(_) => (),
+            says => return Err(not_held(says, format!("the newest block has the height {}", names.tip), faults)),
+        }
+        publishers.retain(|address| faults.0.iter().all(|(silent, _)| silent != address));
+        let Given { consignments, texts } = self.given(&publishers, &root, &name, MAX_PROOF, &mut faults);
+        let logs = Logs { network, root: id, rule_set: &RULE_SET, copy: files.copy(), known: &known };
+        let mut proof = Proof { root, name: name.clone(), consignment: None, texts };
+        let mut last: Option<Refusal> = None;
+        for consignment in consignments {
+            proof.consignment = consignment;
+            match readable::verify(source.as_ref(), &logs, &proof, clock()) {
+                Ok(verified) => return Ok((root, Checked::Readable(Box::new(verified)), faults)),
+                // the history that comes furthest has the reason for the user
+                Err(refusal) if last.as_ref().is_none_or(|last| last.check <= refusal.check) => last = Some(refusal),
+                Err(_) => (),
+            }
+        }
+        Err(match last {
+            Some(refusal) => refused(name, refusal, faults),
+            None => not_held(Says::NotProven, "nobody gives a history of the token".into(), faults),
+        })
+    }
+
+    /// Asks each publisher for its proof of the name. An answer that does not fit is a fault of this publisher.
+    fn given(&self, publishers: &[Address], root: &[u8; 32], name: &str, limit: usize, faults: &mut Faults) -> Given {
+        let mut given = Given { consignments: BTreeSet::from([None]), texts: vec![] };
+        for address in publishers {
+            let json = self.client.get(address, &format!("/v1/names/{name}"), limit as u64);
+            let proof = json.map_err(|e| e.to_string()).and_then(|json| {
+                let proof = Proof::from_json(&json).map_err(|e| e.to_string())?;
+                let fits = proof.root == *root && proof.name == name;
+                fits.then_some(proof).ok_or_else(|| "the proof is for another root or another name".into())
+            });
+            match proof {
+                Ok(proof) => {
+                    given.consignments.insert(proof.consignment);
+                    given.texts.extend(proof.texts);
+                }
+                Err(why) => faults.add(address, why),
+            }
+        }
+        given
+    }
+
+    /// The publishers that the user names, or else the one that the domain names.
+    fn publishers(&self, input: &Input) -> Result<Vec<Address>, FullError> {
+        let entry = self.domains.entry(&input.domain);
+        if let Some(entry) = entry.filter(|entry| !entry.publishers.is_empty()) {
+            return Ok(entry.publishers.clone());
+        }
+        let document = format!("https://{}", input.domain).parse().and_then(|address| self.client.document(&address));
+        let document = document.map_err(|why| FullError::Document { domain: input.domain.clone(), why })?;
+        Ok(vec![remote_interface(input, &document)?])
     }
 }
 
-fn other_root(input: &Input, found: Option<[u8; 32]>, root: &Root) -> FullError {
-    FullError::OtherRoot { domain: input.domain.clone(), found, expected: root.id() }
+/// The error for a refusal: a word for the payer if there is no sure holder.
+fn refused(name: String, refusal: Refusal, faults: Faults) -> FullError {
+    match refusal.says() {
+        Some(says) => FullError::NotHeld { name, says: Box::new(says), why: plain(&refusal.to_string()), faults },
+        None => FullError::Refused { refusal: Box::new(refusal), faults },
+    }
 }
 
 /// The interface that the document of a domain names.
@@ -340,14 +428,9 @@ fn remote_interface(input: &Input, document: &Document) -> Result<Address, FullE
 mod tests {
     use std::fs;
 
-    use rgb_names::select::NoAnswer;
-    use rgb_names_verify::{Reason, check};
     use serde_json::json;
 
     use super::*;
-    use crate::test_server::{FreeName, NOW, TestServer, answer, uri};
-
-    const NETWORK: ChainNet = ChainNet::BitcoinRegtest;
 
     /// Reads a local file with this content.
     fn read(json: serde_json::Value) -> Result<Domains, FileError> {
@@ -357,176 +440,25 @@ mod tests {
         Domains::read(&file)
     }
 
-    fn full(domains: Domains) -> Full {
-        Full::new(Resolver::new("127.0.0.1:1".parse().unwrap()), domains)
-    }
-
-    /// A user who takes the proofs for `names.example` from this server.
-    fn with_publisher(server: &TestServer) -> Full {
-        let domains = json!({ "names.example": { "publisher": server.address().to_string() } });
-        full(read(json!({ "domains": domains })).unwrap())
-    }
-
-    /// A publisher with one document and one proof.
-    fn publisher(document: String, proof: String) -> TestServer {
-        TestServer::new(move |request| match request.split(' ').nth(1) {
-            Some(crate::http::DOCUMENT) => answer(200, "", document.as_bytes()),
-            Some(path) if path.starts_with("/v1/names/") => answer(200, "", proof.as_bytes()),
-            _ => answer(404, "", b""),
-        })
-    }
-
-    fn document(free_root: Option<[u8; 32]>) -> String {
-        let id = free_root.map(|id| id.to_lower_hex_string());
-        json!({ "interface": "https://elsewhere.example", "paidRoot": null, "freeRoot": id }).to_string()
-    }
-
-    /// The answer of the DNS for a free name with this URI.
-    fn from_dns(name: &FreeName, uri: &str) -> Answer {
-        let input = input::read(&format!("{}@names.example", name.alias)).unwrap();
-        let invoice = rgb_names::uri::invoice(uri).unwrap();
-        Answer { input, uri: uri.into(), invoice, cache_until: NOW + 300, proof: vec![] }
-    }
-
-    /// The check of a free name against the URI from the DNS. A question for Bitcoin data ends the test.
-    fn check_free(
-        name: &FreeName,
-        dns: &str,
-        document: String,
-        proof: String,
-        now: u64,
-    ) -> Result<FullAnswer, FullError> {
-        let server = publisher(document, proof);
-        let answer = from_dns(name, dns);
-        let root = full(Domains::default()).root(&answer.input, NETWORK).unwrap();
-        let no_source: Open = &|| panic!("a free name asks a source of Bitcoin data");
-        with_publisher(&server).check(answer, &root, NETWORK, Some(no_source), &|| now)
-    }
-
-    #[test]
-    fn a_free_name_and_every_wrong_answer_for_it() {
-        let (name, root) = (FreeName::new(7), free_root_id(NETWORK).unwrap());
-        let (good, dns) = (name.proof(&[name.record(1, NOW + 1_000, &uri("a", None))]), uri("a", None));
-        let run = |dns: &str, document: String, proof: &Proof, now| {
-            check_free(&name, dns, document, proof.to_json().unwrap(), now)
-        };
-        let FullAnswer { answer, root: found, checked } = run(&dns, document(Some(root)), &good, NOW).unwrap();
-        assert!(matches!(checked, Checked::Free(_)) && checked.selected().uri == dns);
-        assert_eq!((answer.cache_until, found), (NOW + 300, root));
-
-        let other = run(&uri("b", None), document(Some(root)), &good, NOW).unwrap_err();
-        assert!(matches!(&other, FullError::OtherUri { dns, signed, ask_again }
-            if *dns == uri("b", None) && *signed == uri("a", None) && *ask_again == NOW + 300));
-        assert_eq!(
-            other.to_string(),
-            format!(
-                "the DNS gives {} and the record that the holder signed gives {}; pay to neither: the DNS can be up to \
-                 one TTL behind, so ask again at the Unix time {}",
-                uri("b", None),
-                uri("a", None),
-                UnixTime((NOW + 300).into())
-            )
-        );
-
-        // the document or the proof names another root
-        for found in [None, Some([1; 32])] {
-            let refused = run(&dns, document(found), &good, NOW).unwrap_err();
-            assert!(
-                matches!(refused, FullError::OtherRoot { found: f, expected, .. } if (f, expected) == (found, root))
-            );
-        }
-        let refused = run(&dns, document(Some(root)), &Proof { root: [1; 32], ..good.clone() }, NOW).unwrap_err();
-        assert!(matches!(refused, FullError::OtherRoot { found: Some(found), .. } if found == [1; 32]));
-
-        // the proof of another name, also under the name of the question
-        let other = FreeName::new(8);
-        let foreign = other.proof(&[other.record(1, NOW + 1_000, &dns)]);
-        assert!(matches!(run(&dns, document(Some(root)), &foreign, NOW), Err(FullError::OtherName)));
-        let renamed = Proof { name: name.alias.clone(), ..foreign };
-        let refused = run(&dns, document(Some(root)), &renamed, NOW);
-        assert!(matches!(refused, Err(FullError::Refused(refusal)) if refusal.check == check::RECORD));
-        assert!(run(&dns, document(Some(root)), &good, NOW + 999).is_ok());
-        let refused = run(&dns, document(Some(root)), &good, NOW + 1_000).unwrap_err();
-        let FullError::Refused(Refusal { check: 6, reason: Reason::Record(no), .. }) = &refused else {
-            panic!("{refused}")
-        };
-        assert_eq!(no.why, NoAnswer::Expired);
-
-        // no proof at all
-        let refused = |document: String, proof: &str| check_free(&name, &dns, document, proof.into(), NOW).unwrap_err();
-        assert!(matches!(refused(document(Some(root)), "{}"), FullError::Form(_)));
-        let long = " ".repeat(MAX_FREE_PROOF + 1);
-        assert!(matches!(refused(document(Some(root)), &long), FullError::Http(HttpError::TooLong(_))));
-        assert!(matches!(refused("{}".into(), "{}"), FullError::Http(HttpError::Document)));
-    }
-
-    #[test]
-    fn a_record_that_ends_during_the_check() {
-        let name = FreeName::new(7);
-        let (endless, ends) = (uri("a", None), uri("a", Some(NOW + 10)));
-        // the first one to end is the invoice, the record or its delegation
-        for (dns, texts) in [
-            (&ends, vec![name.record(1, NOW + 1_000, &ends)]),
-            (&endless, vec![name.record(1, NOW + 10, &endless)]),
-            (&endless, name.delegated(NOW + 10, NOW + 1_000, &endless).to_vec()),
-        ] {
-            let server = publisher(document(free_root_id(NETWORK)), name.proof(&texts).to_json().unwrap());
-            let answer = from_dns(&name, dns);
-            let run = |later: u64| {
-                let (full, asked) = (with_publisher(&server), std::cell::Cell::new(0));
-                let clock = || if asked.replace(asked.get() + 1) == 0 { NOW + 9 } else { later };
-                let root = full.root(&answer.input, NETWORK).unwrap();
-                full.check(answer.clone(), &root, NETWORK, None, &clock)
-            };
-            // nobody uses the answer after this end
-            assert_eq!(run(NOW + 9).unwrap().answer.cache_until, NOW + 10, "{texts:?}");
-            assert!(matches!(run(NOW + 10), Err(FullError::Ended)), "{texts:?}");
-        }
-    }
-
-    #[test]
-    fn a_readable_name_needs_an_entry_and_a_source() {
-        let folder = tempfile::tempdir().unwrap();
-        fs::write(folder.path().join("root.rgb"), "no contract").unwrap();
-        let id = "ab".repeat(32);
-        let whole = json!({ "domains": {
-            "names.example": { "paidRoot": { "id": id, "file": "root.rgb" } },
-            "free.example": {},
-        } });
-        let file = folder.path().join("domains.json");
-        fs::write(&file, whole.to_string()).unwrap();
-        let full = full(Domains::read(&file).unwrap());
-        let run = |name: &str| full.resolve(name, false, NETWORK, None, || NOW).unwrap_err();
-        for domain in ["other.example", "free.example", "below.names.example"] {
-            assert!(matches!(run(&format!("alice@{domain}")), FullError::NoEntry(found) if found == domain));
-        }
-        assert!(matches!(run("alice@NAMES.example"), FullError::RootFile(_)));
-        fs::remove_file(folder.path().join("root.rgb")).unwrap();
-        assert!(matches!(run("alice@names.example"), FullError::File(FileError::Read { .. })));
-        // a free name needs no entry, so its first error is the closed port of the DNS server
-        let free = format!("{}@other.example", FreeName::new(7).alias);
-        assert!(matches!(run(&free), FullError::Light(ResolveError::Connection(_))));
-        assert!(matches!(run("alice"), FullError::Light(ResolveError::Input(_))));
-        assert!(matches!(run(&format!("{}@names.example", "a".repeat(57))), FullError::Light(ResolveError::AskFirst)));
-    }
-
     #[test]
     fn the_local_file() {
         let id = "ab".repeat(32);
-        let entry = json!({ "paidRoot": { "id": id, "file": "root.rgb" }, "publisher": "http://127.0.0.1:1" });
-        let domains = read(json!({ "domains": { "Names.Example": entry } })).unwrap();
-        let entry = &domains.0["names.example"];
-        let root = entry.paid_root.as_ref().unwrap();
-        assert_eq!((root.id, root.file.is_absolute()), ([0xab; 32], true));
-        assert!(root.file.ends_with("root.rgb") && entry.publisher.is_some());
+        let publishers = ["http://127.0.0.1:1", "https://mirror.example"];
+        let entry = json!({ "root": id, "publishers": publishers });
+        let domains = read(json!({ "domains": { "Names.Example": entry, "free.example": {} } })).unwrap();
+        let entry = domains.entry("names.example").unwrap();
+        assert_eq!(entry.root, Some([0xab; 32]));
+        assert_eq!(entry.publishers.iter().map(Address::to_string).collect::<Vec<_>>(), publishers);
+        assert_eq!(domains.entry("free.example"), Some(&Entry::default()));
+        assert_eq!(domains.entry("below.names.example"), None);
         for (json, why) in [
             (json!({}), "missing field `domains`"),
             (json!({ "domains": {}, "network": "regtest" }), "unknown field `network`"),
             (json!({ "domains": { "a..b": {} } }), "a..b is no domain"),
             (json!({ "domains": { "a.b": {}, "A.b": {} } }), "a.b is no domain, or the file names it twice"),
-            (json!({ "domains": { "a.b": { "root": id } } }), "unknown field `root`"),
-            (json!({ "domains": { "a.b": { "paidRoot": { "id": "ab", "file": "x" } } } }), "no 64 hexadecimal digits"),
-            (json!({ "domains": { "a.b": { "publisher": "http://mirror.example" } } }), "starts with https://"),
+            (json!({ "domains": { "a.b": { "publisher": "https://a.b" } } }), "unknown field `publisher`"),
+            (json!({ "domains": { "a.b": { "root": "ab" } } }), "no 64 hexadecimal digits"),
+            (json!({ "domains": { "a.b": { "publishers": ["http://mirror.example"] } } }), "starts with https://"),
         ] {
             let found = read(json).unwrap_err().to_string();
             assert!(found.contains(why), "{found}");

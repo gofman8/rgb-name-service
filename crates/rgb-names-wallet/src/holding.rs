@@ -4,17 +4,18 @@ use std::path::PathBuf;
 
 use bitcoin::{OutPoint, ScriptBuf};
 use rgb_lib::{ConsignmentExt, FileContent};
-use rgb_names::replay::{Holder, NameState};
 use rgb_names::select::Context;
 use rgb_names::spec::free_root_id;
 use rgb_names::text::Signed;
-use rgb_names::token::name_token;
+use rgb_names::token::{Sale, sold_token};
 use rgb_names::{alias, label};
-use rgb_names_chain::{Reading, at_one_tip};
-use rgb_names_verify::{Proof, Refusal, held_token, read_name};
+use rgb_names_chain::at_one_tip;
+use rgb_names_verify::logs::{self, Says};
+use rgb_names_verify::{Proof, Refusal, readable};
 
 use crate::error::WalletError;
-use crate::store::{Token, read_file, remove_file, write_file};
+use crate::names::check_label;
+use crate::store::{read_file, remove_file, write_file};
 use crate::wallet::Wallet;
 
 /// The folder with the contract files of the tokens.
@@ -27,13 +28,13 @@ const ALIASES: u32 = 100;
 pub(crate) struct Held {
     pub label: String,
     pub asset_id: String,
-    /// The owner output of the last claim, which the contract of the token names.
-    pub claim: OutPoint,
+    /// The output that held the token first.
+    pub first_coin: OutPoint,
     /// The unspent output that holds the token now.
     pub output: OutPoint,
     pub script: ScriptBuf,
-    /// The name resolves until this height.
-    pub expiry: u64,
+    /// The last height of the term.
+    pub end: u32,
     /// The height at which the output has the confirmation depth.
     pub deep_at: u64,
     pub tip: u64,
@@ -53,30 +54,29 @@ pub(crate) struct Signing {
     pub held: Option<Held>,
 }
 
-/// The holder of a name that resolves at the present tip.
-pub(crate) fn holder(reading: &Reading) -> Result<&Holder, WalletError> {
-    match (reading.standing.state, &reading.standing.settled.state.holder) {
-        (NameState::Held, Some(holder)) => Ok(holder),
-        (state, _) => Err(WalletError::NotHeld(state)),
-    }
-}
-
 impl Wallet {
-    /// The name with its token, if the chain and rgb-lib both show that this wallet holds it now.
+    /// The token that has a name at the newest block.
+    pub(crate) fn holder(&mut self, label: &str, now: u64) -> Result<(logs::Held, String), WalletError> {
+        let names = self.names(now)?;
+        check_label(label, &names)?;
+        match names.says(label.as_bytes()) {
+            Says::Held(held) => Ok((held, names.token(label.as_bytes(), &held)?.to_string())),
+            says => Err(WalletError::NotHeld(says)),
+        }
+    }
+
+    /// The name with its token, if the log and rgb-lib both show that this wallet holds it now.
     pub(crate) fn held(&mut self, label: &str, now: u64) -> Result<Held, WalletError> {
-        self.root.check_label(label)?;
         self.check()?;
+        let (logs::Held { first, end, .. }, asset_id) = self.holder(label, now)?;
+        let other = || WalletError::OtherHolder(asset_id.clone());
+        let output = self.token_output(&asset_id)?.ok_or_else(other)?;
         let source = self.source()?;
-        let reading = read_name(&*source, &self.root, label, now)?;
-        let Holder { owner, expiry, .. } = holder(&reading)?;
-        let claim = owner.outpoint;
-        let asset_id = name_token(&self.root, label, claim)?.contract_id().to_string();
-        let output = self.token_output(&asset_id)?.ok_or(WalletError::OtherHolder(claim))?;
         let (tip, found) = at_one_tip(&*source, now, |tip| source.unspent_output(&output, tip))?;
-        let found = found.ok_or(WalletError::OtherHolder(claim))?;
-        let deep_at = found.height.saturating_add(self.root.numbers().confirmations.saturating_sub(1));
-        let (label, script) = (label.to_owned(), found.output.script_pubkey);
-        Ok(Held { label, asset_id, claim, output, script, expiry: *expiry, deep_at, tip: tip.height })
+        let found = found.ok_or_else(other)?;
+        let deep_at = self.depth(found.height);
+        let (label, first_coin, script) = (label.to_owned(), first.first_coin, found.output.script_pubkey);
+        Ok(Held { label, asset_id, first_coin, output, script, end, deep_at, tip: tip.height })
     }
 
     /// A name of this wallet. A token that came without a purchase gets the checks of one first, and only then the
@@ -87,49 +87,64 @@ impl Wallet {
         if name.is_none_or(|name| name.token.is_none() && name.purchase.is_none()) {
             held.check_depth()?;
             self.check_token(&held, now)??;
-            let token = Token { holder: held.claim, asset_id: held.asset_id.clone() };
-            self.change_name(label, |name| (name.token, name.end) = (Some(token), None))?;
+            let token = Some(held.asset_id.clone());
+            self.change_name(label, |name| (name.token, name.end) = (token, None))?;
         }
         Ok(held)
     }
 
-    /// Checks that this wallet holds the name, also if its token came without a purchase.
+    /// Checks that this wallet holds the name, also if its token came without a purchase. It imports the token of a
+    /// sale whose first coin belongs to the seed.
     pub fn accept(&mut self, label: &str, now: u64) -> Result<(), WalletError> {
+        let (held, _) = self.holder(label, now)?;
+        if self.rgb.free_outputs()?.contains(&held.first.first_coin) {
+            self.import(label, &held.first)?;
+        }
         self.own(label, now)?;
         let bought = self.state.names.get(label).is_some_and(|name| name.purchase.is_some());
         if bought { Err(WalletError::PurchaseRuns) } else { Ok(()) }
     }
 
-    /// Writes the contract file of the token of a name and gives its path.
-    pub(crate) fn write_contract(&self, label: &str, claim: OutPoint) -> Result<PathBuf, WalletError> {
+    /// Imports the token of a sale, whose first coin is an unspent output of this wallet. Gives its asset ID.
+    pub(crate) fn import(&mut self, label: &str, sale: &Sale) -> Result<String, WalletError> {
+        let (path, asset_id) = self.write_contract(label, sale)?;
+        self.rgb.import(&path)?;
+        let token = Some(asset_id.clone());
+        self.change_name(label, |name| (name.token, name.end) = (token, None))?;
+        Ok(asset_id)
+    }
+
+    /// Writes the contract file of the token of a sale and gives its path and the asset ID.
+    pub(crate) fn write_contract(&self, label: &str, sale: &Sale) -> Result<(PathBuf, String), WalletError> {
         let folder = self.folder.join(TOKENS);
         let file = |error: std::io::Error| WalletError::File { path: folder.clone(), error: error.to_string() };
         fs::create_dir_all(&folder).map_err(file)?;
+        let contract = sold_token(&self.settings.root_id, self.settings.network, label, sale)?;
         let mut content = vec![];
-        name_token(&self.root, label, claim)?.save(&mut content).map_err(file)?;
+        contract.save(&mut content).map_err(file)?;
         let path = folder.join(format!("{label}.rgb"));
         write_file(&path, &content)?;
-        Ok(path)
+        Ok((path, contract.contract_id().to_string()))
     }
 
-    /// The consignment that shows the output with the token. A token that never moved has only its contract.
-    fn consignment(&mut self, held: &Held) -> Result<Vec<u8>, WalletError> {
-        if held.output == held.claim {
-            return read_file(&self.write_contract(&held.label, held.claim)?);
+    /// The consignment that shows the output with the token. A token that never moved needs none.
+    fn consignment(&mut self, held: &Held) -> Result<Option<Vec<u8>>, WalletError> {
+        if held.output == held.first_coin {
+            return Ok(None);
         }
         let file = self.folder.join("proof.work");
         self.rgb.export_proof(&held.asset_id, &held.output, &file)?;
         let consignment = read_file(&file);
         remove_file(&file)?;
-        consignment
+        consignment.map(Some)
     }
 
     /// Runs the checks of a verifier on the token of this wallet.
     pub(crate) fn check_token(&mut self, held: &Held, now: u64) -> Result<Result<(), Refusal>, WalletError> {
-        let (root, consignment) = (self.root.contract_id(), Some(self.consignment(held)?));
-        let proof = Proof { root, name: held.label.clone(), consignment, texts: vec![] };
+        let consignment = self.consignment(held)?;
+        let proof = Proof { root: self.settings.root_id, name: held.label.clone(), consignment, texts: vec![] };
         let source = self.source()?;
-        Ok(held_token(&*source, &self.root, &proof, now).map(drop))
+        Ok(readable::holder(&*source, &self.logs(), &proof, now).map(drop))
     }
 
     /// The proof of a name that this wallet holds, with the texts that it signed for the present holder.
@@ -140,7 +155,7 @@ impl Wallet {
 
     pub(crate) fn proof_of(&mut self, signing: &Signing) -> Result<Proof, WalletError> {
         let Signing { context, held } = signing;
-        let consignment = held.as_ref().map(|held| self.consignment(held)).transpose()?;
+        let consignment = held.as_ref().map(|held| self.consignment(held)).transpose()?.flatten();
         let texts = self.present_texts(context).iter().map(Signed::encode).collect();
         Ok(Proof { root: *context.root(), name: context.name().to_owned(), consignment, texts })
     }
@@ -159,13 +174,13 @@ impl Wallet {
     pub(crate) fn signing(&mut self, name: &str, now: u64) -> Result<Signing, WalletError> {
         if label::has_alias_form(name) {
             let key = self.keys.name(self.alias_index(name)?)?.x_only_public_key().0;
-            let network = self.root.network();
+            let network = self.settings.network;
             let root = free_root_id(network).ok_or(WalletError::Network)?;
             return Ok(Signing { context: Context::free(root, network, key), held: None });
         }
         let held = self.held(name, now)?;
         held.check_depth()?;
-        let (root, network) = (self.root.contract_id(), self.root.network());
+        let (root, network) = (self.settings.root_id, self.settings.network);
         let context = Context::paid(root, network, name, held.output, held.script.clone());
         Ok(Signing { context, held: Some(held) })
     }
