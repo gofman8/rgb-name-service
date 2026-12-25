@@ -1,0 +1,117 @@
+//! What a [`TestShop`] does with wallets of the real program `rgb-names`, and its names in the DNS.
+use std::fs;
+
+use bitcoin::{Transaction, Txid};
+use rgb_lib::Assignment;
+use rgb_names::spec::RULE_SET;
+use rgb_names_operator::service::open_wallet;
+use rgb_names_operator::settings::{OperatorForm, network_of};
+use rgb_names_resolver::logs::id_text;
+use rgb_names_testkit::NETWORK;
+use rgb_names_verify::logs::Known;
+use rgb_names_verify::readable::{Logs, Verified, verify};
+use rgb_names_verify::{Proof, Refusal};
+use serde_json::json;
+
+use crate::asset_wallet::endpoint;
+use crate::servers::Servers;
+use crate::stack::{PASSWORD, USER, now};
+use crate::test_dns::DOMAINS;
+use crate::test_service::Buyer;
+use crate::test_shop::{CONFIRMATIONS, DEPTH, UNIT};
+use crate::{PublisherProgram, TestDns, TestPayer, TestShop};
+
+/// The fee rate of the wallets. The node has no estimate.
+const FEE_RATE: &str = "5";
+
+/// The wallet sends an order to `buy` or `renew` a name. Gives what it printed.
+pub fn trade(wallet: &Buyer, order: &str, name: &str, currency: &str) -> String {
+    let term = UNIT.to_string();
+    wallet.ok(&[order, name, "--term", &term, "--currency", currency, "--fee-rate", FEE_RATE])
+}
+
+impl TestShop {
+    /// A new wallet of the program with this operator, both publishers and more settings. The next block has its
+    /// bitcoin.
+    pub fn wallet(&self, name: &str, more: &[&str]) -> Buyer {
+        let servers = Servers::of(&self.stack);
+        let login = self.path("login");
+        fs::write(&login, format!("{USER}:{PASSWORD}")).expect("a file");
+        let [first, second] = self.publisher_urls();
+        let (root, login) = (id_text(self.root), login.to_str().expect("a path in UTF-8"));
+        let words = ["create", "--network", "regtest", "--root-id", &root, "--electrum", &servers.electrum];
+        let node = ["--core", self.stack.core_url(), "--core-login", login, "--operator", &self.doors.service];
+        let others = ["--rgb-proxy", &endpoint(&servers), "--publisher", &first, "--publisher", &second];
+        let wallet = Buyer { folder: self.path(name), electrum: servers.electrum.clone() };
+        wallet.ok(&[&words[..], &node, &others, more].concat());
+        wallet.fund(&self.stack);
+        wallet
+    }
+
+    /// The payment that the operator accepted for an order to `buy` or `renew` a name. It waits for a block.
+    pub fn pay(&self, wallet: &Buyer, order: &str, name: &str, currency: &str) -> Transaction {
+        let output = trade(wallet, order, name, currency);
+        let (_, id) = output.split_once("accepted the payment ").unwrap_or_else(|| panic!("no yes: {output}"));
+        let id: Txid = id.lines().next().unwrap_or_default().parse().expect("an ID");
+        assert!(self.stack.mempool().contains(&id));
+        self.stack.transaction(&id)
+    }
+
+    /// A whole purchase for bitcoin or units, or a whole renewal. The append has the confirmation depth.
+    pub fn sell(&self, wallet: &Buyer, order: &str, name: &str, currency: &str) {
+        self.pay(wallet, order, name, currency);
+        self.mine(CONFIRMATIONS + DEPTH);
+        let output = wallet.advance();
+        let end = self.end_of(name).expect("the log has the name");
+        assert!(output.contains(&format!("the name works until height {end}")), "{output}");
+    }
+
+    /// The wallet gets units of the asset that pays through the RGB proxy.
+    pub fn give(&mut self, wallet: &Buyer, units: u64) {
+        let invoice = wallet.ok(&["receive", "--fee-rate", FEE_RATE]);
+        self.mine(1);
+        self.issuer.send(&self.asset, Assignment::Fungible(units), &invoice);
+        wallet.advance();
+        self.issuer.refresh();
+        self.mine(CONFIRMATIONS);
+        wallet.advance();
+        self.issuer.refresh();
+        assert_eq!(wallet.units(&self.asset).0, units);
+    }
+
+    /// The settled units in the wallet of the operator, which does not run meanwhile.
+    pub fn operator_units(&mut self) -> u64 {
+        let mut units = 0;
+        self.restart(|shop| {
+            let form = OperatorForm::load(&shop.home()).expect("the settings");
+            let (chain, _) = network_of(&form.log.network).expect("a network");
+            let sales = form.sales.expect("the part for the sale");
+            let mut rgb = open_wallet(&shop.home(), &sales, chain).expect("the wallet of the operator");
+            rgb.follow().expect("the wallet follows");
+            units = rgb.units(&shop.asset).expect("a balance").0;
+        });
+        self.settle();
+        units
+    }
+
+    /// What a payer with an own node gets for the proof of a name.
+    pub fn verify(&self, proof: &Proof) -> Result<Verified, Refusal> {
+        let (files, known) = (self.published(0), Known::default());
+        let logs =
+            Logs { network: NETWORK, root: files.root(), rule_set: &RULE_SET, copy: files.copy(), known: &known };
+        verify(&self.stack.core(), &logs, proof, now())
+    }
+
+    /// One more publisher of the operator, which has a zone in the DNS, and a payer that asks for its names.
+    pub fn zone(&mut self) -> (PublisherProgram, TestPayer) {
+        let (dns, [(domain, _), _]) = (TestDns::from_env(), DOMAINS);
+        let mut zone = PublisherProgram::new(&self.stack, &self.stack, self.root, Some((&dns, domain)), &json!({}));
+        zone.start();
+        let address = zone.address().to_string();
+        self.restart(|shop| {
+            shop.change(|settings| settings["log"]["publishers"].as_array_mut().expect("a list").push(address.into()));
+        });
+        self.settle();
+        (zone, TestPayer::new(&self.stack, &dns, self.root))
+    }
+}

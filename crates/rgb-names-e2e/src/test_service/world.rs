@@ -262,18 +262,9 @@ impl World {
         verify(&self.stack.core(), &logs, proof, now())
     }
 
-    /// A used name moves to a buyer with an invoice of the program.
+    /// A used name moves to a buyer.
     pub fn resell(&mut self, seller: &Buyer, buyer: &Buyer, name: &str) {
-        let invoice = buyer.ok(&["name", "invoice", name, "--fee-rate", "2"]);
-        seller.ok(&["name", "sell", name, &invoice, "--fee-rate", "2"]);
-        buyer.advance();
-        seller.advance();
-        for _ in 0..DEPTH {
-            self.blocks(1);
-            buyer.advance();
-            seller.advance();
-        }
-        buyer.ok(&["name", "accept", name]);
+        seller.resell(buyer, name, || self.blocks(1));
     }
 
     /// The questions about a payment for the last offer.
@@ -328,7 +319,7 @@ impl World {
     pub fn buyer(&self, name: &str) -> Buyer {
         let buyer = Buyer { folder: self.folder.path().join(name), electrum: self.stack.electrs().to_owned() };
         buyer.ok(&[vec!["create".into()], self.settings()].concat());
-        self.fund(&buyer);
+        buyer.fund(&self.stack);
         buyer
     }
 
@@ -387,13 +378,6 @@ impl World {
             ("--publisher", second),
         ];
         settings.into_iter().flat_map(|(name, value)| [name.to_owned(), value]).collect()
-    }
-
-    /// Pays the coins for the start to a wallet. The next block has them.
-    pub fn fund(&self, buyer: &Buyer) {
-        for value in COINS {
-            self.stack.pay(&script(&buyer.ok(&["address"])), Amount::from_sat(value));
-        }
     }
 
     /// Sends an asset to a wallet of the program through the RGB proxy.
@@ -457,6 +441,34 @@ impl Buyer {
         self.ok(&["advance"])
     }
 
+    /// Pays the coins for the start to the wallet. The next block has them.
+    pub fn fund(&self, stack: &Stack) {
+        for value in COINS {
+            stack.pay(&script(&self.ok(&["address"])), Amount::from_sat(value));
+        }
+    }
+
+    /// A used name moves to a buyer with an invoice of the program. `block` mines one block.
+    pub fn resell(&self, buyer: &Buyer, name: &str, mut block: impl FnMut()) {
+        let invoice = buyer.ok(&["name", "invoice", name, "--fee-rate", "2"]);
+        self.ok(&["name", "sell", name, &invoice, "--fee-rate", "2"]);
+        buyer.advance();
+        self.advance();
+        for _ in 0..DEPTH {
+            block();
+            buyer.advance();
+            self.advance();
+        }
+        buyer.ok(&["name", "accept", name]);
+    }
+
+    /// The proof that the wallet writes for a name, with its signed texts.
+    pub fn proof(&self, name: &str) -> Proof {
+        let file = self.folder.with_extension("proof");
+        self.ok(&["name", "proof", name, "--out", file.to_str().expect("a path in UTF-8")]);
+        Proof::from_json(&fs::read(file).expect("a proof")).expect("a proof")
+    }
+
     pub fn order(name: &str, currency: &str, more: &[&str]) -> Vec<String> {
         let term = TERM.to_string();
         let order = [&["buy", name, "--term", &term, "--currency", currency], more].concat();
@@ -483,6 +495,12 @@ impl Buyer {
             rest.split(',').next().and_then(|text| text.trim().parse().ok()).expect("a number")
         };
         (number("settled "), number("spendable "))
+    }
+
+    /// The line about a name that the wallet has, or nothing.
+    pub fn name(&self, name: &str) -> String {
+        let names = self.ok(&["names"]);
+        names.lines().find(|line| line.starts_with(&format!("{name}: "))).unwrap_or_default().to_owned()
     }
 
     pub fn satoshis(&self) -> u64 {

@@ -44,4 +44,7 @@ link_after_thief	15	scripts/e2e.sh link_after_thief
 stolen_links	15	scripts/e2e.sh stolen_links
 kill_operator	15	scripts/e2e.sh kill_operator
 whole_sale	15	scripts/e2e.sh whole_sale
+life_cycle	15	scripts/e2e.sh life_cycle
+removed_append	15	scripts/e2e.sh removed_append dns
+operator_gone	15	scripts/e2e.sh operator_gone dns
 ci	60	python3 -I scripts/check_ci.py

@@ -4,7 +4,6 @@ use rgb_names::select::{Context, parse_all};
 use rgb_names::spec::RULE_SET;
 use rgb_names::text::Signed;
 use rgb_names_check::{equal, refused};
-use rgb_names_e2e::name_zone::proof_of;
 use rgb_names_e2e::stack::now;
 use rgb_names_e2e::test_service::World;
 use rgb_names_e2e::test_service::world::{BITCOIN, DEPTH};
@@ -45,7 +44,7 @@ fn main() {
     let (old_token, end) = (w.token(&w.last_order()), w.service.offer().end);
     w.resell(&first, &former, NAME);
     former.ok(&["record", "publish", NAME]);
-    let old = proof_of(w, &former, NAME);
+    let old = former.proof(NAME);
     let [old_record, old_delegation] = texts(&old);
     let good = verify(w, &old).expect("the former holder has the name");
     assert_eq!((&good.selected.record, &good.selected.delegation), (&old_record, &Some(old_delegation.clone())));
@@ -61,7 +60,7 @@ fn main() {
     let token = w.token(&w.last_order());
     assert_ne!(token, old_token);
     new.ok(&["record", "publish", NAME]);
-    let proof = proof_of(w, &new, NAME);
+    let proof = new.proof(NAME);
     let [record, delegation] = texts(&proof);
     // the texts of the former holder stand beside the new ones
     let all = Proof { texts: [&proof.texts[..], &old.texts].concat(), ..proof.clone() };

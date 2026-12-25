@@ -238,7 +238,7 @@ fn refused_payments(w: &mut World, carol: &Buyer) {
         tx.input.iter().all(|input| spent.input.iter().any(|found| found.previous_output == input.previous_output));
     let fact = format!("{after} sat are free after the no, and {sent} spends all coins of {txid}");
     holds("REQ-71", "no-leaves-all-bitcoin-free", is_nowhere && after == before && is_spent, fact);
-    w.fund(carol);
+    carol.fund(&w.stack);
     w.blocks(1);
     carol.advance();
 

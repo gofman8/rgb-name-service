@@ -8,7 +8,7 @@ use rgb_names::bip322;
 use rgb_names::text::{Body, MAX_NUMBER, Signed, Signer, Statement};
 use rgb_names::token::details;
 use rgb_names_check::{equal, holds, refused};
-use rgb_names_e2e::name_zone::{proof_of, uri};
+use rgb_names_e2e::name_zone::uri;
 use rgb_names_e2e::program::{self, field};
 use rgb_names_e2e::stack::now;
 use rgb_names_e2e::test_dns::invoice_uri;
@@ -69,7 +69,7 @@ fn main() {
     let (token, end) = (w.token(&w.last_order()), w.service.offer().end);
 
     zone.follow(w);
-    let mut proof = proof_of(w, &seller, NAME);
+    let mut proof = seller.proof(NAME);
     let last = last_record(w, &seller);
     proof.texts.push(last.encode());
     zone.send(&proof).expect("the publisher takes the record of the seller");
@@ -122,7 +122,7 @@ fn main() {
     refused("REQ-131", "copied-token-refused", of_copy, &why(&copy));
 
     zone.follow(w);
-    let (printed, record) = zone.record(w, &buyer, NAME);
+    let (printed, record) = zone.record(&buyer, NAME);
     let kept = zone.proof(NAME).texts;
     let is_first = printed.contains(&format!("{NAME}: published the record 1, ")) && record.statement().seq == 1;
     let is_kept = kept.contains(&record.encode()) && !kept.contains(&last.encode());

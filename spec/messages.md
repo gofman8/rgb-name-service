@@ -131,7 +131,21 @@ A part of a log is a file with the genesis and the operations behind a transacti
 - A client asks behind the last transaction of its copy up to which each one has the confirmation depth by a good block proof, cuts its copy there and adds what comes. 1,000 transactions mean that there can be more.
 - Anybody can upload an operation. The Bitcoin Core node of the publisher refuses a transaction without the signatures of the keys, and an append that waits has no effect on a name that is held.
 
-## 6. The examples
+## 6. The proof of a payment
+
+The file with which a buyer shows a third person that an accepted offer is paid. It is JSON with at most 16 MiB:
+
+| Field | Content |
+| --- | --- |
+| `offer` | the signed offer of section 1 |
+| `payment` | `{"consignment": "<Base64>"}` with the RGB transfer file of a payment in an asset, or `{"bitcoin": {"tx": "<hexadecimal digits>", "proof": {...}}}` with the transaction and its block proof, in the form of `others` in section 5 |
+
+- The offer has the signature of an offer key that stands in the log, also of one that a later key line replaced.
+- The transaction pays the amount of the offer to its address or its invoice. It has a block, and 3 confirmations.
+- The log then shows if the promised entry stands in it. It is missing only if the newest block is above the last append block, and if this copy of the log is not an old one.
+- The file does not show a refund, and not that the first coin was spent or too young. `rgb-names wallet payment check` says so.
+
+## 7. The examples
 
 `messages.json` has examples for regtest with test keys. Everybody knows these keys, so they protect nothing.
 

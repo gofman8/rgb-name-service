@@ -91,7 +91,7 @@ impl NameZone {
         let buyer = Buyer { folder: world.folder.path().join(name), electrum: world.stack.electrs().to_owned() };
         let publisher = ["--publisher".to_owned(), self.publisher.to_string()];
         buyer.ok(&[vec!["create".to_owned()], world.settings(), publisher.to_vec()].concat());
-        world.fund(&buyer);
+        buyer.fund(&world.stack);
         buyer
     }
 
@@ -115,9 +115,9 @@ impl NameZone {
     }
 
     /// The wallet publishes a record for any asset. Gives what it printed and the record, which the zone has then.
-    pub fn record(&self, world: &World, wallet: &Buyer, name: &str) -> (String, Signed) {
+    pub fn record(&self, wallet: &Buyer, name: &str) -> (String, Signed) {
         let printed = wallet.ok(&["record", "publish", name]);
-        let record = record_of(&proof_of(world, wallet, name));
+        let record = record_of(&wallet.proof(name));
         self.wait_uri(name, uri(&record));
         (printed, record)
     }
@@ -138,13 +138,6 @@ impl NameZone {
 fn log(world: &World) -> Vec<u8> {
     let files = &world.operator.files;
     file::save(files.file(files.root()).expect("a log")).expect("a short log")
-}
-
-/// The proof that a wallet writes for a name, with its signed texts.
-pub fn proof_of(world: &World, wallet: &Buyer, name: &str) -> Proof {
-    let file = world.path("proof.json");
-    wallet.ok(&["name", "proof", name, "--out", &file]);
-    Proof::from_json(&fs::read(file).expect("a proof")).expect("a proof")
 }
 
 /// The only record of a proof.

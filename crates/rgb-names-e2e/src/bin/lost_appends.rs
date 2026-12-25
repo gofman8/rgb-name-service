@@ -1,10 +1,9 @@
 //! Appends that wait for a block, get a higher fee or are lost, and renewals whose append is lost until the name is free.
-use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::{Amount, Transaction, Txid};
 use rgb_names::audit_log::{Line, read_entry};
 use rgb_names::token::Sale;
 use rgb_names_check::{equal, holds};
-use rgb_names_e2e::stack::{now, wait};
+use rgb_names_e2e::stack::wait;
 use rgb_names_e2e::test_buyer::Paying;
 use rgb_names_e2e::test_shop::{CONFIRMATIONS, DEPTH, FEE_RATE, HIGHEST_RATE, UNIT, new_coin, old_coin, spend};
 use rgb_names_e2e::{TestBuyer, TestShop};
@@ -13,8 +12,6 @@ use serde_json::{Value, json};
 
 /// The blocks behind the end of a term until the name is free.
 const GRACE: u32 = 8;
-/// The mempool of Bitcoin Core forgets a transaction before this many seconds.
-const FORGET: u64 = 15 * 24 * 60 * 60;
 
 fn main() {
     let mut shop = TestShop::new(|_| {});
@@ -170,24 +167,6 @@ fn higher_fees(shop: &mut TestShop, buyer: &mut TestBuyer) -> Vec<&'static str> 
     vec!["first0", "first1", "first2", "later"]
 }
 
-/// Both nodes forget every waiting transaction.
-fn forget(shop: &TestShop) {
-    shop.stack.leave_second();
-    for node in [&*shop.stack, shop.stack.second()] {
-        node.rpc("setmocktime", json!([now() + FORGET]));
-    }
-    // a node looks for old transactions when it takes a new one
-    let address = shop.stack.rpc("getnewaddress", json!([]));
-    let new = shop.stack.rpc("sendtoaddress", json!([address, 0.001]));
-    let new = shop.stack.transaction(&new.as_str().expect("an ID").parse().expect("an ID"));
-    shop.stack.second().rpc("sendrawtransaction", json!([serialize_hex(&new)]));
-    for node in [&*shop.stack, shop.stack.second()] {
-        node.rpc("setmocktime", json!([0]));
-        assert_eq!(node.mempool(), [new.compute_txid()], "the mempool of the node is empty but for the new one");
-    }
-    shop.stack.join_second();
-}
-
 /// Gives the sold names.
 fn lost(shop: &mut TestShop, buyer: &mut TestBuyer) -> Vec<&'static str> {
     let first = sell(shop, buyer, &["lost0", "lost1"]);
@@ -195,7 +174,7 @@ fn lost(shop: &mut TestShop, buyer: &mut TestBuyer) -> Vec<&'static str> {
     (1..CONFIRMATIONS).for_each(|_| assert!(shop.block(&[]) > 0));
     let old = shop.waiting();
     assert_eq!(old.len(), 2);
-    forget(shop);
+    shop.stack.forget();
     let gone = shop.waiting();
     shop.block(&[]);
     let again = shop.waiting();

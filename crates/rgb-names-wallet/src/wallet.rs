@@ -227,8 +227,13 @@ impl Wallet {
         let mut reports = self.advance_restore(now)?;
         let mut add = |label: Option<&str>, news: Result<Vec<News>, WalletError>| {
             let news = news.or_else(|e| if e.stops_all() { Err(e) } else { Ok(vec![News::Failed(e)]) })?;
-            let news = news.into_iter().map(|news| Report { label: label.map(str::to_owned), news });
-            reports.extend(news);
+            for news in news {
+                let report = Report { label: label.map(str::to_owned), news };
+                // a sale and a renewal of the same name can wait for the same block
+                if !reports.contains(&report) {
+                    reports.push(report);
+                }
+            }
             Ok::<_, WalletError>(())
         };
         for news in self.advance_payments(now)? {

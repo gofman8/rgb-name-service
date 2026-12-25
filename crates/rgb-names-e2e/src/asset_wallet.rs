@@ -7,14 +7,15 @@ use bitcoin::{Amount, Psbt, Script, ScriptBuf, Txid};
 use rgb_lib::keys::{WitnessVersion, generate_keys, restore_keys};
 use rgb_lib::no_wallet::script_buf_from_recipient_id;
 use rgb_lib::wallet::{
-    DatabaseType, IndexerConfig, Invoice, Online, OnlineOptions, Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline,
-    SinglesigKeys, Wallet, WalletData, WitnessData,
+    DatabaseType, EvmChain, IndexerConfig, Invoice, Online, OnlineOptions, Recipient, RgbWalletOpsOffline,
+    RgbWalletOpsOnline, SinglesigKeys, Wallet, WalletData, WitnessData,
 };
 use rgb_lib::{AssetSchema, Assignment, BitcoinNetwork, ReceiveAmountPolicy};
 use rgb_names::bip322;
 use rgb_names::text::{Signed, Statement};
 use tempfile::TempDir;
 
+use crate::other_chain::{BRIDGE, CHAIN, OtherChain, REJECT_LIST};
 use crate::servers::{Servers, script};
 use crate::stack::{Stack, now};
 
@@ -24,6 +25,8 @@ const OUTPUT_VALUE: u32 = 3_000;
 const FEE_RATE: u64 = 2;
 const HOUR: u64 = 60 * 60;
 const DAY: u64 = 24 * HOUR;
+/// The block of the other chain before which the units of a mint are locked.
+const LOCK_BEFORE: u64 = 1_100;
 
 pub struct AssetWallet {
     wallet: Wallet,
@@ -52,6 +55,30 @@ impl AssetWallet {
     /// Issues an asset with one output for each amount, so that transfers do not wait for each other. Gives its ID.
     pub fn issue(&self, amounts: &[u64]) -> String {
         self.wallet.issue_asset_nia("TEST".into(), "Test".into(), 0, amounts.into()).expect("an asset").asset_id
+    }
+
+    /// Issues an asset of the schema BFA, whose units are locked on the other chain. Gives its ID.
+    pub fn issue_locked(&self) -> String {
+        let (ticker, bridge, list) = (Some("LOCK".into()), BRIDGE.into(), Some(REJECT_LIST.into()));
+        let issued =
+            self.wallet.issue_asset_bfa(ticker, "Locked".into(), 0, 1, CHAIN, bridge, list, false, None, false);
+        issued.expect("an asset").asset_id
+    }
+
+    /// Makes units of such an asset for another wallet, which locks them on the other chain. The transaction waits for a
+    /// block.
+    pub fn mint(&mut self, asset_id: &str, units: u64, to: &mut AssetWallet, chain: &OtherChain) {
+        let invoice = to.invoice();
+        let to_invoice = Recipient { expiration_timestamp: None, ..recipient(&invoice, Assignment::Fungible(units)) };
+        let id = to_invoice.recipient_id.clone();
+        let (proxy, asset_id) = (self.proxy.clone(), asset_id.to_owned());
+        let mint = self.wallet.mint_begin(self.online, asset_id, to_invoice, LOCK_BEFORE, FEE_RATE, 1, proxy);
+        let signed = self.wallet.sign_psbt(mint.expect("a mint").psbt, None).expect("a signature");
+        to.refresh();
+        let seen = to.wallet.get_received_mint(id).expect("the mint");
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        chain.lock(&seen[0]);
+        self.wallet.mint_end(self.online, signed).expect("a mint with its lock");
     }
 
     /// Writes the contract file of an asset into the folder.
@@ -174,7 +201,7 @@ pub(crate) fn open(folder: &Path, mnemonic: &str) -> Wallet {
         bitcoin_network: BitcoinNetwork::Regtest,
         database_type: DatabaseType::Sqlite,
         max_allocations_per_utxo: 1,
-        supported_schemas: vec![AssetSchema::Uda, AssetSchema::Nia],
+        supported_schemas: vec![AssetSchema::Uda, AssetSchema::Nia, AssetSchema::Bfa],
         allow_reckless_schemas: false,
         address_reuse_vanilla: false,
         address_reuse_colored_auto: false,
@@ -184,13 +211,14 @@ pub(crate) fn open(folder: &Path, mnemonic: &str) -> Wallet {
 }
 
 pub(crate) fn go_online(wallet: &mut Wallet, servers: &Servers) -> Online {
+    let chain = |url: &String| EvmChain { rpc_url: url.clone(), min_mint_lock_blocks: 0, max_mint_lock_blocks: 0 };
     let options = OnlineOptions {
         indexer_config: IndexerConfig::Electrum { url: format!("tcp://{}", servers.electrum) },
         skip_consistency_check: false,
         vanilla_sync_lookback: 20,
         failed_witness_receive_grace_secs: 3_600,
         proxy_auth_keys: HashMap::new(),
-        evm_chains: HashMap::new(),
+        evm_chains: servers.chains.iter().map(|(id, url)| (*id, chain(url))).collect(),
     };
     wallet.go_online(options).expect("the consistency check passes")
 }

@@ -16,6 +16,7 @@ use rgb_names_chain::{Core, Electrum, Limits};
 use serde_json::{Map, Value, json};
 
 use crate::proxy::ElectrumLine;
+use crate::servers::script;
 
 pub const USER: &str = "user";
 pub const PASSWORD: &str = "default_password";
@@ -24,6 +25,10 @@ const WALLET: &str = "wallet/miner";
 const FIRST_PROXY: u16 = 20;
 const POLL: Duration = Duration::from_millis(100);
 const LIMIT: Duration = Duration::from_secs(60);
+/// The mempool of Bitcoin Core forgets a transaction before this many seconds.
+const FORGET: u64 = 15 * 24 * 60 * 60;
+/// The payment for which a node looks at its mempool.
+const NEW_COIN: Amount = Amount::from_sat(100_000);
 
 /// A node of the stack.
 pub struct Node {
@@ -198,6 +203,22 @@ impl Stack {
             self.block(&[]);
         }
         self.height()
+    }
+
+    /// Both nodes forget every waiting transaction.
+    pub fn forget(&self) {
+        self.leave_second();
+        for node in [&self.first, &self.second] {
+            node.rpc("setmocktime", json!([now() + FORGET]));
+        }
+        // a node looks for old transactions when it takes a new one
+        let new = self.pay(&script(&self.new_address()), NEW_COIN);
+        self.second.rpc("sendrawtransaction", json!([serialize_hex(&new)]));
+        for node in [&self.first, &self.second] {
+            node.rpc("setmocktime", json!([0]));
+            assert_eq!(node.mempool(), [new.compute_txid()], "the mempool of the node is empty but for the new one");
+        }
+        self.join_second();
     }
 
     /// Sends coins of the miner to a script. The transaction waits in the mempool.

@@ -268,7 +268,7 @@ fn payments(w: &mut World, bob: &Buyer) -> Vec<(String, OutPoint)> {
     stays(w, bob, "bitcoin-payment-leaves-the-token", &known, &fact);
     w.service.change(|script| script.prices = [(BITCOIN.into(), SATS), (units, UNITS)].into());
 
-    w.fund(bob);
+    bob.fund(&w.stack);
     let other = w.issuer.issue(&[OTHER, OTHER]);
     w.give(bob, &other, Units::Fungible(OTHER));
     let sent = send_back(w, bob, &other, OTHER);

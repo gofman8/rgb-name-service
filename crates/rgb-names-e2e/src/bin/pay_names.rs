@@ -68,7 +68,7 @@ fn main() {
     let alias = shop.ok(&["alias"]).lines().next().expect("a free name").to_owned();
     world.sell(&shop, LABEL, BITCOIN);
     zone.follow(&world);
-    let [free, record] = [&*alias, LABEL].map(|name| zone.record(&world, &shop, name).1);
+    let [free, record] = [&*alias, LABEL].map(|name| zone.record(&shop, name).1);
     let mut s = Scenario { world, zone, shop, payer };
 
     let printed = s.paid("paid-free-name", &alias, 6, &[]);
