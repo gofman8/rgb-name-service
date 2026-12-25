@@ -1085,6 +1085,15 @@ mod tests {
         });
     }
 
+    /// Sets the flag at its end, also after a failed check. The threads of a scope then end.
+    struct End<'a>(&'a AtomicBool);
+
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     #[test]
     fn slow_readers_stop_nobody_else() {
         let (running, proof) = with_large_proof(|config| {
@@ -1095,15 +1104,19 @@ mod tests {
         let free = Holder::free(7);
         assert_eq!(running.put(&free, &[&running.record(&free, 1)]).0, 200);
         let ends = AtomicBool::new(false);
+        let kept = limits.patience() * 2;
         thread::scope(|scope| {
+            let _end = End(&ends);
             for number in 0..limits.proofs {
                 let (running, ends) = (&running, &ends);
                 let client = format!("192.0.2.{}", number / limits.proofs_per_address as usize);
                 scope.spawn(move || {
-                    // each comes back as soon as it has lost its place
+                    // each comes back when it has lost its place, also while bytes of the old answer still arrive
                     while !ends.load(Ordering::Relaxed) {
+                        let start = Instant::now();
                         let mut reader = large(running, &client).into_reader();
-                        while !ends.load(Ordering::Relaxed) && reader.read(&mut [0; 100]).is_ok_and(|count| count > 0) {
+                        let reads = || !ends.load(Ordering::Relaxed) && start.elapsed() < kept;
+                        while reads() && reader.read(&mut [0; 100]).is_ok_and(|count| count > 0) {
                             thread::sleep(Duration::from_millis(100));
                         }
                     }
@@ -1121,7 +1134,6 @@ mod tests {
             let status = answer.status();
             answer.into_reader().read_to_string(&mut json).ok();
             let second = start.elapsed();
-            ends.store(true, Ordering::Relaxed);
             assert!(small.is_ok_and(|status| status == 200) && first < Duration::from_secs(1), "{first:?}");
             assert!(status == 200 && Proof::from_json(json.as_bytes()).unwrap() == proof, "{status} {second:?}");
         });
