@@ -63,7 +63,7 @@ const RESERVE: Amount = Amount::from_sat(1_000_000);
 /// The operator asks its node only for the newest block in so many looks one after the other, if nothing is to do.
 const IDLE_LOOKS: usize = 3;
 /// A signer says this too as long as its node does not have the newest append. The operator asks it again.
-const SIGNER_BEHIND: &str = "the complete log does not end at a log coin that exists";
+pub(crate) const SIGNER_BEHIND: &str = "the complete log does not end at a log coin that exists";
 const SIGNER_PATIENCE: Duration = Duration::from_secs(20);
 /// The confirmations of an old coin.
 const OLD: u64 = 20;

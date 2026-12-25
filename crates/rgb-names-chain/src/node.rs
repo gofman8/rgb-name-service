@@ -1,5 +1,5 @@
 //! Bitcoin Core as the source. The node checks the chain itself, so its user trusts it.
-use std::io::BufReader;
+use std::io::{self, BufReader};
 
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
 use bitcoin::block::Header;
@@ -91,14 +91,21 @@ impl Core {
 
     /// Calls a method of the RPC interface.
     pub fn call<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T, SourceError> {
-        let request = self.agent.post(&self.url).timeout(self.limits.call).set("Authorization", &self.login);
-        let question = Question { jsonrpc: "1.0", id: 1, method, params: &params };
-        let (status, response) = match request.send_json(question) {
-            Ok(response) => (response.status(), response),
-            // the node sends its own errors with an HTTP error
-            Err(ureq::Error::Status(status, response)) => (status, response),
-            Err(ureq::Error::Transport(e)) => return Err(transport_error(&e)),
+        let ask = || {
+            let request = self.agent.post(&self.url).timeout(self.limits.call).set("Authorization", &self.login);
+            match request.send_json(Question { jsonrpc: "1.0", id: 1, method, params: &params }) {
+                Ok(response) => Ok((response.status(), response)),
+                // the node sends its own errors with an HTTP error
+                Err(ureq::Error::Status(status, response)) => Ok((status, response)),
+                Err(ureq::Error::Transport(e)) => Err(Box::new(e)),
+            }
         };
+        // under load a connection can end before the answer begins, and each call can come twice
+        let answer = match ask() {
+            Err(e) if is_dropped(&e) => ask(),
+            answer => answer,
+        };
+        let (status, response) = answer.map_err(|e| transport_error(&e))?;
         let body = BufReader::new(Limited { inner: response.into_reader(), left: self.limits.answer });
         match serde_json::from_reader::<_, Answer<T>>(body) {
             Ok(answer) => answer.result(),
@@ -126,9 +133,19 @@ impl Core {
     }
 }
 
+fn cause(e: &ureq::Transport) -> Option<&io::Error> {
+    std::error::Error::source(e).and_then(|e| e.downcast_ref())
+}
+
+/// The other side ended the connection and gave no answer.
+fn is_dropped(e: &ureq::Transport) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    cause(e).is_some_and(|e| matches!(e.kind(), BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof))
+}
+
 fn transport_error(e: &ureq::Transport) -> SourceError {
     // the text of the error itself holds the address
-    match std::error::Error::source(e).and_then(|e| e.downcast_ref()) {
+    match cause(e) {
         Some(e) => io_error(e),
         None => SourceError::Connection(printable(&e.kind().to_string())),
     }
@@ -238,5 +255,47 @@ impl Source for Core {
     fn broadcast(&self, tx: &Transaction) -> Result<(), SourceError> {
         let txid: Txid = self.call("sendrawtransaction", json!([serialize_hex(tx)]))?;
         Ok(check_id(tx, &txid)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    use rgb_names_testkit::server;
+
+    use super::*;
+
+    /// A node behind a door that drops the first connections. Gives its URL and the number of its connections.
+    fn dropping(count: usize) -> (String, Arc<AtomicUsize>) {
+        let node = server::node(|method, _| Ok(json!(method))).replace("http://", "");
+        let door = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (url, seen) = (format!("http://{}", door.local_addr().unwrap()), Arc::<AtomicUsize>::default());
+        let connections = seen.clone();
+        thread::spawn(move || {
+            for mut stream in door.incoming().flatten() {
+                stream.peek(&mut [0]).unwrap();
+                if connections.fetch_add(1, Ordering::Relaxed) >= count {
+                    let mut inner = TcpStream::connect(&node).unwrap();
+                    let (mut from, mut to) = (stream.try_clone().unwrap(), inner.try_clone().unwrap());
+                    thread::spawn(move || io::copy(&mut from, &mut to));
+                    io::copy(&mut inner, &mut stream).unwrap();
+                }
+            }
+        });
+        (url, seen)
+    }
+
+    #[test]
+    fn a_call_comes_again_once_if_its_connection_ends_without_an_answer() {
+        for (count, connections, is_good) in [(0, 1, true), (1, 2, true), (2, 2, false)] {
+            let (url, seen) = dropping(count);
+            let answer =
+                Core::new(&url, "a", "b", Network::Regtest, Limits::default()).call::<String>("name", json!([]));
+            assert_eq!((answer.is_ok(), seen.load(Ordering::Relaxed)), (is_good, connections), "{answer:?}");
+        }
     }
 }

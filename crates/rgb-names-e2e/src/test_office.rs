@@ -28,7 +28,8 @@ use tempfile::TempDir;
 
 use crate::program;
 use crate::publisher_program::PublisherProgram;
-use crate::stack::{Node, PASSWORD, Stack, USER, now, secret_file};
+use crate::stack::{Node, PASSWORD, Stack, USER, now, secret_file, wait};
+use crate::test_shop::SIGNER_BEHIND;
 
 /// The confirmation depth in the numbers of a regtest root.
 pub const DEPTH: u64 = 2;
@@ -304,10 +305,16 @@ impl<'a> TestOffice<'a> {
     pub fn sell(&mut self, line: Line) -> Txid {
         let (number, until) = (self.buyers.paid.len() as u64 + 1, self.stack.height() as u32 + TIME_FOR_APPEND);
         self.buyers.paid.push(Paid { offer: hash(number), line, append_until: until });
-        match self.step_for_buyers() {
-            Step::Sent { tx, .. } => tx,
-            other => panic!("the operator sends nothing: {other}"),
-        }
+        let mut sent = None;
+        wait("both signers have the newest append", || {
+            match self.step_for_buyers() {
+                Step::Sent { tx, .. } => sent = Some(tx),
+                Step::Waits(why) if why.contains(SIGNER_BEHIND) => {}
+                other => panic!("the operator sends nothing: {other}"),
+            }
+            sent.is_some()
+        });
+        sent.expect("an append")
     }
 
     /// One step of the writer that knows the buyers.
