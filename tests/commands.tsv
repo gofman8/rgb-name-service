@@ -10,4 +10,5 @@ random	15	python3 -I scripts/check_random.py
 dns	15	scripts/e2e.sh dns only-dns
 sources	15	scripts/e2e.sh sources
 log	15	scripts/e2e.sh log
+publish_log	15	scripts/e2e.sh publish_log
 ci	60	python3 -I scripts/check_ci.py

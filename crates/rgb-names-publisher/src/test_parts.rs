@@ -23,6 +23,7 @@ use rgb_names::spec::free_root_id;
 use rgb_names::text::{Body, RecordKey, Signed, Signer, Statement};
 use rgb_names::uri;
 use rgb_names_chain::{SourceError, Tip};
+use rgb_names_testkit::RULE_SET;
 use rgb_names_verify::Proof;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -53,6 +54,7 @@ pub fn roots() -> Roots {
         network: NETWORK,
         paid: Some(PaidRoot::issue(&parameters, NETWORK).unwrap().0),
         free: free_root_id(NETWORK),
+        log: None,
     }
 }
 
@@ -98,6 +100,7 @@ pub fn config() -> Config {
         database: "unused".into(),
         paid_root: None,
         free_root: true,
+        log_root: None,
         source: None,
         dns: Some(DnsConfig { server: "127.0.0.1:1".parse().unwrap(), key_file: "unused".into() }),
         mirror_of: None,
@@ -543,13 +546,14 @@ impl Running {
         let mut config = config();
         change(&mut config);
         config.check().unwrap();
-        let roots = roots();
+        let roots = Roots { log: config.log_id().unwrap(), ..roots() };
         let rules = Publisher::rules(&config, &roots);
         let store = Store::with(rusqlite::Connection::open_in_memory().unwrap(), rules, clock.now()).unwrap();
+        let log = Publisher::open_log(&config, &roots, &store, RULE_SET, clock.clone()).unwrap();
         let (chain, zone) = (MadeChain::new(), MadeZone::default());
         let server = config.dns.as_ref().map(|_| Box::new(zone.clone()) as Box<dyn Server>);
         let other = config.other().unwrap().map(Other::new);
-        let remotes = Remotes { chain: Some(Box::new(chain.clone())), server, other };
+        let remotes = Remotes { chain: Some(Box::new(chain.clone())), server, other, log };
         let now = clock.now();
         let publisher = Publisher::with(config, roots, store, remotes, clock);
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();

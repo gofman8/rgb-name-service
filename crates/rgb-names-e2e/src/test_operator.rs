@@ -16,8 +16,8 @@ use serde_json::json;
 use crate::stack::{Node, Stack};
 
 /// The coins of a new log. The link coin never holds less than the log coin.
-const LOG_COIN: Amount = Amount::from_sat(1_000_000);
-const LINK_COIN: Amount = Amount::from_sat(2_000_000);
+const LOG_COIN: Amount = Amount::from_sat(2_000_000);
+const LINK_COIN: Amount = Amount::from_sat(3_000_000);
 /// The fee of each transaction.
 const FEE: Amount = Amount::from_sat(1_000);
 

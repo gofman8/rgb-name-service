@@ -30,10 +30,10 @@ const MAX_PAGE: u64 = 64 * 1024;
 /// The longest pause that the other publisher can ask for, in seconds.
 const LONGEST_PAUSE: u64 = 60 * 60;
 
-/// The publisher whose proofs this one copies.
+/// The publisher whose log and proofs this one copies.
 pub struct Other {
-    address: Address,
-    client: Client,
+    pub(crate) address: Address,
+    pub(crate) client: Client,
 }
 
 impl Other {

@@ -250,7 +250,7 @@ impl TestChain {
 }
 
 /// A header with enough work for regtest.
-fn header(prev_blockhash: BlockHash, merkle_root: TxMerkleNode, height: u32) -> Header {
+pub(crate) fn header(prev_blockhash: BlockHash, merkle_root: TxMerkleNode, height: u32) -> Header {
     let time = START.wrapping_add(height.wrapping_mul(SPACING));
     let bits = CompactTarget::from_consensus(BITS);
     let mut header = Header { version: Version::TWO, prev_blockhash, merkle_root, time, bits, nonce: 0 };

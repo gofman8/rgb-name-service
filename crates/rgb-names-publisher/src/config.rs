@@ -7,19 +7,25 @@ use std::time::Duration;
 
 use axum::http::HeaderName;
 use bitcoin::hex::FromHex;
-use rgb_names::root::{ChainNet, MAX_FILE, PaidRoot, RootError, network};
+use rgb_names::audit_log::file::{self, FileError};
+use rgb_names::root::{ChainNet, MAX_FILE, PaidRoot, RootError, bitcoin_network, network};
 use rgb_names::spec::free_root_id;
 use rgb_names::uri::MAX_PUBLISHED_URI;
 use rgb_names_resolver::http::{Address, HttpError};
+use rgb_names_verify::log_files::LogFilesError;
 use rgb_names_verify::{MAX_CONSIGNMENT, MAX_PROOF, MAX_TEXTS};
+use rgbstd::{ContractId, Genesis, Operation};
 use serde::{Deserialize, Serialize};
 
 use crate::dns::{DnsError, Key, KeyError, Zone};
+use crate::logs::Node;
 use crate::texts::KEPT_TEXTS;
 
 /// The most bytes of the configuration and of a file with a secret.
 const MAX_TEXT: u64 = 1 << 20;
 const PORT: u16 = 8353;
+/// The most bytes of an upload of operations of a log.
+pub const MAX_LOG_PART: usize = 1 << 20;
 /// More bytes than a proof has beside its consignment and its texts.
 const FRAME: usize = 256;
 /// The highest value of `check_seconds`.
@@ -31,7 +37,7 @@ const PATIENCE: Duration = Duration::from_secs(20);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
-    /// The network of both roots.
+    /// The network of all roots.
     pub network: String,
     /// The DNS domain behind the names. A publisher without a zone, for example a mirror, has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,13 +54,16 @@ pub struct Config {
     pub paid_root: Option<RootFile>,
     #[serde(default = "yes")]
     pub free_root: bool,
-    /// The source of Bitcoin data for the paid root.
+    /// The public log of an operator. Without it the publisher keeps no log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_root: Option<LogRoot>,
+    /// The source of Bitcoin data for the paid root and for the log. The log needs a Bitcoin Core node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceConfig>,
     /// The zone of the domain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns: Option<DnsConfig>,
-    /// Copies the proofs of another publisher.
+    /// Copies the log and the proofs of another publisher.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mirror_of: Option<MirrorConfig>,
     /// Seconds between two questions for a new block.
@@ -86,11 +95,23 @@ pub struct RootFile {
     pub id: String,
 }
 
+/// The root of a log. The ID decides which log it is, so the first log can come from anybody.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogRoot {
+    /// The contract ID of the first log: 64 hexadecimal digits.
+    pub id: String,
+    /// The file of the first log, of which only the genesis counts. Without it the first log comes from the publisher
+    /// of `mirrorOf` or with the first upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum SourceConfig {
-    /// A node with `-txindex` and `-blockfilterindex`. The login file has the form `user:password`, as the cookie file
-    /// of the node.
+    /// The paid root needs a node with `-txindex` and `-blockfilterindex`. The log needs no index, and the node may
+    /// prune. The login file has the form `user:password`, as the cookie file of the node.
     Core { url: String, login_file: PathBuf },
     /// `address` is `host:port`. Only a trusted server shows that a name is no longer held.
     Electrum { address: String, trusted: bool },
@@ -104,13 +125,13 @@ pub struct DnsConfig {
     pub key_file: PathBuf,
 }
 
-/// The publisher whose proofs this one copies. It has to list its names.
+/// The publisher whose log and proofs this one copies. It has to list its names.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MirrorConfig {
     /// The address of its HTTP interface.
     pub url: String,
-    /// Seconds between two questions for new proofs.
+    /// Seconds between two questions for new operations and proofs.
     #[serde(default = "MirrorConfig::poll")]
     pub poll_seconds: u64,
 }
@@ -241,11 +262,21 @@ pub enum ConfigError {
     Network(String),
     #[error("the ID of the paid root has no 64 hexadecimal digits")]
     RootId,
+    #[error("the ID of the root of the log has no 64 hexadecimal digits")]
+    LogId,
+    #[error("the file of the first log: {0}")]
+    LogFile(#[from] FileError),
+    #[error("the file of the first log belongs to another log")]
+    OtherLog,
+    #[error("the first log: {0}")]
+    Log(#[from] LogFilesError),
+    #[error("a log needs a Bitcoin Core node as the source")]
+    NoNode,
     #[error("the paid root: {0}")]
     Root(#[from] RootError),
     #[error("the network has no free root")]
     NoFreeRoot,
-    #[error("the configuration has neither a paid root nor the free root")]
+    #[error("the configuration has neither a paid root nor the free root nor a log")]
     NoRoot,
     #[error("a paid root needs a source of Bitcoin data")]
     NoSource,
@@ -288,6 +319,16 @@ pub struct Roots {
     pub paid: Option<PaidRoot>,
     /// The contract ID of the free root.
     pub free: Option<[u8; 32]>,
+    /// The contract ID of the first log.
+    pub log: Option<ContractId>,
+}
+
+impl Roots {
+    /// The IDs as the database keeps them. It belongs to them from the first start on.
+    pub(crate) fn ids(&self) -> [(&'static str, Option<[u8; 32]>); 3] {
+        let (paid, log) = (self.paid.as_ref().map(PaidRoot::contract_id), self.log.map(|id| id.to_byte_array()));
+        [("paid_root", paid), ("free_root", self.free), ("log_root", log)]
+    }
 }
 
 impl Config {
@@ -301,8 +342,9 @@ impl Config {
             _ => None,
         };
         let root = config.paid_root.as_mut().map(|root| &mut root.file);
+        let log = config.log_root.as_mut().and_then(|root| root.file.as_mut());
         let key = config.dns.as_mut().map(|dns| &mut dns.key_file);
-        for path in [&mut config.database].into_iter().chain(key).chain(root).chain(login) {
+        for path in [&mut config.database].into_iter().chain(key).chain(root).chain(log).chain(login) {
             // an absolute path stays as it is
             *path = folder.join(&*path);
         }
@@ -322,7 +364,10 @@ impl Config {
         if self.paid_root.is_some() && self.source.is_none() {
             return Err(ConfigError::NoSource);
         }
-        if self.paid_root.is_none() && !self.free_root {
+        if self.log_root.is_some() && !matches!(self.source, Some(SourceConfig::Core { .. })) {
+            return Err(ConfigError::NoNode);
+        }
+        if self.paid_root.is_none() && !self.free_root && self.log_root.is_none() {
             return Err(ConfigError::NoRoot);
         }
         if let Some(name) = self.client_header.as_ref().filter(|name| HeaderName::try_from(*name).is_err()) {
@@ -331,12 +376,13 @@ impl Config {
         let limits = &self.limits;
         // a semaphore of the runtime takes no larger count
         let most = usize::MAX >> 4;
+        let largest = limits.proof_bytes(false).max(if self.log_root.is_some() { MAX_LOG_PART } else { 0 });
         for (name, good) in [
             ("uriBytes", (1..=MAX_PUBLISHED_URI).contains(&limits.uri_bytes)),
             ("texts", (KEPT_TEXTS..=MAX_TEXTS).contains(&limits.texts)),
             ("textBytes", (1..=MAX_PROOF).contains(&limits.text_bytes)),
             ("consignmentBytes", (1..=MAX_CONSIGNMENT).contains(&limits.consignment_bytes)),
-            ("receivingBytes", (limits.proof_bytes(false)..=most).contains(&limits.receiving_bytes)),
+            ("receivingBytes", (largest..=most).contains(&limits.receiving_bytes)),
             ("parallelChecks", (1..=most).contains(&limits.parallel_checks)),
             ("queue", limits.queue <= most),
             ("parallelUploads", (1..limits.parallel_checks).contains(&(limits.parallel_uploads as usize))),
@@ -372,7 +418,29 @@ impl Config {
             Ok(PaidRoot::read(&read(&root.file, MAX_FILE)?, &id, network)?)
         });
         let free = self.free_root.then(|| free_root_id(network).ok_or(ConfigError::NoFreeRoot));
-        Ok(Roots { network, paid: paid.transpose()?, free: free.transpose()? })
+        Ok(Roots { network, paid: paid.transpose()?, free: free.transpose()?, log: self.log_id()? })
+    }
+
+    pub(crate) fn log_id(&self) -> Result<Option<ContractId>, ConfigError> {
+        let id = self.log_root.as_ref().map(|root| <[u8; 32]>::from_hex(&root.id).map_err(|_| ConfigError::LogId));
+        Ok(id.transpose()?.map(ContractId::from))
+    }
+
+    /// The genesis of the first log, if the configuration has its file.
+    pub fn first_log(&self) -> Result<Option<Genesis>, ConfigError> {
+        let Some(path) = self.log_root.as_ref().and_then(|root| root.file.as_ref()) else { return Ok(None) };
+        let genesis = file::load(&read(path, file::MAX_FILE as u64)?, file::MAX_FILE)?.genesis;
+        if self.log_id()? == Some(genesis.contract_id()) { Ok(Some(genesis)) } else { Err(ConfigError::OtherLog) }
+    }
+
+    /// The node that the log needs. None: the configuration has no log.
+    pub(crate) fn node(&self) -> Result<Option<Node>, ConfigError> {
+        let (Some(_), Some(SourceConfig::Core { url, login_file })) = (&self.log_root, &self.source) else {
+            return Ok(None);
+        };
+        let unknown = || ConfigError::Network(self.network.clone());
+        let network = network(&self.network).and_then(bitcoin_network).ok_or_else(unknown)?;
+        Ok(Some(Node { url: url.clone(), login_file: login_file.clone(), network }))
     }
 
     /// The zone, or None for a publisher that serves its names over HTTP only.
@@ -384,9 +452,10 @@ impl Config {
 
     /// Reads the login file of the node, which a start does not need.
     pub fn login(&self) -> Result<(), ConfigError> {
-        let (Some(_), Some(SourceConfig::Core { login_file, .. })) = (&self.paid_root, &self.source) else {
+        let Some(SourceConfig::Core { login_file, .. }) = &self.source else { return Ok(()) };
+        if self.paid_root.is_none() && self.log_root.is_none() {
             return Ok(());
-        };
+        }
         let good = read_text(login_file)?.contains(':');
         good.then_some(()).ok_or_else(|| ConfigError::Login(login_file.clone()))
     }
@@ -409,6 +478,8 @@ impl Config {
 mod tests {
     use std::fs;
 
+    use bitcoin::hex::DisplayHex;
+    use rgb_names_testkit::{Operator, regtest_rules};
     use serde_json::{Value, json};
 
     use super::*;
@@ -521,7 +592,22 @@ mod tests {
             ),
             (
                 |json| (json["paidRoot"], json["freeRoot"]) = (Value::Null, false.into()),
-                "neither a paid root nor the free root",
+                "neither a paid root nor the free root nor a log",
+            ),
+            (|json| json["logRoot"] = json!({ "id": "00", "url": "x" }), "unknown field `url`"),
+            (
+                |json| {
+                    json["logRoot"] = json!({ "id": "00".repeat(32) });
+                    json["source"] = json!({ "electrum": { "address": "server.example:50002", "trusted": true } });
+                },
+                "a log needs a Bitcoin Core node",
+            ),
+            (
+                |json| {
+                    (json["logRoot"], json["paidRoot"]) = (json!({ "id": "00".repeat(32) }), Value::Null);
+                    json["limits"] = json!({ "consignmentBytes": 1, "textBytes": 1_000, "receivingBytes": 9_000 });
+                },
+                "the limit receivingBytes is too low",
             ),
         ] {
             let found = refused(change);
@@ -557,8 +643,11 @@ mod tests {
         fs::write(&login_file, "user:secret\n").unwrap();
         assert_eq!(error(&config), Ok(()));
         fs::remove_file(&login_file).unwrap();
-        // nobody reads it without a paid root
-        assert_eq!(error(&Config { paid_root: None, ..config }), Ok(()));
+        // nobody reads it without a paid root and a log
+        let config = Config { paid_root: None, ..config };
+        assert_eq!(error(&config), Ok(()));
+        let log_root = Some(LogRoot { id: "00".repeat(32), file: None });
+        assert!(error(&Config { log_root, ..config }).unwrap_err().contains("login: No such file"));
     }
 
     #[test]
@@ -574,5 +663,27 @@ mod tests {
         let dns = DnsConfig { key_file, ..config.dns.clone().unwrap() };
         let config = Config { dns: Some(dns), ..config };
         assert!(matches!(config.zone(), Err(ConfigError::Key(KeyError::Short))));
+    }
+
+    #[test]
+    fn the_first_log() {
+        let operator = Operator::new(regtest_rules(2), 1_000);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("log.rgb");
+        fs::write(&path, file::save(&operator.log().file(&operator.chain)).unwrap()).unwrap();
+        let config = |id: &str| {
+            let log_root = json!({ "id": id, "file": path });
+            read(|json| (json["logRoot"], json["paidRoot"]) = (log_root, Value::Null)).unwrap()
+        };
+        let good = config(&operator.root().to_byte_array().to_lower_hex_string());
+        assert_eq!(good.first_log().unwrap().unwrap().contract_id(), operator.root());
+        assert_eq!(good.log_id().unwrap(), Some(operator.root()));
+        assert!(matches!(config(&"00".repeat(32)).first_log(), Err(ConfigError::OtherLog)));
+        assert!(matches!(config("00").log_id(), Err(ConfigError::LogId)));
+        fs::write(&path, "a text").unwrap();
+        assert!(matches!(good.first_log(), Err(ConfigError::LogFile(_))));
+        // the other publisher or the first upload can bring it
+        let config = read(|json| json["logRoot"] = json!({ "id": "00".repeat(32) })).unwrap();
+        assert!(config.first_log().unwrap().is_none() && config.node().unwrap().is_some());
     }
 }

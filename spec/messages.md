@@ -111,7 +111,7 @@ The answer is `{"signatures": ["<128 hexadecimal digits>", ...]}` with one BIP 3
 
 ## 4. The file of a log
 
-The file is an RGB `Transfer` file with the genesis of one log and its operations in their order, each with its transaction. The block proof of a transaction stands in the field `spv_proof` of its bundle. A publisher writes the proofs of each link, of each move, and of the last 100 appends that have a block. One of them proves all appends before it.
+The file is an RGB `Transfer` file with the genesis of one log and its operations in their order, each with its transaction. The block proof of a transaction stands in the field `spv_proof` of its bundle. A publisher writes each block proof that it has. The proof of an append also proves all appends before it.
 
 A part of a log is a file with the genesis and the operations behind a transaction.
 

@@ -3516,6 +3516,7 @@ dependencies = [
  "rgb-ops",
  "serde_json",
  "tempfile",
+ "ureq",
 ]
 
 [[package]]
@@ -3546,13 +3547,16 @@ dependencies = [
 name = "rgb-names-publisher"
 version = "0.1.0"
 dependencies = [
+ "amplify",
  "axum",
  "bitcoin",
  "hickory-proto",
  "rgb-names",
  "rgb-names-chain",
  "rgb-names-resolver",
+ "rgb-names-testkit",
  "rgb-names-verify",
+ "rgb-ops",
  "rusqlite",
  "serde",
  "serde_json",

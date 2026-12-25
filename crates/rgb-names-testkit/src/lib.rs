@@ -7,6 +7,7 @@ pub mod dice;
 pub mod export;
 pub mod files;
 pub mod forge;
+pub mod node;
 pub mod operator;
 pub mod publisher;
 pub mod random;

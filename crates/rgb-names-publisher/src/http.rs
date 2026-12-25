@@ -15,10 +15,13 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::serve::IncomingStream;
+use bitcoin::Txid;
 use bitcoin::hex::{DisplayHex, FromHex};
+use rgb_names::audit_log::file;
 use rgb_names::root::network_name;
 use rgb_names_resolver::http::more_time;
 use rgb_names_verify::Proof;
+use rgbstd::ContractId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -26,7 +29,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::spawn_blocking;
 use tokio::time::{timeout, timeout_at};
 
+use crate::config::MAX_LOG_PART;
 use crate::log::note;
+use crate::logs::{Follower, NotTaken};
 use crate::net::{Gate, Pace, Times, site};
 use crate::publisher::{Accepted, Progress, Published, Publisher, Refused};
 use crate::rate::{Place, Places, Rate, client};
@@ -40,12 +45,15 @@ const NAMES: u64 = 1_000;
 /// The time for the running requests after a stop.
 const LAST_REQUESTS: Duration = Duration::from_secs(5);
 /// The most bytes of a refused upload that the publisher still reads.
-const THROWN_AWAY: usize = 1 << 20;
+const THROWN_AWAY: usize = 2 * MAX_LOG_PART;
 /// A proof with a larger consignment takes one of the places for large proofs.
 const SMALL: u64 = 64 << 10;
+/// A part of a log with more operations takes one too.
+const FEW_OPERATIONS: usize = 50;
 /// The most characters of a reason.
 const MAX_REASON: usize = 1_000;
-const QUEUE: &str = "too many proofs wait for their check";
+const QUEUE: &str = "too many uploads wait for their check";
+const TOO_LONG: &str = "the check runs longer than the limit, and its result counts later";
 
 /// The state that the requests share.
 struct Interface {
@@ -109,6 +117,7 @@ fn router(interface: Interface) -> Router {
     Router::new()
         .route("/.well-known/rgb-names.json", get(well_known))
         .route("/v1/root", get(root))
+        .route("/v1/logs/{id}", get(log_part).post(add_log_part))
         .route("/v1/status", get(status))
         .route("/v1/proofs", post(add_proof))
         .route("/v1/names/{name}", get(proof))
@@ -201,6 +210,23 @@ impl From<Refused> for Problem {
     }
 }
 
+impl From<NotTaken> for Problem {
+    fn from(why: NotTaken) -> Self {
+        let text = why.to_string();
+        match why {
+            NotTaken::NoLog => no_log(),
+            NotTaken::NoPlace(_) => Problem::new(StatusCode::CONFLICT, "no-place", text),
+            NotTaken::Node(_) => Problem::new(StatusCode::CONFLICT, "refused-by-node", text),
+            NotTaken::OtherLog | NotTaken::Refused(_) => Problem::new(StatusCode::CONFLICT, "refused", text),
+            NotTaken::Full => busy(&text),
+            NotTaken::NotRead | NotTaken::Unknown(_) | NotTaken::Stopped => {
+                Problem::later(StatusCode::SERVICE_UNAVAILABLE, "unknown", text, MINUTE)
+            }
+            NotTaken::Store(e) => e.into(),
+        }
+    }
+}
+
 /// The parts of an upload while its client keeps the pace.
 struct Parts {
     body: Body,
@@ -264,6 +290,36 @@ impl Interface {
     ) -> Result<T, Problem> {
         let publisher = self.publisher.clone();
         Ok(spawn_blocking(move || work(&publisher)).await.map_err(|_| Problem::internal())??)
+    }
+
+    /// Asks the log outside of the tasks of the connections.
+    async fn log<T: Send + 'static>(
+        &self,
+        ask: impl FnOnce(&Follower) -> Result<T, NotTaken> + Send + 'static,
+    ) -> Result<T, Problem> {
+        let publisher = self.publisher.clone();
+        let answer = spawn_blocking(move || ask(publisher.log.as_ref().ok_or(NotTaken::NoLog)?)).await;
+        Ok(answer.map_err(|_| Problem::internal())??)
+    }
+
+    /// The place of an answer that its client reads.
+    fn reader(&self, client: IpAddr) -> Result<Place, Problem> {
+        let many = "too many proofs at one time";
+        let many = || Problem::later(StatusCode::TOO_MANY_REQUESTS, "too-many-proofs", many, 1);
+        self.reading.take(site(client), self.publisher.config.limits.proofs_per_address).ok_or_else(many)
+    }
+
+    /// Waits for one of the places for large answers.
+    async fn large_answer(&self) -> Result<OwnedSemaphorePermit, Problem> {
+        let time = self.publisher.config.limits.patience().saturating_mul(3);
+        let busy = || busy("too many clients read a large proof");
+        timeout(time, self.proofs.clone().acquire_owned()).await.map_err(|_| busy())?.map_err(|_| busy())
+    }
+
+    /// Waits for one of the places for checks that read the chain.
+    async fn check_place(&self) -> Result<OwnedSemaphorePermit, Problem> {
+        let wait = timeout(self.publisher.config.limits.check_time(), self.checks.clone().acquire_owned()).await;
+        wait.map_err(|_| busy(QUEUE))?.map_err(|_| busy(QUEUE))
     }
 
     fn parts(&self, body: Body) -> Parts {
@@ -362,10 +418,86 @@ async fn well_known(State(app): App) -> Response {
     axum::Json(app.publisher.roots_json()).into_response()
 }
 
-async fn root(State(app): App) -> Response {
-    let mut answer = app.publisher.roots_json();
-    answer["limits"] = json!(app.publisher.config.limits);
-    axum::Json(answer).into_response()
+/// The root of the log with what no part of a log shows. A publisher without a log names its roots and its limits.
+async fn root(State(app): App, ConnectInfo(peer): ConnectInfo<Peer>, headers: HeaderMap) -> Result<Response, Problem> {
+    app.read(peer, &headers)?;
+    if app.publisher.log.is_none() {
+        let mut answer = app.publisher.roots_json();
+        answer["limits"] = json!(app.publisher.config.limits);
+        return Ok(axum::Json(answer).into_response());
+    }
+    let answer = app.log(|log| log.root().ok_or(NotTaken::NotRead)).await?;
+    Ok(axum::Json(answer).into_response())
+}
+
+fn no_log() -> Problem {
+    Problem::new(StatusCode::NOT_FOUND, "no-log", NotTaken::NoLog)
+}
+
+fn log_id(id: &str) -> Result<ContractId, Problem> {
+    let id = <[u8; 32]>::from_hex(id).map_err(|_| bad_request("the ID of the log has no 64 hexadecimal digits"))?;
+    Ok(ContractId::from(id))
+}
+
+/// A part of a log behind the transaction `after`, or from the first operation on.
+async fn log_part(
+    State(app): App,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Path(id): Path<String>,
+    after: Result<Query<After<String>>, axum::extract::rejection::QueryRejection>,
+    headers: HeaderMap,
+) -> Result<Response, Problem> {
+    let client = app.read(peer, &headers)?;
+    let id = log_id(&id)?;
+    let after = after.map_err(bad_request)?.0.after.map(|after| after.parse::<Txid>());
+    let after = after.transpose().map_err(|_| bad_request("the transaction has no 64 hexadecimal digits"))?;
+    let place = app.reader(client)?;
+    let behind = app.log(move |log| if log.has_log(id) { Ok(log.behind(id, after)) } else { Err(NotTaken::NoLog) });
+    let large = if behind.await? > FEW_OPERATIONS { Some(app.large_answer().await?) } else { None };
+    let part = app.log(move |log| Ok(log.part(id, after).map(|part| file::save(&part)))).await?;
+    let no_place = || Problem::new(StatusCode::NOT_FOUND, "no-place", "the log does not hold this transaction");
+    let bytes = part.ok_or_else(no_place)?.map_err(|_| Problem::internal())?;
+    let part = Kept { bytes, places: (place, large) };
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], Bytes::from_owner(part)).into_response())
+}
+
+/// Takes a part of a log with new operations.
+async fn add_log_part(
+    State(app): App,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Problem> {
+    let limits = &app.publisher.config.limits;
+    let (client, parts) = (app.client(peer, &headers), app.parts(body));
+    let admitted = app.admit(client).and_then(|place| {
+        app.publisher.log.as_ref().ok_or_else(no_log)?;
+        Ok((place, log_id(&id)?))
+    });
+    let (place, id) = match admitted {
+        Ok(admitted) => admitted,
+        Err(refused) => return Err(app.refuse(client, parts, refused).await),
+    };
+    let body = app.body(client, &headers, parts, MAX_LOG_PART).await?;
+    // only a complete upload takes a place that all clients share
+    let queued = app.queue.clone().try_acquire_owned().map_err(|_| busy(QUEUE))?;
+    let part = spawn_blocking(move || file::load(body.as_ref(), MAX_LOG_PART)).await;
+    let part = part.map_err(|_| Problem::internal())?.map_err(bad_request)?;
+    let permit = app.check_place().await?;
+    let publisher = app.publisher.clone();
+    // the check goes on after the time limit or without its client, and it keeps its places until it ends
+    let check = spawn_blocking(move || {
+        let _places = (place, queued, permit);
+        publisher.log.as_ref().ok_or(NotTaken::NoLog)?.add(&publisher.shared, id, &part)
+    });
+    match timeout(limits.check_time(), check).await {
+        Err(_) => Err(Problem::later(StatusCode::SERVICE_UNAVAILABLE, "unknown", TOO_LONG, MINUTE)),
+        Ok(taken) => {
+            let taken = taken.map_err(|_| Problem::internal())??;
+            Ok(axum::Json(json!({ "taken": taken })).into_response())
+        }
+    }
 }
 
 impl Publisher {
@@ -411,10 +543,7 @@ async fn add_proof(
     // a free name needs no reading of the chain, so it does not wait behind those that do
     let permit: Option<OwnedSemaphorePermit> = match app.publisher.roots.free == Some(proof.root) {
         true => None,
-        false => {
-            let wait = timeout(limits.check_time(), app.checks.clone().acquire_owned()).await;
-            Some(wait.map_err(|_| busy(QUEUE))?.map_err(|_| busy(QUEUE))?)
-        }
+        false => Some(app.check_place().await?),
     };
     let publisher = app.publisher.clone();
     // the check goes on after the time limit or without its client, and it keeps its places until it ends
@@ -424,7 +553,7 @@ async fn add_proof(
     });
     match timeout(limits.check_time(), check).await {
         Err(_) => {
-            let why = "the check runs longer than the limit, and its result counts later".into();
+            let why = TOO_LONG.into();
             Err(Refused::Unknown { check: None, why }.into())
         }
         Ok(result) => answer(result.map_err(|_| Problem::internal())??),
@@ -532,9 +661,7 @@ async fn proof(
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
     let client = app.read(peer, &headers)?;
-    let many = || Problem::later(StatusCode::TOO_MANY_REQUESTS, "too-many-proofs", "too many proofs at one time", 1);
-    let limits = &app.publisher.config.limits;
-    let place = app.reading.take(site(client), limits.proofs_per_address).ok_or_else(many)?;
+    let place = app.reader(client)?;
     let size = app.run({
         let name = name.clone();
         move |publisher| publisher.consignment_bytes(&name)
@@ -542,11 +669,7 @@ async fn proof(
     // a small proof waits for nobody, and a large one waits until clients that are too slow have lost their places
     let large = match size.await? > SMALL {
         false => None,
-        true => {
-            let wait = timeout(limits.patience().saturating_mul(3), app.proofs.clone().acquire_owned()).await;
-            let busy = || busy("too many clients read a large proof");
-            Some(wait.map_err(|_| busy())?.map_err(|_| busy())?)
-        }
+        true => Some(app.large_answer().await?),
     };
     let known: Vec<String> = headers.get_all(header::IF_NONE_MATCH).iter().filter_map(tags).flatten().collect();
     let found = app.run(move |publisher| {
@@ -636,12 +759,18 @@ mod tests {
     use std::time::Instant;
 
     use rgb_names::text::MAX_SIGNED;
+    use rgb_names_resolver::logs::{RootForm, id_text};
+    use rgb_names_testkit::node::TestNode;
+    use rgb_names_testkit::operator::Form;
+    use rgb_names_testkit::{Operator, entry, regtest_rules, sale};
     use rgb_names_verify::{MAX_TEXTS, verify_free};
+    use rgbstd::containers::Transfer;
+    use tempfile::TempDir;
 
     use super::*;
     use crate::chain::NotProved;
     use crate::clock::Clock;
-    use crate::config::{Config, Limits};
+    use crate::config::{Config, Limits, LogRoot, SourceConfig};
     use crate::dns::{MIN_TTL, REMOVAL_TIME};
     use crate::test_parts::{FIRST, Holder, NETWORK, Running, answered, digest, outpoint, read, roots, spend, uri};
 
@@ -1339,5 +1468,151 @@ mod tests {
         let running = Running::new(|config| config.lists = false);
         assert_eq!(running.get("/v1/changes").1["error"], "no-list");
         assert_eq!(running.get(&format!("/v1/directory/{}", "00".repeat(32))).1["error"], "no-list");
+    }
+
+    /// A publisher of the log of a new operator, and its node.
+    fn with_log(change: impl FnOnce(&mut Config)) -> (Running, Operator, TestNode, TempDir) {
+        let (operator, node) = (Operator::new(regtest_rules(2), 100), TestNode::new(100));
+        node.fund(&[operator.log().log_coin, operator.log().link_coin]);
+        let folder = tempfile::tempdir().unwrap();
+        let login_file = folder.path().join("login");
+        std::fs::write(&login_file, "user:password").unwrap();
+        let running = Running::new(|config| {
+            config.log_root = Some(LogRoot { id: id_text(operator.root()), file: None });
+            config.source = Some(SourceConfig::Core { url: node.url.clone(), login_file });
+            change(config);
+        });
+        running.until("the publisher has read the last block", |running| running.get("/v1/root").0 == 200);
+        (running, operator, node, folder)
+    }
+
+    fn append(operator: &mut Operator, name: &str) -> Txid {
+        operator.write(&[entry(&[sale(name, 1, 150)])], &Form::default()).compute_txid()
+    }
+
+    /// The file of the last log from this operation on.
+    fn log_file(operator: &Operator, from: usize) -> Vec<u8> {
+        let log = operator.log();
+        file::save(&file::assemble(&log.genesis, log.bundles[from..].to_vec()).unwrap()).unwrap()
+    }
+
+    fn post_log(running: &Running, id: &str, bytes: &[u8]) -> (u16, Value) {
+        read(running.ask("POST", &format!("/v1/logs/{id}")).send_bytes(bytes))
+    }
+
+    fn get_log(running: &Running, id: &str) -> Transfer {
+        let mut bytes = vec![];
+        answered(running.ask("GET", &format!("/v1/logs/{id}")).call()).into_reader().read_to_end(&mut bytes).unwrap();
+        file::load(&bytes, file::MAX_FILE).unwrap()
+    }
+
+    #[test]
+    fn a_log_from_the_upload_to_the_answer() {
+        let (running, mut operator, node, _folder) = with_log(|_| {});
+        let id = id_text(operator.root());
+        let error = |(status, answer): (u16, Value)| (status, answer["error"].as_str().unwrap_or_default().to_owned());
+        let root = |running: &Running| serde_json::from_value::<RootForm>(running.get("/v1/root").1).unwrap();
+        assert!(root(&running).logs.is_empty() && root(&running).root == id);
+        assert_eq!(error(running.get(&format!("/v1/logs/{id}"))), (404, "no-log".into()));
+
+        let (alice, bob) = (append(&mut operator, "alice"), append(&mut operator, "bob"));
+        let whole = log_file(&operator, 0);
+        assert_eq!(error(post_log(&running, &id, &whole)), (409, "refused-by-node".into()));
+        node.send(&operator.log().bundles[0].tx);
+        assert_eq!(post_log(&running, &id, &whole), (200, json!({ "taken": 1 })));
+        assert_eq!(post_log(&running, &id, &whole), (200, json!({ "taken": 0 })));
+        assert_eq!(root(&running).logs, std::slice::from_ref(&id));
+        let txs: Vec<_> = get_log(&running, &id).bundles.iter().map(|witness| witness.tx.compute_txid()).collect();
+        assert_eq!(txs, [alice, bob]);
+        assert_eq!(get_log(&running, &format!("{id}?after={alice}")).bundles.len(), 1);
+        assert_eq!(get_log(&running, &format!("{id}?after={bob}")).bundles.len(), 0);
+        node.mine(&[&operator.log().bundles[0].tx]);
+        let has_proof = |running: &Running| get_log(running, &id).bundles[0].spv_proof.is_some();
+        running.until("the append has a block", has_proof);
+        assert_eq!(root(&running).tip.height, 101);
+
+        // what a client cannot mean, and the reasons of the node and of RGB
+        for (path, expected) in [
+            (format!("{id}?after={}", "0".repeat(64)), (404, "no-place")),
+            (format!("{id}?after=1"), (400, "bad-request")),
+            ("1".into(), (400, "bad-request")),
+            ("1".repeat(64), (404, "no-log")),
+        ] {
+            let (status, word) = error(running.get(&format!("/v1/logs/{path}")));
+            assert_eq!((status, word.as_str()), expected, "{path}");
+        }
+        node.send(&operator.log().bundles[1].tx);
+        append(&mut operator, "carol");
+        append(&mut operator, "dave");
+        node.send(&operator.log().bundles[2].tx);
+        for (id, bytes, expected) in [
+            (&id, log_file(&operator, 3), (409, "no-place")),
+            (&id, b"a text".to_vec(), (400, "bad-request")),
+            (&id, vec![0; MAX_LOG_PART + 1], (413, "too-large")),
+            (&"1".repeat(64), log_file(&operator, 2), (404, "no-log")),
+            (&"1".into(), log_file(&operator, 2), (400, "bad-request")),
+        ] {
+            let (status, word) = error(post_log(&running, id, &bytes));
+            assert_eq!((status, word.as_str()), expected);
+        }
+        node.made().refuses = Some("a reason of the node".into());
+        node.made().fails = true;
+        let (status, answer) = post_log(&running, &id, &log_file(&operator, 2));
+        assert_eq!((status, &answer["error"]), (503, &json!("unknown")));
+        node.made().fails = false;
+        running.publisher.log.as_ref().unwrap().follow(&running.publisher.shared).unwrap();
+        assert_eq!(post_log(&running, &id, &log_file(&operator, 2)).0, 409);
+        assert_eq!(get_log(&running, &id).bundles.len(), 3);
+        assert_eq!(post_log(&running, &id, &log_file(&operator, 3)).1["reason"], "a reason of the node");
+        assert!(running.end());
+    }
+
+    #[test]
+    fn a_publisher_without_a_log() {
+        let running = Running::new(|_| {});
+        let id = "1".repeat(64);
+        assert_eq!(running.get(&format!("/v1/logs/{id}")).1["error"], "no-log");
+        assert_eq!(post_log(&running, &id, b"").1["error"], "no-log");
+    }
+
+    #[test]
+    fn a_slow_node_stops_nobody_else() {
+        let (running, mut operator, node, _folder) = with_log(|config| {
+            config.client_header = Some("x-client".into());
+            config.limits.check_seconds = 1;
+        });
+        let id = id_text(operator.root());
+        append(&mut operator, "alice");
+        node.made().delay = Duration::from_millis(800);
+        let bytes = log_file(&operator, 0);
+        let start = Instant::now();
+        thread::scope(|scope| {
+            for n in 1..=3 {
+                let (running, id, bytes) = (&running, &id, &bytes);
+                let post = running.ask("POST", &format!("/v1/logs/{id}")).set("x-client", &format!("192.0.2.{n}"));
+                scope.spawn(move || assert_eq!(read(post.send_bytes(bytes)).1["error"], "unknown"));
+            }
+            while start.elapsed() < Duration::from_millis(900) {
+                let asked = Instant::now();
+                assert_eq!(running.get("/v1/root").0, 200);
+                assert!(asked.elapsed() < Duration::from_millis(500), "{:?}", asked.elapsed());
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        node.made().delay = Duration::ZERO;
+        // the late result counts
+        running.until("the log has the append", |running| running.get("/v1/root").1["logs"][0] == json!(id));
+        running.until("the append is there", |running| get_log(running, &id).bundles.len() == 1);
+    }
+
+    #[test]
+    fn an_upload_of_a_log_has_the_limits_of_a_client() {
+        let (running, mut operator, _node, _folder) = with_log(|config| config.limits.writes_per_minute = 2);
+        let id = id_text(operator.root());
+        append(&mut operator, "alice");
+        assert_eq!(post_log(&running, &id, &log_file(&operator, 0)).0, 200);
+        assert_eq!(post_log(&running, &id, b"a text").0, 400);
+        let (status, answer) = post_log(&running, &id, &log_file(&operator, 0));
+        assert_eq!((status, &answer["error"]), (429, &json!("too-many-requests")));
     }
 }

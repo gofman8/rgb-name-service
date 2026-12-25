@@ -151,7 +151,7 @@ fn chain_network(network: ChainNet) -> Result<Network, RootError> {
     bitcoin_network(network).ok_or(RootError::UnknownNetwork(network))
 }
 
-fn open_core(url: &str, login_file: &Path, network: Network, limits: Limits) -> Result<Core, SourceError> {
+pub(crate) fn open_core(url: &str, login_file: &Path, network: Network, limits: Limits) -> Result<Core, SourceError> {
     // the node writes a new cookie at each start
     let login = read_text(login_file);
     let login = login.map_err(|_| SourceError::Connection("the login file cannot be read".into()))?;

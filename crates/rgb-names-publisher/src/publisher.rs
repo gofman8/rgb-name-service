@@ -9,10 +9,12 @@ use std::time::{Duration, Instant};
 
 use bitcoin::{Amount, TxOut};
 use rgb_names::alias;
+use rgb_names::audit_log::Id;
 use rgb_names::label::has_alias_form;
-use rgb_names::root::PaidRoot;
 use rgb_names::select::Context;
+use rgb_names::spec::RULE_SET;
 use rgb_names_chain::Unspent;
+use rgb_names_verify::log_files::LogFiles;
 use rgb_names_verify::{Proof, check, check_record, verify_free};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use tokio::sync::Notify;
@@ -22,6 +24,7 @@ use crate::clock::Clock;
 use crate::config::{Config, ConfigError, Roots};
 use crate::copy::{self, Other};
 use crate::log::{Log, note};
+use crate::logs::{Follower, NotTaken, State};
 use crate::plan::Planned;
 use crate::rate::Rate;
 use crate::store::{ChainState, Entry, NotStored, Rules, Store, StoreError, VERSION, free_context, hash_of, number};
@@ -197,8 +200,10 @@ pub struct Publisher {
     chain: Option<Box<dyn Chain>>,
     /// The server of the zone, if the publisher has a zone.
     server: Option<Box<dyn Server>>,
-    /// The publisher whose proofs this one copies.
+    /// The publisher whose log and proofs this one copies.
     other: Option<Other>,
+    /// The public log, if the publisher keeps one.
+    pub(crate) log: Option<Follower>,
     pub(crate) clock: Clock,
     new_aliases: Rate,
 }
@@ -208,6 +213,7 @@ pub(crate) struct Remotes {
     pub chain: Option<Box<dyn Chain>>,
     pub server: Option<Box<dyn Server>>,
     pub other: Option<Other>,
+    pub log: Option<Follower>,
 }
 
 impl Publisher {
@@ -217,6 +223,9 @@ impl Publisher {
         let roots = config.roots()?;
         config.zone()?;
         config.login()?;
+        if let (Some(root), Some(first)) = (roots.log, config.first_log()?) {
+            State::new(roots.network, RULE_SET, root).add_log(&first).map_err(ConfigError::from)?;
+        }
         // a new file would belong to the user who asks
         match config.database.exists() {
             true => Ok(Self::check_database(&config.database, &roots)?),
@@ -236,7 +245,7 @@ impl Publisher {
             VERSION => {}
             other => return Err(StoreError::Version(other)),
         }
-        for (key, id) in [("paid_root", roots.paid.as_ref().map(PaidRoot::contract_id)), ("free_root", roots.free)] {
+        for (key, id) in roots.ids() {
             let mut query = tx.prepare("SELECT value FROM facts WHERE key = ?1")?;
             let stored: Option<[u8; 32]> = query.query_row([key], |row| row.get(0)).optional()?;
             if id.is_some() && stored.is_some() && stored != id {
@@ -260,7 +269,29 @@ impl Publisher {
         let server = config.zone()?.map(|zone| Box::new(zone) as Box<dyn Server>);
         let other = config.other()?.map(Other::new);
         let store = Store::open(&config.database, Self::rules(&config, &roots), clock.now())?;
-        Ok(Self::with(config, roots, store, Remotes { chain, server, other }, clock))
+        let log = Self::open_log(&config, &roots, &store, RULE_SET, clock.clone())?;
+        Ok(Self::with(config, roots, store, Remotes { chain, server, other, log }, clock))
+    }
+
+    /// The log as the database has it, with the first log of the configuration.
+    pub(crate) fn open_log(
+        config: &Config,
+        roots: &Roots,
+        store: &Store,
+        rule_set: Id,
+        clock: Clock,
+    ) -> Result<Option<Follower>, StartError> {
+        let (Some(root), Some(node)) = (roots.log, config.node()?) else { return Ok(None) };
+        let mut state = store.logs(rule_set, root)?;
+        if let Some(first) = config.first_log()? {
+            state.add_log(&first).map_err(ConfigError::from)?;
+        }
+        Ok(Some(Follower::new(node, clock, state)))
+    }
+
+    /// A copy of the log, if the publisher keeps one.
+    pub fn log_files(&self) -> Option<LogFiles> {
+        self.log.as_ref().map(Follower::files)
     }
 
     /// The address of the HTTP interface.
@@ -275,8 +306,8 @@ impl Publisher {
 
     pub(crate) fn with(config: Config, roots: Roots, store: Store, remotes: Remotes, clock: Clock) -> Arc<Self> {
         let new_aliases = Rate::new(DAY, config.limits.new_aliases_per_day);
-        let (Remotes { chain, server, other }, shared) = (remotes, Shared::new(store));
-        Arc::new(Publisher { shared, config, roots, chain, server, other, clock, new_aliases })
+        let (Remotes { chain, server, other, log }, shared) = (remotes, Shared::new(store));
+        Arc::new(Publisher { shared, config, roots, chain, server, other, log, clock, new_aliases })
     }
 
     /// Checks a proof and keeps it with its texts. `client` counts for the limit of new free names.
@@ -457,14 +488,19 @@ impl Publisher {
 
     // the tasks
 
-    /// Starts the watch on the chain, the updates of the zone and the copies from another publisher.
+    /// Starts the watch on the chain, the log, the updates of the zone and the copies from another publisher.
     pub fn start(self: &Arc<Self>) -> Result<Tasks, StartError> {
         let mut tasks = Tasks { publisher: self.clone(), threads: vec![] };
         let compare = self.server.as_ref().map(|_| ("compare", Publisher::compare as fn(&Publisher)));
-        let mirror = self.other.as_ref().map(|_| ("mirror", Publisher::mirror as fn(&Publisher)));
+        let has_names = self.roots.paid.is_some() || self.roots.free.is_some();
+        let mirror = self.other.as_ref().filter(|_| has_names);
+        let mirror = mirror.map(|_| ("mirror", Publisher::mirror as fn(&Publisher)));
+        let log = self.log.as_ref().map(|_| ("log", Publisher::follow_log as fn(&Publisher)));
+        let log_copy = self.log.as_ref().and(self.other.as_ref());
+        let log_copy = log_copy.map(|_| ("log-copy", Publisher::copy_log as fn(&Publisher)));
         let always: [Task; 3] =
             [("watch", Publisher::watch), ("names", Publisher::read_names), ("zone", Publisher::keep_zone)];
-        for (name, run) in always.into_iter().chain(compare).chain(mirror) {
+        for (name, run) in always.into_iter().chain(compare).chain(mirror).chain(log).chain(log_copy) {
             let publisher = self.clone();
             let thread = thread::Builder::new().name(name.into()).spawn(move || {
                 // a publisher without one of its tasks would serve old records, so it stops as a whole
@@ -580,6 +616,33 @@ impl Publisher {
         }
     }
 
+    fn follow_log(&self) {
+        let Some(follower) = &self.log else { return };
+        let mut log = Log::default();
+        while !self.shared.stops() {
+            match follower.follow(&self.shared) {
+                Ok(height) => log.say(format_args!("the log is read to the block {height}")),
+                Err(NotTaken::Stopped) => return,
+                Err(e) => log.say(format_args!("the log: {e}")),
+            }
+            self.shared.pause(Duration::from_secs(self.config.poll_seconds));
+        }
+    }
+
+    fn copy_log(&self) {
+        let (Some(follower), Some(other)) = (&self.log, &self.other) else { return };
+        let poll = Duration::from_secs(self.config.mirror_of.as_ref().map_or(0, |mirror| mirror.poll_seconds));
+        let mut log = Log::default();
+        while !self.shared.stops() {
+            match follower.copy(&self.shared, other) {
+                Ok(0) => log.say("the log of the other publisher is read"),
+                Ok(new) => log.say(format_args!("new operations from the other publisher: {new}")),
+                Err(e) => log.say(format_args!("the log of the other publisher: {e}")),
+            }
+            self.shared.pause(poll);
+        }
+    }
+
     fn compare(&self) {
         let Some(server) = &self.server else { return };
         let (mut log, mut next, mut seen) = (Log::default(), Instant::now(), 0);
@@ -650,7 +713,7 @@ mod tests {
 
     use bitcoin::hex::DisplayHex;
     use rgb_names::numbers::Numbers;
-    use rgb_names::root::Parameters;
+    use rgb_names::root::{PaidRoot, Parameters};
 
     use super::*;
     use crate::chain::Proved;

@@ -18,10 +18,11 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use crate::chain::{Fate, Known, Proved, Scripts};
 use crate::config::{Limits, Roots};
+use crate::logs;
 use crate::plan::{self, Planned};
 use crate::texts::{self, Checked, Outcome, Report};
 
-pub(crate) const VERSION: i64 = 1;
+pub(crate) const VERSION: i64 = 2;
 /// So many hashes of blocks stay. After a deeper reorganization every name is read again.
 const BLOCKS: u64 = 1_000;
 const DAY: u64 = 24 * 60 * 60;
@@ -273,6 +274,7 @@ impl Store {
         match tx.query_row("PRAGMA user_version", [], |row| row.get(0))? {
             0 => {
                 tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(logs::SCHEMA)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
                 tx.execute("INSERT INTO facts VALUES ('read_at', ?1)", [int(now)])?;
                 tx.execute("INSERT INTO facts VALUES ('feed', lower(hex(randomblob(16))))", [])?;
@@ -280,9 +282,7 @@ impl Store {
             VERSION => {}
             other => return Err(StoreError::Version(other)),
         }
-        for (key, id) in
-            [("paid_root", rules.roots.paid.as_ref().map(|r| r.contract_id())), ("free_root", rules.roots.free)]
-        {
+        for (key, id) in rules.roots.ids() {
             let Some(id) = id else { continue };
             tx.execute("INSERT OR IGNORE INTO facts VALUES (?1, ?2)", params![key, id])?;
             let stored: Vec<u8> = tx.query_row("SELECT value FROM facts WHERE key = ?1", [key], |row| row.get(0))?;
