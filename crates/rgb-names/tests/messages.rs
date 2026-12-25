@@ -99,6 +99,7 @@ fn each_request_has_an_example_of_each_answer() {
         ("GET /v1/logs/{id}?after={txid}", vec!["200 file", "404 error reason"]),
         ("POST /v1/logs/{id}", vec!["200 taken", "404 error reason", "409 error reason"]),
         ("GET /v1/names/{name}", vec!["200 consignment name root texts"]),
+        ("POST /v1/names/{name}", vec!["200 name texts", "409 error name reason texts", "422 check error reason"]),
     ] {
         assert_eq!(answers(&golden, request), expected.into_iter().map(str::to_owned).collect(), "{request}");
     }

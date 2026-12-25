@@ -383,6 +383,82 @@
           }
         }
       ]
+    },
+    {
+      "request": "POST /v1/names/{name}",
+      "path": "/v1/names/alice",
+      "question": {
+        "root": "bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19",
+        "name": "alice",
+        "consignment": null,
+        "texts": [
+          "rgb-names/1/record\nroot:bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19\nname:alice\nsigner:utxo:1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100:1\nseq:1\nexpires:1802592000\nuri:bitcoin:?rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D1802592000%26pk%3D3776db34bebb2f17b4fee15c140b1c926eadb5efe2f9fea501d9f80fca281292%26endpoints%3Drpcs%3A%2F%2Fproxy.example%2F1\nsig:smpAUCNxWze+zzSy65Fk+o1pj2PsYUdpVJzDn1Mlx7UxfQZL5bkHcROaiw2we0VpZdVBIEHLKUkkFWG1jXmdQlLgvjj"
+        ]
+      },
+      "answers": [
+        {
+          "status": 200,
+          "body": {
+            "texts": [
+              {
+                "digest": "30e22ae8e46d56dc5955a5e2ca6f9c527fab81e2ebbc72a0f9cc5e919d0f1c18",
+                "kept": true,
+                "reason": null
+              }
+            ],
+            "name": {
+              "name": "alice",
+              "holder": "utxo:1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100:1",
+              "state": "good",
+              "reason": null,
+              "expiryHeight": 256,
+              "record": "30e22ae8e46d56dc5955a5e2ca6f9c527fab81e2ebbc72a0f9cc5e919d0f1c18",
+              "zone": {
+                "uri": "bitcoin:?rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D1802592000%26pk%3D3776db34bebb2f17b4fee15c140b1c926eadb5efe2f9fea501d9f80fca281292%26endpoints%3Drpcs%3A%2F%2Fproxy.example%2F1",
+                "ttl": 300,
+                "until": 1802591670
+              },
+              "sent": false
+            }
+          }
+        },
+        {
+          "status": 409,
+          "body": {
+            "texts": [
+              {
+                "digest": "30e22ae8e46d56dc5955a5e2ca6f9c527fab81e2ebbc72a0f9cc5e919d0f1c18",
+                "kept": false,
+                "reason": "the publisher has a text of this signer that counts more"
+              }
+            ],
+            "name": {
+              "name": "alice",
+              "holder": "utxo:1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100:1",
+              "state": "good",
+              "reason": null,
+              "expiryHeight": 256,
+              "record": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+              "zone": {
+                "uri": "bitcoin:?rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D1802592000%26pk%3D3776db34bebb2f17b4fee15c140b1c926eadb5efe2f9fea501d9f80fca281292%26endpoints%3Drpcs%3A%2F%2Fproxy.example%2F1",
+                "ttl": 300,
+                "until": 1802591670
+              },
+              "sent": true
+            },
+            "error": "not-kept",
+            "reason": "the publisher does not keep every text"
+          }
+        },
+        {
+          "status": 422,
+          "body": {
+            "error": "refused",
+            "reason": "the file is no consignment",
+            "check": 5
+          }
+        }
+      ]
     }
   ]
 }
