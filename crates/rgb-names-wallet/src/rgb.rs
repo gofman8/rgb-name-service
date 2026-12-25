@@ -9,9 +9,9 @@ use bitcoin::{OutPoint, Psbt, Script, ScriptBuf, Transaction, Txid};
 use rgb_lib::bdk_wallet::SignOptions;
 use rgb_lib::keys::{WitnessVersion, generate_keys, restore_keys};
 use rgb_lib::wallet::{
-    AssetFilter, Assets, BtcBalance, DatabaseType, IndexerConfig, Online, OnlineOptions, Recipient, RefreshResult,
-    RgbWalletOpsOffline, RgbWalletOpsOnline, SinglesigKeys, Transfer, TransferKind, TransferScope, Unspent, Wallet,
-    WalletData,
+    AssetFilter, Assets, BtcBalance, DatabaseType, EvmChain, IndexerConfig, Online, OnlineOptions, Recipient,
+    RefreshResult, RgbWalletOpsOffline, RgbWalletOpsOnline, SinglesigKeys, Transfer, TransferKind, TransferScope,
+    Unspent, Wallet, WalletData,
 };
 use rgb_lib::{
     AssetSchema, Assignment, BitcoinNetwork, ConsignmentExt, ContractId, Encryption, Error, FileContent,
@@ -21,6 +21,9 @@ use rgb_lib::{
 use crate::error::WalletError;
 use crate::report::Move;
 use crate::transactions::{Coin, OWNER_VALUE};
+
+pub mod check;
+pub mod sale;
 
 /// One output holds at most one token, so a transfer of one asset never moves another one.
 const ALLOCATIONS: u32 = 1;
@@ -48,7 +51,7 @@ const CONFIRMATIONS: u8 = 1;
 pub(crate) const PAYMENTS: u32 = 100;
 
 /// What an invoice asks for.
-pub(crate) struct ReceiveOrder {
+pub struct ReceiveOrder {
     pub asset_id: Option<String>,
     pub assignment: Assignment,
     pub policy: ReceiveAmountPolicy,
@@ -58,7 +61,7 @@ pub(crate) struct ReceiveOrder {
 
 /// Where the asset of an invoice goes, and how often.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Target {
+pub enum Target {
     /// A new output of the payment.
     New,
     /// A free output that the wallet has, which the invoice hides.
@@ -69,7 +72,7 @@ pub(crate) enum Target {
 
 /// The state of a transfer.
 #[derive(Clone, Debug)]
-pub(crate) struct Moving {
+pub struct Moving {
     pub idx: i32,
     pub batch: i32,
     pub incoming: bool,
@@ -120,16 +123,19 @@ impl From<Moving> for Move {
     }
 }
 
-pub(crate) struct Rgb {
+/// The RGB wallet with its keys.
+pub struct Rgb {
     wallet: Wallet,
     electrum: String,
+    /// The other chains on which an asset is locked, by their chain IDs.
+    chains: HashMap<u64, EvmChain>,
     online: Option<Online>,
     /// The first scripts of the coloured account with their indices, as far as a search needed them.
     scripts: HashMap<ScriptBuf, u32>,
 }
 
 /// A new mnemonic in English.
-pub(crate) fn new_mnemonic(network: BitcoinNetwork) -> String {
+pub fn new_mnemonic(network: BitcoinNetwork) -> String {
     generate_keys(network, WitnessVersion::Taproot).mnemonic
 }
 
@@ -155,7 +161,7 @@ impl Rgb {
             bitcoin_network: network,
             database_type: DatabaseType::Sqlite,
             max_allocations_per_utxo: ALLOCATIONS,
-            supported_schemas: vec![AssetSchema::Uda, AssetSchema::Nia],
+            supported_schemas: vec![AssetSchema::Uda, AssetSchema::Nia, AssetSchema::Bfa],
             allow_reckless_schemas: false,
             address_reuse_vanilla: false,
             address_reuse_colored_auto: false,
@@ -165,7 +171,16 @@ impl Rgb {
             Err(Error::WalletAlreadyOpen { .. }) => return Err(WalletError::InUse),
             wallet => wallet?,
         };
-        Ok(Rgb { wallet, electrum: format!("tcp://{electrum}"), online: None, scripts: HashMap::new() })
+        let electrum = format!("tcp://{electrum}");
+        Ok(Rgb { wallet, electrum, chains: HashMap::new(), online: None, scripts: HashMap::new() })
+    }
+
+    /// Names the server of each other chain on which an asset is locked. It counts from the next connection on.
+    pub fn set_chains(&mut self, servers: &HashMap<u64, String>) {
+        // with these numbers rgb-lib takes no units that are made on their way to this wallet
+        let chain = |url: &String| EvmChain { rpc_url: url.clone(), min_mint_lock_blocks: 0, max_mint_lock_blocks: 0 };
+        self.chains = servers.iter().map(|(id, url)| (*id, chain(url))).collect();
+        self.online = None;
     }
 
     /// The folder of rgb-lib for this wallet, which a backup file holds completely.
@@ -209,7 +224,7 @@ impl Rgb {
             vanilla_sync_lookback: LOOKBACK,
             failed_witness_receive_grace_secs: RECEIVE_GRACE,
             proxy_auth_keys: HashMap::new(),
-            evm_chains: HashMap::new(),
+            evm_chains: self.chains.clone(),
         })
     }
 
@@ -444,10 +459,16 @@ impl Rgb {
         Ok(found)
     }
 
+    /// Takes each open transfer one step further and ends none.
+    pub fn follow(&mut self) -> Result<RefreshResult, Error> {
+        let online = self.online()?;
+        self.wallet.refresh(online, None, vec![], false)
+    }
+
     /// Takes each open transfer one step further, and ends those whose time is over.
     pub fn refresh(&mut self) -> Result<RefreshResult, Error> {
         let online = self.online()?;
-        let result = self.wallet.refresh(online, None, vec![], false)?;
+        let result = self.follow()?;
         self.wallet.fail_transfers(online, None, false, true)?;
         Ok(result)
     }

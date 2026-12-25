@@ -16,7 +16,7 @@ mod registration;
 mod renewal;
 pub mod report;
 mod restore;
-mod rgb;
+pub mod rgb;
 pub mod rules;
 pub mod store;
 pub mod transactions;

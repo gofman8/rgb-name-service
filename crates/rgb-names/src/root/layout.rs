@@ -19,6 +19,8 @@ use strict_encoding::{
 use strict_types::stl::std_stl;
 use strict_types::{LibBuilder, SystemBuilder, TypeLib};
 
+use crate::token::{NAME, TICKER};
+
 const LIB: &str = "RGBNames";
 
 pub const RULE_SET: GlobalStateType = GlobalStateType::with(100);
@@ -135,7 +137,7 @@ impl TokenTemplate {
             schema: Bytes32::from(schemata::UDA_SCHEMA_ID.to_byte_array()),
             timestamp,
             issuer: RString::from("ssi:anonymous"),
-            spec: AssetSpec::new("NAME", "RGB name", Precision::Indivisible),
+            spec: AssetSpec::new(TICKER, NAME, Precision::Indivisible),
             terms: ContractTerms { text: none!(), media: None },
             token: TokenData::default(),
             blinding: 0,

@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use amplify::confinement::Confined;
 use bitcoin::hashes::Hash;
 use bitcoin::{OutPoint, Txid};
-use rgbstd::containers::ValidContract;
+use rgbstd::containers::{Contract, FileContent, ValidContract};
 use rgbstd::contract::{ContractBuilder, IssuerWrapper};
 use rgbstd::stl::Details;
 use rgbstd::validation::SchemaRules;
@@ -33,6 +33,11 @@ pub enum TokenError {
     Issue(String),
 }
 
+/// The ticker of every name token.
+pub const TICKER: &str = "NAME";
+/// The name of the asset, the same for every name token.
+pub const NAME: &str = "RGB name";
+
 /// The text in the details of a name token.
 pub fn details(root: &[u8; 32], label: &str) -> String {
     let root: String = root.iter().map(|b| format!("{b:02x}")).collect();
@@ -58,6 +63,16 @@ pub struct Sale {
     /// The time of the genesis in Unix seconds.
     pub time: i64,
     pub random_number: u64,
+}
+
+/// The three values in the contract file of a token. None: it is damaged, or its first coin is hidden. The other fields
+/// are not checked: compare the contract ID with `sold_token_id`.
+pub fn sale_of(contract: &[u8]) -> Option<Sale> {
+    let contract = Contract::load(contract).ok()?;
+    let genesis = &contract.genesis;
+    let [owned] = genesis.assignments.get(&OS_ASSET)?.as_structured() else { return None };
+    let (seal, _) = owned.as_revealed()?;
+    Some(Sale { first_coin: seal.to_outpoint(), time: genesis.timestamp, random_number: seal.blinding })
 }
 
 /// The contract of the name token of a sale under the root with this contract ID.
@@ -198,6 +213,8 @@ mod tests {
         sold_token(&[0x5a; 32], ChainNet::BitcoinRegtest, "-alice", &sale).unwrap().save(&mut file).unwrap();
         let contract = Contract::load(&file[..]).unwrap();
         let genesis = &contract.genesis;
+        assert_eq!(sale_of(&file), Some(sale));
+        assert_eq!(sale_of(&file[..file.len() - 1]), None);
         let spec: AssetSpec = global(genesis, GS_NOMINAL);
         let json = |fields: Result<String, serde_json::Error>| fields.unwrap();
         let found = [

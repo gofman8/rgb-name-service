@@ -1,0 +1,247 @@
+//! The calls of rgb-lib for a sale: the token, a payment in an asset or in bitcoin, and a refund. A payment goes from
+//! wallet to wallet as a file and a signed transaction, and never through an RGB proxy.
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use bitcoin::{Psbt, Transaction, Txid};
+use rgb_lib::wallet::{
+    AssetFilter, Invoice, Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline, SyncKeychain, SyncOptions, SyncStrategy,
+    TransferKind, TransferScope, WitnessData,
+};
+use rgb_lib::{AssetSchema, Assignment, Error, ReceiveAmountPolicy, TransferStatus};
+use rgb_names::token::{self, Sale};
+
+use super::{LOOKBACK, RECEIVE_TIME, Rgb};
+use crate::error::WalletError;
+
+/// The satoshis on the output that takes the units.
+const OUTPUT_VALUE: u64 = 600;
+
+/// A payment in an asset that the wallet has to make.
+#[derive(Clone, Copy, Debug)]
+pub struct PaymentOrder<'a> {
+    pub asset_id: &'a str,
+    pub units: u64,
+    /// The witness invoice of the receiver.
+    pub invoice: &'a str,
+    /// The confirmations after which rgb-lib counts it as settled.
+    pub confirmations: u8,
+    pub fee_rate: u64,
+    /// [`Rgb::end_payment`] sends the transaction. Else the wallet waits for [`Rgb::accepted`].
+    pub at_once: bool,
+}
+
+/// The send of an asset to one invoice.
+#[derive(Clone, Debug)]
+pub struct Sent {
+    /// The number of the transfer in rgb-lib.
+    pub batch: i32,
+    pub status: TransferStatus,
+    pub txid: Option<Txid>,
+    psbt: Option<PathBuf>,
+}
+
+/// A payment before anybody else has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Payment {
+    pub transaction: Transaction,
+    /// The transfer file for the receiver.
+    pub consignment: Vec<u8>,
+}
+
+/// The transaction of a signed PSBT.
+pub fn transaction_of(signed: &str) -> Result<Transaction, WalletError> {
+    // the user or the limit for estimates decides about the fee rate
+    Ok(Psbt::from_str(signed).map_err(|_| WalletError::Psbt)?.extract_tx_unchecked_fee_rate())
+}
+
+impl Rgb {
+    /// Issues a token with these details on a free coloured output. A second call makes a second token. Without a free
+    /// output the error is `InsufficientAllocationSlots`. It sends no request.
+    pub fn make_token(&self, details: &str) -> Result<String, Error> {
+        let (ticker, name) = (token::TICKER.to_owned(), token::NAME.to_owned());
+        let token = self.wallet.issue_asset_uda(ticker, name, Some(details.to_owned()), 0, None, vec![])?;
+        Ok(token.asset_id)
+    }
+
+    /// The tokens with these details, also those that have left the wallet or that a stranger made.
+    pub fn tokens_with(&self, details: &str) -> Result<Vec<String>, Error> {
+        let known = self.wallet.list_assets(vec![AssetSchema::Uda])?.uda.unwrap_or_default();
+        let same = known.into_iter().filter(|token| token.details.as_deref() == Some(details));
+        Ok(same.map(|token| token.asset_id).collect())
+    }
+
+    /// The first coin, the time and the random number of a token.
+    pub fn token_values(&self, asset_id: &str) -> Result<Sale, WalletError> {
+        // rgb-lib writes over no file
+        let damaged = || WalletError::TokenFile(asset_id.to_owned());
+        let folder = tempfile::tempdir_in(self.folder()).map_err(|_| damaged())?;
+        let file = self.wallet.export_contract(asset_id.to_owned(), folder.path().to_string_lossy().into_owned())?;
+        fs::read(file).ok().and_then(|contract| token::sale_of(&contract)).ok_or_else(damaged)
+    }
+
+    /// Creates free coloured outputs from the bitcoin of the wallet, with `up_to` only until there are `count`.
+    pub fn add_outputs(&mut self, count: u8, value: u32, up_to: bool, fee_rate: u64) -> Result<u8, Error> {
+        let online = self.online()?;
+        match self.wallet.create_utxos(online, up_to, Some(count), Some(value), fee_rate, false) {
+            Err(Error::AllocationsAlreadyAvailable) => Ok(0),
+            result => result,
+        }
+    }
+
+    /// A witness invoice without a transport endpoint, and the number of its receive. It holds no coin, takes a wrong
+    /// amount too and runs so long that a late payment still arrives. It sends no request.
+    pub fn sale_invoice(
+        &mut self,
+        asset_id: &str,
+        units: u64,
+        confirmations: u8,
+        now: u64,
+    ) -> Result<(String, i32), Error> {
+        let (asset, end) = (Some(asset_id.to_owned()), now.saturating_add(RECEIVE_TIME));
+        let (units, policy) = (Assignment::Fungible(units), ReceiveAmountPolicy::Whatever);
+        let receive =
+            self.wallet.witness_receive(None, asset, units, policy, end, vec![], confirmations, None, None, None)?;
+        Ok((receive.invoice, receive.batch_transfer_idx))
+    }
+
+    /// Begins a payment and gives the signed PSBT. Nobody else has it yet.
+    pub fn begin_payment(&mut self, order: &PaymentOrder<'_>, now: u64) -> Result<String, Error> {
+        let online = self.online()?;
+        let PaymentOrder { asset_id, units, invoice, confirmations, fee_rate, at_once } = *order;
+        let to = Invoice::new(invoice.to_owned())?.invoice_data();
+        let to = Recipient {
+            recipient_id: to.recipient_id,
+            witness_data: Some(WitnessData { amount_sat: OUTPUT_VALUE, blinding: None }),
+            assignment: Assignment::Fungible(units),
+            transport_endpoints: vec![],
+            public_key: to.public_key,
+            encryption: to.encryption,
+            expiration_timestamp: to.expiration_timestamp,
+        };
+        let (to, end) = (HashMap::from([(asset_id.to_owned(), vec![to])]), now.saturating_add(RECEIVE_TIME));
+        let begun = self.wallet.send_begin(online, to, at_once, fee_rate, confirmations, end, None, false)?;
+        self.wallet.sign_psbt(begun.psbt, None)
+    }
+
+    /// Writes the transfer file of a begun payment. The same PSBT again takes up a call that was stopped.
+    pub fn end_payment(&mut self, signed: &str) -> Result<(), Error> {
+        self.end_transfer(signed)
+    }
+
+    /// The payment to the invoice with this recipient ID that has not failed.
+    pub fn payment_to(&self, recipient_id: &str) -> Result<Option<Sent>, Error> {
+        let all = self.wallet.list_transfers(AssetFilter::AnyOrNone, TransferScope::All)?;
+        let mut sent = all.into_iter().filter(|transfer| {
+            transfer.kind == TransferKind::Send
+                && transfer.recipient_id.as_deref() == Some(recipient_id)
+                && transfer.status != TransferStatus::Failed
+        });
+        Ok(sent.next_back().map(|transfer| Sent {
+            batch: transfer.batch_transfer_idx,
+            status: transfer.status,
+            txid: transfer.txid.and_then(|txid| txid.parse().ok()),
+            psbt: transfer.psbt_path.map(PathBuf::from),
+        }))
+    }
+
+    /// The transaction and the transfer file of a payment behind [`Rgb::end_payment`].
+    pub fn payment_files(&self, asset_id: &str, sent: &Sent) -> Result<Payment, WalletError> {
+        let (Some(txid), Some(psbt)) = (sent.txid, &sent.psbt) else { return Err(WalletError::Psbt) };
+        // rgb-lib keeps the unsigned PSBT, and a signature does not change the transaction ID
+        let unsigned = fs::read_to_string(psbt).map_err(|_| WalletError::Psbt)?;
+        let transaction = transaction_of(&self.wallet.sign_psbt(unsigned, None)?)?;
+        let file = self.wallet.get_send_consignment_path(asset_id, &txid.to_string());
+        let consignment = fs::read(file).map_err(|_| WalletError::TransferFile)?;
+        if transaction.compute_txid() == txid {
+            Ok(Payment { transaction, consignment })
+        } else {
+            Err(WalletError::Psbt)
+        }
+    }
+
+    /// The receiver has the payment: the wallet sends its transaction too. [`Rgb::refresh`] alone waits for ever. Only for
+    /// a payment in the state `WaitingCounterparty`.
+    pub fn accepted(&mut self, recipient_id: &str) -> Result<(), Error> {
+        let online = self.online()?;
+        self.wallet.provide_out_of_band_ack(online, recipient_id.to_owned()).map(|_| ())
+    }
+
+    /// Takes a transfer file for an open receive and gives the state of the receive. Behind a good file it is
+    /// `WaitingBroadcast`, or `WaitingConfirmations` if rgb-lib has sent the transaction. No error says that the file
+    /// was taken.
+    pub fn take_transfer(&mut self, consignment: &[u8], receive: i32) -> Result<Option<TransferStatus>, WalletError> {
+        let online = self.online()?;
+        let file = tempfile::NamedTempFile::new_in(self.folder()).map_err(|_| WalletError::TransferFile)?;
+        fs::write(file.path(), consignment).map_err(|_| WalletError::TransferFile)?;
+        let path = file.path().to_string_lossy().into_owned();
+        self.wallet.provide_out_of_band_consignment(online, path, vec![])?;
+        Ok(self.status(receive)?)
+    }
+
+    /// The state of the transfer with this number. None: the wallet does not have it.
+    pub fn status(&self, batch: i32) -> Result<Option<TransferStatus>, Error> {
+        let found = self.wallet.list_transfers(AssetFilter::AnyOrNone, TransferScope::BatchTransfer(batch))?;
+        Ok(found.first().map(|transfer| transfer.status))
+    }
+
+    /// Makes a payment in bitcoin and gives the signed PSBT. Its coins are held until [`Rgb::end_bitcoin`] or
+    /// [`Rgb::free_bitcoin`].
+    pub fn begin_bitcoin(&mut self, address: &str, satoshis: u64, fee_rate: u64) -> Result<String, Error> {
+        let online = self.online()?;
+        let psbt = self.wallet.send_btc_begin(online, address.to_owned(), satoshis, fee_rate, false, false)?;
+        self.wallet.sign_psbt(psbt, None)
+    }
+
+    /// The fee in satoshis that [`Rgb::begin_bitcoin`] with the same values would pay.
+    pub fn bitcoin_fee(&mut self, address: &str, satoshis: u64, fee_rate: u64) -> Result<u64, WalletError> {
+        let online = self.online()?;
+        let psbt = self.wallet.send_btc_begin(online, address.to_owned(), satoshis, fee_rate, false, true)?;
+        let psbt = Psbt::from_str(&psbt).map_err(|_| WalletError::Psbt)?;
+        Ok(psbt.fee().map_err(|_| WalletError::Psbt)?.to_sat())
+    }
+
+    /// Sends a payment in bitcoin. The same call again, or behind another sender, is good too.
+    pub fn end_bitcoin(&mut self, signed: &str) -> Result<(), Error> {
+        let online = self.online()?;
+        self.wallet.send_btc_end(online, signed.to_owned()).map(|_| ())
+    }
+
+    /// The payments in bitcoin that were begun and not sent.
+    pub fn open_bitcoin(&self) -> Result<Vec<Txid>, Error> {
+        let open = self.wallet.list_pending_vanilla_txs()?;
+        Ok(open.iter().filter_map(|payment| payment.txid.parse().ok()).collect())
+    }
+
+    /// Frees the coins of a payment that was begun. It changes nothing if there is none.
+    pub fn free_bitcoin(&mut self, txid: Txid) -> Result<(), Error> {
+        match self.open_bitcoin()?.contains(&txid) {
+            true => self.wallet.abort_pending_vanilla_tx(txid.to_string()),
+            false => Ok(()),
+        }
+    }
+
+    /// The height of the block with this transaction, by the Electrum server. None: no block has it.
+    pub fn height_of(&mut self, txid: Txid) -> Result<Option<u32>, Error> {
+        let online = self.online()?;
+        self.wallet.get_tx_height(online, txid.to_string())
+    }
+
+    /// Asks for every address for bitcoin, also behind the ones that no payment has used. A payment to an old address
+    /// is in the balance only after this call.
+    pub fn sync_bitcoin(&mut self) -> Result<(), Error> {
+        self.sync_all(SyncKeychain::Vanilla { lookback: LOOKBACK })
+    }
+
+    /// Asks for every coloured script. The units of a payment that somebody else has sent then leave the balance.
+    pub fn sync_assets(&mut self) -> Result<(), Error> {
+        self.sync_all(SyncKeychain::Colored)
+    }
+
+    fn sync_all(&mut self, keychain: SyncKeychain) -> Result<(), Error> {
+        let online = self.online()?;
+        self.wallet.sync(online, SyncOptions { keychain, strategy: SyncStrategy::FullSync })
+    }
+}

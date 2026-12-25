@@ -58,6 +58,10 @@ pub enum WalletError {
     Build(#[from] BuildError),
     #[error("the PSBT is damaged")]
     Psbt,
+    #[error("the contract file of the token {0} is damaged")]
+    TokenFile(String),
+    #[error("the transfer file of the payment is missing or cannot be written")]
+    TransferFile,
     #[error("the fee rate must be from 1 to {0} sat/vB")]
     FeeRate(u64),
     #[error("the source has no fee estimate up to {MAX_ESTIMATE} sat/vB: set a fee rate")]

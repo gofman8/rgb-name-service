@@ -1,6 +1,6 @@
 //! A wallet of rgb-lib that knows no names. It issues another asset, and buys and sells tokens.
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use bitcoin::{Amount, Psbt, Script, Txid};
@@ -54,6 +54,19 @@ impl AssetWallet {
         self.wallet.issue_asset_nia("TEST".into(), "Test".into(), 0, amounts.into()).expect("an asset").asset_id
     }
 
+    /// Writes the contract file of an asset into the folder.
+    pub fn contract(&self, asset_id: &str, folder: &Path) -> PathBuf {
+        let folder = folder.to_str().expect("a path in UTF-8");
+        self.wallet.export_contract(asset_id.into(), folder.into()).expect("a contract file").into()
+    }
+
+    /// Pays units to a witness invoice without an RGB proxy, and sends the transaction at once. Gives the transfer file.
+    pub fn give(&mut self, asset_id: &str, units: u64, invoice: &str) -> Vec<u8> {
+        let to = HashMap::from([(asset_id.to_owned(), vec![recipient(invoice, Assignment::Fungible(units))])]);
+        let sent = self.wallet.send(self.online, to, true, FEE_RATE, 1, now() + HOUR, None).expect("a transfer");
+        std::fs::read(self.wallet.get_send_consignment_path(asset_id, &sent.txid)).expect("a transfer file")
+    }
+
     /// An invoice for any asset on a new output.
     pub fn invoice(&mut self) -> String {
         let (online, proxy) = (Some(self.online), vec![self.proxy.clone()]);
@@ -93,18 +106,8 @@ impl AssetWallet {
 
     /// Offers an asset to an invoice. `refresh` sends the transaction after the receiver has accepted it.
     pub fn send(&mut self, asset_id: &str, assignment: Assignment, invoice: &str) -> Txid {
-        let data = Invoice::new(invoice.trim().into()).expect("an invoice").invoice_data();
-        let witness = script_buf_from_recipient_id(data.recipient_id.clone()).expect("a receiver");
-        let to = Recipient {
-            recipient_id: data.recipient_id,
-            witness_data: witness.map(|_| WitnessData { amount_sat: 1_000, blinding: None }),
-            assignment,
-            transport_endpoints: data.transport_endpoints,
-            public_key: data.public_key,
-            encryption: data.encryption,
-            expiration_timestamp: data.expiration_timestamp,
-        };
-        let (to, proxy) = (HashMap::from([(asset_id.to_owned(), vec![to])]), Some(self.proxy.clone()));
+        let to = HashMap::from([(asset_id.to_owned(), vec![recipient(invoice, assignment)])]);
+        let proxy = Some(self.proxy.clone());
         let sent = self.wallet.send(self.online, to, false, FEE_RATE, 1, now() + HOUR, proxy);
         sent.expect("a transfer").txid.parse().expect("an ID")
     }
@@ -128,6 +131,20 @@ impl AssetWallet {
     /// The settled units of an asset.
     pub fn balance(&self, asset_id: &str) -> u64 {
         self.wallet.get_asset_balance(asset_id.into()).expect("a balance").settled
+    }
+}
+
+fn recipient(invoice: &str, assignment: Assignment) -> Recipient {
+    let data = Invoice::new(invoice.trim().into()).expect("an invoice").invoice_data();
+    let witness = script_buf_from_recipient_id(data.recipient_id.clone()).expect("a receiver");
+    Recipient {
+        recipient_id: data.recipient_id,
+        witness_data: witness.map(|_| WitnessData { amount_sat: 1_000, blinding: None }),
+        assignment,
+        transport_endpoints: data.transport_endpoints,
+        public_key: data.public_key,
+        encryption: data.encryption,
+        expiration_timestamp: data.expiration_timestamp,
     }
 }
 
