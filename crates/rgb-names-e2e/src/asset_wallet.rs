@@ -29,6 +29,8 @@ const SEED: &str = "seed";
 const DAY: u64 = 24 * HOUR;
 /// The block of the other chain before which the units of a mint are locked.
 const LOCK_BEFORE: u64 = 1_100;
+/// The mints of such an asset. rgb-lib does not spend the last one.
+const MINTS: u8 = 2;
 
 pub struct AssetWallet {
     wallet: Wallet,
@@ -77,7 +79,7 @@ impl AssetWallet {
     pub fn issue_locked(&self) -> String {
         let (ticker, bridge, list) = (Some("LOCK".into()), BRIDGE.into(), Some(REJECT_LIST.into()));
         let issued =
-            self.wallet.issue_asset_bfa(ticker, "Locked".into(), 0, 1, CHAIN, bridge, list, false, None, false);
+            self.wallet.issue_asset_bfa(ticker, "Locked".into(), 0, MINTS, CHAIN, bridge, list, false, None, false);
         issued.expect("an asset").asset_id
     }
 
@@ -94,6 +96,8 @@ impl AssetWallet {
         let seen = to.wallet.get_received_mint(id).expect("the mint");
         assert_eq!(seen.len(), 1, "{seen:?}");
         chain.lock(&seen[0]);
+        // the receiver takes the units only with their lock
+        to.refresh();
         self.wallet.mint_end(self.online, signed).expect("a mint with its lock");
     }
 
@@ -236,7 +240,8 @@ pub(crate) fn open(folder: &Path, mnemonic: &str) -> Wallet {
 }
 
 pub(crate) fn go_online(wallet: &mut Wallet, servers: &Servers) -> Online {
-    let chain = |url: &String| EvmChain { rpc_url: url.clone(), min_mint_lock_blocks: 0, max_mint_lock_blocks: 0 };
+    let chain =
+        |url: &String| EvmChain { rpc_url: url.clone(), min_mint_lock_blocks: 0, max_mint_lock_blocks: LOCK_BEFORE };
     let options = OnlineOptions {
         indexer_config: IndexerConfig::Electrum { url: format!("tcp://{}", servers.electrum) },
         skip_consistency_check: false,

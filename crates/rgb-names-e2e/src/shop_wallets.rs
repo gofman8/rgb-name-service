@@ -1,9 +1,11 @@
 //! What a [`TestShop`] does with wallets of the real program `rgb-names`, and its names in the DNS.
 use std::fs;
+use std::sync::Arc;
 
-use bitcoin::{Transaction, Txid};
+use bitcoin::{Network, Transaction, Txid};
 use rgb_lib::Assignment;
 use rgb_names::spec::RULE_SET;
+use rgb_names_operator::offers::{Deal, Shelf};
 use rgb_names_operator::service::open_wallet;
 use rgb_names_operator::settings::{OperatorForm, network_of};
 use rgb_names_resolver::logs::id_text;
@@ -18,7 +20,7 @@ use crate::servers::Servers;
 use crate::stack::{PASSWORD, USER, now};
 use crate::test_dns::DOMAINS;
 use crate::test_service::Buyer;
-use crate::test_shop::{CONFIRMATIONS, DEPTH};
+use crate::test_shop::{CONFIRMATIONS, DEPTH, paying_to};
 use crate::{PublisherProgram, TestDns, TestPayer, TestShop};
 
 /// The fee rate of the wallets. The node has no estimate.
@@ -63,6 +65,17 @@ impl TestShop {
         let output = wallet.advance();
         let end = self.end_of(name).expect("the log has the name");
         assert!(output.contains(&format!("the name works until height {end}")), "{output}");
+    }
+
+    /// The offers for a name on the disk of the operator.
+    pub fn deals(&self, name: &str) -> Vec<Arc<Deal>> {
+        let shelf = Shelf::open(&self.home(), None, Network::Regtest).expect("the offers");
+        shelf.all().into_iter().filter(|deal| deal.offer().label == name).collect()
+    }
+
+    /// The payments for the offers of a name behind this height and in the mempool.
+    pub fn payments(&self, start: u64, name: &str) -> Vec<Txid> {
+        self.deals(name).iter().flat_map(|deal| paying_to(&self.stack, start, &deal.script)).collect()
     }
 
     /// The wallet gets units of the asset that pays through the RGB proxy.

@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
-      - run: python3 -I scripts/accept.py --here purchase token_coin renewal record_key payment_proof restored stops pay_names used_name lapsed_name
+      - run: python3 -I scripts/accept.py --here purchase token_coin renewal record_key payment_proof restored stops pay_names used_name lapsed_name stolen_key both_stopped bfa_payment
       - if: failure()
         run: tail -n 200 ../rgb-name-service-accept/here-logs*/*.log
 

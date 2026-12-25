@@ -48,5 +48,8 @@ whole_sale	15	scripts/e2e.sh whole_sale
 life_cycle	15	scripts/e2e.sh life_cycle
 removed_append	15	scripts/e2e.sh removed_append dns
 operator_gone	15	scripts/e2e.sh operator_gone dns
+stolen_key	15	scripts/e2e.sh stolen_key
+both_stopped	15	scripts/e2e.sh both_stopped
+bfa_payment	15	scripts/e2e.sh bfa_payment
 guide	15	python3 -I scripts/check_guide.py
 ci	60	python3 -I scripts/check_ci.py

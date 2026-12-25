@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bitcoin::{Amount, Psbt, Txid};
 use rgb_lib::no_wallet::script_buf_from_recipient_id;
-use rgb_lib::wallet::{Invoice, InvoiceData, Recipient, WitnessData};
+use rgb_lib::wallet::{Balance, Invoice, InvoiceData, Recipient, WitnessData};
 use rgb_lib::{Assignment, ReceiveAmountPolicy, TransferStatus};
 use rgb_names::{label, token};
 
@@ -29,7 +29,7 @@ pub(crate) const LEAST_TIME: u64 = 6 * 60;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asset {
     pub asset_id: String,
-    pub ticker: String,
+    pub ticker: Option<String>,
     pub name: String,
     /// The number of decimals of an amount.
     pub precision: u8,
@@ -87,29 +87,25 @@ impl Wallet {
     /// The assets of the wallet without the tokens of names.
     pub fn assets(&self) -> Result<Vec<Asset>, WalletError> {
         let known = self.rgb.assets()?;
+        let asset = |asset_id, ticker, name, precision, single, balance: Balance| Asset {
+            asset_id,
+            ticker,
+            name,
+            precision,
+            single,
+            settled: balance.settled,
+            spendable: balance.spendable,
+        };
         let mut assets = vec![];
         for nia in known.nia.unwrap_or_default() {
-            assets.push(Asset {
-                asset_id: nia.asset_id,
-                ticker: nia.ticker,
-                name: nia.name,
-                precision: nia.precision,
-                single: false,
-                settled: nia.balance.settled,
-                spendable: nia.balance.spendable,
-            });
+            assets.push(asset(nia.asset_id, Some(nia.ticker), nia.name, nia.precision, false, nia.balance));
+        }
+        for bfa in known.bfa.unwrap_or_default() {
+            assets.push(asset(bfa.asset_id, bfa.ticker, bfa.name, bfa.precision, false, bfa.balance));
         }
         for uda in known.uda.unwrap_or_default() {
             if name_details(uda.details.as_deref()).is_none() {
-                assets.push(Asset {
-                    asset_id: uda.asset_id,
-                    ticker: uda.ticker,
-                    name: uda.name,
-                    precision: uda.precision,
-                    single: true,
-                    settled: uda.balance.settled,
-                    spendable: uda.balance.spendable,
-                });
+                assets.push(asset(uda.asset_id, Some(uda.ticker), uda.name, uda.precision, true, uda.balance));
             }
         }
         Ok(assets)

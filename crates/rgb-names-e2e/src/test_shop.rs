@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::encode::deserialize_hex;
@@ -62,6 +62,9 @@ pub const DEPTH: u32 = 2;
 const RESERVE: Amount = Amount::from_sat(1_000_000);
 /// The operator asks its node only for the newest block in so many looks one after the other, if nothing is to do.
 const IDLE_LOOKS: usize = 3;
+/// A signer says this too as long as its node does not have the newest append. The operator asks it again.
+const SIGNER_BEHIND: &str = "the complete log does not end at a log coin that exists";
+const SIGNER_PATIENCE: Duration = Duration::from_secs(20);
 /// The confirmations of an old coin.
 const OLD: u64 = 20;
 /// The satoshis of a new coin.
@@ -554,11 +557,15 @@ impl TestShop {
     /// Waits until the operator has nothing to do at the newest block of its own node, which the Electrum server has.
     pub fn idle(&self) {
         let newest = |(method, _): &(String, Value)| method == "getbestblockhash" || method == "getblockheader";
-        let start = self.node.calls().len();
+        let (start, begin) = (self.node.calls().len(), Instant::now());
+        let is_behind = || {
+            let lines = self.service.as_ref().map(Running::lines).unwrap_or_default();
+            begin.elapsed() < SIGNER_PATIENCE && lines.last().is_some_and(|line| line.contains(SIGNER_BEHIND))
+        };
         wait("the operator has nothing to do", || {
             let calls = self.node.calls().split_off(start);
             let looks = calls.iter().rev().take_while(|call| newest(call));
-            looks.filter(|(method, _)| method == "getbestblockhash").count() >= IDLE_LOOKS
+            looks.filter(|(method, _)| method == "getbestblockhash").count() >= IDLE_LOOKS && !is_behind()
         });
     }
 

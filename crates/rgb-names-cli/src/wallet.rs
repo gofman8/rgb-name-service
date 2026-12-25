@@ -546,7 +546,8 @@ fn assets(folder: &Folder) -> Outcome {
     for asset in folder.open()?.assets()? {
         let Asset { asset_id, ticker, name, precision, single, settled, spendable } = asset;
         let amount = if single { "exists once".into() } else { format!("{precision} decimals") };
-        line(format_args!("{asset_id}: {ticker}, {name}, {amount}, settled {settled}, spendable {spendable}"))?;
+        let ticker = ticker.map(|ticker| ticker + ", ").unwrap_or_default();
+        line(format_args!("{asset_id}: {ticker}{name}, {amount}, settled {settled}, spendable {spendable}"))?;
     }
     Ok(())
 }
