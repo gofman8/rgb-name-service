@@ -1,0 +1,44 @@
+{
+ "mnemonic": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+ "aliases": [
+  {
+   "network": "mainnet",
+   "index": 0,
+   "path": "m/827883'/0'/0'/0'",
+   "key": "b164951b766b0702a77a67bd7ed56f00927b3c509376e0e2d5a2409a834332b7",
+   "alias": "k1k9jf2xmkdvrs9fm6v77ha4t0qzf8k0zsjdmwpck45fqf4q6rx2msrk7teu"
+  },
+  {
+   "network": "mainnet",
+   "index": 1,
+   "path": "m/827883'/0'/0'/1'",
+   "key": "05bf8f1a9a068b1a48bd46baab824e14c324c1a44e890c562a7de8392c510b5d",
+   "alias": "k1qklc7x56q6935j9ag6a2hqjwznpjfsdyf6ysc4320h5rjtz3pdwsdkqfaj"
+  },
+  {
+   "network": "test networks",
+   "index": 0,
+   "path": "m/827883'/1'/0'/0'",
+   "key": "36729286927a57e72cb30b00aed19ee902799aeacc30ebb57612602081e15dc0",
+   "alias": "k1xeef9p5j0ft7wt9npvq2a5v7ayp8nxh2escwhdtkzfszpq0pthqqz0lwq8"
+  },
+  {
+   "network": "test networks",
+   "index": 1,
+   "path": "m/827883'/1'/0'/1'",
+   "key": "04cbd6eb17215fc37a6410a86701d4561d488bddee750b791f5218f7ebb918a1",
+   "alias": "k1qn9ad6chy90ux7nyzz5xwqw52cw53z7aae6sk7gl2gv006aerzssd8pve7"
+  }
+ ],
+ "refused": {
+  "bad checksum": "k1k9jf2xmkdvrs9fm6v77ha4t0qzf8k0zsjdmwpck45fqf4q6rx2msrk7teq",
+  "checksum of Bech32": "k1k9jf2xmkdvrs9fm6v77ha4t0qzf8k0zsjdmwpck45fqf4q6rx2msk2w8u7",
+  "other prefix": "n1k9jf2xmkdvrs9fm6v77ha4t0qzf8k0zsjdmwpck45fqf4q6rx2msmcu6tp",
+  "one byte less": "k1k9jf2xmkdvrs9fm6v77ha4t0qzf8k0zsjdmwpck45fqf4q6rxguhlzcz",
+  "one byte more": "k1k9jf2xmkdvrs9fm6v77ha4t0qzf8k0zsjdmwpck45fqf4q6rx2msqkuudn8",
+  "no BIP 340 key: 5 is no x coordinate": "k1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqzsw6s82u",
+  "padding bits that are not zero": "k1k9jf2xmkdvrs9fm6v77ha4t0qzf8k0zsjdmwpck45fqf4q6rx2m37q27yw",
+  "upper case": "K1K9JF2XMKDVRS9FM6V77HA4T0QZF8K0ZSJDMWPCK45FQF4Q6RX2MSRK7TEU",
+  "mixed case": "k1k9jf2xmkdvrs9fm6v77ha4t0qzf8k0zsjdmwpck45fqf4q6rx2msrk7teU"
+ }
+}
