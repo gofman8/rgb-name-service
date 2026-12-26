@@ -226,34 +226,38 @@ fn serve_electrum(mut client: TcpStream, server: &str, shared: &Mutex<Shared>) -
     Ok(())
 }
 
+/// The connections on both sides stay open, as those of the node do.
 fn serve_core(client: TcpStream, server: &str, shared: &Mutex<Shared>) -> io::Result<()> {
-    let mut client = BufReader::new(client);
-    let (head, body) = read_http(&mut client)?;
-    let request: Value = serde_json::from_slice(&body)?;
-    let withhold = lock(shared).withhold;
-    let answer = match withhold(request["method"].as_str().unwrap_or_default(), &request["params"]) {
-        Some(answer) => answer,
-        None => {
-            let mut upstream = TcpStream::connect(server)?;
-            upstream.write_all(head.as_bytes())?;
-            upstream.write_all(&body)?;
-            let (_, answer) = read_http(&mut BufReader::new(upstream))?;
-            let mut answer: Value = serde_json::from_slice(&answer)?;
-            let error = answer["error"].take();
-            if error.is_null() { Ok(answer["result"].take()) } else { Err(error) }
+    let (mut client, mut upstream) = (BufReader::new(client), None);
+    loop {
+        let (head, body) = read_http(&mut client)?;
+        let request: Value = serde_json::from_slice(&body)?;
+        let withhold = lock(shared).withhold;
+        let answer = match withhold(request["method"].as_str().unwrap_or_default(), &request["params"]) {
+            Some(answer) => answer,
+            None => {
+                let node = match &mut upstream {
+                    Some(node) => node,
+                    none => none.insert(BufReader::new(TcpStream::connect(server)?)),
+                };
+                node.get_mut().write_all(&[head.as_bytes(), &body].concat())?;
+                let (_, answer) = read_http(node)?;
+                let mut answer: Value = serde_json::from_slice(&answer)?;
+                let error = answer["error"].take();
+                if error.is_null() { Ok(answer["result"].take()) } else { Err(error) }
+            }
+        };
+        let reply = changed(shared, &request, answer);
+        if matches!(reply, Reply::Endless(..)) {
+            client.get_mut().write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;
         }
-    };
-    let reply = changed(shared, &request, answer);
-    let mut client = client.into_inner();
-    if matches!(reply, Reply::Endless(..)) {
-        client.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;
+        send(client.get_mut(), reply, |part| {
+            // the node sends its own errors with this status
+            let status = if part["error"].is_null() { "200 OK" } else { "500 Internal Server Error" };
+            let part = part.to_string();
+            format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{part}", part.len()).into_bytes()
+        })?;
     }
-    send(&mut client, reply, |part| {
-        // the node sends its own errors with this status
-        let status = if part["error"].is_null() { "200 OK" } else { "500 Internal Server Error" };
-        let part = part.to_string();
-        format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{part}", part.len()).into_bytes()
-    })
 }
 
 /// A client can send several requests on one connection.

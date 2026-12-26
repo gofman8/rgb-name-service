@@ -83,8 +83,8 @@ struct Estimate {
 impl Core {
     /// `url` is `http://host:port` of the RPC interface.
     pub fn new(url: &str, user: &str, password: &str, network: Network, limits: Limits) -> Self {
-        // the node closes idle connections, so each call opens its own
-        let agent = ureq::AgentBuilder::new().max_idle_connections(0).redirects(0).build();
+        // a connection stays open for the next call: many calls with an own one use up the local ports
+        let agent = ureq::AgentBuilder::new().max_idle_connections_per_host(1).redirects(0).build();
         let login = format!("Basic {}", BASE64_STANDARD.encode(format!("{user}:{password}")));
         Core { agent, url: url.into(), login, network, limits }
     }
@@ -100,7 +100,7 @@ impl Core {
                 Err(ureq::Error::Transport(e)) => Err(Box::new(e)),
             }
         };
-        // under load a connection can end before the answer begins, and each call can come twice
+        // the node ends idle connections, also while the next call is on its way, and each call can come twice
         let answer = match ask() {
             Err(e) if is_dropped(&e) => ask(),
             answer => answer,
@@ -260,42 +260,53 @@ impl Source for Core {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{TcpListener, TcpStream};
+    use std::io::Write;
+    use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
-    use rgb_names_testkit::server;
+    use rgb_names_testkit::server::{http, question};
 
     use super::*;
 
-    /// A node behind a door that drops the first connections. Gives its URL and the number of its connections.
-    fn dropping(count: usize) -> (String, Arc<AtomicUsize>) {
-        let node = server::node(|method, _| Ok(json!(method))).replace("http://", "");
-        let door = TcpListener::bind("127.0.0.1:0").unwrap();
-        let (url, seen) = (format!("http://{}", door.local_addr().unwrap()), Arc::<AtomicUsize>::default());
+    /// A node that ends the first connections without an answer, and each later one behind so many answers. It never says
+    /// that it does. Gives its client and the number of its connections.
+    fn node(ended: usize, answers: usize) -> (Core, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (url, seen) = (format!("http://{}", listener.local_addr().unwrap()), Arc::<AtomicUsize>::default());
         let connections = seen.clone();
         thread::spawn(move || {
-            for mut stream in door.incoming().flatten() {
-                stream.peek(&mut [0]).unwrap();
-                if connections.fetch_add(1, Ordering::Relaxed) >= count {
-                    let mut inner = TcpStream::connect(&node).unwrap();
-                    let (mut from, mut to) = (stream.try_clone().unwrap(), inner.try_clone().unwrap());
-                    thread::spawn(move || io::copy(&mut from, &mut to));
-                    io::copy(&mut inner, &mut stream).unwrap();
+            for stream in listener.incoming().flatten() {
+                let (number, mut stream) = (connections.fetch_add(1, Ordering::Relaxed), BufReader::new(stream));
+                for _ in 0..answers {
+                    if question(&mut stream).is_none() || number < ended {
+                        break;
+                    }
+                    stream.get_mut().write_all(http(r#"{"result":7}"#).as_bytes()).unwrap();
                 }
             }
         });
-        (url, seen)
+        (Core::new(&url, "a", "b", Network::Regtest, Limits::default()), seen)
     }
 
     #[test]
     fn a_call_comes_again_once_if_its_connection_ends_without_an_answer() {
-        for (count, connections, is_good) in [(0, 1, true), (1, 2, true), (2, 2, false)] {
-            let (url, seen) = dropping(count);
-            let answer =
-                Core::new(&url, "a", "b", Network::Regtest, Limits::default()).call::<String>("name", json!([]));
+        for (ended, connections, is_good) in [(0, 1, true), (1, 2, true), (2, 2, false)] {
+            let (core, seen) = node(ended, 1);
+            let answer = core.call::<u8>("name", json!([]));
             assert_eq!((answer.is_ok(), seen.load(Ordering::Relaxed)), (is_good, connections), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn the_next_call_takes_the_same_connection_while_the_node_keeps_it() {
+        for (answers, connections) in [(100, 1), (10, 10), (1, 100)] {
+            let (core, seen) = node(0, answers);
+            for n in 0..100 {
+                assert_eq!(core.call::<u8>("name", json!([])).unwrap(), 7, "call {n} with {answers} answers each");
+            }
+            assert_eq!(seen.load(Ordering::Relaxed), connections);
         }
     }
 }

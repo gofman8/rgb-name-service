@@ -50,29 +50,42 @@ pub fn electrum(answer: impl Fn(&str, &Value) -> Answer + Send + Sync + 'static)
     })
 }
 
+/// The next question of an HTTP connection. None: the connection has ended.
+pub fn question(stream: &mut BufReader<TcpStream>) -> Option<Value> {
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        if stream.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().ok()?;
+        }
+        if line.trim().is_empty() {
+            break;
+        }
+    }
+    let mut question = vec![0; length];
+    stream.read_exact(&mut question).ok()?;
+    serde_json::from_slice(&question).ok()
+}
+
+/// An HTTP answer behind which the connection stays open.
+pub fn http(body: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+}
+
 /// The RPC interface of a node. Gives its URL.
 pub fn node(answer: impl Fn(&str, &Value) -> Answer + Send + Sync + 'static) -> String {
     let address = start(move |stream| {
         let mut stream = BufReader::new(stream);
-        let mut length = 0;
         loop {
-            let mut line = String::new();
-            stream.read_line(&mut line).ok()?;
-            if let Some((name, value)) = line.split_once(':')
-                && name.eq_ignore_ascii_case("content-length")
-            {
-                length = value.trim().parse().ok()?;
-            }
-            if line.trim().is_empty() {
-                break;
-            }
+            let question = question(&mut stream)?;
+            let answer = answer(question["method"].as_str()?, &question["params"]);
+            stream.get_mut().write_all(http(&body(&question["id"], answer)).as_bytes()).ok()?;
         }
-        let mut question = vec![0; length];
-        stream.read_exact(&mut question).ok()?;
-        let question: Value = serde_json::from_slice(&question).ok()?;
-        let body = body(&question["id"], answer(question["method"].as_str()?, &question["params"]));
-        let head = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
-        stream.get_mut().write_all((head + &body).as_bytes()).ok()
     });
     format!("http://{address}")
 }
