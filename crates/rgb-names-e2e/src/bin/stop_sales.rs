@@ -18,7 +18,7 @@ const NEWEST: &str = "getbestblockhash";
 
 /// The steps of an offer. An address of the wallet leaves nothing to look for, so only the first offer has an invoice.
 fn of_offer(is_asset: bool) -> Vec<Stop> {
-    let invoice = stop("an invoice without an offer", Stage::Nothing, Wrote(Written::Offers));
+    let invoice = stop("an invoice without an offer", Stage::Nothing, Wrote(Written::Nothing));
     let offer = stop("the offer on the disk", Stage::Offer, Asks(Node, NEWEST));
     if is_asset { vec![invoice, offer] } else { vec![offer] }
 }
@@ -68,14 +68,14 @@ fn of_refund(is_asset: bool) -> Vec<Stop> {
     };
     let all = vec![
         stop("the decision on the disk", Stage::GoesBack, decision),
-        stop("the refund begun in the wallet", Stage::GoesBack, Wrote(Written::Offers)),
+        stop("the refund begun in the wallet", Stage::GoesBack, Wrote(Written::Nothing)),
         stop("the signed refund on the disk", Stage::Refund, signed),
         stop("before the refund is sent", Stage::Refund, Gives(vec![(network, Before)])),
         stop("behind the refund is sent", Stage::Refund, Gives(vec![(network, Behind)])),
         stop("the transfer file of the refund", Stage::Refund, Wrote(Written::Refund)),
         stop("the sent refund on the disk", Stage::Sent, Asks(Node, NEWEST)),
     ];
-    let is_part = |stop: &Stop| is_asset || !matches!(stop.did, Wrote(Written::Offers | Written::Refund));
+    let is_part = |stop: &Stop| is_asset || !matches!(stop.did, Wrote(Written::Nothing | Written::Refund));
     all.into_iter().filter(is_part).collect()
 }
 
@@ -159,37 +159,16 @@ fn told<'a>(parts: impl Iterator<Item = &'a Steps>, places: &Steps) -> String {
     format!("{} stops ({})", parts.map(Vec::len).sum::<usize>(), places.join("; "))
 }
 
-/// Runs one part in an asset and one in bitcoin, and others only for the writes that no part before has reached.
-fn parts<T>(
-    mut part: impl FnMut(&'static str, bool) -> T,
-    is_complete: impl Fn(&[T]) -> bool,
-    all: [&'static str; 4],
-) -> Vec<T> {
-    let mut done = vec![];
-    for (n, name) in all.into_iter().enumerate() {
-        if n < 2 || !is_complete(&done) {
-            done.push(part(name, n != 1));
-        }
-    }
-    done
-}
-
 fn main() {
     let mut shop = TestShop::new(|_| {});
-    let mut buyer = TestBuyer::new(&mut shop, &[60_000; 2], &[60; 7]);
+    let mut buyer = TestBuyer::new(&mut shop, &[60_000; 2], &[60; 2]);
     let gates = Gates::new(&mut shop);
     shop.service = None;
     let start = shop.stack.height();
-    let sold = parts(
-        |name, is_asset| sale(&mut shop, &mut buyer, &gates, name, is_asset),
-        |sold| (0..3).all(|n| together(&of_sale()[n], sold.iter().map(|sold| &sold.steps[n])) == names(&of_sale()[n])),
-        ["asset", "bitcoin", "asset-1", "asset-2"],
-    );
-    let refused = parts(
-        |name, is_asset| refund(&mut shop, &mut buyer, &gates, name, is_asset),
-        |refused| together(&of_refund(true), refused.iter().map(|(_, steps)| steps)) == names(&of_refund(true)),
-        ["back-asset", "back-bitcoin", "back-asset-1", "back-asset-2"],
-    );
+    let sold = [("asset", true), ("bitcoin", false)]
+        .map(|(name, is_asset)| sale(&mut shop, &mut buyer, &gates, name, is_asset));
+    let refused = [("back-asset", true), ("back-bitcoin", false)]
+        .map(|(name, is_asset)| refund(&mut shop, &mut buyer, &gates, name, is_asset));
     shop.start();
     shop.settle();
     shop.mine(CONFIRMATIONS);

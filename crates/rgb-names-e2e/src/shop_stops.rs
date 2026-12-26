@@ -1,8 +1,10 @@
 //! Kills the program `rgb-names-operator serve` around each of its calls and behind each of its writes. A proxy in front
-//! of each server holds a call until the program is dead, so the kill stands behind all that it wrote before.
+//! of each server holds a call until the program is dead, so the kill stands behind all that it wrote before. A folder
+//! that takes no new file ends the program's way right behind a write.
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -26,12 +28,12 @@ use serde_json::Value;
 
 use crate::proxy::read_http;
 use crate::test_buyer::Paying;
-use crate::test_shop::{Doors, launch, paying_to};
+use crate::test_shop::{Doors, Running, launch, paying_to};
 use crate::{TestBuyer, TestShop};
 
 /// The longest run of the program until it reaches a stop.
 const LIMIT: Duration = Duration::from_secs(60);
-const POLL: Duration = Duration::from_micros(100);
+const POLL: Duration = Duration::from_millis(1);
 /// The pause of a buyer before the same question.
 const PAUSE: Duration = Duration::from_millis(20);
 /// The most runs of the program for one stop.
@@ -41,6 +43,9 @@ const BROADCAST: &str = "blockchain.transaction.broadcast";
 /// The copy of the wallet, and the file that becomes it.
 const BACKUP: &str = "wallet.backup";
 const NEW_BACKUP: &str = "wallet.backup.new";
+const OFFERS: &str = "offers";
+/// What the program says about a folder that takes no new file.
+const REFUSED: &str = "Permission denied";
 
 /// A server of the operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,16 +249,16 @@ pub enum Stage {
     Sent,
 }
 
-/// A file that the program writes.
+/// A file that the program writes, first to its folder and then to the copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Written {
-    /// Any file in the folder of the offers: the new file for an entry, before it takes the place of the old one.
-    Offers,
+    /// The entry that comes next does not reach the disk.
+    Nothing,
     /// The transfer file of a payment.
     Transfer,
     /// The entry of the offer.
     Entry,
-    /// The copy of the wallet, which begins with a new file beside it.
+    /// The new copy of the wallet, which is not whole.
     Backup,
     /// The transfer file of a refund.
     Refund,
@@ -335,25 +340,45 @@ impl Files {
         }
     }
 
-    /// The files of this kind, each with its length and its time.
-    fn look(&self, wrote: Written, deal: Option<&Deal>) -> Vec<(PathBuf, u64, SystemTime)> {
-        let offers = self.home.join("offers");
-        let own = |end: &str| {
-            let path = deal.map(|deal| offers.join(format!("{}.{end}", deal.id.as_hex())));
-            path.into_iter().collect()
+    /// A file of an offer.
+    fn of(&self, deal: &Deal, end: &str) -> PathBuf {
+        self.home.join(OFFERS).join(format!("{}.{end}", deal.id.as_hex()))
+    }
+
+    /// The time of the newest copy of the wallet.
+    fn backup(&self) -> Option<SystemTime> {
+        self.copy.join(BACKUP).metadata().and_then(|meta| meta.modified()).ok()
+    }
+
+    /// The program can write this and nothing behind it.
+    fn close(&self, wrote: Written) -> Closed {
+        // the last kill can have left a file without its copy
+        Shelf::open(&self.home, Some(&self.copy), Network::Regtest).expect("the offers");
+        let folder = match wrote {
+            Written::Nothing => self.home.join(OFFERS),
+            Written::Transfer | Written::Entry | Written::Refund => self.copy.join(OFFERS),
+            Written::Backup => {
+                fs::write(self.copy.join(NEW_BACKUP), "a part").expect("a file");
+                self.copy.clone()
+            }
         };
-        let paths: Vec<_> = match wrote {
-            Written::Offers => fs::read_dir(&offers).into_iter().flatten().flatten().map(|file| file.path()).collect(),
-            Written::Transfer => own("transfer"),
-            Written::Entry => own("json"),
-            Written::Refund => own("refund"),
-            Written::Backup => [NEW_BACKUP, BACKUP].map(|name| self.copy.join(name)).to_vec(),
-        };
-        let meta = |path: PathBuf| {
-            let meta = path.metadata().ok()?;
-            Some((path, meta.len(), meta.modified().ok()?))
-        };
-        paths.into_iter().filter_map(meta).collect()
+        Closed::new(folder)
+    }
+}
+
+/// A folder that takes no new file and loses none.
+struct Closed(PathBuf);
+
+impl Closed {
+    fn new(folder: PathBuf) -> Self {
+        fs::set_permissions(&folder, PermissionsExt::from_mode(0o555)).expect("the folder closes");
+        Closed(folder)
+    }
+}
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        fs::set_permissions(&self.0, PermissionsExt::from_mode(0o755)).expect("the folder opens");
     }
 }
 
@@ -379,49 +404,43 @@ impl Stopped {
         Stopped { gates: gates.clone(), files, question: None }
     }
 
-    /// Kills the program at each of these places, one after the other, and gives the names of those that it reached. Only
-    /// a write that no call follows can be missed.
+    /// Kills the program at each of these places, one after the other, and gives their names.
     pub fn at(&self, shop: &TestShop, stops: &[Stop]) -> Vec<&'static str> {
-        stops.iter().filter(|stop| self.is_reached(shop, stop)).map(|stop| stop.name).collect()
+        stops.iter().map(|stop| self.reach(shop, stop)).collect()
     }
 
-    fn is_reached(&self, shop: &TestShop, stop: &Stop) -> bool {
+    fn reach(&self, shop: &TestShop, stop: &Stop) -> &'static str {
         for _ in 0..TRIES {
             self.kill(shop, stop);
             let stage = self.files.stage();
             if stage == stop.stage && self.is_right(shop, stop) {
                 println!("killed at: {} ({:?})", stop.name, self.files.name);
-                return true;
+                return stop.name;
             }
             assert!(matches!(stop.did, Did::Wrote(_)), "{}: {stage:?} is another state", stop.name);
-            if stage > stop.stage {
-                return false;
-            }
         }
         panic!("{}: no try reached it", stop.name)
     }
 
     /// Runs the program until it stands at the place, and kills it there.
     fn kill(&self, shop: &TestShop, stop: &Stop) {
-        let deal = self.files.deal();
-        let (wrote, count) = match &stop.did {
-            Did::Wrote(wrote) => (*wrote, 0),
-            Did::Gives(gifts) => (Written::Backup, gifts.len()),
-            _ => (Written::Backup, 1),
+        let (closed, count) = match &stop.did {
+            Did::Wrote(wrote) => (Some(self.files.close(*wrote)), 0),
+            Did::Gives(gifts) => (None, gifts.len()),
+            _ => (None, 1),
         };
-        let before = self.files.look(wrote, deal.as_deref());
-        self.hold(stop, before.clone());
+        self.hold(stop, self.files.backup());
         let (end, is_over) = (Instant::now() + LIMIT, Arc::<AtomicBool>::default());
         let mut program = launch(&shop.home());
         let buyer = self.question.clone().map(|(question, body)| {
             let (doors, is_over) = (shop.doors.clone(), is_over.clone());
             thread::spawn(move || ask(&doors, question, &body, &is_over))
         });
-        let is_there = || match count {
-            0 => self.files.look(wrote, deal.as_deref()) != before,
-            count => self.gates.held() >= count,
+        let is_there = |program: &Running| match closed {
+            Some(_) => program.says(REFUSED),
+            None => self.gates.held() >= count,
         };
-        while !is_there() {
+        while !is_there(&program) {
             assert!(program.is_running(), "{}: the program ended", stop.name);
             assert!(Instant::now() < end, "time-out: {}", stop.name);
             thread::sleep(POLL);
@@ -429,6 +448,7 @@ impl Stopped {
         // the value kills the program and waits for its end
         drop(program);
         is_over.store(true, Ordering::Relaxed);
+        drop(closed);
         self.gates.open();
         if let Some(buyer) = buyer {
             buyer.join().expect("the buyer asks");
@@ -436,7 +456,7 @@ impl Stopped {
     }
 
     /// The gates hold the calls of this stop as soon as the files are at its stage.
-    fn hold(&self, stop: &Stop, backup: Vec<(PathBuf, u64, SystemTime)>) {
+    fn hold(&self, stop: &Stop, backup: Option<SystemTime>) {
         let (files, stop) = (self.files.clone(), stop.clone());
         let coin = files.deal().and_then(|deal| Some(deal.entry.order.first.as_ref()?.txid.to_string()));
         self.gates.hold(move |(server, method, params)| {
@@ -445,7 +465,7 @@ impl Stopped {
                 Did::Asks(asked, word) => (*asked == server && method.starts_with(word)).then_some(Side::Before),
                 Did::Copied => {
                     let is_new = server == Server::Node && method == "gettxout";
-                    (is_new && files.look(Written::Backup, None) != backup).then_some(Side::Before)
+                    (is_new && files.backup() != backup).then_some(Side::Before)
                 }
                 Did::Looked => {
                     let is_coin = method == "gettxout" && params[0].as_str() == coin.as_deref();
@@ -476,17 +496,17 @@ impl Stopped {
             receive.map(|found| found.expect("the receive"))
         };
         match &stop.did {
-            Did::Wrote(Written::Transfer) => !self.files.look(Written::Transfer, Some(deal)).is_empty(),
+            Did::Wrote(Written::Transfer) => self.files.of(deal, "transfer").exists(),
             Did::Wrote(Written::Backup) => {
                 let is_taken = |found: sale::Received| found.is_taken() && found.txid == payment;
-                self.files.copy.join(NEW_BACKUP).exists() && receive().is_none_or(is_taken)
+                receive().is_none_or(is_taken)
             }
-            Did::Wrote(Written::Offers) => {
+            Did::Wrote(Written::Nothing) => {
                 let to = SaleInvoice::parse(&deal.offer().refund).expect("an invoice").recipient_id;
                 let sent = wallet(shop).payment_to(&to).expect("the payments");
                 sent.is_some_and(|sent| sent.status == TransferStatus::Initiated)
             }
-            Did::Wrote(Written::Refund) => !self.files.look(Written::Refund, Some(deal)).is_empty(),
+            Did::Wrote(Written::Refund) => self.files.of(deal, "refund").exists(),
             Did::Looked => receive().is_none_or(|found| found.status == TransferStatus::Settled),
             Did::Gives(gifts) => {
                 let tx = refund.or(append).or(payment).expect("a transaction");
