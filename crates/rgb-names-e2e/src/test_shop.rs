@@ -64,6 +64,7 @@ const RESERVE: Amount = Amount::from_sat(1_000_000);
 const IDLE_LOOKS: usize = 3;
 /// A signer says this too as long as its node does not have the newest append. The operator asks it again.
 pub(crate) const SIGNER_BEHIND: &str = "the complete log does not end at a log coin that exists";
+/// The longest wait for the signatures of one append.
 const SIGNER_PATIENCE: Duration = Duration::from_secs(20);
 /// The confirmations of an old coin.
 const OLD: u64 = 20;
@@ -599,10 +600,15 @@ impl TestShop {
     /// Waits until the operator has nothing to do at the newest block of its own node, which the Electrum server has.
     pub fn idle(&self) {
         let newest = |(method, _): &(String, Value)| method == "getbestblockhash" || method == "getblockheader";
-        let (start, begin) = (self.node.calls().len(), Instant::now());
-        let is_behind = || {
-            let lines = self.service.as_ref().map(Running::lines).unwrap_or_default();
-            begin.elapsed() < SIGNER_PATIENCE && lines.last().is_some_and(|line| line.contains(SIGNER_BEHIND))
+        let (start, mut unsigned) = (self.node.calls().len(), None);
+        // the operator says it only once for each block, and the append stays without its signatures
+        let mut is_behind = || {
+            let is_told = self.service.as_ref().is_some_and(|service| service.says(SIGNER_BEHIND));
+            let last = self.journal().pop().filter(|append| is_told && !append.is_signed()).map(|append| append.id());
+            if unsigned.map(|(id, _)| id) != last {
+                unsigned = last.map(|id| (id, Instant::now()));
+            }
+            unsigned.is_some_and(|(_, begin)| begin.elapsed() < SIGNER_PATIENCE)
         };
         wait("the operator has nothing to do", || {
             let calls = self.node.calls().split_off(start);

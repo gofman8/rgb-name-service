@@ -278,9 +278,13 @@ impl<'a> TestOffice<'a> {
 
     /// The transactions that the operator program sends until it has nothing more to do.
     pub fn sent(&self) -> Vec<Txid> {
-        let steps = self.step();
+        let mut steps = String::new();
+        wait("both signers have the newest append", || {
+            steps.extend([&self.step(), "\n"]);
+            !steps.lines().last().is_some_and(|line| line.contains(SIGNER_BEHIND))
+        });
         let sent = |line: &str| line.strip_prefix("the transaction ")?.split(' ').next()?.parse().ok();
-        assert!(steps.ends_with("nothing to do"), "{steps}");
+        assert!(steps.ends_with("nothing to do\n"), "{steps}");
         steps.lines().filter_map(sent).collect()
     }
 
