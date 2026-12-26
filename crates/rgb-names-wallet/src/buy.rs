@@ -667,7 +667,8 @@ impl Wallet {
                 self.rgb.follow()?;
             }
             PaidFrom::Bitcoin(psbt) => {
-                if self.rgb.height_of(payment.txid)?.is_none() {
+                // a block can have the payment of the operator while the wallet still holds its coins
+                if self.rgb.open_bitcoin()?.contains(&payment.txid) || self.rgb.height_of(payment.txid)?.is_none() {
                     self.rgb.end_bitcoin(psbt)?;
                 }
             }

@@ -258,8 +258,8 @@ impl<'a> Run<'a> {
         w.blocks(DEPTH.into());
     }
 
-    /// True if the order is final, and the wallet has one token and the name, has paid once and holds no coins for
-    /// another payment. Gives also what it measured. No other order of the wallet is open.
+    /// True if the order is final, and the wallet has one token and the name, has paid once and holds no coins for a
+    /// payment any more. Gives also what it measured. No other order of the wallet is open.
     fn check(&self, w: &World) -> (bool, String) {
         let tokens = self.tokens(w);
         let place = tokens.first().map(|token| self.buyer.rgb().token_output(token).expect("the outputs"));
@@ -273,13 +273,13 @@ impl<'a> Run<'a> {
         };
         let names = self.buyer.ok(&["names"]);
         let line = names.lines().find(|line| line.starts_with(&format!("{}: until height {}", self.name, self.end)));
-        let held = self.held().iter().filter(|txid| !payments.contains(*txid)).count();
+        let held = self.held().len();
         let is_good =
             tokens.len() == 1 && is_here && payments.len() == 1 && paid == price && held == 0 && line.is_some();
         let kind = if self.currency == BITCOIN { "sat" } else { "units" };
         let line = line.unwrap_or("no name");
         let (tokens, payments) = (tokens.len(), payments.len());
-        let fact = format!("{tokens} token, {payments} payment of {paid} {kind}, {held} other with held coins, {line}");
+        let fact = format!("{tokens} token, {payments} payment of {paid} {kind}, {held} with held coins, {line}");
         (is_good && self.stage() == Stage::End, fact)
     }
 }
@@ -335,6 +335,21 @@ fn purchase(w: &mut World, electrum: &Proxy, buyer: &Buyer, name: &str, currency
         let fact = format!("stops at {stops:?}, not stopped at {missed:?}: {fact}");
         holds("RUN-08", case, is_good && missed.is_empty(), fact);
     }
+}
+
+/// The wallet stops behind the yes, and a block has the payment before it runs again. So only the operator has sent it.
+fn sent_by_the_operator(w: &mut World, electrum: &Proxy, buyer: &Buyer, name: &str) {
+    let mut run = Run::new(w, buyer, name, BITCOIN, false);
+    let stop = (Stage::Answer, Did::Order);
+    let missed = stop_at(w, electrum, &mut run, &[stop]);
+    w.stack.send(&w.payment().transaction());
+    run.enter(w);
+    buyer.advance();
+    run.finish(w);
+    buyer.advance();
+    let (is_good, fact) = run.check(w);
+    let fact = format!("stop at {stop:?} until a block has the payment, not stopped at {missed:?}: {fact}");
+    holds("RUN-08", "stopped-after-the-yes", is_good && missed.is_empty(), fact);
 }
 
 /// A renewal that stops at each place.
@@ -414,5 +429,6 @@ fn main() {
     purchase(w, &electrum, &bob, "bob", BITCOIN);
     renewal(w, &electrum, &alice, "alice", &units);
     renewal(w, &electrum, &bob, "bob", BITCOIN);
+    sent_by_the_operator(w, &electrum, &bob, "beth");
     random_kills(w, &dora, &units);
 }
