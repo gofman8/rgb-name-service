@@ -239,11 +239,12 @@ impl Stack {
         self.transaction(&txid)
     }
 
-    /// Sends a transaction and waits until the second node and the Electrum server have it in their mempools.
+    /// Gives both nodes a transaction and waits until the Electrum server has it too.
     pub fn send(&self, tx: &Transaction) {
-        let txid = tx.compute_txid();
-        self.rpc("sendrawtransaction", json!([serialize_hex(tx)]));
-        wait("the second node has the transaction", || self.second.mempool().contains(&txid));
+        let (txid, raw) = (tx.compute_txid(), json!([serialize_hex(tx)]));
+        self.rpc("sendrawtransaction", raw.clone());
+        // a node offers its peer no transaction twice, also if the peer lost it with a replaced block
+        wait("the second node has the transaction", || self.second.try_rpc("sendrawtransaction", raw.clone()).is_ok());
         let output = tx.output.iter().find(|output| !output.script_pubkey.is_op_return()).expect("an output");
         let params = json!([script_hash(&output.script_pubkey)]);
         let mut line = ElectrumLine::open(&self.electrs).expect("a connection");
