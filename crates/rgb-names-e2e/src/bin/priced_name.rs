@@ -55,13 +55,14 @@ fn main() {
     w.buy("exchange", &anna, &["alice", "emma", "fred"], LARGEST);
     w.are_final(&anna, &["bob", "alice", "emma", "fred"]);
 
-    w.refused_files(&anna, &ben, &carl);
+    w.refused_files(&anna, &ben);
+    w.sale("token-that-never-moved", "bob", [&anna, &ben], false);
     let old = w.sale("moved-token-for-units", "alice", [&anna, &ben], true);
     w.sold_name(&old, &anna, &carl);
     w.sale("sold-on-for-bitcoin", "alice", [&ben, &carl], false);
-    w.sale("token-that-never-moved", "bob", [&anna, &ben], false);
     w.two_buyers(&anna, [&ben, &carl]);
-    w.silent_seller(&anna, &ben, &carl);
+    w.silent_seller(&anna, &ben);
+    w.sale("sold-behind-a-late-signature", "fred", [&anna, &ben], true);
     // each side can be the buyer of many sales
     for wallet in [&anna, &ben] {
         wallet.fund(&w.shop.stack);
@@ -118,12 +119,18 @@ impl World {
         file
     }
 
+    /// What a buyer writes to pay for a file in the currency that it knows from the seller.
+    fn words<'a>(&'a self, offer: &'a Path, in_units: bool, most: &'a str, out: &'a Path) -> Vec<&'a str> {
+        let currency = self.currency(in_units).0;
+        let words = ["name", "buy", text(offer), "--currency", currency, "--at-most", most, "--fee-rate", "5", "--out"];
+        [&words[..], &[text(out)]].concat()
+    }
+
     /// The buyer writes a payment for a file. Another file each time.
-    fn pay(&self, buyer: &Buyer, offer: &Path) -> Result<PathBuf, String> {
+    fn pay(&self, buyer: &Buyer, offer: &Path, in_units: bool) -> Result<PathBuf, String> {
         let name = offer.file_stem().expect("a name").to_string_lossy().into_owned();
         let file = buyer.folder.join(format!("{name}-payment.json"));
-        let words = ["name", "buy", text(offer), "--at-most", "40000", "--fee-rate", "5", "--out", text(&file)];
-        buyer.run(&words).map(|_| file)
+        buyer.run(&self.words(offer, in_units, "40000", &file)).map(|_| file)
     }
 
     /// One whole sale. Gives the file of the seller.
@@ -131,12 +138,10 @@ impl World {
         let before = self.money([seller, buyer]);
         let offer = self.offer(seller, name, in_units);
         let pays = read(&offer);
-        let payment = self.pay(buyer, &offer).expect("a payment");
+        let payment = self.pay(buyer, &offer, in_units).expect("a payment");
         let again = fs::read(&payment).expect("a file")
-            == fs::read(self.pay(buyer, &offer).expect("the same one")).expect("a file");
+            == fs::read(self.pay(buyer, &offer, in_units).expect("the same one")).expect("a file");
         let waits = buyer.advance();
-        // the wallet of the buyer can have made a new output for the payment
-        self.shop.mine(1);
         let signed = seller.ok(&["name", "sign", text(&payment)]);
         let txid: Txid = signed.lines().next().unwrap_or_default().parse().expect("an ID");
         let tx = self.shop.stack.transaction(&txid);
@@ -168,24 +173,30 @@ impl World {
     }
 
     /// Files that somebody changed, and payments that a seller does not sign.
-    fn refused_files(&self, anna: &Buyer, ben: &Buyer, carl: &Buyer) {
+    fn refused_files(&self, anna: &Buyer, ben: &Buyer) {
         let before = self.money([anna, ben]);
         let offer = self.offer(anna, "alice", true);
         let unused = ben.folder.join("unused.json");
-        let words = ["name", "buy", text(&offer), "--at-most", "69", "--out", text(&unused)];
-        refused("RUN-17", "price-above-the-limit-refused", ben.run(&words), "the price is 70, and your limit is 69");
+        let high = ben.run(&self.words(&offer, true, "69", &unused));
+        refused("RUN-17", "price-above-the-limit-refused", high, "the price is 70, and your limit is 69");
+        let other = ben.run(&self.words(&offer, false, "40000", &unused));
+        refused("RUN-17", "price-in-another-currency-refused", other, "the price is in another currency");
         let other = changed(&offer, "other-root", |file| file["root"] = json!("ab".repeat(32)));
-        refused("RUN-17", "file-of-another-registrar-refused", self.pay(ben, &other), "another registrar");
+        refused("RUN-17", "file-of-another-registrar-refused", self.pay(ben, &other, true), "another registrar");
         let other = changed(&offer, "other-coin", |file| file["coin"] = json!(format!("{}:0", "ab".repeat(32))));
-        refused("RUN-17", "other-output-refused", self.pay(ben, &other), "not on the output that the file names");
+        let other = self.pay(ben, &other, true);
+        refused("RUN-17", "other-output-refused", other, "not on the output that the file names");
         let late = changed(&offer, "late", |file| file["until"] = json!(self.shop.stack.height()));
-        refused("RUN-17", "ended-file-refused", self.pay(ben, &late), "the sale ended with block");
+        refused("RUN-17", "ended-file-refused", self.pay(ben, &late, true), "the sale ended with block");
 
         // the buyer writes a lower price into the file, and the wallet pays that one
         let less = changed(&offer, "less", |file| file["amount"] = json!("69"));
-        let less = self.pay(ben, &less).expect("a payment");
+        let less = self.pay(ben, &less, true).expect("a payment");
         let sign = |payment: &Path| anna.run(&["name", "sign", text(payment)]);
         refused("RUN-17", "lower-price-refused", sign(&less), "the payment does not give the price");
+        // the file of the seller is another one for the wallet
+        let running = "the purchase of the name is not finished";
+        refused("RUN-17", "changed-file-refused", self.pay(ben, &offer, true), running);
         // a new offer with the price that the payment has
         let words = ["name", "offer", "alice", "--price", "69", "--currency", &self.asset, "--out"];
         let second = anna.folder.join("second.json");
@@ -193,39 +204,38 @@ impl World {
         refused("RUN-17", "payment-for-an-older-offer-refused", sign(&less), "the payment does not give the price");
         let other = changed(&less, "other-name", |file| file["name"] = json!("emma"));
         refused("RUN-17", "name-without-a-price-refused", sign(&other), "asks no price");
-        refused("RUN-17", "second-purchase-refused", self.pay(ben, &second), "purchase");
-        let holds_it =
-            !anna.name("alice").is_empty() && ben.name("alice").is_empty() && self.money([anna, ben]) == before;
-        assert!(holds_it, "nothing moved");
-        self.free(ben, carl, "alice");
+        refused("RUN-17", "second-purchase-refused", self.pay(ben, &second, true), running);
+
+        let locked = self.units(ben).1;
+        let given_up = ben.ok(&["give-up", "alice"]);
+        let said = self.comes_back(ben, "alice");
+        let holds_it = !anna.name("alice").is_empty() && ben.name("alice").is_empty();
+        let is_back = holds_it && locked < before.buyer && self.money([anna, ben]) == before;
+        let fact = format!("{given_up}; {said:?}; the units {before:?} are {:?}", self.money([anna, ben]));
+        holds("RUN-17", "given-up-payment-comes-back", is_back, fact);
         anna.advance();
     }
 
-    /// The seller does not sign a payment in time, and the buyer spends its only coin with units for something else.
-    /// Gives what the wallet says before and after it.
-    fn free(&self, buyer: &Buyer, other: &Buyer, name: &str) -> [String; 2] {
-        self.shop.mine(BLOCKS + 1);
+    /// The wallet takes back a payment that the seller did not sign. Gives what it says before and behind the block.
+    fn comes_back(&self, buyer: &Buyer, name: &str) -> [String; 2] {
         let waits = buyer.advance();
-        assert!(waits.contains(&format!("{name}: waits: the seller did not sign the payment")), "{waits}");
-        let ((units, free), others) = (self.units(buyer), self.units(other).0);
+        assert!(waits.contains(&format!("{name}: waits: the payment ")), "{waits}");
+        assert!(waits.contains("has no signature of the seller"), "{waits}");
+        let (units, free) = self.units(buyer);
         assert_eq!(units, free, "the units are free again");
-        let invoice = other.ok(&["receive", "--amount", "1", "--asset", &self.shop.asset, "--fee-rate", "5"]);
-        buyer.ok(&["send-asset", &invoice, "--fee-rate", "5"]);
-        let mut said = vec![];
+        let mut said = String::new();
         for _ in 0..=CONFIRMATIONS {
-            other.advance();
-            said.push(buyer.advance());
             self.shop.mine(1);
+            said += &buyer.advance();
         }
-        other.advance();
-        said.push(buyer.advance());
-        assert_eq!([self.units(buyer).0, self.units(other).0], [units - 1, others + 1]);
-        [waits, said.concat()]
+        assert!(said.contains("so the wallet keeps its money and does not get the name"), "{said}");
+        assert!(said.contains("brought the bitcoin of a payment back"), "{said}");
+        [waits, said]
     }
 
     /// The file of a name that has another holder now.
     fn sold_name(&self, old: &Path, anna: &Buyer, carl: &Buyer) {
-        refused("RUN-17", "sold-name-refused", self.pay(carl, old), "or a transaction spends it");
+        refused("RUN-17", "sold-name-refused", self.pay(carl, old, true), "or a transaction spends it");
         let unused = anna.folder.join("unused.json");
         let words = ["name", "offer", "alice", "--price", "1", "--currency", BITCOIN, "--out", text(&unused)];
         let refusal = anna.run(&words);
@@ -241,7 +251,7 @@ impl World {
     fn two_buyers(&self, anna: &Buyer, [ben, carl]: [&Buyer; 2]) {
         let before = [ben, carl].map(|buyer| self.units(buyer));
         let offer = self.offer(anna, "emma", true);
-        let payments = [ben, carl].map(|buyer| self.pay(buyer, &offer).expect("a payment"));
+        let payments = [ben, carl].map(|buyer| self.pay(buyer, &offer, true).expect("a payment"));
         let bare = changed(&payments[0], "bare", |file| {
             let mut tx: Transaction = deserialize_hex(file["transaction"].as_str().expect("hex")).expect("one");
             tx.input.iter_mut().for_each(|input| input.witness = Witness::new());
@@ -249,7 +259,7 @@ impl World {
         });
         self.shop.mine(1);
         let unsigned = anna.run(&["name", "sign", text(&bare)]);
-        refused("RUN-17", "payment-without-signature-refused", unsigned, "lacks a signature of the buyer");
+        refused("RUN-17", "payment-without-signature-refused", unsigned, "lacks a good signature of the buyer");
         anna.ok(&["name", "sign", text(&payments[0])]);
         let second = anna.run(&["name", "sign", text(&payments[1])]);
         self.shop.mine(CONFIRMATIONS);
@@ -259,31 +269,37 @@ impl World {
         let is_right = second.is_err()
             && [!ben.name("emma").is_empty(), carl.name("emma").is_empty()] == [true; 2]
             && (paid, after[1]) == (PRICES[0], before[1])
-            && said[2].contains("which the seller had not signed");
+            && said[2].contains("so the wallet keeps its money and does not get the name");
         let fact = format!("the second payment: {second:?}; units before {before:?} and after {after:?}; {said:?}");
         holds("RUN-17", "second-buyer-pays-nothing", is_right, fact);
     }
 
-    /// The seller gets a payment and never signs it.
-    fn silent_seller(&self, anna: &Buyer, ben: &Buyer, carl: &Buyer) {
+    /// The seller gets a payment and signs it only when the wallet of the buyer has taken the money back.
+    fn silent_seller(&self, anna: &Buyer, ben: &Buyer) {
         let before = self.money([anna, ben]);
         let offer = self.offer(anna, "fred", true);
-        let payment = self.pay(ben, &offer).expect("a payment");
-        let locked = self.units(ben);
+        let payment = self.pay(ben, &offer, true).expect("a payment");
+        let locked = self.units(ben).1;
         let waits = ben.advance();
         assert!(waits.contains("the seller has time before block"), "{waits}");
-        let said = self.free(ben, carl, "fred");
+        self.shop.mine(BLOCKS);
+        ben.advance();
         let late = anna.run(&["name", "sign", text(&payment)]);
+        refused("RUN-17", "late-signature-refused", late, "the sale ended with block");
+        // a seller with another program signs it now
+        let tx: Transaction = deserialize_hex(read(&payment)["transaction"].as_str().expect("hex")).expect("one");
+        let spent: Vec<_> = tx.input.iter().map(|input| self.shop.output(input.previous_output)).collect();
+        let whole = serialize_hex(&anna.rgb().sign_exchange(&tx, &spent).expect("a signature"));
+        let sent = self.shop.stack.try_rpc("sendrawtransaction", json!([whole]));
+        refused("RUN-17", "late-payment-replaces-nothing", sent, "insufficient fee");
+        let said = self.comes_back(ben, "fred");
         let ended = anna.advance();
-        // one unit went to the third wallet
-        let is_right = locked.1 < before.buyer
-            && self.money([anna, ben]) == Money { buyer: before.buyer - 1, ..before }
-            && said[1].contains("which the seller had not signed")
+        let is_right = locked < before.buyer
+            && self.money([anna, ben]) == before
             && ended.contains("nobody paid the price")
             && !anna.name("fred").is_empty();
-        let fact = format!("units before {before:?}, with the payment {locked:?}; {said:?}; the seller: {ended}");
+        let fact = format!("units before {before:?}, with the payment {locked}; {said:?}; the seller: {ended}");
         holds("RUN-17", "silent-seller-gets-nothing", is_right, fact);
-        refused("RUN-17", "late-signature-refused", late, "the sale ended with block");
     }
 
     /// Sales whose programs are killed at random moments.
@@ -314,7 +330,7 @@ impl World {
         let offer = self.offer(seller, "gina", in_units);
         let payment = buyer.folder.join("gina-offer-payment.json");
         fs::remove_file(&payment).ok();
-        let buy = ["name", "buy", text(&offer), "--at-most", "40000", "--fee-rate", "5", "--out", text(&payment)];
+        let buy = self.words(&offer, in_units, "40000", &payment);
         let mut longest = 1_500;
         let mut run = |wallet: &Buyer, words: &[&str], what: &'static str| {
             let mut program = wallet.start(words);
@@ -329,7 +345,7 @@ impl World {
             runs
         };
         while run(buyer, &buy, "buy") {}
-        let payment = self.pay(buyer, &offer).expect("the same payment");
+        let payment = self.pay(buyer, &offer, in_units).expect("the same payment");
         self.shop.mine(1);
         while run(seller, &["name", "sign", text(&payment)], "sign") {}
         let signed = seller.run(&["name", "sign", text(&payment)]);

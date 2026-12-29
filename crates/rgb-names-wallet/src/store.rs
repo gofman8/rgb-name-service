@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::WalletError;
+use crate::market::SaleFile;
 use crate::transactions;
 
 const PRIVATE: u32 = 0o600;
@@ -272,11 +273,9 @@ pub struct Exchange {
     pub tx: Transaction,
     /// The send of rgb-lib for the payment.
     pub send: i32,
-    /// `bitcoin` or the contract ID of an asset.
-    pub currency: String,
-    /// The address or the invoice of the seller.
-    pub pay_to: String,
-    /// The seller signs below this height.
+    /// The file of the seller without its history.
+    pub sale: SaleFile,
+    /// The wallet waits for the seller below this height.
     pub until: u32,
 }
 
@@ -408,6 +407,12 @@ impl Sent {
     pub(crate) fn of_rgb_lib(tx: Transaction) -> Self {
         let shared = tx.input.len();
         Sent { tx, fee: 0, paid: 0, tip: 0, replaced: vec![], shared, shared_fee: 0, old: false }
+    }
+
+    /// True if only one of the two transactions can confirm.
+    pub(crate) fn conflicts(&self, tx: &Transaction) -> bool {
+        let spends = |coin| tx.input.iter().any(|input| input.previous_output == coin);
+        self.tx.input.iter().any(|input| spends(input.previous_output))
     }
 
     /// The inputs that every version has.

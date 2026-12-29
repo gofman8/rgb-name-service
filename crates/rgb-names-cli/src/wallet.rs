@@ -53,7 +53,7 @@ pub enum Command {
     Price(Price),
     /// Buy a free name from the registrar; the steps that wait for an answer or a block follow with `advance` or `run`
     Buy(Buy),
-    /// End an order for a name that is not paid yet
+    /// End the purchase of a name that is not paid yet; `advance` or `run` takes back what waits for a signature
     GiveUp(GiveUp),
     /// Pay the registrar for more blocks of a name, also of the name of another wallet
     Renew(Renew),
@@ -500,14 +500,18 @@ impl Buy {
 pub struct GiveUp {
     #[command(flatten)]
     folder: Folder,
-    /// The name of the order, without a domain
+    /// The name, without a domain
     name: String,
 }
 
 impl GiveUp {
     fn run(self) -> Outcome {
-        self.folder.open()?.give_up(&self.name)?;
-        line(format_args!("{}: the order has ended, and the wallet paid nothing", self.name))
+        let end = if self.folder.open()?.give_up(&self.name)? {
+            "the order has ended, and the wallet paid nothing"
+        } else {
+            "the wallet takes its payment back with the next step of its work"
+        };
+        line(format_args!("{}: {end}", self.name))
     }
 }
 

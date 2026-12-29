@@ -221,10 +221,10 @@ impl Shop {
     }
 
     /// The promise in an offer whose line has this end: the same term once more for the price of now. It lasts as long as
-    /// an order for the renewal can still be in time.
+    /// an order for the renewal can still be in time, so below its new end too.
     pub fn promise(&self, wish: &Wish, currency: &Currency, end: u32, names: &Names) -> Option<Promise> {
         let amount = self.amount(currency, wish.term).filter(|_| self.promises && self.sells(wish))?;
-        let last = end.saturating_add(names.later.grace);
+        let last = end.saturating_add(names.later.grace.min(wish.term.saturating_sub(1)));
         let until = last.checked_sub(u32::from(self.confirmations) + 2).filter(|until| *until > names.tip)?;
         Some(Promise { term: wish.term, amount, until })
     }
@@ -368,7 +368,7 @@ pub fn no_line(why: NoEffect) -> No {
 
 #[cfg(test)]
 mod tests {
-    use rgb_names_check::equal;
+    use rgb_names_check::{equal, holds};
     use rgb_names_testkit::{Registrar, entry, first_coin, regtest_rules, sale};
 
     use super::*;
@@ -473,6 +473,29 @@ mod tests {
         let low = [11, 22].map(|term| ask(&cheap, term, 106));
         let expected = [Ok([units(5)].into()), Ok([units(10)].into())];
         equal("REQ-134", "lower-price-of-the-shop-counts", &low, &expected, format!("{low:?}"));
+    }
+
+    /// A term below the grace period ends the renewal before the grace period does.
+    #[test]
+    fn a_promise_counts_at_each_block_until_its_last_one() {
+        let mut facts = vec![];
+        for term in 1..=11 {
+            let ask = |tip, held: &Held| {
+                Shop { unit: 1, ..shop() }.price(&wish("alice", term, Kind::Renewal(None)), &status(tip), held)
+            };
+            let (now, names) = (Shop { unit: 1, ..shop() }, status(TIP).names.unwrap());
+            let sale = wish("alice", term, Kind::Renewal(None));
+            let token = now.plan(&sale, &status(TIP), &Held::default()).unwrap().token;
+            let promise = now.promise(&sale, &Currency::Bitcoin, 110, &names).expect("a promise");
+            let promises = [(token, vec![(110, Currency::Bitcoin, promise)])].into();
+            let held = Held { promises, ..Held::default() };
+            // the shop takes the last order in this block, and none in the next one
+            let kept = (TIP..=promise.until).all(|tip| ask(tip, &held).is_ok());
+            let last = ask(promise.until + 1, &held);
+            facts.push((term, promise.until, kept, last == Err(No::TooLate.into())));
+        }
+        let is_right = facts.iter().all(|(.., kept, is_last)| *kept && *is_last);
+        holds("REQ-134", "short-term-ends-the-promise", is_right, format!("{facts:?}"));
     }
 
     #[test]

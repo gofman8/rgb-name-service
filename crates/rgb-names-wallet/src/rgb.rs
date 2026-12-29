@@ -235,13 +235,20 @@ impl Rgb {
 
     /// The unspent and confirmed vanilla outputs, also those that a signed payment spends.
     pub fn coins(&mut self) -> Result<Vec<Coin>, Error> {
-        self.confirmed_coins(false)
+        self.coins_of(&[], false)
     }
 
-    fn confirmed_coins(&mut self, skip_sync: bool) -> Result<Vec<Coin>, Error> {
+    /// The same with the change of the own transactions that have no confirmation.
+    pub fn coins_and_change(&mut self) -> Result<Vec<Coin>, Error> {
+        let own: Vec<Txid> = self.unconfirmed().iter().map(Transaction::compute_txid).collect();
+        self.coins_of(&own, false)
+    }
+
+    /// The unspent vanilla outputs that are confirmed or belong to one of these transactions.
+    fn coins_of(&mut self, own: &[Txid], skip_sync: bool) -> Result<Vec<Coin>, Error> {
         let online = self.online()?;
         let mut found = self.wallet.list_unspents_vanilla(online, 0, skip_sync)?;
-        found.retain(|found| found.chain_position.is_confirmed());
+        found.retain(|found| found.chain_position.is_confirmed() || own.contains(&found.outpoint.txid));
         Ok(found.into_iter().map(|found| Coin { outpoint: found.outpoint, output: found.txout }).collect())
     }
 

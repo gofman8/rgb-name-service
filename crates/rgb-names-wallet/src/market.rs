@@ -7,16 +7,18 @@ use bitcoin::consensus::serde::{Hex, With};
 use bitcoin::{Address, OutPoint, ScriptBuf, Transaction, TxOut};
 use rgb_lib::TransferStatus;
 use rgb_names::offer::Currency;
-use rgb_names_chain::{SourceError, at_one_tip};
+use rgb_names_chain::at_one_tip;
 use rgb_names_verify::{Proof, readable};
 use serde::{Deserialize, Serialize};
 
 use crate::assets::SentAsset;
 use crate::error::WalletError;
-use crate::exchange::Trade;
+use crate::exchange::{Trade, is_whole};
+use crate::offer::MAX_WAIT;
 use crate::report::{End, News, Wait};
 use crate::rgb::Moving;
 use crate::rgb::check::{SaleInvoice, TransferCheck, asset_id};
+use crate::rgb::sale::Received;
 use crate::store::{Ask, Exchange, Invoice, Name, Purchase, Sold, hex_id};
 use crate::transactions::gives;
 use crate::wallet::Wallet;
@@ -28,6 +30,8 @@ pub enum SaleFault {
     Root,
     #[error("the currency or the amount in the file has a wrong form")]
     Form,
+    #[error("the price is in another currency: {0}")]
+    Currency(Currency),
     #[error("the price is {price}, and your limit is {most}")]
     TooHigh { price: u64, most: u64 },
     #[error("a transfer file in the file has a wrong form")]
@@ -52,8 +56,10 @@ pub enum SaleFault {
     NoTransfer,
     #[error("the units of the payment have too few confirmations: take the same file again some blocks later")]
     Young,
-    #[error("the payment lacks a signature of the buyer")]
+    #[error("the payment lacks a good signature of the buyer")]
     Signature,
+    #[error("another transfer has used the invoice for the price, so nobody can pay it any more: ask the price again")]
+    UsedInvoice,
 }
 
 /// What the holder of a name asks for it.
@@ -104,24 +110,25 @@ pub struct PaymentFile {
 /// What a buyer pays at most.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuyRequest {
+    pub currency: Currency,
+    /// In satoshis or in the smallest unit of the asset.
     pub at_most: u64,
     /// In sat/vB.
     pub fee_rate: Option<u64>,
 }
 
-/// A payment for a name that only the seller can send, and the last height of the term.
+/// A payment for a name that only the seller can send.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamePayment {
     pub file: PaymentFile,
+    /// The last height of the term.
     pub end: u32,
+    /// The wallet waits for the seller below this height.
+    pub until: u32,
 }
 
 fn decode(text: &str) -> Result<Vec<u8>, SaleFault> {
     BASE64_STANDARD.decode(text).map_err(|_| SaleFault::TransferForm)
-}
-
-fn is_whole(tx: &Transaction) -> bool {
-    tx.input.iter().all(|input| !input.witness.is_empty())
 }
 
 impl Wallet {
@@ -194,15 +201,22 @@ impl Wallet {
         let label = file.name.as_str();
         let currency = Currency::parse(&file.currency).map_err(|_| SaleFault::Form)?;
         let price: u64 = file.amount.parse().map_err(|_| SaleFault::Form)?;
+        if currency != request.currency {
+            return Err(SaleFault::Currency(currency).into());
+        }
         if price > request.at_most {
             return Err(SaleFault::TooHigh { price, most: request.at_most }.into());
         }
         self.check()?;
         let (held, token) = self.holder(label, now)?;
+        let sale = SaleFile { history: None, ..file.clone() };
+        let tip = u32::try_from(self.tip(now)?.height).unwrap_or(u32::MAX);
         if let Some(purchase) = self.state.names.get(label).and_then(|name| name.purchase.clone()) {
-            let same = purchase.exchange.filter(|exchange| exchange.pay_to == file.pay_to);
-            let exchange = same.ok_or(WalletError::PurchaseRuns)?;
-            return Ok(NamePayment { file: self.payment_file(label, &exchange)?, end: held.end });
+            // the wallet takes a payment back that is not signed in time
+            let same = |exchange: &Exchange| exchange.sale == sale && tip < exchange.until;
+            let exchange = purchase.exchange.filter(same).ok_or(WalletError::PurchaseRuns)?;
+            let payment = self.payment_file(label, &exchange)?;
+            return Ok(NamePayment { file: payment, end: held.end, until: exchange.until });
         }
         if self.token_output(&token)?.is_some() {
             return Err(WalletError::Known);
@@ -210,23 +224,26 @@ impl Wallet {
         if !self.fresh_names(now)?.names.is_final(label.as_bytes()) {
             return Err(SaleFault::NotFinal.into());
         }
-        if self.tip(now)?.height >= u64::from(file.until) {
+        if tip >= file.until {
             return Err(SaleFault::Late(file.until).into());
         }
+        // the seller decides when to sign, so half of the rest of the term has to be left then
+        let half = tip.saturating_add(held.end.saturating_sub(tip) / 2);
+        let until = file.until.min(tip.saturating_add(MAX_WAIT)).min(half);
         let consignment = file.history.as_deref().map(decode).transpose()?;
         let proof = Proof { root: self.settings.root_id, name: label.into(), consignment, texts: vec![] };
         let source = self.source()?;
         if readable::holder(&*source, &self.logs(), &proof, now)?.output.outpoint != file.coin {
             return Err(SaleFault::Moved.into());
         }
-        self.check_money(&currency, price)?;
+        self.free_unknown_exchanges()?;
+        let rate = self.fee_rate(request.fee_rate)?.ok_or(WalletError::NoFeeRate)?;
+        self.check_exchange(&currency, price, rate)?;
         self.before_moving(now)?;
         self.know_token(label, &held.first)?;
         if let Some(history) = &proof.consignment {
             self.rgb.learn_history(history, file.coin)?;
         }
-        self.free_unknown_exchanges()?;
-        let rate = self.fee_rate(request.fee_rate)?.ok_or(WalletError::NoFeeRate)?;
         let (invoice, receive) = self.rgb.any_invoice(self.depth_for_rgb(), now)?;
         let trade = Trade {
             label,
@@ -238,22 +255,25 @@ impl Wallet {
             pay_to: &file.pay_to,
         };
         let sent = self.begin_exchange(&trade, rate, now)?;
-        let exchange = Exchange {
-            tx: self.rgb.exchange_transaction(&sent)?,
-            send: sent.batch,
-            currency: file.currency.clone(),
-            pay_to: file.pay_to.clone(),
-            until: file.until,
-        };
+        let exchange = Exchange { tx: self.rgb.exchange_transaction(&sent)?, send: sent.batch, sale, until };
         let payment = self.payment_file(label, &exchange)?;
         let invoice = Invoice { text: invoice, expires: u64::MAX };
         let purchase = Purchase { token, invoice, receive, exchange: Some(exchange) };
         self.change_name(label, |name| (name.purchase, name.end) = (Some(purchase), None))?;
-        Ok(NamePayment { file: payment, end: held.end })
+        Ok(NamePayment { file: payment, end: held.end, until })
+    }
+
+    /// The next step takes back the payment for a name whose seller has not signed it. False: there is none.
+    pub(crate) fn end_exchange(&mut self, label: &str) -> Result<bool, WalletError> {
+        let mut name = self.state.names.get(label).cloned().unwrap_or_default();
+        let exchange = name.purchase.as_mut().and_then(|purchase| purchase.exchange.as_mut());
+        let Some(exchange) = exchange.filter(|exchange| !is_whole(&exchange.tx)) else { return Ok(false) };
+        exchange.until = 0;
+        self.change_name(label, |old| *old = name).map(|()| true)
     }
 
     fn payment_file(&self, label: &str, exchange: &Exchange) -> Result<PaymentFile, WalletError> {
-        let transfer = match Currency::parse(&exchange.currency) {
+        let transfer = match Currency::parse(&exchange.sale.currency) {
             Ok(Currency::Asset(contract)) => {
                 Some(self.rgb.exchange_file(&asset_id(&contract), &exchange.tx.compute_txid())?)
             }
@@ -273,10 +293,12 @@ impl Wallet {
             return Err(SaleFault::Root.into());
         }
         let (label, txid) = (file.name.as_str(), file.transaction.compute_txid());
-        let ask = self.state.names.get(label).and_then(|name| name.ask.clone()).ok_or(SaleFault::NoPrice)?;
+        let Name { ask, token, .. } = self.state.names.get(label).cloned().unwrap_or_default();
+        let ask = ask.ok_or(SaleFault::NoPrice)?;
         if let Some(sold) = &ask.sold {
-            let is_same = sold.tx.compute_txid() == txid;
-            return if is_same { Ok(SentAsset { txid, fee: None }) } else { Err(WalletError::SaleRuns) };
+            let token = token.filter(|_| sold.tx.compute_txid() == txid).ok_or(WalletError::SaleRuns)?;
+            self.follow_sale(label, &token, &ask, now)?;
+            return Ok(SentAsset { txid, fee: None });
         }
         let held = self.held(label, now)?;
         if held.output != ask.coin {
@@ -291,7 +313,7 @@ impl Wallet {
         let ask = Ask { sold: Some(Sold { tx, transfer: file.transfer.clone() }), ..ask };
         // the transaction counts as soon as somebody else has it, so the file comes first
         self.change_name(label, |name| name.ask = Some(ask.clone()))?;
-        self.follow_sale(label, &held.asset_id, &ask)?;
+        self.follow_sale(label, &held.asset_id, &ask, now)?;
         Ok(SentAsset { txid, fee: Some(fee) })
     }
 
@@ -362,31 +384,57 @@ impl Wallet {
         if found.units == amount { Ok(()) } else { Err(SaleFault::Amount.into()) }
     }
 
-    /// Sends a signed sale and takes its price. The same call again changes nothing. A payment that the network refuses
-    /// leaves the name for sale. Gives the state of the transfer of the token.
-    fn follow_sale(&mut self, label: &str, token: &str, ask: &Ask) -> Result<Option<TransferStatus>, WalletError> {
+    /// Takes the price of a signed sale, sends the sale and gives the state of the transfer of the token. The same call
+    /// again changes nothing. The name stays here if the price does not arrive or the network refuses the payment.
+    fn follow_sale(
+        &mut self,
+        label: &str,
+        token: &str,
+        ask: &Ask,
+        now: u64,
+    ) -> Result<Option<TransferStatus>, WalletError> {
         let Some(sold) = &ask.sold else { return Ok(None) };
         let txid = sold.tx.compute_txid();
         let is_it = |moved: &Moving| !moved.incoming && moved.txid.as_deref() == Some(&*txid.to_string());
         if !self.rgb.moves_of(token)?.iter().any(is_it) {
-            match self.broadcast(&sold.tx) {
-                Err(why @ WalletError::Source(SourceError::Refused { .. })) => {
-                    if self.rgb.height_of(txid)?.is_none() {
-                        self.change_name(label, |name| name.ask = Some(Ask { sold: None, ..ask.clone() }))?;
-                        return Err(why);
-                    }
+            // a call that was stopped can have sent it
+            if self.tip(now)?.height >= u64::from(ask.until) && self.whole_exchange(&txid)?.is_none() {
+                self.end_ask(label, ask)?;
+                return Err(SaleFault::Late(ask.until).into());
+            }
+            if !self.take_price(ask, sold)? {
+                self.end_ask(label, ask)?;
+                return Err(SaleFault::UsedInvoice.into());
+            }
+            if let Err(why) = self.send_exchange(&sold.tx, now)? {
+                if ask.receive.is_some() {
+                    // the invoice belongs to this payment now
+                    self.end_ask(label, ask)?;
+                } else {
+                    self.change_name(label, |name| name.ask = Some(Ask { sold: None, ..ask.clone() }))?;
                 }
-                sent => sent?,
+                return Err(why);
             }
         }
         let send = self.rgb.save_exchange(&sold.tx, token, self.depth_for_rgb())?;
-        if let (Some(receive), Some(transfer)) = (ask.receive, &sold.transfer)
-            && self.rgb.status(receive)? == Some(TransferStatus::WaitingCounterparty)
-        {
-            self.rgb.take_transfer(&decode(transfer)?, receive)?;
-        }
         self.rgb.follow()?;
         Ok(self.rgb.status(send)?)
+    }
+
+    /// The wallet takes the transfer file with the units of a sale. False: its invoice has got another transfer.
+    fn take_price(&mut self, ask: &Ask, sold: &Sold) -> Result<bool, WalletError> {
+        let (Some(receive), Some(transfer)) = (ask.receive, &sold.transfer) else { return Ok(true) };
+        if self.rgb.status(receive)? == Some(TransferStatus::WaitingCounterparty) {
+            self.rgb.take_transfer(&decode(transfer)?, receive)?;
+        }
+        let txid = Some(sold.tx.compute_txid());
+        let is_it = |found: Received| found.is_taken() && found.txid == txid && found.units == ask.amount;
+        Ok(self.rgb.receive_of(receive)?.is_some_and(is_it))
+    }
+
+    fn end_ask(&mut self, label: &str, ask: &Ask) -> Result<(), WalletError> {
+        self.change_name(label, |name| name.ask = None)?;
+        self.forget_ask(Some(ask))
     }
 
     /// Follows a signed sale, and ends a price that nobody has paid in time.
@@ -397,12 +445,11 @@ impl Wallet {
             if self.tip(now)?.height < u64::from(ask.until) {
                 return Ok(vec![]);
             }
-            self.change_name(label, |name| name.ask = None)?;
-            self.forget_ask(Some(&ask))?;
+            self.end_ask(label, &ask)?;
             return Ok(vec![News::Ended(End::NoBuyer)]);
         };
         let txid = sold.tx.compute_txid();
-        let status = self.follow_sale(label, &token, &ask)?;
+        let status = self.follow_sale(label, &token, &ask, now)?;
         let price = ask.receive.map(|receive| self.rgb.status(receive)).transpose()?.flatten();
         match status {
             // `advance_sale` closes the name when the price is here too
@@ -411,8 +458,7 @@ impl Wallet {
                 Ok(vec![])
             }
             Some(TransferStatus::Failed) => {
-                self.change_name(label, |name| name.ask = None)?;
-                self.forget_ask(Some(&ask))?;
+                self.end_ask(label, &ask)?;
                 Ok(vec![News::Ended(End::Unsold(txid))])
             }
             _ => Ok(vec![News::Waits(Wait::Exchange(txid))]),
@@ -423,23 +469,28 @@ impl Wallet {
     /// like one with an invoice.
     pub(crate) fn advance_exchange(&mut self, label: &str, now: u64) -> Result<Option<Vec<News>>, WalletError> {
         let purchase = self.state.names.get(label).and_then(|name| name.purchase.clone());
-        let Some(Purchase { token, invoice, receive, exchange: Some(exchange) }) = purchase else { return Ok(None) };
-        let (mut tx, txid) = (exchange.tx.clone(), exchange.tx.compute_txid());
-        if !is_whole(&tx) {
-            let found = self.source()?.transaction(&txid)?.filter(is_whole);
-            let Some(whole) = found else { return self.wait_for_seller(label, &tx, &exchange, now).map(Some) };
+        let Some(Purchase { token, invoice, receive, exchange: Some(mut exchange) }) = purchase else {
+            return Ok(None);
+        };
+        let txid = exchange.tx.compute_txid();
+        if self.is_outspent(&exchange.tx, now)? {
+            self.rgb.end_unsent(exchange.send)?;
+            return self.end_purchase(label, End::Unsigned(txid)).map(Some);
+        }
+        if !is_whole(&exchange.tx) {
+            let Some(whole) = self.whole_exchange(&txid)? else {
+                return self.wait_for_seller(&exchange, now).map(|news| Some(vec![news]));
+            };
+            exchange.tx = whole;
             self.change_name(label, |name| {
-                if let Some(exchange) = name.purchase.as_mut().and_then(|purchase| purchase.exchange.as_mut()) {
-                    exchange.tx = whole.clone();
-                }
+                name.purchase.iter_mut().for_each(|purchase| purchase.exchange = Some(exchange.clone()));
             })?;
-            tx = whole;
         }
         let mut invoices = vec![invoice.text.as_str()];
-        if exchange.currency != Currency::Bitcoin.to_string() {
-            invoices.push(&exchange.pay_to);
+        if exchange.sale.currency != Currency::Bitcoin.to_string() {
+            invoices.push(&exchange.sale.pay_to);
         }
-        self.rgb.complete_exchange(&tx, &token, &invoices, receive)?;
+        self.rgb.complete_exchange(&exchange.tx, &token, &invoices, receive)?;
         self.rgb.follow()?;
         Ok(match self.rgb.status(receive)? {
             Some(TransferStatus::Settled | TransferStatus::Failed) | None => None,
@@ -447,24 +498,113 @@ impl Wallet {
         })
     }
 
-    /// What the wallet says about a payment without the signature of the seller. Behind the last block its coins are free
-    /// again, but the seller can still sign it.
-    fn wait_for_seller(
-        &mut self,
-        label: &str,
-        tx: &Transaction,
-        exchange: &Exchange,
-        now: u64,
-    ) -> Result<Vec<News>, WalletError> {
-        let txid = tx.compute_txid();
-        if self.is_outspent(tx, now)? {
-            self.rgb.end_unsent(exchange.send)?;
-            return self.end_purchase(label, End::Unsigned(txid));
-        }
+    /// Takes a payment back that the seller has not signed in time.
+    fn wait_for_seller(&mut self, exchange: &Exchange, now: u64) -> Result<News, WalletError> {
         if self.tip(now)?.height < u64::from(exchange.until) {
-            return Ok(vec![News::Waits(Wait::Seller { until: exchange.until })]);
+            return Ok(News::Waits(Wait::Seller { until: exchange.until }));
         }
         self.rgb.end_unsent(exchange.send)?;
-        Ok(vec![News::Waits(Wait::Unsigned(txid))])
+        self.check_server()?;
+        self.end_unsigned(&exchange.tx, now)?;
+        Ok(News::Waits(Wait::Unsigned(exchange.tx.compute_txid())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::{Amount, Sequence, TxIn, Witness, absolute, transaction};
+    use rgb_names::token::sold_token_id;
+    use rgb_names_check::holds;
+    use rgb_names_testkit::{NETWORK, Registrar, first_coin};
+
+    use super::*;
+    use crate::buy::tests::{ADDRESS, Case, NOW, START, sold};
+
+    /// Another address.
+    const OTHER: &str = "bcrt1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qzf4jry";
+    const PRICE: u64 = 900_000;
+
+    fn file(registrar: &Registrar) -> SaleFile {
+        SaleFile {
+            root: registrar.root().to_byte_array(),
+            name: "alice".into(),
+            coin: first_coin(1).first_coin,
+            currency: "bitcoin".into(),
+            amount: PRICE.to_string(),
+            pay_to: ADDRESS.into(),
+            until: START + 20,
+            history: None,
+        }
+    }
+
+    /// The purchase of the file with a payment that lacks the signature of the seller.
+    fn purchase(registrar: &Registrar) -> Purchase {
+        let input = |previous_output, witness| TxIn {
+            previous_output,
+            sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+            witness,
+            ..Default::default()
+        };
+        let own = Witness::from_slice(&[[7; 64]]);
+        let tx = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![input(first_coin(1).first_coin, Witness::new()), input(first_coin(9).first_coin, own)],
+            output: vec![TxOut { value: Amount::from_sat(PRICE), script_pubkey: ScriptBuf::new() }],
+        };
+        let root = registrar.root().to_byte_array();
+        let token = asset_id(&sold_token_id(&root, NETWORK, "alice", &first_coin(1)).unwrap());
+        let exchange = Exchange { tx, send: 1, sale: file(registrar), until: START + 10 };
+        let invoice = Invoice { text: "own".into(), expires: u64::MAX };
+        Purchase { token, invoice, receive: 1, exchange: Some(exchange) }
+    }
+
+    #[test]
+    fn only_the_same_file_gives_the_same_payment() {
+        let registrar = sold(START + 60);
+        let mut case = Case::new(&registrar);
+        let (good, open) = (file(&registrar), purchase(&registrar));
+        case.wallet.change_name("alice", |name| name.purchase = Some(open.clone())).unwrap();
+        let request = BuyRequest { currency: Currency::Bitcoin, at_most: PRICE, fee_rate: Some(5) };
+        let mut buy = |file: &SaleFile| case.wallet.buy_name(file, &request, NOW).map(|paid| paid.file.transaction);
+        // the history of a token has more than one form
+        let again = [good.clone(), SaleFile { history: Some("AAAA".into()), ..good.clone() }].map(|file| buy(&file));
+        let is_same = again.iter().all(|paid| paid.as_ref() == Ok(&open.exchange.as_ref().unwrap().tx));
+        let others = [
+            SaleFile { amount: "500000".into(), ..good.clone() },
+            SaleFile { pay_to: OTHER.into(), ..good.clone() },
+            SaleFile { until: START + 21, ..good.clone() },
+        ];
+        let others = others.map(|file| buy(&file));
+        let is_other = others.iter().all(|paid| *paid == Err(WalletError::PurchaseRuns));
+        let fact = format!("the same payment {is_same}; {others:?}");
+        holds("REQ-136", "changed-file-not-paid", is_same && is_other, fact);
+
+        let units = SaleFile { currency: Currency::Asset([7; 32]).to_string(), ..good.clone() };
+        let found = buy(&units);
+        let is_refused = found == Err(SaleFault::Currency(Currency::Asset([7; 32])).into());
+        holds("REQ-136", "other-currency-refused", is_refused, format!("{found:?}"));
+
+        case.source.chain.lock().unwrap().mine_to(START + 10);
+        let late = case.wallet.buy_name(&good, &request, NOW);
+        let is_late = matches!(late, Err(WalletError::PurchaseRuns));
+        holds("REQ-136", "late-payment-not-given-again", is_late, format!("{late:?}"));
+    }
+
+    #[test]
+    fn a_purchase_can_be_given_up_until_the_seller_signs() {
+        let registrar = sold(START + 60);
+        let mut case = Case::new(&registrar);
+        let open = purchase(&registrar);
+        let mut signed = open.clone();
+        signed.exchange.as_mut().unwrap().tx.input[0].witness = Witness::from_slice(&[[8; 64]]);
+        let mut give_up = |purchase: Purchase| {
+            case.wallet.change_name("alice", |name| name.purchase = Some(purchase)).unwrap();
+            let found = case.wallet.give_up("alice");
+            (found, case.wallet.state.names["alice"].purchase.clone().unwrap().exchange.unwrap().until)
+        };
+        let found = [give_up(open), give_up(signed)];
+        let is_good = found == [(Ok(false), 0), (Err(WalletError::NoOrder), START + 10)];
+        holds("REQ-136", "purchase-given-up", is_good, format!("{found:?}"));
     }
 }

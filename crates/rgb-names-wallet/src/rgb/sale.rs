@@ -310,7 +310,7 @@ impl Rgb {
     /// The unspent and confirmed vanilla outputs of every address.
     pub fn all_coins(&mut self) -> Result<Vec<Coin>, Error> {
         self.sync_bitcoin()?;
-        self.confirmed_coins(true)
+        self.coins_of(&[], true)
     }
 
     /// The height of the block with this transaction, by the Electrum server. None: no block has it.

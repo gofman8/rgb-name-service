@@ -3,11 +3,11 @@
 mod common;
 
 use bitcoin::consensus::encode::deserialize_hex;
-use bitcoin::{OutPoint, Transaction, Txid};
+use bitcoin::{OutPoint, Transaction, TxIn, Txid};
 use common::buyer::{Begun, Buyer, Terms};
 use common::stand::{CONFIRMATIONS, PRICE, Paying, Stand, TERM, UNITS, address, script, wait};
 use rgb_names::offer::SignedOffer;
-use rgb_names_check::equal;
+use rgb_names_check::{equal, holds};
 use rgb_names_wallet::rgb::check::asset_id;
 use serde_json::{Value, json};
 
@@ -22,7 +22,11 @@ fn exchanges(settings: &mut Value) {
 
 /// The program sells for bitcoin, and its wallet has outputs for the tokens.
 fn stand() -> Stand {
-    let mut stand = Stand::new(exchanges);
+    stand_with(exchanges)
+}
+
+fn stand_with(change: impl FnOnce(&mut Value)) -> Stand {
+    let mut stand = Stand::new(change);
     stand.fund(1_000_000);
     stand.start();
     stand.told("outputs for refunds and tokens");
@@ -33,6 +37,11 @@ fn stand() -> Stand {
 
 fn question(stand: &Stand, name: &str, term: u32) -> Value {
     json!({ "root": stand.office.lab.root(), "name": name, "term": term, "currency": "bitcoin", "exchange": true })
+}
+
+/// The answer for an order as soon as the program has seen the newest block.
+fn ordered(stand: &Stand, name: &str, term: u32) -> Value {
+    wait("an answer for an order", || stand.ask("order", &question(stand, name, term)).ok())
 }
 
 fn price(stand: &Stand, name: &str, term: u32) -> Value {
@@ -69,6 +78,24 @@ fn says_no(case: &str, answer: Value, no: &str) {
 fn whole(answer: &Value) -> Transaction {
     assert_eq!(answer["yes"], true, "{answer}");
     deserialize_hex(answer["transaction"].as_str().unwrap()).unwrap()
+}
+
+/// A block with these transactions. The program tries to send the accepted payment again that the network lost, or it
+/// ends the exchange.
+fn block_and_a_try(stand: &Stand, offer: &SignedOffer, txs: &[Transaction]) -> u32 {
+    stand.core().calls();
+    let height = stand.core().mine_these(txs);
+    let is_sent = |calls: Vec<String>| calls.iter().any(|call| call == "sendrawtransaction");
+    let has_ended = || !stand.entry(offer)["goesBack"].is_null();
+    wait("the next step of the program", || (is_sent(stand.core().calls()) || has_ended()).then_some(()));
+    height
+}
+
+/// The program loses its last step.
+fn forget_the_answer(stand: &Stand, offer: &SignedOffer) {
+    let mut entry = stand.entry(offer);
+    entry["payment"]["answer"] = json!("yesNotSent");
+    std::fs::write(stand.entry_path(offer), entry.to_string()).unwrap();
 }
 
 /// The buyer pays and gets the token.
@@ -166,7 +193,21 @@ fn wrong_payments_of_an_exchange() {
     says_no("other-token-refused", stand.pay(&offer, &bob), "token-coin");
     let mut unsigned = slow.clone();
     unsigned.transaction.input.iter_mut().for_each(|input| input.witness.clear());
-    says_no("no-signature-refused", stand.pay(&offer, &unsigned), "transaction an input has no signature");
+    says_no("no-signature-refused", stand.pay(&offer, &unsigned), "transaction an input has no good signature");
+    let coin = |txid| TxIn { previous_output: OutPoint::new(txid, 0), ..TxIn::default() };
+    let mut young = slow.clone();
+    young.transaction.input.push(coin(stand.core().pay_waiting(&[common::pays(&script(&address(2)), 5_000)])));
+    says_no("coin-without-a-block-refused", stand.pay(&offer, &young), "young-history");
+    let mut missing = slow.clone();
+    missing.transaction.input.push(coin(slow.txid()));
+    says_no("missing-coin-refused", stand.pay(&offer, &missing), "transaction an input is missing or spent");
+    // the program asks the node for no coin of a transaction that no node takes
+    let mut large = slow.clone();
+    large.transaction.input.extend(vec![slow.transaction.input[0].clone(); 2_000]);
+    stand.core().calls();
+    says_no("too-large-transaction-refused", stand.pay(&offer, &large), "transaction tx-size");
+    let asked = stand.core().calls().iter().filter(|call| *call == "gettxout").count();
+    assert!(asked < large.transaction.input.len() / 100, "{asked} questions for coins");
     assert_eq!(stand.entry(&offer).get("payment"), None);
     // the same offer still takes a good one
     whole(&stand.pay(&offer, &slow));
@@ -203,6 +244,7 @@ fn a_name_that_nobody_paid_is_sold_later() {
 #[test]
 fn a_few_exchanges_wait_at_the_same_time() {
     let stand = stand();
+    let mut buyer = Buyer::new(stand.core());
     let names = ["alice", "bob", "carol"];
     let offers = names.map(|name| stand.offer(&question(&stand, name, TERM)));
     let mut coins: Vec<_> = offers.iter().map(|offer| Terms::of(&stand, offer).coin).collect();
@@ -216,6 +258,33 @@ fn a_few_exchanges_wait_at_the_same_time() {
     assert_eq!(price(&stand, "dave", LARGEST + TERM), json!({ "no": "term-maximum" }));
     // a payment that comes first needs no place
     stand.offer(&stand.sale("dave", &address(1)));
+    // a payment takes the place until it has a block
+    let begun = buyer.build(&stand, &offers[0]);
+    written(&stand, &offers[0]);
+    let sent = whole(&paid(&stand, &offers[0], &begun.paying));
+    stand.core().mine_these(&[]);
+    says_no("payment-without-a-block-keeps-its-place", ordered(&stand, "erin", TERM), "open-orders");
+    stand.core().mine_these(&[sent]);
+    stand.offer(&question(&stand, "erin", TERM));
+}
+
+/// A provider can give one customer every network of 64 bits in one of 56 bits.
+#[test]
+fn a_client_has_only_a_few_open_orders() {
+    let stand = stand_with(|settings| {
+        exchanges(settings);
+        settings["sales"]["exchange"]["openOrdersPerClient"] = 1.into();
+        settings["sales"]["clientHeader"] = "x-client".into();
+    });
+    let ask = |name: &str, client: &str| {
+        wait("an answer for an order", || {
+            let order = ureq::post(&format!("{}/v1/order", stand.url())).set("x-client", client);
+            order.send_json(question(&stand, name, TERM)).ok()?.into_json::<Value>().ok()
+        })
+    };
+    assert!(ask("alice", "2001:db8:0:1::1")["offer"].is_string());
+    says_no("second-order-of-a-client-refused", ask("bob", "2001:db8:0:ff::2"), "open-orders");
+    assert!(ask("bob", "2001:db8:0:100::1")["offer"].is_string());
 }
 
 #[test]
@@ -233,9 +302,7 @@ fn an_exchange_goes_on_behind_a_stop() {
     // the program loses its last step, and the network loses the transaction
     stand.stop();
     stand.core().forget();
-    let mut entry = stand.entry(&offer);
-    entry["payment"]["answer"] = json!("yesNotSent");
-    std::fs::write(stand.entry_path(&offer), entry.to_string()).unwrap();
+    forget_the_answer(&stand, &offer);
     stand.start();
     wait("the transaction again", || stand.core().waiting().contains(&sent).then_some(()));
     assert_eq!(whole(&stand.pay(&offer, &begun.paying)), sent);
@@ -244,28 +311,100 @@ fn an_exchange_goes_on_behind_a_stop() {
     stand.core().mine_these(&[]);
     wait("the transaction once more", || stand.core().waiting().contains(&sent).then_some(()));
     sold(&stand, &mut buyer, &offer, &begun);
+    // the program loses its last step again, and starts when the payment is old
+    stand.stop();
+    forget_the_answer(&stand, &offer);
+    stand.core().mine_to(offer.offer().pay_until + CONFIRMATIONS);
+    stand.start();
+    wait("the answer on the disk", || (stand.entry(&offer)["payment"]["answer"] == "yes").then_some(()));
+    assert_eq!(whole(&stand.pay(&offer, &begun.paying)), sent);
+    assert_eq!(price(&stand, "alice", LARGEST), json!({ "no": "taken" }));
 }
 
-/// A buyer who spends the money elsewhere behind the yes gets no token, and somebody else can buy the name.
+/// The node refuses the transaction right behind the signature. The wallet of the registrar has given the token away and
+/// sends it later, so the answer is a yes.
 #[test]
-fn a_coin_that_is_spent_twice_ends_the_exchange() {
+fn a_signed_payment_stays_accepted() {
+    let stand = stand();
+    let mut buyer = Buyer::new(stand.core());
+    let offer = stand.offer(&question(&stand, "alice", TERM));
+    let begun = buyer.build(&stand, &offer);
+    written(&stand, &offer);
+    stand.core().shut(true);
+    let answer = paid(&stand, &offer, &begun.paying);
+    let fact = format!("the answer is {answer}");
+    equal("REQ-133", "signed-payment-stays-accepted", &answer["yes"], &json!(true), fact);
+    let sent = whole(&answer);
+    assert!(!stand.core().waiting().contains(&sent));
+    assert_eq!(ordered(&stand, "alice", LARGEST), json!({ "no": "taken" }));
+    stand.core().shut(false);
+    stand.core().mine_these(&[]);
+    wait("the transaction in the network", || stand.core().waiting().contains(&sent).then_some(()));
+    sold(&stand, &mut buyer, &offer, &begun);
+}
+
+/// The buyer hides the payment behind another transaction, which gets no block. The signature of the registrar still
+/// counts, so nobody can buy the name again, and the payment can come back at any time.
+#[test]
+fn a_hidden_payment_keeps_the_name() {
     let stand = stand();
     let mut buyer = Buyer::new(stand.core());
     let offer = stand.offer(&question(&stand, "alice", TERM));
     let begun = buyer.build(&stand, &offer);
     written(&stand, &offer);
     let sent = whole(&paid(&stand, &offer, &begun.paying));
-    let coin = Terms::of(&stand, &offer).coin;
-    let own = |outpoint: &OutPoint| *outpoint != coin;
-    let mut thief = sent.clone();
-    thief.input.retain(|input| own(&input.previous_output));
-    thief.output = vec![common::pays(&script(&address(3)), 1_000)];
     stand.core().forget();
-    stand.core().mine_these(std::slice::from_ref(&thief));
+    stand.core().send(&buyer.spends_again(&stand, &begun, &offer)).unwrap();
+    let mut answers = vec![];
+    while stand.core().height() < offer.offer().pay_until + CONFIRMATIONS {
+        block_and_a_try(&stand, &offer, &[]);
+        answers.push(ordered(&stand, "alice", LARGEST));
+    }
+    let is_taken = answers.iter().all(|answer| *answer == json!({ "no": "taken" }));
+    holds("REQ-133", "hidden-payment-keeps-the-name", is_taken, format!("{answers:?}"));
+    assert!(!stand.core().waiting().contains(&sent));
+    stand.core().forget();
+    stand.core().mine_these(&[]);
+    wait("the payment again", || stand.core().waiting().contains(&sent).then_some(()));
+    sold(&stand, &mut buyer, &offer, &begun);
+}
+
+/// A buyer who spends the money elsewhere behind the yes gets no token. Somebody else can buy the name when the other
+/// transaction has its confirmations.
+#[test]
+fn a_coin_that_is_spent_twice_ends_the_exchange() {
+    let stand = stand();
+    let mut buyer = Buyer::new(stand.core());
+    let offer = stand.offer(&question(&stand, "alice", LARGEST));
+    let begun = buyer.build(&stand, &offer);
+    written(&stand, &offer);
+    let sent = whole(&paid(&stand, &offer, &begun.paying));
+    let thief = [buyer.spends_again(&stand, &begun, &offer)];
     stand.core().mine_to(offer.offer().pay_until);
+    let spend = |blocks| {
+        stand.core().forget();
+        let height = block_and_a_try(&stand, &offer, &thief);
+        let mut answers = vec![ordered(&stand, "alice", LARGEST)];
+        for _ in 1..blocks {
+            block_and_a_try(&stand, &offer, &[]);
+            answers.push(ordered(&stand, "alice", LARGEST));
+        }
+        (height, answers)
+    };
+    let is_taken = |answers: &[Value]| answers.iter().all(|answer| *answer == json!({ "no": "taken" }));
+    let (height, answers) = spend(CONFIRMATIONS);
+    holds("REQ-133", "name-waits-for-the-other-transaction", is_taken(&answers), format!("{answers:?}"));
+    // its first block leaves the chain, and the payment comes back
+    stand.core().remove(height);
+    stand.core().forget();
+    stand.core().mine_to(height + CONFIRMATIONS);
+    wait("the payment again", || stand.core().waiting().contains(&sent).then_some(()));
+    let (_, answers) = spend(CONFIRMATIONS);
+    assert!(is_taken(&answers), "{answers:?}");
+    block_and_a_try(&stand, &offer, &[]);
     stand.told("the exchange has ended");
     let mut other = Buyer::new(stand.core());
-    let next = stand.offer(&question(&stand, "alice", 2 * TERM));
+    let next = stand.offer(&question(&stand, "alice", LARGEST));
     let tokens = [&next, &offer].map(|offer| asset_id(&offer.offer().token));
     let fact = format!("the next buyer gets the same token {}", tokens[0]);
     equal("REQ-133", "money-spent-elsewhere-frees-the-name", &tokens[0], &tokens[1], fact);

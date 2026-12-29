@@ -107,7 +107,7 @@ pub enum Wait {
     Written {
         until: u32,
     },
-    /// The units of a payment moved a short time ago. The wallet hands the same payment in again up to this block.
+    /// The money of a payment moved a short time ago. The wallet hands the same payment in again up to this block.
     Young {
         until: u32,
     },
@@ -117,7 +117,7 @@ pub enum Wait {
     Seller {
         until: u32,
     },
-    /// The seller did not sign the payment in time, and can still do so.
+    /// The wallet takes back a payment that the seller did not sign.
     Unsigned(Txid),
     /// The name works until this height, and its sale is final with the next append.
     NextAppend {
@@ -281,7 +281,7 @@ pub enum End {
     NoToken,
     /// Another transaction spent the token before the one that the wallet accepted.
     Outspent(String),
-    /// Another transaction spent a coin of the payment before the seller of the name signed it.
+    /// Another transaction spent a coin of the payment for a name, so its seller gets nothing.
     Unsigned(Txid),
     /// Nobody paid the price for the name in time.
     NoBuyer,
@@ -431,7 +431,7 @@ impl fmt::Display for Wait {
             ),
             Wait::Young { until } => write!(
                 f,
-                "the units of the payment moved a short time ago, and the registrar takes them when they have more \
+                "the money of the payment moved a short time ago, and the registrar takes it when it has more \
                  confirmations, up to block {until}"
             ),
             Wait::Exchange(txid) => write!(
@@ -441,8 +441,8 @@ impl fmt::Display for Wait {
             Wait::Seller { until } => write!(f, "the seller has time before block {until} to sign the payment"),
             Wait::Unsigned(txid) => write!(
                 f,
-                "the seller did not sign the payment {txid} in time, and can still do so until another transaction \
-                 spends one of its coins"
+                "the payment {txid} has no signature of the seller, so the wallet takes its money back. Until this has a \
+                 block the seller can still sign, and then the wallet gets the name"
             ),
             Wait::NextAppend { end } => {
                 write!(f, "the name works until height {end}, and this is final with the next append")
@@ -572,8 +572,8 @@ impl fmt::Display for End {
             End::NoToken => f.write_str("the invoice for the token ended, and no token came"),
             End::Unsigned(txid) => write!(
                 f,
-                "another transaction spent a coin of the payment {txid}, which the seller had not signed, so it can never \
-                 confirm"
+                "another transaction spent a coin of the payment {txid}, so the wallet keeps its money and does not get \
+                 the name"
             ),
             End::NoBuyer => f.write_str("nobody paid the price for the name in time, and the wallet still has it"),
             End::Unsold(txid) => write!(

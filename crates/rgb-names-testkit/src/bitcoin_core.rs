@@ -357,6 +357,14 @@ impl State {
                         let shown = |coin| spent(coin).map_or_else(|| json!({ "coinbase": "" }), input);
                         Ok(json!({ "txid": tx.compute_txid(), "vin": inputs(tx).map(shown).collect::<Vec<_>>() }))
                     }
+                    (Some(tx), _) if params[1] == json!(1) => {
+                        let has_it = |block: &Block| block.txdata.contains(tx);
+                        let block = |at: usize| {
+                            let hash = self.blocks[at].block_hash();
+                            json!({ "blockhash": hash, "confirmations": self.blocks.len() - at })
+                        };
+                        Ok(self.blocks.iter().position(has_it).map_or_else(|| json!({}), block))
+                    }
                     (Some(tx), _) => Ok(json!(serialize_hex(tx))),
                 }
             }

@@ -132,8 +132,8 @@ impl Source for TestSource {
         self.ask(Asked::Header(height), |chain| Chain::header(chain, height as u32))?
     }
 
-    fn transaction(&self, _: &Txid) -> Result<Option<Transaction>, SourceError> {
-        unreachable!("each check has its transactions")
+    fn transaction(&self, txid: &Txid) -> Result<Option<Transaction>, SourceError> {
+        Ok(self.find(&self.chain(), *txid).map(|(tx, _)| tx))
     }
 
     fn block_proof(&self, txid: &Txid, _: &Tip) -> Result<Option<SpvProof>, SourceError> {

@@ -91,6 +91,9 @@ pub struct Buy {
     /// Pay no more than this amount, in satoshis or in the smallest unit of the asset. The network fee comes on top
     #[arg(long, value_name = "AMOUNT")]
     at_most: u64,
+    /// Pay only in this currency: bitcoin or the contract ID of an asset
+    #[arg(long, value_name = "bitcoin|ID", value_parser = currency)]
+    currency: Currency,
     #[command(flatten)]
     fee: Fee,
     /// JSON file for the seller
@@ -102,14 +105,14 @@ impl Buy {
     fn run(self) -> Outcome {
         let file: SaleFile = serde_json::from_slice(&read(&self.file)?)?;
         let mut wallet = self.folder.open()?;
-        let request = BuyRequest { at_most: self.at_most, fee_rate: self.fee.fee_rate };
-        let NamePayment { file: payment, end } = wallet.buy_name(&file, &request, now()?)?;
+        let request = BuyRequest { currency: self.currency, at_most: self.at_most, fee_rate: self.fee.fee_rate };
+        let NamePayment { file: payment, end, until } = wallet.buy_name(&file, &request, now()?)?;
         fs::write(&self.out, serde_json::to_vec(&payment)?)?;
         let left = u64::from(end).saturating_sub(wallet.tip(now()?)?.height);
         let (name, price, unit) = (&file.name, &file.amount, unit(&file.currency));
         line(format_args!("{name}: the seller has the name until height {end}, which is {left} blocks away"))?;
         line(format_args!("{name}: wrote {} with the payment of {price} {unit}", self.out.display()))?;
-        line(format_args!("{name}: nothing moves until the seller signs it, before block {}", file.until))
+        line(format_args!("{name}: nothing moves until the seller signs it, before block {until}"))
     }
 }
 

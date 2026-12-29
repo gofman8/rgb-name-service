@@ -30,9 +30,9 @@ fn main() {
     shop.give(&wallet, STOCK);
     let asset = asset_text(&shop.asset);
     buy(&shop, &wallet, "buy", &[("bob", BITCOIN, LARGEST)]);
-    // the second exchange pays with the change of the first one
+    // the second exchange pays with the units that the first one gives back
     let said = buy(&shop, &wallet, "exchange", &[("alice", &asset, TERM), ("carol", &asset, TERM)]);
-    let young = "the registrar takes them when they have more confirmations";
+    let young = "the registrar takes it when it has more confirmations";
     let is_good = said.contains(young) && !said.contains("refused the payment");
     holds("RUN-16", "second-exchange-with-the-change-of-the-first", is_good, lines_with(&said, young));
     fresh(&shop, &wallet);

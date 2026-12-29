@@ -71,6 +71,7 @@ fn accepted(output: &str) -> Txid {
 fn order(shop: &TestShop, wallet: &Buyer, name: &str, currency: &str) -> String {
     let output = trade(wallet, EXCHANGE, name, currency);
     shop.settle();
+    wallet.advance();
     shop.mine(FINAL);
     output
 }
@@ -152,10 +153,22 @@ fn silent(shop: &mut TestShop, wallet: &Buyer, asset: &str) {
         shop.stack.mine(1);
     }
     let given_up = wallet.advance();
+    let mut said = String::new();
+    for _ in 0..=CONFIRMATIONS {
+        shop.stack.mine(1);
+        said += &wallet.advance();
+    }
     let after = wallet.units(&shop.asset);
-    let is_good =
-        !paid.contains("accepted") && locked.1 < before.1 && after == before && wallet.name("frank").is_empty();
-    let fact = format!("units before {before:?}, with the payment {locked:?}, at the end {after:?}: {given_up}");
+    let is_back = given_up.contains("has no signature of the seller, so the wallet takes its money back")
+        && said.contains("another transaction spent a coin of the refused payment")
+        && said.contains("brought the bitcoin of a payment back");
+    let is_good = !paid.contains("accepted")
+        && locked.1 < before.1
+        && after == before
+        && is_back
+        && wallet.name("frank").is_empty();
+    let fact =
+        format!("units before {before:?}, with the payment {locked:?}, at the end {after:?}: {given_up}; {said}");
     holds("RUN-16", "silent-registrar-gets-nothing", is_good, fact);
     shop.start();
     shop.settle();

@@ -17,7 +17,7 @@ use axum::serve::IncomingStream;
 use axum::{Extension, Json, Router};
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
 use bitcoin::consensus::encode::deserialize_hex;
-use rgb_names_nameserver::net::{Gate, Times};
+use rgb_names_nameserver::net::{Gate, Times, site};
 use rgb_names_nameserver::rate::{Rate, client};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -195,7 +195,7 @@ async fn price(State(front): State<Front>, body: Bytes) -> Response {
 
 async fn order(State(front): State<Front>, Extension(client): Extension<Client>, body: Bytes) -> Response {
     let Some(form) = read::<OrderForm>(&body).filter(|form| form.read().is_some()) else { return answer(None) };
-    answer(Some(in_time(front.order(form, client.0)).await.map(|offer| json!({ "offer": offer }))))
+    answer(Some(in_time(front.order(form, site(client.0))).await.map(|offer| json!({ "offer": offer }))))
 }
 
 impl PaymentForm {

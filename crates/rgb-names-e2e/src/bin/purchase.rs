@@ -137,7 +137,7 @@ fn young_units(w: &mut World, buyer: &Buyer) {
     w.next_offer(Word::No("young-history"));
     let output = buyer.buy("young", &w.units, &[]).expect("an order");
     let txid = w.payment().transaction().compute_txid();
-    let is_waiting = output.contains("the registrar takes them when they have more confirmations");
+    let is_waiting = output.contains("the registrar takes it when it has more confirmations");
     assert!(!output.contains("refused") && !w.stack.mempool().contains(&txid), "{output}");
     w.service.change(|script| script.word = Word::Yes);
     w.blocks(1);

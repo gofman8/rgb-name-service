@@ -4,10 +4,11 @@ use std::collections::BTreeSet;
 
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::{Address, Amount, FeeRate, Network, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
+use rgb_lib::TransferStatus;
 use rgb_names_chain::{OutputState, Source, SourceError, Tip, at_one_tip};
 
 use crate::error::WalletError;
-use crate::order::Order;
+use crate::order::{Order, PaidFrom};
 use crate::report::{Deed, End, News, Wait};
 use crate::rgb::Rgb;
 use crate::store::{Fate, Gone, Sent};
@@ -58,9 +59,28 @@ fn fate_of(source: &dyn Source, rgb: &Rgb, sent: &Sent, input: &OutPoint, tip: &
 impl Wallet {
     /// The confirmed bitcoin that no open transaction spends.
     pub(crate) fn free_coins(&mut self) -> Result<Vec<Coin>, WalletError> {
-        let mut coins = self.rgb.coins()?;
+        let coins = self.rgb.coins()?;
+        self.unused(coins)
+    }
+
+    /// The same with the change of the own transactions that have no confirmation. A payment that only the other side
+    /// can complete may spend it.
+    pub(crate) fn free_coins_and_change(&mut self) -> Result<Vec<Coin>, WalletError> {
+        let coins = self.rgb.coins_and_change()?;
+        self.unused(coins)
+    }
+
+    /// Those of the coins that no open transaction spends.
+    fn unused(&self, mut coins: Vec<Coin>) -> Result<Vec<Coin>, WalletError> {
+        let mut bought = vec![];
+        for exchange in self.state.names.values().filter_map(|name| name.purchase.as_ref()?.exchange.as_ref()) {
+            // an exchange that the seller did not sign in time has ended for rgb-lib
+            if self.rgb.status(exchange.send)? != Some(TransferStatus::Failed) {
+                bought.push(&exchange.tx);
+            }
+        }
         let sends = self.state.sends.iter().map(|sent| &sent.tx);
-        let used = sends.chain(self.orders.values().filter_map(Order::held_transaction));
+        let used = sends.chain(self.orders.values().filter_map(Order::held_transaction)).chain(bought);
         let used: BTreeSet<OutPoint> = used.flat_map(|tx| &tx.input).map(|input| input.previous_output).collect();
         coins.retain(|coin| !used.contains(&coin.outpoint));
         Ok(coins)
@@ -268,6 +288,45 @@ impl Wallet {
             return Err(WalletError::PaymentConfirmed { txid, confirmations });
         }
         self.send_version(&[], fee_rate.and_then(FeeRate::from_sat_per_vb), Some(&open), now)
+    }
+
+    /// Takes back a payment that has no signature of the other side: another transaction spends one of its coins, and
+    /// then nobody can send it any more. The other side can still be faster until this one has a block.
+    pub(crate) fn end_unsigned(&mut self, tx: &Transaction, now: u64) -> Result<(), WalletError> {
+        if self.state.sends.iter().any(|sent| sent.conflicts(tx)) {
+            return Ok(());
+        }
+        let is_input = |coin: &Coin| tx.input.iter().any(|input| input.previous_output == coin.outpoint);
+        let own = self.free_coins()?.into_iter().filter(is_input);
+        let Some(coin) = own.max_by_key(|coin| coin.output.value) else { return Ok(()) };
+        // a node that gets both transactions keeps the one with the higher fee
+        let fee = transactions::fee(tx, &self.coins_of(&tx.input)?).ok_or(BuildError::Amount)?;
+        let coins = self.coins_for(&[], None, vec![coin], Some(fee))?;
+        let back = transactions::payment(&coins, &[], &self.script()?, None, Some(fee))?;
+        let tip = self.tip(now)?.height;
+        let sent = self.sign(back, 0, &coins, tip, None)?;
+        self.save_and_send(&sent, None)
+    }
+
+    /// The other side can sign a payment while the wallet takes it back. If the network has it then, the wallet goes on
+    /// with it.
+    pub(crate) fn keep_signed(&mut self) -> Result<(), WalletError> {
+        let payments = self.orders.values().filter_map(|order| order.payment.as_ref());
+        let exchanges = payments.filter(|payment| matches!(payment.paid_from, PaidFrom::Exchange(_)));
+        let purchases = self.state.names.values().filter_map(|name| name.purchase.as_ref()?.exchange.as_ref());
+        let signed = exchanges.map(|payment| &payment.transaction).chain(purchases.map(|exchange| &exchange.tx));
+        for tx in signed.cloned().collect::<Vec<_>>() {
+            let ends = self.state.sends.iter().filter(|sent| sent.paid == 0 && sent.conflicts(&tx));
+            let ends: Vec<Sent> = ends.cloned().collect();
+            if ends.is_empty() || self.whole_exchange(&tx.compute_txid())?.is_none() {
+                continue;
+            }
+            for sent in ends {
+                self.evict(&sent)?;
+                self.change(|state| state.sends.retain(|open| *open != sent))?;
+            }
+        }
+        Ok(())
     }
 
     fn send_version(

@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
+use bitcoin::secp256k1::Secp256k1;
 use bitcoin::{Amount, OutPoint, Psbt, ScriptBuf, Transaction, TxOut, Txid, Witness};
 use rgb_lib::bdk_wallet::SignOptions;
+use rgb_lib::bdk_wallet::miniscript::psbt::PsbtExt;
 use rgb_lib::wallet::rust_only::Exchange;
 use rgb_lib::wallet::{AssetFilter, Invoice, Recipient, RgbWalletOpsOffline, TransferKind, TransferScope, WitnessData};
 use rgb_lib::{Assignment, Error, ReceiveAmountPolicy, TransferStatus};
@@ -20,12 +22,18 @@ use crate::transactions::{ASSET_VALUE, Coin};
 
 /// The least satoshis of the change in bitcoin.
 const LEAST_CHANGE: u64 = 1_000;
+/// The virtual size of an exchange with one input of units, and of each more coin of bitcoin.
+const EXCHANGE_SIZE: u64 = 400;
+const COIN_SIZE: u64 = 58;
 
 /// What the buyer pays. The output to the seller also has the satoshis of the token coin.
 #[derive(Clone, Copy, Debug)]
 pub enum Price<'a> {
-    Units { asset_id: &'a str, units: u64, invoice: &'a str },
-    Satoshis { to: &'a ScriptBuf, amount: u64 },
+    /// The coin `back` pays the fee, and the buyer gets the rest of it again. Another transaction with this coin ends the
+    /// exchange, and it moves no units.
+    Units { asset_id: &'a str, units: u64, invoice: &'a str, back: &'a Coin },
+    /// `from` are the coins that no open transaction spends.
+    Satoshis { to: &'a ScriptBuf, amount: u64, from: &'a [Coin] },
 }
 
 /// An exchange that the buyer builds.
@@ -58,6 +66,28 @@ fn recipient(invoice: &str, satoshis: u64, assignment: Assignment) -> Result<Rec
 /// The signatures of a PSBT cover every amount, so an output that somebody else names is good enough.
 fn options() -> Option<SignOptions> {
     Some(SignOptions { trust_witness_utxo: true, ..SignOptions::default() })
+}
+
+/// What the buyer pays beside the price: the fee, the output of the token, and one for the change of an asset. So the
+/// exchange needs no other output of the wallet.
+pub(crate) fn costs(fee_rate: u64) -> u64 {
+    EXCHANGE_SIZE.saturating_mul(fee_rate).saturating_add(2 * ASSET_VALUE)
+}
+
+/// The largest coins that pay this amount, and what is left of them.
+fn coins_for(amount: u64, from: &[Coin], fee_rate: u64) -> Result<(Vec<&Coin>, u64), Error> {
+    let mut all: Vec<_> = from.iter().collect();
+    all.sort_by_key(|coin| std::cmp::Reverse(coin.output.value));
+    let (mut needed, mut sum, mut taken) = (amount, 0u64, vec![]);
+    for coin in all {
+        sum = sum.saturating_add(coin.output.value.to_sat());
+        taken.push(coin);
+        if let Some(rest) = sum.checked_sub(needed) {
+            return Ok((taken, rest));
+        }
+        needed = needed.saturating_add(COIN_SIZE.saturating_mul(fee_rate));
+    }
+    Err(Error::InsufficientBitcoins { needed, available: sum })
 }
 
 impl Rgb {
@@ -118,55 +148,36 @@ impl Rgb {
         let (value, end) = (coin.output.value.to_sat(), now.saturating_add(RECEIVE_TIME));
         let own = recipient(invoice, ASSET_VALUE, Assignment::NonFungible)?;
         let mut to = HashMap::from([(token.to_owned(), vec![own])]);
-        let (mut inputs, mut outputs) = (vec![], vec![]);
-        match price {
-            Price::Units { asset_id, units, invoice } => {
+        let pay = |value, script_pubkey| TxOut { value: Amount::from_sat(value), script_pubkey };
+        let mut outputs = vec![];
+        let (coins, rest) = match price {
+            Price::Units { asset_id, units, invoice, back } => {
                 to.insert(asset_id.to_owned(), vec![recipient(invoice, value, Assignment::Fungible(units))?]);
+                (vec![back], back.output.value.to_sat().saturating_sub(costs(fee_rate)))
             }
-            Price::Satoshis { to: script, amount } => {
-                let pay =
-                    |value, script: &ScriptBuf| TxOut { value: Amount::from_sat(value), script_pubkey: script.clone() };
-                let (coins, sum) = self.coins_for(amount)?;
-                inputs.extend(coins.iter().map(|coin| coin.outpoint));
-                outputs.push(pay(value.saturating_add(amount), script));
-                if sum > amount {
-                    let own = self.address()?.parse::<bitcoin::Address<_>>().map_err(|_| WalletError::Address)?;
-                    outputs.push(pay(sum - amount, &own.assume_checked().script_pubkey()));
-                }
+            Price::Satoshis { to: script, amount, from } => {
+                outputs.push(pay(value.saturating_add(amount), script.clone()));
+                coins_for(amount.saturating_add(costs(fee_rate)), from, fee_rate)?
             }
+        };
+        // rgb-lib keeps a smaller rest in its own output
+        if rest >= LEAST_CHANGE {
+            let own = self.address()?.parse::<bitcoin::Address<_>>().map_err(|_| WalletError::Address)?;
+            outputs.push(pay(rest, own.assume_checked().script_pubkey()));
         }
         let part = Exchange {
             asset_id: token.to_owned(),
             outpoint: coin.outpoint,
             output: coin.output.clone(),
-            inputs,
+            inputs: coins.iter().map(|coin| coin.outpoint).collect(),
             outputs,
         };
         let begun = self.wallet.exchange_begin(online, to, part, fee_rate, confirmations, end)?;
         Ok(self.wallet.sign_psbt(begun.psbt, options())?)
     }
 
-    /// The largest coins in bitcoin that pay this amount alone, or with enough left for a change.
-    fn coins_for(&mut self, amount: u64) -> Result<(Vec<Coin>, u64), WalletError> {
-        let mut all = self.all_coins()?;
-        all.sort_by_key(|coin| std::cmp::Reverse(coin.output.value));
-        let (mut sum, mut taken) = (0u64, vec![]);
-        for coin in all {
-            if sum == amount || sum >= amount.saturating_add(LEAST_CHANGE) {
-                break;
-            }
-            sum = sum.saturating_add(coin.output.value.to_sat());
-            taken.push(coin);
-        }
-        if sum == amount || sum >= amount.saturating_add(LEAST_CHANGE) {
-            Ok((taken, sum))
-        } else {
-            Err(Error::InsufficientBitcoins { needed: amount.saturating_add(LEAST_CHANGE), available: sum }.into())
-        }
-    }
-
-    /// Adds the signatures of this wallet to a transaction that another wallet built and signed. `spent` are the outputs
-    /// that its inputs spend. It sends no request.
+    /// Adds the signatures of this wallet to a transaction that another wallet built and signed, and checks all of them.
+    /// `spent` are the outputs that its inputs spend. It sends no request.
     pub fn sign_exchange(&self, tx: &Transaction, spent: &[TxOut]) -> Result<Transaction, WalletError> {
         let mut unsigned = tx.clone();
         let witnesses: Vec<Witness> =
@@ -181,8 +192,7 @@ impl Rgb {
         }
         let signed = Psbt::from_str(&self.wallet.sign_psbt(psbt.to_string(), options())?);
         let signed = signed.map_err(|_| WalletError::Psbt)?;
-        let is_whole = signed.inputs.iter().all(|input| input.final_script_witness.is_some());
-        if is_whole { Ok(signed.extract_tx_unchecked_fee_rate()) } else { Err(WalletError::Psbt) }
+        signed.extract(&Secp256k1::verification_only()).map_err(|_| WalletError::Psbt)
     }
 
     /// The seller keeps the whole transaction: its token goes away. The same call again changes nothing.

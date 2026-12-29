@@ -17,7 +17,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use super::pays;
-use super::stand::{CONFIRMATIONS, Part, Payer, Paying, Stand, script};
+use super::stand::{CONFIRMATIONS, Part, Payer, Paying, Stand, address, script};
 
 /// The new coloured outputs of a buyer.
 const OUTPUTS: u8 = 5;
@@ -127,9 +127,10 @@ impl Buyer {
             Currency::Bitcoin => None,
         };
         let to = script_or_empty(&terms.pay_to, asset.is_some());
+        let from = self.rgb.all_coins().unwrap();
         let price = match &asset {
-            Some(asset_id) => Price::Units { asset_id, units: terms.amount, invoice: &terms.pay_to },
-            None => Price::Satoshis { to: &to, amount: terms.amount },
+            Some(asset_id) => Price::Units { asset_id, units: terms.amount, invoice: &terms.pay_to, back: &from[0] },
+            None => Price::Satoshis { to: &to, amount: terms.amount, from: &from },
         };
         let (token, coin, fee_rate) = (&terms.token, &held, terms.fee_rate);
         let order = ExchangeOrder { token, coin, invoice: &invoice, price, confirmations: 1, fee_rate };
@@ -150,6 +151,15 @@ impl Buyer {
         let sent = self.rgb.payment_to(&own).unwrap().unwrap();
         self.rgb.end_unsent(sent.batch).unwrap();
         assert_eq!(self.rgb.status(sent.batch).unwrap(), Some(TransferStatus::Failed));
+    }
+
+    /// Another transaction with the coins of the buyer in this exchange. Its fee is so high that the exchange cannot take
+    /// its place.
+    pub fn spends_again(&self, stand: &Stand, begun: &Begun, offer: &SignedOffer) -> Transaction {
+        let coins = begun.paying.transaction.input.iter().map(|input| input.previous_output);
+        let own = coins.filter(|coin| *coin != Terms::of(stand, offer).coin);
+        let own: Vec<_> = own.map(|coin| Coin::of(&stand.transaction(coin.txid), coin.vout).unwrap()).collect();
+        transaction_of(&self.rgb.send_on(&own, &script(&address(3)), 100).unwrap().unwrap()).unwrap()
     }
 
     /// The buyer has the transaction with every signature.

@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 pub mod buyer;
 pub mod office;
+pub mod person;
 pub mod stand;
 
 use std::fs;

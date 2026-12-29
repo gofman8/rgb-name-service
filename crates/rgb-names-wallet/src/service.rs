@@ -29,6 +29,8 @@ pub enum NoAnswer {
     Http(String),
     #[error("the answer has a wrong form")]
     Form,
+    #[error("the network refuses the transaction of the answer: {0}")]
+    Transaction(String),
 }
 
 impl From<HttpError> for NoAnswer {

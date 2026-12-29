@@ -74,8 +74,10 @@ pub struct Seller {
     places: HashMap<Txid, Place>,
     /// The offers whose refund can only go on with a new block or a new transfer file.
     resting: HashSet<Id>,
-    /// The clients of the exchanges that wait for their payment. A new start forgets them.
+    /// The clients of the exchanges that wait for their payment or its block. A new start forgets them.
     pub(crate) clients: HashMap<Id, IpAddr>,
+    /// The exchanges whose buyer has spent a coin elsewhere, with the newest block at the first look.
+    pub(crate) spent: HashMap<Id, u32>,
 }
 
 /// Notes an error, and the wallet asks again.
@@ -99,8 +101,8 @@ fn is_wrong_file(e: &RgbError) -> bool {
 
 impl Seller {
     pub fn new(shop: Arc<Shop>, ways: Ways, key: OwnKey, check: TransferCheck, desk: Desk, board: Board) -> Self {
-        let (held, places, resting, clients) = Default::default();
-        Seller { shop, ways, key, check, desk, board, held, tip: 0, seen: None, places, resting, clients }
+        let (held, places, resting, clients, spent) = Default::default();
+        Seller { shop, ways, key, check, desk, board, held, tip: 0, seen: None, places, resting, clients, spent }
     }
 
     pub fn held(&self) -> Arc<RwLock<Arc<Held>>> {
@@ -146,12 +148,12 @@ impl Seller {
 
     /// Nothing happens to the offer any more: its append or its refund stands deep in the chain. An append whose line
     /// does not count gets a refund too. An exchange is done if nobody can pay it any more, or if its payment stands deep
-    /// in the chain.
+    /// in the chain and the disk has the answer.
     fn is_done(&self, deal: &Deal) -> bool {
         let is_deep = |height: u32| self.tip >= height.saturating_add(u32::from(self.shop.confirmations));
         if deal.offer().is_exchange() {
             let facts = self.facts(deal, &self.board.status());
-            return !facts.holds_name() || facts.paid_at.is_some_and(is_deep);
+            return !facts.holds_name() || facts.said == Said::Yes && facts.paid_at.is_some_and(is_deep);
         }
         let block = match (&deal.entry.refund, &deal.entry.goes_back) {
             (Some(refund), _) => self.place(&refund.txid),
@@ -596,10 +598,13 @@ impl Seller {
     }
 
     /// Goes on behind a yes on the disk: the wallet takes the payment, the copy gets the wallet, and the network gets the
-    /// payment. The yes counts only then.
+    /// payment. The yes counts only then. An exchange can get a no only until the wallet gives the token away.
     pub(crate) fn send(&mut self, deal: &Arc<Deal>) -> Result<Arc<Deal>, SellerError> {
         let damaged = || SellerError::Other("the entry has no readable payment".into());
         let (tx, offer) = (deal.payment().ok_or_else(damaged)?, deal.offer());
+        if offer.is_exchange() && self.has_given(deal, tx.compute_txid())? {
+            return self.give_token(deal, &tx);
+        }
         if !self.is_sent(deal)? && node::newest(&self.desk.node)?.0 >= offer.pay_until {
             return self.set_answer(deal, Answer::No(No::Late.to_string()));
         }
@@ -609,7 +614,7 @@ impl Seller {
             return self.set_answer(deal, Answer::No(No::Consignment.to_string()));
         }
         if offer.is_exchange() {
-            self.give_token(deal, &tx)?;
+            return self.give_token(deal, &tx);
         }
         self.desk.backup()?;
         if !self.is_sent(deal)? {
@@ -647,7 +652,7 @@ impl Seller {
         Ok(found.filter(|found| found.is_taken() && found.txid == payment))
     }
 
-    fn set_answer(&mut self, deal: &Deal, answer: Answer) -> Result<Arc<Deal>, SellerError> {
+    pub(crate) fn set_answer(&mut self, deal: &Deal, answer: Answer) -> Result<Arc<Deal>, SellerError> {
         let mut entry = deal.entry.clone();
         if let Some(payment) = &mut entry.payment {
             payment.answer = answer;

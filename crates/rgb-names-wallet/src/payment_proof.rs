@@ -6,7 +6,7 @@ use std::fs;
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::base64::{Engine, engine::general_purpose::STANDARD};
 use bitcoin::block::Header;
-use bitcoin::{Address, BlockHash, OutPoint, ScriptBuf, Transaction, Txid};
+use bitcoin::{Address, BlockHash, OutPoint, Transaction, TxOut, Txid};
 use rgb_names::audit_log::{OfferKey, State, Tx};
 use rgb_names::offer::{Currency, Offer, OfferError, SignedOffer};
 use rgb_names_chain::chain::{Chain, ChainAt};
@@ -46,8 +46,8 @@ pub enum Paid {
     Consignment(String),
     /// A payment in bitcoin with its block proof.
     Bitcoin(OtherForm),
-    /// The transaction that moved the token from the registrar to its buyer, with its block proof. It has the signature
-    /// of the registrar, so the registrar had its price.
+    /// The transaction with the token of the registrar and the payment, with its block proof. The registrar signs it only
+    /// for its price.
     Exchange(OtherForm),
 }
 
@@ -239,23 +239,36 @@ impl Paid {
             proof.confirmations(tx.tx(), chain)?;
             Ok((tx.id(), proof.height))
         };
+        let address = || {
+            let address: Address<NetworkUnchecked> = offer.pay_to.parse().map_err(|_| ProofFault::Form)?;
+            let address = address.require_network(by.source.network()).map_err(|_| ProofFault::Form)?;
+            Ok::<_, ProofFault>(address.script_pubkey())
+        };
+        let invoice = || SaleInvoice::parse(&offer.pay_to)?.script.ok_or(ProofFault::NotPaid(offer.amount));
         match (self, &offer.currency) {
-            (Paid::Exchange(form), _) if offer.is_exchange() => {
+            (Paid::Exchange(form), currency) if offer.is_exchange() => {
                 let tx = form.read().ok_or(ProofFault::Form)?;
                 let label = offer.label.as_bytes();
                 let held = names.later.names.get(label).ok_or(ProofFault::NotTaken)?;
                 let token = names.token(label, held).ok().filter(|id| id.to_byte_array() == offer.token);
                 let mut inputs = tx.tx().input.iter();
-                let is_taken = inputs.any(|input| input.previous_output == held.first.first_coin);
-                if token.is_some() && is_taken { block_of(&tx) } else { Err(ProofFault::NotTaken) }
+                if token.is_none() || !inputs.any(|input| input.previous_output == held.first.first_coin) {
+                    return Err(ProofFault::NotTaken);
+                }
+                let (script, least) = match currency {
+                    Currency::Bitcoin => (address()?, offer.amount),
+                    Currency::Asset(_) => (invoice()?, 0),
+                };
+                // the output has the satoshis of the first coin too
+                let pays = |output: &TxOut| output.script_pubkey == script && output.value.to_sat() >= least;
+                if !tx.tx().output.iter().any(pays) {
+                    return Err(ProofFault::NotPaid(offer.amount));
+                }
+                block_of(&tx)
             }
             (Paid::Bitcoin(form), Currency::Bitcoin) => {
-                let tx = form.read().ok_or(ProofFault::Form)?;
-                let address: Address<NetworkUnchecked> = offer.pay_to.parse().map_err(|_| ProofFault::Form)?;
-                let address = address.require_network(by.source.network()).map_err(|_| ProofFault::Form)?;
-                let script = address.script_pubkey();
-                let pays =
-                    |output: &bitcoin::TxOut| output.script_pubkey == script && output.value.to_sat() == offer.amount;
+                let (tx, script) = (form.read().ok_or(ProofFault::Form)?, address()?);
+                let pays = |output: &TxOut| output.script_pubkey == script && output.value.to_sat() == offer.amount;
                 if !tx.tx().output.iter().any(pays) {
                     return Err(ProofFault::NotPaid(offer.amount));
                 }
@@ -265,9 +278,7 @@ impl Paid {
                 let file = tempfile::NamedTempFile::new().map_err(|_| ProofFault::Form)?;
                 let bytes = STANDARD.decode(text).map_err(|_| ProofFault::Form)?;
                 fs::write(file.path(), bytes).map_err(|_| ProofFault::Form)?;
-                let script: Option<ScriptBuf> = SaleInvoice::parse(&offer.pay_to)?.script;
-                let script = script.ok_or(ProofFault::NotPaid(offer.amount))?;
-                let (paid, young) = by.transfers.payment(file.path(), contract, &script, offer.amount)?;
+                let (paid, young) = by.transfers.payment(file.path(), contract, &invoice()?, offer.amount)?;
                 let txid = paid.ok_or(ProofFault::NotPaid(offer.amount))?;
                 let height = by.source.height(&txid, chain.newest())?.ok_or(ProofFault::Young { txid, found: 0 })?;
                 let height = u32::try_from(height).map_err(|_| ProofFault::Form)?;
@@ -327,11 +338,14 @@ fn promise(offer: &Offer, logs: &LogFiles, names: &Names, chain: &ChainAt) -> Re
 
 #[cfg(test)]
 mod tests {
+    use bitcoin::address::NetworkUnchecked;
     use bitcoin::hex::DisplayHex;
-    use rgb_names::audit_log::Line;
+    use bitcoin::{Address, Amount, ScriptBuf, TxIn, absolute, transaction};
+    use rgb_names::audit_log::{FirstCoin, Line};
     use rgb_names::token::sold_token_id;
-    use rgb_names_testkit::registrar::Takes;
-    use rgb_names_testkit::{NETWORK, Registrar, TestSource, entry, first_coin, regtest_rules, sale};
+    use rgb_names_check::holds;
+    use rgb_names_testkit::registrar::{Takes, key_pair};
+    use rgb_names_testkit::{NETWORK, OFFER_KEY, Registrar, TestSource, entry, first_coin, regtest_rules, sale};
 
     use super::*;
 
@@ -421,6 +435,56 @@ mod tests {
         let copy = registrar.log_files();
         registrar.append(&[entry(&[sale("dora", 4, END)])]);
         assert_eq!(look(&mut registrar, &copy, UNTIL + 4), Promise::Missing);
+    }
+
+    /// The transaction of an exchange spends the first coin of the token. Only its output shows that it pays the price.
+    #[test]
+    fn an_exchange_without_the_price_proves_nothing() {
+        const PRICE: u64 = 900_000;
+        let address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+        let to = address.parse::<Address<NetworkUnchecked>>().unwrap().assume_checked().script_pubkey();
+        let elsewhere = ScriptBuf::from_bytes([&[0x51, 0x20][..], &[8; 32]].concat());
+        let look = |satoshis, script_pubkey: &ScriptBuf| {
+            let mut registrar = registrar();
+            let first_coin = registrar.chain.coin(TxOut { value: Amount::from_sat(1_000), script_pubkey: to.clone() });
+            let first = FirstCoin { first_coin, time: NOW as i64, random_number: 1 };
+            registrar.append(&[entry(&[Line::Sale { label: "alice".into(), first, end: END }])]);
+            registrar.append(&[entry(&[sale("bob", 3, END)])]);
+            let root = registrar.root().to_byte_array();
+            let offer = Offer {
+                root,
+                label: "alice".into(),
+                token: sold_token_id(&root, NETWORK, "alice", &first).unwrap(),
+                end: END,
+                currency: Currency::Bitcoin,
+                amount: PRICE,
+                pay_to: address.into(),
+                refund: None,
+                pay_until: UNTIL + 1,
+                append_until: UNTIL,
+                promise: None,
+            };
+            let input = TxIn { previous_output: first_coin, ..Default::default() };
+            let output = TxOut { value: Amount::from_sat(satoshis), script_pubkey: script_pubkey.clone() };
+            let (version, lock_time) = (transaction::Version::TWO, absolute::LockTime::ZERO);
+            let tx = Transaction { version, lock_time, input: vec![input], output: vec![output] };
+            registrar.chain.mine_these(std::slice::from_ref(&tx)).unwrap();
+            registrar.chain.mine_to(UNTIL + 2);
+            let block = registrar.chain.proof(&tx.compute_txid());
+            let proof = PaymentProof {
+                offer: offer.sign(&key_pair(OFFER_KEY)).unwrap().write(),
+                payment: Paid::Exchange(OtherForm::from(&Tx::new(tx, block))),
+            };
+            let (source, logs) = (TestSource::new(&registrar.chain), registrar.log_files());
+            let (network, electrum) = (rgb_lib::BitcoinNetwork::Regtest, "127.0.0.1:1".into());
+            let transfers = TransferCheck { network, electrum, chains: [].into(), confirmations: 1 };
+            proof.check(&PaymentCheck { source: &source, logs: &logs, transfers }, NOW).map(|proved| proved.promise)
+        };
+        let good = look(PRICE, &to);
+        let wrong = [look(PRICE - 1, &to), look(PRICE, &elsewhere)];
+        let is_refused = |found: &Result<_, ProofFault>| matches!(found, Err(ProofFault::NotPaid(PRICE)));
+        let is_good = matches!(good, Ok(Promise::Kept(_))) && wrong.iter().all(is_refused);
+        holds("REQ-139", "exchange-without-the-price-refused", is_good, format!("{good:?}; {wrong:?}"));
     }
 
     #[test]

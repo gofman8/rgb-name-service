@@ -140,6 +140,12 @@ pub enum WalletError {
     /// The wallet has too few free units of an asset. `sent` means that every open transfer of it is in the mempool.
     #[error("only {free} units of this asset can be sent now{}", waiting_units(*waiting, *sent))]
     Units { free: u64, waiting: u64, sent: bool },
+    /// The coin can pay for the transaction that takes a payment in units back.
+    #[error(
+        "a purchase in units also needs one bitcoin coin of at least {needed} sat that nothing else uses, and the \
+         largest one has {largest} sat"
+    )]
+    BackCoin { needed: u64, largest: u64 },
     #[error("the settings of the wallet have no RGB proxy")]
     NoProxy,
     #[error("the wallet has no free coloured output: advance its work, which creates one, and repeat the call")]

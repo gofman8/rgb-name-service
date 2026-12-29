@@ -1,0 +1,399 @@
+//! Two holders exchange a name for its price without the registrar, and one of them cheats. Real wallets do it on a
+//! made-up chain.
+mod common;
+
+use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
+use bitcoin::{Transaction, Txid};
+use common::Lab;
+use common::person::{COIN, Person, confirm, give_names, give_units, spent, step, transaction, units};
+use common::stand::{Payer, address};
+use rgb_lib::{ConsignmentExt, FileContent};
+use rgb_names::clock::now;
+use rgb_names::offer::Currency;
+use rgb_names::root::ChainNet;
+use rgb_names::token::{Sale, sold_token};
+use rgb_names_check::{equal, holds};
+use rgb_names_wallet::rgb::Rgb;
+use rgb_names_wallet::rgb::exchange::{ExchangeOrder, Price};
+use rgb_names_wallet::rgb::sale::{PaymentOrder, transaction_of};
+use rgb_names_wallet::transactions::Coin;
+use rgb_names_wallet::{
+    AskRequest, BuyRequest, Deed, End, NamePayment, News, PaymentFile, SaleFault, SaleFile, Wait, Wallet, WalletError,
+};
+use rgbstd::ContractId;
+
+/// The units of each buyer.
+const STOCK: u64 = 500;
+/// The rest of the term of each name.
+const TERM: u32 = 90;
+
+/// Anna holds names, and the others have units of the asset of the payer.
+struct World {
+    lab: Lab,
+    payer: Payer,
+    anna: Person,
+    firsts: Vec<Sale>,
+    others: Vec<Person>,
+}
+
+impl World {
+    fn new(names: &[&str], others: usize) -> Self {
+        Self::with_amounts(names, others, &[STOCK])
+    }
+
+    /// Each buyer has these amounts of units on outputs of their own.
+    fn with_amounts(names: &[&str], others: usize, amounts: &[u64]) -> Self {
+        let mut lab = Lab::new(100, 2);
+        let root = lab.log().id();
+        let mut payer = Payer::new(&lab.core);
+        let person = || Person::new(&lab.core, root, None, vec![]);
+        let (anna, others) = (person(), (0..others).map(|_| person()).collect::<Vec<_>>());
+        give_units(&lab.core, &mut payer, &others.iter().collect::<Vec<_>>(), amounts);
+        let firsts = give_names(&mut lab, &anna, names, TERM);
+        others.iter().for_each(|other| other.learn_log(&lab));
+        World { lab, payer, anna, firsts, others }
+    }
+
+    fn units(&self) -> Currency {
+        Currency::Asset(self.payer.asset().parse::<ContractId>().unwrap().to_byte_array())
+    }
+
+    /// The transaction waits for a block or has one.
+    fn has(&self, txid: &Txid) -> bool {
+        transaction(&self.lab.core, txid).is_some()
+    }
+
+    /// The transactions of three steps of each wallet get their confirmations. Gives the news of all steps.
+    fn settle<const N: usize>(&self, mut wallets: [&mut Wallet; N]) -> [Vec<News>; N] {
+        let mut news = wallets.each_mut().map(|wallet| step(wallet));
+        for _ in 0..3 {
+            confirm(&self.lab.core);
+            wallets.iter_mut().zip(&mut news).for_each(|(wallet, news)| news.extend(step(wallet)));
+        }
+        news
+    }
+
+    /// The seller signs the payment with the keys of the wallet, which does not know it.
+    fn signed_late(&self, payment: &PaymentFile) -> Transaction {
+        let tx = &payment.transaction;
+        self.anna.rgb().sign_exchange(tx, &spent(&self.lab.core, tx)).unwrap()
+    }
+}
+
+fn ask(wallet: &mut Wallet, name: &str, currency: Currency, amount: u64, blocks: u32) -> SaleFile {
+    wallet.offer_name(name, &AskRequest { currency, amount, blocks }, now()).unwrap()
+}
+
+/// The buyer pays each price in this currency.
+fn buy(wallet: &mut Wallet, file: &SaleFile, currency: Currency) -> Result<NamePayment, WalletError> {
+    buy_at(2, wallet, file, currency)
+}
+
+fn buy_at(rate: u64, wallet: &mut Wallet, file: &SaleFile, currency: Currency) -> Result<NamePayment, WalletError> {
+    wallet.buy_name(file, &BuyRequest { currency, at_most: u64::MAX, fee_rate: Some(rate) }, now())
+}
+
+fn holds_name(wallet: &mut Wallet, name: &str) -> bool {
+    wallet.status(now()).unwrap().iter().any(|status| status.label == name && status.own.is_some())
+}
+
+/// A buyer whose program does what the wallet does not.
+struct Cheat<'a> {
+    person: &'a Person,
+    rgb: Rgb,
+    asset: String,
+}
+
+impl<'a> Cheat<'a> {
+    fn new(world: &'a World, person: &'a Person) -> Self {
+        Cheat { person, rgb: person.rgb(), asset: world.payer.asset() }
+    }
+
+    /// A usual transfer to an invoice. It gets its confirmations.
+    fn pay(&mut self, world: &World, invoice: &str, units: u64) {
+        let order =
+            PaymentOrder { asset_id: &self.asset, units, invoice, confirmations: 1, fee_rate: 2, at_once: true };
+        let signed = self.rgb.begin_payment(&order, now()).unwrap();
+        self.rgb.end_payment(&signed).unwrap();
+        confirm(&world.lab.core);
+        self.rgb.refresh().unwrap();
+    }
+
+    /// The payment in units for the file, as the wallet builds it.
+    fn exchange(&mut self, world: &World, file: &SaleFile, first: &Sale) -> PaymentFile {
+        // the wallet ends a payment that it does not know in the same way
+        for batch in self.rgb.open_exchanges().unwrap().into_keys() {
+            self.rgb.end_unsent(batch).unwrap();
+        }
+        let token = sold_token(&file.root, ChainNet::BitcoinRegtest, &file.name, first).unwrap();
+        let path = self.person.folder.path().join("token.rgb");
+        let mut content = vec![];
+        token.save(&mut content).unwrap();
+        std::fs::write(&path, content).unwrap();
+        if !self.rgb.knows(token.contract_id()).unwrap() {
+            self.rgb.import_contract(&path).unwrap();
+        }
+        let (invoice, _) = self.rgb.any_invoice(1, now()).unwrap();
+        let parent = transaction(&world.lab.core, &file.coin.txid).unwrap();
+        let (coin, coins) = (Coin::of(&parent, file.coin.vout).unwrap(), self.rgb.coins().unwrap());
+        let units = file.amount.parse().unwrap();
+        let price = Price::Units { asset_id: &self.asset, units, invoice: &file.pay_to, back: &coins[0] };
+        let token = token.contract_id().to_string();
+        let order =
+            ExchangeOrder { token: &token, coin: &coin, invoice: &invoice, price, confirmations: 1, fee_rate: 2 };
+        let signed = self.rgb.begin_exchange(&order, now()).unwrap();
+        self.rgb.end_payment(&signed).unwrap();
+        let transaction = transaction_of(&signed).unwrap();
+        let transfer = self.rgb.exchange_file(&self.asset, &transaction.compute_txid()).unwrap();
+        let transfer = Some(BASE64_STANDARD.encode(transfer));
+        PaymentFile { root: file.root, name: file.name.clone(), transaction, transfer }
+    }
+}
+
+/// rgb-lib takes only the first transfer to an invoice, so the seller looks at it before the name leaves.
+#[test]
+fn another_transfer_to_the_invoice_keeps_the_name() {
+    let world = World::new(&["alpha", "beta", "gamma"], 2);
+    let (ben, carla, currency) = (&world.others[0], &world.others[1], world.units());
+    let mut seller = world.anna.wallet();
+    let [alpha, beta, gamma] =
+        [("alpha", 100), ("beta", 100), ("gamma", 10)].map(|(name, price)| ask(&mut seller, name, currency, price, 60));
+
+    let mut cheat = Cheat::new(&world, ben);
+    cheat.pay(&world, &alpha.pay_to, 1);
+    cheat.pay(&world, &beta.pay_to, 1);
+    let payment = cheat.exchange(&world, &alpha, &world.firsts[0]);
+    let refused = seller.sign_sale(&payment, now());
+    let is_kept = !world.has(&payment.transaction.compute_txid()) && holds_name(&mut seller, "alpha");
+    let is_refused = refused == Err(SaleFault::UsedInvoice.into());
+    let fact = format!("{refused:?}, kept: {is_kept}, units: {:?}", units(&seller));
+    holds("REQ-137", "invoice-with-another-transfer-keeps-the-name", is_refused && is_kept, fact);
+    drop(cheat);
+
+    // the transfer file of one sale has the transfer to the invoice of the other one in its history
+    let mut cheat = Cheat::new(&world, ben);
+    let sent = seller.sign_sale(&cheat.exchange(&world, &gamma, &world.firsts[2]), now());
+    let [news] = world.settle([&mut seller]);
+    let mut buyer = carla.wallet();
+    let honest = buy(&mut buyer, &beta, currency).unwrap();
+    let refused = seller.sign_sale(&honest.file, now());
+    let is_kept = !world.has(&honest.file.transaction.compute_txid()) && holds_name(&mut seller, "beta");
+    let is_refused = refused == Err(SaleFault::UsedInvoice.into());
+    let fact = format!("gamma: {sent:?}, {news:?}; beta: {refused:?}, kept: {is_kept}, units: {:?}", units(&seller));
+    holds("REQ-137", "invoice-of-another-sale-keeps-the-name", is_refused && is_kept, fact);
+
+    // the honest buyer takes the money back and pays the next file
+    assert_eq!(buyer.give_up("beta"), Ok(false));
+    let [back] = world.settle([&mut buyer]);
+    let beta = ask(&mut seller, "beta", currency, 100, 60);
+    let before = units(&seller);
+    let paid = buy(&mut buyer, &beta, currency).unwrap();
+    let sold = seller.sign_sale(&paid.file, now());
+    let news = world.settle([&mut seller, &mut buyer]);
+    let is_paid = (units(&seller).0, units(&buyer)) == (before.0 + 100, (STOCK - 100, STOCK - 100));
+    let is_moved = holds_name(&mut buyer, "beta") && !holds_name(&mut seller, "beta");
+    let fact = format!("{back:?}; {sold:?}; {news:?}; seller {:?}, buyer {:?}", units(&seller), units(&buyer));
+    holds("REQ-137", "new-file-sells-the-name", is_paid && is_moved, fact);
+}
+
+/// The money of a payment that the seller does not sign comes back without a call of the user.
+#[test]
+fn an_unsigned_payment_comes_back() {
+    let world = World::new(&["alpha", "beta"], 1);
+    let (mut seller, mut buyer) = (world.anna.wallet(), world.others[0].wallet());
+    let core = &world.lab.core;
+    let before = (buyer.balance().unwrap(), units(&buyer));
+    let currencies = [("alpha", Currency::Bitcoin, 90_000), ("beta", world.units(), 80)];
+    let mut open = vec![];
+    for (name, currency, price) in currencies {
+        let file = ask(&mut seller, name, currency, price, 5);
+        open.push((file.clone(), buy(&mut buyer, &file, currency).unwrap()));
+    }
+    let waits = step(&mut buyer);
+    let is_waiting = open.iter().all(|(file, _)| waits.contains(&News::Waits(Wait::Seller { until: file.until })));
+    core.mine_to(open[1].0.until);
+    let taken = step(&mut buyer);
+    let sent = core.waiting();
+    let fees: u64 = sent.iter().map(|tx| core.fee(&tx.compute_txid()).unwrap().0).sum();
+    drop(seller);
+    let mut is_back = is_waiting && sent.len() == 2;
+    let mut late = vec![];
+    for (_, paid) in &open {
+        let txid = paid.file.transaction.compute_txid();
+        is_back &= taken.contains(&News::Waits(Wait::Unsigned(txid)));
+        late.push(core.send(&world.signed_late(&paid.file)));
+    }
+    is_back &= late.iter().all(Result::is_err);
+    let [news] = world.settle([&mut buyer]);
+    for (_, paid) in &open {
+        is_back &= news.contains(&News::Ended(End::Unsigned(paid.file.transaction.compute_txid())));
+    }
+    is_back &= sent.iter().all(|tx| news.contains(&News::Did(Deed::Back(tx.compute_txid()))));
+    let after = (buyer.balance().unwrap(), units(&buyer));
+    is_back &= after.0.confirmed + fees == before.0.confirmed && after.1 == before.1;
+    let fact = format!("{waits:?}; {taken:?}; {late:?}; {news:?}; {before:?}, fees {fees}, {after:?}");
+    holds("REQ-138", "unsigned-payment-comes-back", is_back, fact);
+
+    // both can try it again
+    let mut seller = world.anna.wallet();
+    for (name, currency, price) in currencies {
+        let file = ask(&mut seller, name, currency, price, 20);
+        let paid = buy(&mut buyer, &file, currency).unwrap();
+        seller.sign_sale(&paid.file, now()).unwrap();
+    }
+    let news = world.settle([&mut seller, &mut buyer]);
+    let is_moved = ["alpha", "beta"].map(|name| holds_name(&mut buyer, name) && !holds_name(&mut seller, name));
+    assert_eq!((is_moved, units(&buyer)), ([true; 2], (STOCK - 80, STOCK - 80)), "{news:?}");
+}
+
+/// Until the transaction that takes the money back has a block, the seller can still sign. Then the buyer has the name.
+#[test]
+fn a_late_signature_still_gives_the_name() {
+    let world = World::new(&["alpha", "beta"], 1);
+    let (mut seller, mut buyer) = (world.anna.wallet(), world.others[0].wallet());
+    let core = &world.lab.core;
+    let mut open = vec![];
+    for (name, currency, price) in [("alpha", Currency::Bitcoin, 90_000), ("beta", world.units(), 80)] {
+        let file = ask(&mut seller, name, currency, price, 5);
+        open.push(buy(&mut buyer, &file, currency).unwrap());
+    }
+    drop(seller);
+    let before = buyer.balance().unwrap();
+    core.mine_to(open[1].until);
+    let taken = step(&mut buyer);
+    assert_eq!(core.waiting().len(), 2, "{taken:?}");
+    let late: Vec<_> = open.iter().map(|paid| world.signed_late(&paid.file)).collect();
+    core.mine_these(&late);
+    let mut news = step(&mut buyer);
+    for _ in 0..3 {
+        confirm(core);
+        news.extend(step(&mut buyer));
+    }
+    let is_moved = ["alpha", "beta"].map(|name| holds_name(&mut buyer, name)) == [true; 2];
+    let after = buyer.balance().unwrap();
+    let is_paid = units(&buyer) == (STOCK - 80, STOCK - 80) && buyer.state().sends.is_empty();
+    // the wallet forgets that it took the payments back
+    let is_quiet = news.iter().all(|news| !matches!(news, News::Failed(_) | News::Ended(_)));
+    let fact = format!("{before:?}, {after:?}, units {:?}; {taken:?}; {news:?}", units(&buyer));
+    holds("REQ-138", "late-signature-gives-the-name", is_moved && is_paid && is_quiet, fact);
+}
+
+#[test]
+fn two_purchases_spend_other_coins() {
+    let world = World::new(&["alpha", "beta"], 1);
+    let (mut seller, mut buyer) = (world.anna.wallet(), world.others[0].wallet());
+    let paid = ["alpha", "beta"].map(|name| {
+        let file = ask(&mut seller, name, Currency::Bitcoin, 20_000, 20);
+        buy(&mut buyer, &file, Currency::Bitcoin)
+    });
+    let [Ok(first), Ok(second)] = paid else {
+        return holds("REQ-136", "two-purchases-spend-other-coins", false, format!("{paid:?}"));
+    };
+    let paid = [first, second];
+    let inputs = |tx: &Transaction| tx.input.iter().map(|input| input.previous_output).collect::<Vec<_>>();
+    let sent = buyer.send(&address(77), COIN, Some(3), now()).unwrap();
+    let bought = paid.each_ref().map(|paid| inputs(&paid.file.transaction));
+    let all: Vec<_> = bought.iter().flatten().chain(&inputs(&sent.tx)).copied().collect();
+    let is_other = all.iter().collect::<std::collections::BTreeSet<_>>().len() == all.len();
+    let signed = paid.each_ref().map(|paid| seller.sign_sale(&paid.file, now()).is_ok());
+    let news = world.settle([&mut seller, &mut buyer]);
+    let has = ["alpha", "beta"].map(|name| holds_name(&mut buyer, name));
+    let is_good = is_other && signed == [true; 2] && has == [true; 2] && world.has(&sent.txid());
+    let fact = format!("{bought:?} and {:?}; signed {signed:?}, bought {has:?}; {news:?}", inputs(&sent.tx));
+    holds("REQ-136", "two-purchases-spend-other-coins", is_good, fact);
+}
+
+/// The program stops after rgb-lib has reserved the units and before the wallet has written the purchase.
+#[test]
+fn a_stopped_purchase_frees_its_units() {
+    let world = World::new(&["alpha"], 1);
+    let (ben, currency) = (&world.others[0], world.units());
+    let mut seller = world.anna.wallet();
+    let file = ask(&mut seller, "alpha", currency, STOCK, 60);
+    Cheat::new(&world, ben).exchange(&world, &file, &world.firsts[0]);
+    let mut buyer = ben.wallet();
+    let stopped = units(&buyer);
+    let news = step(&mut buyer);
+    let freed = units(&buyer);
+    drop(buyer);
+    Cheat::new(&world, ben).exchange(&world, &file, &world.firsts[0]);
+    let mut buyer = ben.wallet();
+    let paid = buy(&mut buyer, &file, currency).map(|paid| paid.file.transaction.compute_txid());
+    let fact = format!("{stopped:?}, after a step {freed:?}, {news:?}; a new purchase: {paid:?}");
+    let is_free = stopped.1 == 0 && freed == (STOCK, STOCK) && paid.is_ok();
+    holds("REQ-136", "stopped-purchase-frees-its-units", is_free, fact);
+}
+
+#[test]
+fn a_false_signature_of_the_buyer_is_refused() {
+    let world = World::new(&["alpha"], 1);
+    let (mut seller, mut buyer) = (world.anna.wallet(), world.others[0].wallet());
+    let file = ask(&mut seller, "alpha", Currency::Bitcoin, 20_000, 20);
+    let good = buy(&mut buyer, &file, Currency::Bitcoin).unwrap().file;
+    let mut wrong = good.clone();
+    let place = wrong.transaction.input.iter().position(|input| !input.witness.is_empty()).unwrap();
+    let mut signature = wrong.transaction.input[place].witness.to_vec();
+    signature[0][5] ^= 1;
+    wrong.transaction.input[place].witness = signature.into();
+    let found = [&wrong, &good].map(|file| seller.sign_sale(file, now()).map(|sent| sent.txid));
+    let expected = [Err(SaleFault::Signature.into()), Ok(good.transaction.compute_txid())];
+    equal("REQ-137", "false-signature-of-the-buyer-refused", &found, &expected, format!("{found:?}"));
+}
+
+/// The wallet needs a coin for the transaction that takes the units back, so it says before the purchase what is
+/// missing.
+#[test]
+fn a_purchase_needs_bitcoin_for_its_fee() {
+    let world = World::new(&["alpha"], 1);
+    let (mut seller, mut buyer) = (world.anna.wallet(), world.others[0].wallet());
+    let all = buyer.balance().unwrap().confirmed;
+    let file = ask(&mut seller, "alpha", Currency::Bitcoin, all, 60);
+    let missing = buy(&mut buyer, &file, Currency::Bitcoin).map(|paid| paid.file.transaction.compute_txid());
+    let says = format!("{all} sat do not pay the ");
+    let is_told = missing.as_ref().is_err_and(|why| why.to_string().starts_with(&says));
+    holds("REQ-136", "missing-fee-said-first", is_told, format!("{missing:?}"));
+
+    let currency = world.units();
+    let file = ask(&mut seller, "alpha", currency, STOCK, 60);
+    // the fee of this rate needs more than each coin has
+    let missing = buy_at(200, &mut buyer, &file, currency).map(|paid| paid.file.transaction.compute_txid());
+    let left = units(&buyer);
+    let paid = buy(&mut buyer, &file, currency).map(|paid| paid.file.transaction.compute_txid());
+    let is_told = matches!(missing, Err(WalletError::BackCoin { needed, largest }) if needed > COIN && largest == COIN);
+    let fact = format!("{missing:?}, then {left:?} units; at a lower rate {paid:?}");
+    holds("REQ-136", "missing-bitcoin-coin-said-first", is_told && left == (STOCK, STOCK) && paid.is_ok(), fact);
+}
+
+/// The plain coins of the buyer pay the fee and the new outputs. So a purchase needs no other transaction before it,
+/// and none of the free outputs for assets.
+#[test]
+fn a_purchase_needs_no_other_transaction() {
+    let small = [STOCK / 5; 5];
+    let world = World::with_amounts(&["alpha", "beta", "gamma"], 1, &small);
+    let (core, in_units) = (&world.lab.core, world.units());
+    let (mut seller, mut buyer) = (world.anna.wallet(), world.others[0].wallet());
+    let mut found = vec![];
+    for (name, currency, price) in [("alpha", Currency::Bitcoin, 20_000), ("beta", in_units, small[0])] {
+        let file = ask(&mut seller, name, currency, price, 20);
+        let paid = buy_at(20, &mut buyer, &file, currency).unwrap();
+        found.push((paid.file.transaction.input.len(), core.waiting().len()));
+        seller.sign_sale(&paid.file, now()).unwrap();
+        world.settle([&mut seller, &mut buyer]);
+        assert!(holds_name(&mut buyer, name), "{name}");
+    }
+    // the coin with the token, one plain coin, and one with units
+    let expected = [(2, 0), (3, 0)];
+    equal("REQ-136", "plain-coins-pay-the-fee", &found[..], &expected[..], format!("{found:?}"));
+
+    // each small output with units costs more than its satoshis pay
+    let file = ask(&mut seller, "gamma", in_units, 4 * small[0], 20);
+    let paid = buy_at(50, &mut buyer, &file, in_units).map(|paid| paid.file);
+    let more = core.waiting().len();
+    core.mine();
+    let signed = paid.as_ref().map(|paid| seller.sign_sale(paid, now()).map(|_| ()));
+    let news = world.settle([&mut seller, &mut buyer]);
+    let left = (units(&seller).0, units(&buyer).0);
+    let is_good = more == 1 && signed == Ok(Ok(())) && holds_name(&mut buyer, "gamma") && left == (STOCK, 0);
+    let fact = format!("{more} transaction for a new output, {signed:?}, {left:?}; {news:?}");
+    holds("REQ-136", "price-on-many-small-outputs-paid", is_good, fact);
+}

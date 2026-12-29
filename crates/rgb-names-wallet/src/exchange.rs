@@ -4,19 +4,19 @@
 use std::collections::HashSet;
 
 use bitcoin::address::NetworkUnchecked;
-use bitcoin::{Address, FeeRate, OutPoint, ScriptBuf, Transaction};
+use bitcoin::{Address, FeeRate, OutPoint, ScriptBuf, Transaction, Txid};
 use rgb_lib::{Error, TransferStatus};
 use rgb_names::offer::Currency;
 use rgb_names::token::Sale;
-use rgb_names_chain::SourceError;
-use rgb_names_verify::logs::Names;
+use rgb_names_chain::{SourceError, at_one_tip};
+use rgb_names_verify::logs::{Names, Says};
 
-use crate::buy::{output_value, transfer_file};
+use crate::buy::{last_block, output_value, transfer_file};
 use crate::error::WalletError;
 use crate::order::{Answer, Asked, Entry, Offered, Order, PaidFrom, Payment, append_of, entry};
 use crate::report::{Deed, End, News, Wait};
 use crate::rgb::check::{SaleInvoice, asset_id};
-use crate::rgb::exchange::{ExchangeOrder, Price};
+use crate::rgb::exchange::{ExchangeOrder, Price, costs};
 use crate::rgb::sale::Sent;
 use crate::service::{NoAnswer, Said};
 use crate::store::write_file;
@@ -31,6 +31,20 @@ fn recipient(invoice: &str) -> Result<String, WalletError> {
 fn wait(news: &mut Vec<News>, wait: Wait) -> Result<bool, WalletError> {
     news.push(News::Waits(wait));
     Ok(false)
+}
+
+/// True if each input has a signature. Only the network shows if it is a good one.
+pub(crate) fn is_whole(tx: &Transaction) -> bool {
+    tx.input.iter().all(|input| !input.witness.is_empty())
+}
+
+/// The smallest coin that pays the fee of an exchange in units, and also of the transaction which takes it back. It stays
+/// locked until the exchange ends.
+fn back_coin(coins: &[Coin], rate: FeeRate) -> Result<&Coin, WalletError> {
+    let (needed, value) = (2 * output_value(rate), |coin: &&Coin| coin.output.value.to_sat());
+    let good = coins.iter().filter(|coin| value(coin) >= needed).min_by_key(value);
+    let largest = coins.iter().map(|coin| value(&coin)).max().unwrap_or_default();
+    good.ok_or(WalletError::BackCoin { needed, largest })
 }
 
 /// An exchange in which this wallet pays.
@@ -49,6 +63,17 @@ pub(crate) struct Trade<'a> {
 }
 
 impl Wallet {
+    /// Fails if the wallet has too little for this price in an exchange and for its fee.
+    pub(crate) fn check_exchange(&mut self, currency: &Currency, price: u64, rate: FeeRate) -> Result<(), WalletError> {
+        match currency {
+            Currency::Bitcoin => self.check_money(currency, price.saturating_add(costs(whole(rate)))),
+            Currency::Asset(_) => {
+                self.check_money(currency, price)?;
+                back_coin(&self.free_coins()?, rate).map(|_| ())
+            }
+        }
+    }
+
     /// Waits for the final entry and signs the payment. Without the signature of the registrar nobody can send it.
     pub(crate) fn pay_exchange(
         &mut self,
@@ -70,11 +95,14 @@ impl Wallet {
         }
         match found {
             Entry::Final => {}
-            Entry::Works | Entry::Waiting => return wait(news, Wait::Written { until: offer.pay_until }),
+            Entry::Works | Entry::Waiting => return wait(news, Wait::Written { until: last_block(order, offer) }),
             Entry::Missing => return wait(news, Wait::Entry { until: offer.append_until }),
             wrong => return wait(news, Wait::WrongEntry(wrong)),
         }
-        let held = names.now.names.get(offer.label.as_bytes()).ok_or(WalletError::Psbt)?;
+        let held = match names.says(offer.label.as_bytes()) {
+            Says::Held(held) => held,
+            says => return wait(news, Wait::Log(says)),
+        };
         self.before_moving(now)?;
         let trade = Trade {
             label: &offer.label,
@@ -143,27 +171,30 @@ impl Wallet {
         match currency {
             Currency::Asset(contract) => asset = Some(asset_id(contract)),
             Currency::Bitcoin => {
-                self.free_unknown_payments()?;
                 let address: Address<NetworkUnchecked> = pay_to.parse().map_err(|_| WalletError::Address)?;
                 to = address.assume_checked().script_pubkey();
             }
         }
-        let price = match &asset {
-            Some(asset_id) => Price::Units { asset_id, units: amount, invoice: pay_to },
-            None => Price::Satoshis { to: &to, amount },
+        let confirmations = self.depth_for_rgb();
+        let build = |wallet: &mut Self, from: &[Coin]| {
+            let price = match &asset {
+                Some(asset_id) => {
+                    Price::Units { asset_id, units: amount, invoice: pay_to, back: back_coin(from, rate)? }
+                }
+                None => Price::Satoshis { to: &to, amount, from },
+            };
+            let fee_rate = whole(rate);
+            let order = ExchangeOrder { token: &token, coin: &coin, invoice: own, price, confirmations, fee_rate };
+            wallet.rgb.begin_exchange(&order, now)
         };
-        let order = ExchangeOrder {
-            token: &token,
-            coin: &coin,
-            invoice: own,
-            price,
-            confirmations: self.depth_for_rgb(),
-            fee_rate: whole(rate),
-        };
-        let psbt = match self.rgb.begin_exchange(&order, now) {
+        self.free_unknown_payments()?;
+        let coins = self.free_coins()?;
+        let psbt = match build(self, &coins) {
+            // many small outputs with units do not pay for their own size
             Err(WalletError::Rgb(Error::InsufficientAllocationSlots)) => {
                 self.make_outputs(1, output_value(rate), false, rate)?;
-                self.rgb.begin_exchange(&order, now)
+                let coins = self.free_coins_and_change()?;
+                build(self, &coins)
             }
             begun => begun,
         };
@@ -185,12 +216,33 @@ impl Wallet {
         Ok(())
     }
 
-    /// The transaction with every signature, if the registrar gave one for this exchange.
-    pub(crate) fn whole_exchange(said: &Said, payment: &Payment) -> Result<Transaction, NoAnswer> {
-        let is_whole = |tx: &&Transaction| {
-            tx.compute_txid() == payment.txid && tx.input.iter().all(|input| !input.witness.is_empty())
+    /// The transaction of a yes, which the network has now. A yes without a good one says nothing.
+    pub(crate) fn send_whole(
+        &mut self,
+        said: &Said,
+        payment: &Payment,
+        now: u64,
+    ) -> Result<Result<Transaction, NoAnswer>, WalletError> {
+        let is_it = |tx: &&Transaction| tx.compute_txid() == payment.txid && is_whole(tx);
+        let Some(tx) = said.transaction.as_ref().filter(is_it) else { return Ok(Err(NoAnswer::Form)) };
+        let sent = self.send_exchange(tx, now)?;
+        Ok(sent.map(|()| tx.clone()).map_err(|why| NoAnswer::Transaction(why.to_string())))
+    }
+
+    /// Sends the whole transaction of an exchange. The inner error says why the network refuses it.
+    pub(crate) fn send_exchange(&mut self, tx: &Transaction, now: u64) -> Result<Result<(), WalletError>, WalletError> {
+        let why = match self.broadcast(tx) {
+            Err(why @ WalletError::Source(SourceError::Refused { .. })) => why,
+            sent => return sent.map(Ok),
         };
-        said.transaction.as_ref().filter(is_whole).cloned().ok_or(NoAnswer::Form)
+        let (source, txid) = (self.source()?, tx.compute_txid());
+        let (_, height) = at_one_tip(&*source, now, |tip| source.height(&txid, tip))?;
+        Ok(if height.is_some() { Ok(()) } else { Err(why) })
+    }
+
+    /// The transaction of an exchange with every signature, if the network has it.
+    pub(crate) fn whole_exchange(&mut self, txid: &Txid) -> Result<Option<Transaction>, WalletError> {
+        Ok(self.source()?.transaction(txid)?.filter(is_whole))
     }
 
     /// Takes the token of an accepted exchange, until its transaction has the confirmation depth.
@@ -198,7 +250,6 @@ impl Wallet {
         &mut self,
         number: u32,
         order: &Order,
-        batch: i32,
         now: u64,
         news: &mut Vec<News>,
     ) -> Result<bool, WalletError> {
@@ -210,31 +261,29 @@ impl Wallet {
         let (Some(receive), token) = (question.receive, asset_id(&offer.token)) else {
             return Err(WalletError::Psbt);
         };
+        if self.is_outspent(&payment.transaction, now)? {
+            self.change_order(number, |order| order.answer = Some(Answer::Silence))?;
+            return Ok(true);
+        }
         let mut invoices = vec![question.own.as_str()];
         if offer.currency != Currency::Bitcoin {
             invoices.push(&offer.pay_to);
         }
         self.rgb.complete_exchange(&payment.transaction, &token, &invoices, receive)?;
         self.rgb.follow()?;
-        match (self.rgb.status(receive)?, self.rgb.status(batch)?) {
-            (Some(TransferStatus::Settled), _) => {
-                let end = self.names(now)?.now.names.get(offer.label.as_bytes()).map_or(offer.end, |held| held.end);
-                self.keep_name(order, end, news)?;
-                let deed = Deed::Final { end };
-                self.change_order(number, |order| order.end = Some(deed.to_string()))?;
-                news.push(News::Did(deed));
-                Ok(false)
-            }
-            // another transaction spent a coin of it
-            (_, Some(TransferStatus::Failed)) => {
-                self.change_order(number, |order| order.answer = Some(Answer::Silence))?;
-                Ok(true)
-            }
-            _ => wait(news, Wait::Exchange(txid)),
+        if self.rgb.status(receive)? != Some(TransferStatus::Settled) {
+            return wait(news, Wait::Exchange(txid));
         }
+        let end = self.names(now)?.now.names.get(offer.label.as_bytes()).map_or(offer.end, |held| held.end);
+        self.keep_name(order, end, news)?;
+        let deed = Deed::Final { end };
+        self.change_order(number, |order| order.end = Some(deed.to_string()))?;
+        news.push(News::Did(deed));
+        Ok(false)
     }
 
-    /// Looks for an exchange that got no yes, until it can never confirm. The registrar can sign it later too.
+    /// Takes the money of an exchange back that got no yes. The registrar can sign it until this has a block, and then
+    /// the exchange counts.
     pub(crate) fn watch_exchange(
         &mut self,
         number: u32,
@@ -246,9 +295,7 @@ impl Wallet {
         let txid = payment.txid;
         self.rgb.end_unsent(batch)?;
         self.check_server()?;
-        if self.rgb.height_of(txid)?.is_some() {
-            // the network has the signature of the registrar
-            let whole = self.source()?.transaction(&txid)?.ok_or(SourceError::NoTransaction(txid))?;
+        if let Some(whole) = self.whole_exchange(&txid)? {
             self.change_order(number, |order| {
                 order.answer = Some(Answer::Yes);
                 order.payment = Some(Payment { transaction: whole, ..payment.clone() });
@@ -259,6 +306,7 @@ impl Wallet {
         if self.is_outspent(&payment.transaction, now)? {
             return self.end_order(number, End::Free(txid), news);
         }
-        wait(news, Wait::Refused(txid))
+        self.end_unsigned(&payment.transaction, now)?;
+        wait(news, Wait::Unsigned(txid))
     }
 }

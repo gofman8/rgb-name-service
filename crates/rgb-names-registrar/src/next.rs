@@ -95,6 +95,12 @@ impl Facts {
         matches!(self.said, Said::Yes | Said::YesOnDisk) && !self.goes_back && is_in_time
     }
 
+    /// An exchange that counts for the limit of open orders: until its payment has a block, the registrar can keep a
+    /// name that it wrote for nothing.
+    pub fn takes_place(&self) -> bool {
+        self.is_exchange && self.holds_name() && self.paid_at.is_none()
+    }
+
     pub fn next(&self) -> Next {
         match self.said {
             Said::Nothing => {

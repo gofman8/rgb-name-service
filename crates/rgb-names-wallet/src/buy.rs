@@ -172,6 +172,13 @@ fn wait(news: &mut Vec<News>, wait: Wait) -> Result<bool, WalletError> {
     Ok(false)
 }
 
+/// The wallet pays an offer only below this height. The registrar decides when the entry of an exchange is final and when
+/// it signs the payment, so the wallet pays for one only while half of the term is left.
+pub(crate) fn last_block(order: &Order, offer: &Offer) -> u32 {
+    let half = offer.end.saturating_sub(order.term / 2);
+    if order.way == Way::Exchange { offer.pay_until.min(half) } else { offer.pay_until }
+}
+
 /// The value of a coloured output that holds the fee of its own payment.
 pub(crate) fn output_value(rate: FeeRate) -> u64 {
     PAYMENT_SIZE.saturating_mul(whole(rate)).saturating_add(ASSET_VALUE).max(SPARE_VALUE)
@@ -269,12 +276,20 @@ impl Wallet {
         Ok(Some(Token { id: id.to_byte_array(), first: None }))
     }
 
-    /// Ends the order for a name that is not paid yet.
-    pub fn give_up(&mut self, name: &str) -> Result<(), WalletError> {
-        let is_unpaid = |order: &Order| matches!(order.next(), Some(Step::Ask | Step::Pay));
-        let mut open = self.orders.iter().filter(|(_, order)| order.name == name && is_unpaid(order));
-        let number = open.next().map(|(number, _)| *number).ok_or(WalletError::NoOrder)?;
-        self.end_order(number, End::GivenUp, &mut vec![]).map(|_| ())
+    /// Ends the purchase of a name that is not paid yet. False: the wallet has signed a payment for one transaction with
+    /// the token, and its next step takes this payment back.
+    pub fn give_up(&mut self, name: &str) -> Result<bool, WalletError> {
+        let open = |is_it: fn(&Order) -> bool| {
+            let mut found = self.orders.iter().filter(|(_, order)| order.name == name && is_it(order));
+            found.next().map(|(number, _)| *number)
+        };
+        if let Some(number) = open(|order| matches!(order.next(), Some(Step::Ask | Step::Pay))) {
+            return self.end_order(number, End::GivenUp, &mut vec![]).map(|_| true);
+        }
+        if let Some(number) = open(|order| order.way == Way::Exchange && order.next() == Some(Step::HandIn)) {
+            return self.change_order(number, |order| order.answer = Some(Answer::Silence)).map(|()| false);
+        }
+        if self.end_exchange(name)? { Ok(false) } else { Err(WalletError::NoOrder) }
     }
 
     /// The open orders, and the last order for each name if it has ended.
@@ -391,7 +406,10 @@ impl Wallet {
             Ok(price) => price,
             Err(stop) => return self.stop(number, stop, news),
         };
-        self.check_money(&order.currency, price)?;
+        match order.way {
+            Way::Exchange => self.check_exchange(&order.currency, price, rate)?,
+            Way::PayFirst | Way::Renewal => self.check_money(&order.currency, price)?,
+        }
         let token = match order.way {
             Way::Exchange => None,
             Way::PayFirst => Some(self.token_for(&order.name, rate, now, news)?),
@@ -428,7 +446,7 @@ impl Wallet {
             return self.end_order(number, End::UsedInvoice, news);
         }
         self.change_order(number, |order| order.offer = Some(Offered(signed)))?;
-        let Offer { amount, currency, end, pay_until, .. } = offer;
+        let (pay_until, Offer { amount, currency, end, .. }) = (last_block(order, &offer), offer);
         news.push(News::Did(Deed::Offer { amount, currency: currency.to_string(), end, pay_until }));
         Ok(true)
     }
@@ -498,7 +516,7 @@ impl Wallet {
         Ok(price.ok_or(Wait::Registrar(NoAnswer::Form).into()))
     }
 
-    /// Fails if the wallet has less than the price. The fee comes on top of it.
+    /// Fails if the wallet has less than the price. The fee of a payment comes on top of it.
     pub(crate) fn check_money(&mut self, currency: &Currency, price: u64) -> Result<(), WalletError> {
         match currency {
             Currency::Bitcoin => {
@@ -575,7 +593,7 @@ impl Wallet {
             Ok(names) => names,
             Err(stop) => return self.stop(number, stop, news),
         };
-        if names.tip >= offer.pay_until {
+        if names.tip >= last_block(order, offer) {
             // the offer has ended without a payment
             return self.drop_offer(number).map(|()| true);
         }
@@ -699,7 +717,7 @@ impl Wallet {
         let (Some(Offered(signed)), Some(payment)) = (&order.offer, &order.payment) else {
             return Err(WalletError::Psbt);
         };
-        let (txid, until) = (payment.txid, signed.offer().pay_until);
+        let (txid, until) = (payment.txid, last_block(order, signed.offer()));
         // the height comes first, so that the last question is not older than the last payment block
         let height = self.tip(now)?.height;
         let mut said = self.ask_about(number, order)?;
@@ -717,7 +735,7 @@ impl Wallet {
         if order.way == Way::Exchange
             && let Ok(yes @ Said { no: None, .. }) = &said
         {
-            match Wallet::whole_exchange(yes, payment) {
+            match self.send_whole(yes, payment, now)? {
                 Ok(transaction) => whole = Some(transaction),
                 Err(why) => said = Err(why),
             }
@@ -745,7 +763,7 @@ impl Wallet {
         };
         let offer = signed.offer();
         match &payment.paid_from {
-            PaidFrom::Exchange(batch) => return self.follow_exchange(number, order, *batch, now, news),
+            PaidFrom::Exchange(_) => return self.follow_exchange(number, order, now, news),
             PaidFrom::Transfer(batch) => {
                 if self.rgb.status(*batch)? == Some(TransferStatus::WaitingCounterparty) {
                     self.rgb.accepted(&SaleInvoice::parse(&offer.pay_to)?.recipient_id)?;
@@ -944,14 +962,14 @@ fn refused(why: Reason) -> Stop {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::TcpListener;
 
     use rgb_names::audit_log::Rules;
     use rgb_names::root::ChainNet;
     use rgb_names::spec::RULE_SET;
     use rgb_names::token::sold_token_id;
-    use rgb_names_chain::Limits;
+    use rgb_names_chain::{Limits, SourceError};
     use rgb_names_check::{equal, holds, refused};
     use rgb_names_testkit::registrar::key_pair;
     use rgb_names_testkit::{
@@ -962,23 +980,23 @@ mod tests {
     use super::*;
     use crate::order::tests::files_of;
 
-    const START: u32 = 1_000;
+    pub(crate) const START: u32 = 1_000;
     const TERM: u32 = 11;
     const END: u32 = START + 1 + TERM;
-    const NOW: u64 = 1_800_000_000;
-    const ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    pub(crate) const NOW: u64 = 1_800_000_000;
+    pub(crate) const ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
     /// A wallet on a made-up chain whose two nameservers have the log.
-    struct Case {
-        wallet: Wallet,
-        source: Arc<TestSource>,
+    pub(crate) struct Case {
+        pub wallet: Wallet,
+        pub source: Arc<TestSource>,
         /// The program of the registrar. It gives no answer.
         service: TcpListener,
         _folder: tempfile::TempDir,
     }
 
     impl Case {
-        fn new(registrar: &Registrar) -> Self {
+        pub fn new(registrar: &Registrar) -> Self {
             Self::with_logs(registrar, registrar)
         }
 
@@ -1016,6 +1034,13 @@ mod tests {
 
         /// The news of the last step before the payment, for an offer that was good.
         fn pay(&mut self, way: Way) -> Result<Vec<News>, WalletError> {
+            let (goes_on, news) = self.last_step(way)?;
+            assert!(!goes_on && self.wallet.orders[&1].payment.is_none());
+            Ok(news)
+        }
+
+        /// The same, and if the wallet goes on with the order at once.
+        fn last_step(&mut self, way: Way) -> Result<(bool, Vec<News>), WalletError> {
             let root = self.wallet.settings.root_id;
             let first = first_coin(1);
             let id = sold_token_id(&root, NETWORK, "alice", &first).expect("a token");
@@ -1033,18 +1058,17 @@ mod tests {
                 append_until: START + 100,
                 promise: None,
             };
+            let own = if is_exchange { self.wallet.rgb.any_invoice(1, NOW)?.0 } else { ADDRESS.into() };
             let order = Order {
                 fee_rate: Some(5),
                 token: Some(Token { id, first: (way == Way::PayFirst).then_some(First::from(first)) }),
-                question: Some(Asked { price: 1_000, own: ADDRESS.into(), receive: None, at: START }),
+                question: Some(Asked { price: 1_000, own, receive: None, at: START }),
                 offer: Some(Offered(offer.sign(&key_pair(OFFER_KEY)).expect("a signature"))),
                 ..Order::new("alice", TERM, way, Currency::Bitcoin, 1_000)
             };
             self.wallet.write_order(1, order).expect("a write");
             let mut news = vec![];
-            let goes_on = self.wallet.step(1, NOW, &mut news)?;
-            assert!(!goes_on && self.wallet.orders[&1].payment.is_none());
-            Ok(news)
+            Ok((self.wallet.step(1, NOW, &mut news)?, news))
         }
 
         fn is_silent(&self) -> bool {
@@ -1052,8 +1076,17 @@ mod tests {
         }
     }
 
-    fn registrar() -> Registrar {
+    pub(crate) fn registrar() -> Registrar {
         Registrar::new(Rules { rule_set: RULE_SET, ..regtest_rules(2) }, START)
+    }
+
+    /// A registrar that has sold `alice` with the first coin 1 up to this height. The entry is final.
+    pub(crate) fn sold(end: u32) -> Registrar {
+        let mut registrar = registrar();
+        registrar.append(&[write(&[sale("alice", 1, end)])]);
+        registrar.append(&[write(&[sale("bob", 3, end)])]);
+        registrar.chain.mine();
+        registrar
     }
 
     #[test]
@@ -1112,7 +1145,7 @@ mod tests {
         let mut young = registrar();
         young.append(&[write(&[sale("alice", 1, END)])]);
         let found = [registrar(), young, sold(1, END, false)].map(|registrar| stops(&registrar));
-        let written = || waits(Wait::Written { until: START + 101 });
+        let written = || waits(Wait::Written { until: END - TERM / 2 });
         let expected = [waits(Wait::Entry { until: START + 100 }), written(), written()];
         equal("REQ-135", "entry-that-is-not-final-waits", &found, &expected, format!("{found:?}"));
         let found = stops(&sold(1, END - 1, true));
@@ -1123,6 +1156,24 @@ mod tests {
         holds("REQ-135", "entry-with-another-token-not-paid", is_other, format!("{found:?}"));
         // only the right final entry lets the wallet go on, which has no money here
         assert!(stops(&sold(1, END, true)).is_err());
+    }
+
+    /// The registrar decides when the entry is final. An old one would leave the buyer little of the term.
+    #[test]
+    fn an_exchange_leaves_half_of_the_term() {
+        let mut registrar = sold(END);
+        let mut step = |height| {
+            registrar.chain.mine_to(height);
+            let mut case = Case::new(&registrar);
+            let step = case.last_step(Way::Exchange).map(|(goes_on, _)| goes_on);
+            (step, case.wallet.orders[&1].offer.is_some())
+        };
+        let last = END - TERM / 2;
+        let found = [last - 1, last, END, END + 30].map(&mut step);
+        // the wallet looks for the first coin of the token, which this chain does not have
+        let is_paid = matches!(&found[0], (Err(WalletError::Source(SourceError::NoTransaction(_))), true));
+        let is_dropped = found[1..].iter().all(|found| *found == (Ok(true), false));
+        holds("REQ-135", "late-entry-not-paid", is_paid && is_dropped, format!("{found:?}"));
     }
 
     #[test]
