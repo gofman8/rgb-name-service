@@ -65,7 +65,7 @@ The answer is `{"amounts": {"bitcoin": "<satoshis>", "<contract ID>": "<units>"}
 | `token` | only for a renewal: the token ID of the name |
 | `exchange` | only for an exchange: `true`. The order has no `refund`, no `first` and no `token` then |
 
-The answer is `{"offer": "<signed offer>"}` or a no. The same order gets the same offer until this offer has ended, and then a new one. An offer has ended if its last payment block has passed without an accepted payment, or if its append or its refund has a block. An exchange ends with its last payment block, or with its last append block if the entry did not come. Two buyers with the same order of an exchange get the same offer, and the first good payment gets the name.
+The answer is `{"offer": "<signed offer>"}` or a no. The same order gets the same offer until this offer has ended, and then a new one. An offer has ended if its last payment block has passed without an accepted payment, or if its append or its refund has a block. An exchange ends with its last payment block, or with its last append block if the entry did not come. If the registrar has signed a payment for it, it ends only when a block with the confirmations of the registrar spends one of the coins of this payment elsewhere. Two buyers with the same order of an exchange get the same offer, and the first good payment gets the name.
 
 ### `POST /v1/payment`
 
@@ -81,9 +81,10 @@ In an exchange the buyer builds the transaction, and the registrar signs last:
 
 - One input spends the coin that holds the token. The log names it: it is the first coin of the sale. No other input belongs to the registrar.
 - One output pays the registrar at `pay-to`. In an asset it has the satoshis of this coin and the units of the offer. In bitcoin it has the satoshis of this coin and the amount of the offer.
-- All other inputs, outputs and the fee are the ones of the buyer, also the output that takes the token.
-- Beside the yes stands `"transaction": "<the transaction with all signatures>"`. The registrar has sent it. A buyer without an answer finds the transaction in the chain.
+- All other inputs, outputs and the fee are the ones of the buyer, also the output that takes the token. Each input spends an output that has a block.
+- Beside the yes stands `"transaction": "<the transaction with all signatures>"`. The registrar has sent it, and never says no any more. The buyer checks the signatures and sends it too. A yes without a good transaction says nothing. A buyer without an answer finds the transaction in the chain.
 - After a no the offer stays open, because nobody can send the transaction without the signature of the registrar.
+- The signature of the buyer does not end by itself, so the registrar could add its own much later. A buyer that has no good yes at the last payment block spends a coin of the payment in another transaction, with a higher fee. Until that one has a block, the exchange can still come, and then the buyer has the name.
 
 ### Reasons of a no
 
@@ -95,7 +96,7 @@ In an exchange the buyer builds the transaction, and the registrar signs last:
 | `taken` | The name is not free, or another accepted payment or another exchange holds it |
 | `exchange` | The registrar makes no exchange |
 | `in-stock <blocks>` | The registrar holds the name itself, and for longer than this term. It sells the name for this term or a longer one |
-| `open-orders` | Too many exchanges wait for their payment |
+| `open-orders` | Too many exchanges wait for their payment, or for the block of it |
 | `not-held` | A renewal of a name that no token has |
 | `other-token` | A renewal for another token than the one that has the name |
 | `term-unit <blocks>` | The term is no multiple of this unit |
@@ -113,11 +114,11 @@ In an exchange the buyer builds the transaction, and the registrar signs last:
 | `not-written` | The entry of the exchange does not stand in the log yet |
 | `token-coin` | The transaction of the exchange does not spend the coin that holds the token |
 | `amount` | No output pays exactly this amount to the address or the invoice of the offer |
-| `transaction <reason of the node>` | The Bitcoin Core node of the registrar refuses the transaction |
+| `transaction <reason>` | The registrar or its Bitcoin Core node refuses the transaction |
 | `low-fee` | The fee rate of the payment is too low |
 | `coin` | Another accepted payment spends a coin of this one, or the wallet of the registrar made the transaction |
 | `consignment` | The transfer file is not valid for this transaction and asset, or the transaction also pays another offer |
-| `young-history` | A transaction in the history of the units has too few confirmations. The same payment is good when it has more, before the last payment block |
+| `young-history` | A transaction in the history of the units has too few confirmations, or an input of an exchange has no block. The same payment is good some blocks later, before the last payment block |
 
 ## 3. The signer
 
@@ -163,7 +164,7 @@ The file with which a buyer shows a third person that an accepted offer is paid.
 
 - The offer has the signature of an offer key that stands in the log, also of one that a later key line replaced.
 - The transaction pays the amount of the offer to its address or its invoice. It has a block, and 3 confirmations.
-- The transaction of an exchange spends the first coin of the token to which the log gives the name. The registrar held this coin and signed last, so it had its price.
+- The transaction of an exchange spends the first coin of the token to which the log gives the name. For bitcoin the output at the address has at least the amount, because it also has the satoshis of this coin. For an asset the file does not show the units, but the registrar has checked them: it held this coin and signed last.
 - The log then shows if the promised entry stands in it. It is missing only if the newest block is above the last append block, and if this copy of the log is not an old one.
 - A promise to renew counts while the log gives the name to this token with the end of the offer, and up to the last block of the promise. If the registrar keeps it, only a new question to the registrar shows.
 - The file does not show a refund, and not that the first coin was spent or too young. `rgb-names wallet payment check` says so.

@@ -283,6 +283,35 @@ file: crates/rgb-names-registrar/src/exchange.rs
 -        if !stands(names, &deal.line) {
 +        if status.append(&deal.id).is_some_and(|begun| begun.block.is_some()) && !stands(names, &deal.line) {
 
+# A buyer hides the payment, and the registrar sells the same token again while its signature still counts.
+[hidden-payment-ends-the-exchange]
+area: exchange
+case: REQ-133 hidden-payment-keeps-the-name
+check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact a_hidden_payment_keeps_the_name
+file: crates/rgb-names-registrar/src/exchange.rs
+-                is_spent |= node::coin(&self.desk.node, input.previous_output, false)?.is_none();
++                is_spent |= node::coin(&self.desk.node, input.previous_output, true)?.is_none();
+
+# The registrar sells the same token again after a block that can still leave the chain.
+[one-block-ends-the-exchange]
+area: exchange
+case: REQ-133 name-waits-for-the-other-transaction
+check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact a_coin_that_is_spent_twice_ends_the_exchange
+file: crates/rgb-names-registrar/src/exchange.rs
+-        let is_deep = self.tip >= seen.saturating_add(self.shop.confirmations.into());
++        let is_deep = self.tip >= seen;
+
+# The registrar says no behind its signature, and its wallet still sends the transaction later.
+[no-behind-the-signature]
+area: exchange
+case: REQ-133 signed-payment-stays-accepted
+check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact a_signed_payment_stays_accepted
+file: crates/rgb-names-registrar/src/exchange.rs
+-        self.send_exchange(tx)?;
+-        self.set_answer(deal, Answer::Yes)
++        let answer = if self.send_exchange(tx)? { Answer::Yes } else { Answer::No("refused".into()) };
++        self.set_answer(deal, answer)
+
 # A buyer whose money has just arrived never gets the name.
 [young-units-are-refused-for-ever]
 area: registrar program
@@ -308,9 +337,9 @@ case: REQ-135 entry-that-is-not-final-waits
 check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact buy::tests::an_exchange_waits_for_its_final_entry
 file: crates/rgb-names-wallet/src/exchange.rs
 -            Entry::Final => {}
--            Entry::Works | Entry::Waiting => return wait(news, Wait::Written { until: offer.pay_until }),
+-            Entry::Works | Entry::Waiting => return wait(news, Wait::Written { until: last_block(order, offer) }),
 +            Entry::Final | Entry::Works => {}
-+            Entry::Waiting => return wait(news, Wait::Written { until: offer.pay_until }),
++            Entry::Waiting => return wait(news, Wait::Written { until: last_block(order, offer) }),
 
 # The seller of a name signs for less than the own file says.
 [seller-takes-a-lower-price]
@@ -320,3 +349,95 @@ check: scripts/e2e.sh priced_name
 file: crates/rgb-names-wallet/src/market.rs
 -        if found.units == amount { Ok(()) } else { Err(SaleFault::Amount.into()) }
 +        if found.units > 0 { Ok(()) } else { Err(SaleFault::Amount.into()) }
+
+# The registrar writes the entry late, and the wallet pays for a term that is nearly over.
+[short-rest-of-the-term-paid]
+area: purchase by the wallet
+case: REQ-135 late-entry-not-paid
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact buy::tests::an_exchange_leaves_half_of_the_term
+file: crates/rgb-names-wallet/src/buy.rs
+-    if order.way == Way::Exchange { offer.pay_until.min(half) } else { offer.pay_until }
++    if order.way == Way::Exchange { offer.pay_until.max(half) } else { offer.pay_until }
+
+# The registrar says yes with a wrong signature, and the wallet waits for ever.
+[yes-without-a-good-signature]
+area: exchange
+case: REQ-138 false-yes-money-comes-back
+check: cargo test --locked -p rgb-names-registrar --test lying_registrar -- --nocapture --exact the_wallet_needs_no_answer
+file: crates/rgb-names-wallet/src/exchange.rs
+-        let sent = self.send_exchange(tx, now)?;
+-        Ok(sent.map(|()| tx.clone()).map_err(|why| NoAnswer::Transaction(why.to_string())))
++        self.tip(now)?;
++        Ok(Ok(tx.clone()))
+
+# A seller signs when the term is nearly over, and takes the whole price.
+[unsigned-payment-stays-good]
+area: exchange
+case: REQ-138 unsigned-payment-comes-back
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact an_unsigned_payment_comes_back
+file: crates/rgb-names-wallet/src/market.rs
+-        self.end_unsigned(&exchange.tx, now)?;
++        self.whole_exchange(&exchange.tx.compute_txid())?;
+
+# The wallet has the name and still tells its user that the payment comes back.
+[payment-taken-back-behind-the-signature]
+area: exchange
+case: REQ-138 late-signature-gives-the-name
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact a_late_signature_still_gives_the_name
+file: crates/rgb-names-wallet/src/payments.rs
+-            if ends.is_empty() || self.whole_exchange(&tx.compute_txid())?.is_none() {
++            if ends.is_empty() || self.whole_exchange(&tx.compute_txid())?.is_some() {
+
+# A buyer sends one unit to the invoice first, and then the seller gives the name away without its price.
+[name-leaves-before-its-price]
+area: exchange
+case: REQ-137 invoice-with-another-transfer-keeps-the-name
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact another_transfer_to_the_invoice_keeps_the_name
+file: crates/rgb-names-wallet/src/market.rs
+-            if !self.take_price(ask, sold)? {
++            if !self.take_price(ask, sold).unwrap_or(true) && ask.amount == 0 {
+
+# A seller sends a payment that the network refuses.
+[any-signature-of-the-buyer]
+area: exchange
+case: REQ-137 false-signature-of-the-buyer-refused
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact a_false_signature_of_the_buyer_is_refused
+file: crates/rgb-names-wallet/src/rgb/exchange.rs
+-        signed.extract(&Secp256k1::verification_only()).map_err(|_| WalletError::Psbt)
++        Ok(signed.extract_tx_unchecked_fee_rate())
+
+# The file of a seller asks for the same number in a currency that is worth more.
+[price-in-any-currency]
+area: exchange
+case: REQ-136 other-currency-refused
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact market::tests::only_the_same_file_gives_the_same_payment
+file: crates/rgb-names-wallet/src/market.rs
+-        if currency != request.currency {
++        if currency != request.currency && price == 0 {
+
+# The wallet pays two names with the same coin, and gets only one of them.
+[coin-of-an-open-purchase-is-free]
+area: exchange
+case: REQ-136 two-purchases-spend-other-coins
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact two_purchases_spend_other_coins
+file: crates/rgb-names-wallet/src/payments.rs
+-            if self.rgb.status(exchange.send)? != Some(TransferStatus::Failed) {
++            if self.rgb.status(exchange.send)? == Some(TransferStatus::Failed) {
+
+# A wallet that was stopped while it paid cannot use its units for a year.
+[stopped-purchase-locks-its-units]
+area: exchange
+case: REQ-136 stopped-purchase-frees-its-units
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact a_stopped_purchase_frees_its_units
+file: crates/rgb-names-wallet/src/wallet.rs
+-        add(None, self.free_unknown_exchanges().and_then(|()| self.keep_signed()).map(|()| vec![]))?;
++        add(None, self.keep_signed().map(|()| vec![]))?;
+
+# A buyer proves a purchase with a transaction that pays somebody else.
+[proof-of-an-exchange-without-its-price]
+area: promise to renew
+case: REQ-139 exchange-without-the-price-refused
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact payment_proof::tests::an_exchange_without_the_price_proves_nothing
+file: crates/rgb-names-wallet/src/payment_proof.rs
+-                let pays = |output: &TxOut| output.script_pubkey == script && output.value.to_sat() >= least;
++                let pays = |output: &TxOut| output.script_pubkey == script || output.value.to_sat() >= least;

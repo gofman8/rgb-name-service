@@ -475,7 +475,7 @@ step 'Anna sells the bakery to Ben for 20000 satoshis. The wallet of Anna writes
   'rgb-names wallet name offer bakery --price 20000 --currency bitcoin --out bakery-offer.json --wallet anna' \
   'bakery-offer.json'
 step 'Ben gets the file. The wallet of Ben checks the name in the log, and signs the payment into a second file.' \
-  'rgb-names wallet name buy bakery-offer.json --at-most 20000 --fee-rate 5 --out bakery-payment.json --wallet ben' \
+  'rgb-names wallet name buy bakery-offer.json --currency bitcoin --at-most 20000 --fee-rate 5 --out bakery-payment.json --wallet ben' \
   'bakery-payment.json'
 step 'Anna gets this file and signs last. One transaction moves the name and the money, or nothing moves.' \
   'rgb-names wallet name sign bakery-payment.json --wallet anna' 'fee'

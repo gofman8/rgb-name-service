@@ -61,6 +61,8 @@ This is the way that a wallet takes on its own.
 
 Before step 7 nothing has moved. In step 7 the name and the money move together, or both stay where they are. So neither side has to trust the other one.
 
+**If the registrar does not sign,** the money has not moved, but the registrar still has a payment with Anna's signature. It could add its own much later, when most of the term is over. So the wallet does not only wait. After its last block it spends a coin of this payment itself, and then the old payment is worth nothing. This costs one more fee, and the wallet has to run for it. If the registrar was faster, Anna has the name. For the same reason the wallet pays only while at least half of the term is left.
+
 If Anna does not pay in time, the registrar keeps the name and sells it to the next one who asks. A line in the log costs the registrar a fee, and an unpaid name is not free for its term. So the registrar limits how many orders can wait, and how long the term of such an order can be.
 
 ### Paying first
@@ -94,9 +96,10 @@ Ben wants to have the bakery, and Anna agrees. The registrar has no part in this
 2. Ben's wallet finds the name in the log, checks the history of the token, and shows how long the term still runs. It builds one transaction that moves the token to Ben and the price to Anna, signs for the money, and writes it into a second file.
 3. Anna's wallet checks that the price is right, signs last and sends the transaction.
 
-As in a sale of the registrar, the name and the money move together or not at all. The two files can travel by mail or by messenger, because nobody can take anything with them. Three things are good to know:
+As in a sale of the registrar, the name and the money move together or not at all. The two files can travel by mail or by messenger, because nobody can take anything with them. Four things are good to know:
 
-- Anna can let the time pass and not sign. After the last block Ben's wallet uses the money for something else.
+- Anna can let the time pass and not sign. After the last block, and after 144 blocks at the latest, Ben's wallet takes the money back with a transaction of its own. Anna's signature then comes too late. The wallet has to run for this, and it pays the fee.
+- Ben tells the wallet the currency and the highest price. The file alone could ask for the same number of something else.
 - Ben chooses the fee. If it is too low, the transaction waits, and neither of the two can raise it alone.
 - Anna can also give the name away without a price. Then an invoice of Ben's wallet is enough.
 

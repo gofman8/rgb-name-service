@@ -568,7 +568,7 @@ rgb-names wallet name offer bakery --price 20000 --currency bitcoin --out bakery
 This file goes to Ben, for example by mail. Ben's wallet checks the name in the log, says until when it is paid, and signs the payment into a second file:
 
 ```sh
-rgb-names wallet name buy bakery-offer.json --at-most 20000 --fee-rate 5 --out bakery-payment.json --wallet ben
+rgb-names wallet name buy bakery-offer.json --currency bitcoin --at-most 20000 --fee-rate 5 --out bakery-payment.json --wallet ben
 ```
 
 Nothing has moved yet. The second file goes back to Anna. Anna's wallet checks the price, signs last and sends one transaction that moves the name and the money:
@@ -584,7 +584,7 @@ rgb-names wallet record publish bakery --wallet ben
 ```
 
 - **The two files are safe to send.** Without the signature of Anna's wallet nothing moves, and it signs only for the price of its own file.
-- **Anna can let the time pass.** `--blocks` of `wallet name offer` says how many blocks the sale is open, and 144 are normal. After them Ben's wallet uses the money for something else.
+- **Anna can let the time pass.** `--blocks` of `wallet name offer` says how many blocks the sale is open, and 144 are normal. After them the next `wallet advance` of Ben takes the money back with a transaction of its own, so that nobody can use the old payment any more. With `wallet give-up bakery` Ben can do this earlier. If Anna signs in the same moment, the name still comes.
 - **Take a good `--fee-rate`.** Nobody can raise the fee of this transaction later.
 - `it has no block yet` means that Ben's money is still on its way. Anna signs the same file after the next block.
 
@@ -707,8 +707,9 @@ rgb-names-registrar refill --folder registrar --coin "$TRANSACTION:0"
 ### A payment goes wrong
 
 - **The wallet pays only an answer of the shop that it has checked.** If the shop refuses the order or the payment, the wallet says `refuses` or `refused` with a word, and the money is free. `late` means that the time to pay is over. `taken` means that the name has another buyer. `open-orders` means that too many names wait for their payment, so try again later. `in-stock` with a number means that the shop sells this name only for so many blocks or more. `exchange` means that the shop sells only with `--pay-first`.
-- **Money that has just arrived** has to rest for some blocks before a shop takes it. The wallet says `the units of the payment moved a short time ago`, keeps the payment, and hands it in again.
-- **In an exchange no money can get lost,** because it moves only together with the name. If the shop never signs, the money is free again after the last block for the payment.
+- **Money that has just arrived** has to rest for some blocks before a shop takes it. The wallet says `the money of the payment moved a short time ago`, keeps the payment, and hands it in again.
+- **In an exchange the money moves only together with the name.** If the shop never signs, the wallet takes the money back after the last block for the payment. The wallet says that the payment `has no signature of the seller`, and it pays one more fee. It has to run for this, so call `wallet advance` or leave `wallet run` on while a payment waits.
+- `a purchase in units also needs one bitcoin coin` means that the wallet has test dollars, but no bitcoin coin that is large enough for the fee, or for the fee of taking the payment back. Send it some.
 - **A payment that comes first, and too late, goes back by itself.** The shop sends it to the wallet that paid. From bitcoin it takes the fee of this transaction off. The wallet then says how much the shop paid back, and how much of the payment is missing.
 - **Money without an order stays where it is.** Never send money by hand to an address of the shop. Always use `wallet buy` or `wallet renew`.
 - **An order that is not paid** ends with `give-up`. A payment of `wallet send` without a block comes back with `take-back`:
@@ -859,7 +860,7 @@ The folder of an offline key has only `network`, `root` and `keyFile`, and `conf
 | `payBlocks` | A buyer has so many blocks to pay |
 | `appendBlocks` | The shop has so many blocks to write the line. After them the money goes back. It must be more than `confirmations` and one, and at most 144 |
 | `lowestFeeRate` | The shop refuses a payment with fewer satoshis for each virtual byte |
-| `exchange` | The shop hands over the name and takes the money in one transaction. Without it every buyer pays first. `openOrders` names can wait for their payment, and `openOrdersPerClient` of them for one address of a client. A buyer has `payBlocks` blocks after the last block for the line. `largestTerm` is the longest time of such a sale in blocks |
+| `exchange` | The shop hands over the name and takes the money in one transaction. Without it every buyer pays first. `openOrders` names can wait for their payment and its block, and `openOrdersPerClient` of them for one client: an IPv4 address, or an IPv6 network of 56 bits. A buyer has `payBlocks` blocks after the last block for the line. `largestTerm` is the longest time of such a sale in blocks |
 | `promiseRenewals` | With `true` each offer promises the next renewal for the same time and no higher price. The shop keeps such a promise also after a change of its prices |
 | `wallet` | The wallet of the shop: its `folder`, its 12 words in `seedFile`, and the Electrum server in `electrum` |
 | `copyPasswordFile` | The password for the wallet in the copy. It stands here only together with `copy` |
