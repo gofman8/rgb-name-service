@@ -1,0 +1,342 @@
+//! Names that their holders sell for a price, with the real wallets. The buyer builds one transaction with the token and
+//! the price, and the seller signs last.
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
+use bitcoin::{Address, Amount, OutPoint, Transaction, Txid, Witness};
+use rgb_names_check::{holds, refused};
+use rgb_names_e2e::TestShop;
+use rgb_names_e2e::test_service::Buyer;
+use rgb_names_e2e::test_service::world::BITCOIN;
+use rgb_names_e2e::test_shop::{CONFIRMATIONS, DEPTH, UNIT, asset_text};
+use rgb_names_testkit::Dice;
+use serde_json::{Value, json};
+
+/// The units of a buyer at the start.
+const STOCK: u64 = 1_000;
+/// A price in units, and one in satoshis.
+const PRICES: [u64; 2] = [70, 40_000];
+/// The blocks in which a seller signs.
+const BLOCKS: u32 = 12;
+/// The first maximum term of the log.
+const LARGEST: u32 = 5 * UNIT;
+/// The least number of kills at random moments.
+const KILLS: usize = 12;
+
+struct World {
+    shop: TestShop,
+    asset: String,
+}
+
+/// What both wallets have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Money {
+    seller: u64,
+    buyer: u64,
+}
+
+fn main() {
+    let shop = TestShop::new(|settings| {
+        settings["sales"]["exchange"] =
+            json!({ "openOrders": 9, "openOrdersPerClient": 9, "payBlocks": 8, "largestTerm": LARGEST });
+    });
+    let asset = asset_text(&shop.asset);
+    let mut w = World { shop, asset };
+    let [anna, ben, carl] = ["anna", "ben", "carl"].map(|name| w.shop.wallet(name, &[]));
+    w.shop.mine(1);
+    for wallet in [&ben, &carl] {
+        w.shop.give(wallet, STOCK);
+    }
+    w.buy("exchange", &anna, &["alice", "emma", "fred"]);
+    w.buy("buy", &anna, &["bob"]);
+
+    w.refused_files(&anna, &ben, &carl);
+    let old = w.sale("moved-token-for-units", "alice", [&anna, &ben], true);
+    w.sold_name(&old, &anna, &carl);
+    w.sale("sold-on-for-bitcoin", "alice", [&ben, &carl], false);
+    w.sale("token-that-never-moved", "bob", [&anna, &ben], false);
+    w.two_buyers(&anna, [&ben, &carl]);
+    w.silent_seller(&anna, &ben, &carl);
+    w.kills(&anna, &ben);
+}
+
+impl World {
+    /// A wallet gets names from the registrar for the longest term, and their entries are final.
+    fn buy(&self, way: &str, wallet: &Buyer, names: &[&str]) {
+        let term = LARGEST.to_string();
+        for name in names {
+            let words = Buyer::order(way, name, BITCOIN, &["--term", &term, "--fee-rate", "5"]);
+            wallet.ok(&words);
+        }
+        for _ in 0..4 {
+            self.shop.settle();
+            self.shop.mine(DEPTH);
+            wallet.advance();
+        }
+        self.shop.mine(CONFIRMATIONS);
+        wallet.advance();
+        for name in names {
+            let line = wallet.name(name);
+            assert!(line.contains(", final"), "{name}: {line}");
+        }
+    }
+
+    fn currency(&self, in_units: bool) -> (&str, u64) {
+        if in_units { (&self.asset, PRICES[0]) } else { (BITCOIN, PRICES[1]) }
+    }
+
+    /// The settled units of a wallet, which can know the asset or not, and those that it can send.
+    fn units(&self, wallet: &Buyer) -> (u64, u64) {
+        if wallet.ok(&["assets"]).contains(&self.shop.asset) { wallet.units(&self.shop.asset) } else { (0, 0) }
+    }
+
+    fn money(&self, wallets: [&Buyer; 2]) -> Money {
+        let [seller, buyer] = wallets.map(|wallet| self.units(wallet).0);
+        Money { seller, buyer }
+    }
+
+    /// The seller writes a file for its buyer.
+    fn offer(&self, seller: &Buyer, name: &str, in_units: bool) -> PathBuf {
+        let (file, (currency, price)) = (seller.folder.join(format!("{name}-offer.json")), self.currency(in_units));
+        let (price, blocks) = (price.to_string(), BLOCKS.to_string());
+        let words = ["name", "offer", name, "--price", &price, "--currency", currency, "--blocks", &blocks, "--out"];
+        seller.ok(&[&words[..], &[text(&file)]].concat());
+        file
+    }
+
+    /// The buyer writes a payment for a file. Another file each time.
+    fn pay(&self, buyer: &Buyer, offer: &Path) -> Result<PathBuf, String> {
+        let name = offer.file_stem().expect("a name").to_string_lossy().into_owned();
+        let file = buyer.folder.join(format!("{name}-payment.json"));
+        let words = ["name", "buy", text(offer), "--at-most", "40000", "--fee-rate", "5", "--out", text(&file)];
+        buyer.run(&words).map(|_| file)
+    }
+
+    /// One whole sale. Gives the file of the seller.
+    fn sale(&self, case: &str, name: &str, [seller, buyer]: [&Buyer; 2], in_units: bool) -> PathBuf {
+        let before = self.money([seller, buyer]);
+        let offer = self.offer(seller, name, in_units);
+        let pays = read(&offer);
+        let payment = self.pay(buyer, &offer).expect("a payment");
+        let again = fs::read(&payment).expect("a file")
+            == fs::read(self.pay(buyer, &offer).expect("the same one")).expect("a file");
+        let waits = buyer.advance();
+        let signed = seller.ok(&["name", "sign", text(&payment)]);
+        let txid: Txid = signed.lines().next().unwrap_or_default().parse().expect("an ID");
+        let tx = self.shop.stack.transaction(&txid);
+        let token: OutPoint = serde_json::from_value(pays["coin"].clone()).expect("an output");
+        let moves_token = tx.input.iter().any(|input| input.previous_output == token);
+        self.shop.mine(CONFIRMATIONS);
+        let said = [seller.advance(), buyer.advance()];
+        let after = self.money([seller, buyer]);
+        let is_paid = if in_units {
+            after == Money { seller: before.seller + PRICES[0], buyer: before.buyer - PRICES[0] }
+        } else {
+            let to: Address<_> = pays["payTo"].as_str().expect("an address").parse().expect("an address");
+            let to = to.assume_checked().script_pubkey();
+            // the output of the token brings its value along
+            let wanted = self.shop.output(token).value + Amount::from_sat(PRICES[1]);
+            after == before && tx.output.iter().any(|output| output.script_pubkey == to && output.value == wanted)
+        };
+        let end = self.shop.end_of(name).expect("the log has the name");
+        let line = buyer.name(name);
+        let is_holder = line.starts_with(&format!("{name}: until height {end}")) && seller.name(name).is_empty();
+        let verified = self.shop.verify(&buyer.proof(name));
+        let fact = format!(
+            "{txid} takes the coin {token}, units before {before:?} and after {after:?}; the buyer has {line}, a payer \
+             finds {verified:?}; {waits}; {said:?}"
+        );
+        holds("RUN-17", case, again && moves_token && is_paid && is_holder && verified.is_ok(), fact);
+        offer
+    }
+
+    /// Files that somebody changed, and payments that a seller does not sign.
+    fn refused_files(&self, anna: &Buyer, ben: &Buyer, carl: &Buyer) {
+        let before = self.money([anna, ben]);
+        let offer = self.offer(anna, "alice", true);
+        let unused = ben.folder.join("unused.json");
+        let words = ["name", "buy", text(&offer), "--at-most", "69", "--out", text(&unused)];
+        refused("RUN-17", "price-above-the-limit-refused", ben.run(&words), "the price is 70, and your limit is 69");
+        let other = changed(&offer, "other-root", |file| file["root"] = json!("ab".repeat(32)));
+        refused("RUN-17", "file-of-another-registrar-refused", self.pay(ben, &other), "another registrar");
+        let other = changed(&offer, "other-coin", |file| file["coin"] = json!(format!("{}:0", "ab".repeat(32))));
+        refused("RUN-17", "other-output-refused", self.pay(ben, &other), "not on the output that the file names");
+        let late = changed(&offer, "late", |file| file["until"] = json!(self.shop.stack.height()));
+        refused("RUN-17", "ended-file-refused", self.pay(ben, &late), "the sale ended with block");
+
+        // the buyer writes a lower price into the file, and the wallet pays that one
+        let less = changed(&offer, "less", |file| file["amount"] = json!("69"));
+        let less = self.pay(ben, &less).expect("a payment");
+        let sign = |payment: &Path| anna.run(&["name", "sign", text(payment)]);
+        refused("RUN-17", "lower-price-refused", sign(&less), "the payment does not give the price");
+        // a new offer with the price that the payment has
+        let words = ["name", "offer", "alice", "--price", "69", "--currency", &self.asset, "--out"];
+        let second = anna.folder.join("second.json");
+        anna.ok(&[&words[..], &[text(&second)]].concat());
+        refused("RUN-17", "payment-for-an-older-offer-refused", sign(&less), "the payment does not give the price");
+        let other = changed(&less, "other-name", |file| file["name"] = json!("emma"));
+        refused("RUN-17", "name-without-a-price-refused", sign(&other), "asks no price");
+        refused("RUN-17", "second-purchase-refused", self.pay(ben, &second), "purchase");
+        let holds_it =
+            !anna.name("alice").is_empty() && ben.name("alice").is_empty() && self.money([anna, ben]) == before;
+        assert!(holds_it, "nothing moved");
+        self.free(ben, carl, "alice");
+        anna.advance();
+    }
+
+    /// The seller does not sign a payment in time, and the buyer spends its only coin with units for something else.
+    /// Gives what the wallet says before and after it.
+    fn free(&self, buyer: &Buyer, other: &Buyer, name: &str) -> [String; 2] {
+        self.shop.mine(BLOCKS + 1);
+        let waits = buyer.advance();
+        assert!(waits.contains(&format!("{name}: waits: the seller did not sign the payment")), "{waits}");
+        let ((units, free), others) = (self.units(buyer), self.units(other).0);
+        assert_eq!(units, free, "the units are free again");
+        let invoice = other.ok(&["receive", "--amount", "1", "--asset", &self.shop.asset, "--fee-rate", "5"]);
+        buyer.ok(&["send-asset", &invoice, "--fee-rate", "5"]);
+        let mut said = vec![];
+        for _ in 0..=CONFIRMATIONS {
+            other.advance();
+            said.push(buyer.advance());
+            self.shop.mine(1);
+        }
+        other.advance();
+        said.push(buyer.advance());
+        assert_eq!([self.units(buyer).0, self.units(other).0], [units - 1, others + 1]);
+        [waits, said.concat()]
+    }
+
+    /// The file of a name that has another holder now.
+    fn sold_name(&self, old: &Path, anna: &Buyer, carl: &Buyer) {
+        refused("RUN-17", "sold-name-refused", self.pay(carl, old), "not on the output that the file names");
+        let unused = anna.folder.join("unused.json");
+        let words = ["name", "offer", "alice", "--price", "1", "--currency", BITCOIN, "--out", text(&unused)];
+        refused("RUN-17", "seller-without-the-name-refused", anna.run(&words), "");
+    }
+
+    /// Two buyers pay for the same file, and only one gets the name.
+    fn two_buyers(&self, anna: &Buyer, [ben, carl]: [&Buyer; 2]) {
+        let before = [ben, carl].map(|buyer| self.units(buyer));
+        let offer = self.offer(anna, "emma", true);
+        let payments = [ben, carl].map(|buyer| self.pay(buyer, &offer).expect("a payment"));
+        let bare = changed(&payments[0], "bare", |file| {
+            let mut tx: Transaction = deserialize_hex(file["transaction"].as_str().expect("hex")).expect("one");
+            tx.input.iter_mut().for_each(|input| input.witness = Witness::new());
+            file["transaction"] = json!(serialize_hex(&tx));
+        });
+        let unsigned = anna.run(&["name", "sign", text(&bare)]);
+        refused("RUN-17", "payment-without-signature-refused", unsigned, "lacks a signature of the buyer");
+        anna.ok(&["name", "sign", text(&payments[0])]);
+        let second = anna.run(&["name", "sign", text(&payments[1])]);
+        self.shop.mine(CONFIRMATIONS);
+        let said = [anna.advance(), ben.advance(), carl.advance()];
+        let after = [ben, carl].map(|buyer| self.units(buyer));
+        let paid = before[0].0 - after[0].0;
+        let is_right = second.is_err()
+            && [!ben.name("emma").is_empty(), carl.name("emma").is_empty()] == [true; 2]
+            && (paid, after[1]) == (PRICES[0], before[1])
+            && said[2].contains("which the seller had not signed");
+        let fact = format!("the second payment: {second:?}; units before {before:?} and after {after:?}; {said:?}");
+        holds("RUN-17", "second-buyer-pays-nothing", is_right, fact);
+    }
+
+    /// The seller gets a payment and never signs it.
+    fn silent_seller(&self, anna: &Buyer, ben: &Buyer, carl: &Buyer) {
+        let before = self.money([anna, ben]);
+        let offer = self.offer(anna, "fred", true);
+        let payment = self.pay(ben, &offer).expect("a payment");
+        let locked = self.units(ben);
+        let waits = ben.advance();
+        assert!(waits.contains("the seller has time before block"), "{waits}");
+        let said = self.free(ben, carl, "fred");
+        let late = anna.run(&["name", "sign", text(&payment)]);
+        let ended = anna.advance();
+        // one unit went to the third wallet
+        let is_right = locked.1 < before.buyer
+            && self.money([anna, ben]) == Money { buyer: before.buyer - 1, ..before }
+            && said[1].contains("which the seller had not signed")
+            && ended.contains("nobody paid the price")
+            && !anna.name("fred").is_empty();
+        let fact = format!("units before {before:?}, with the payment {locked:?}; {said:?}; the seller: {ended}");
+        holds("RUN-17", "silent-seller-gets-nothing", is_right, fact);
+        refused("RUN-17", "late-signature-refused", late, "the sale ended with block");
+    }
+
+    /// Sales whose programs are killed at random moments.
+    fn kills(&self, anna: &Buyer, ben: &Buyer) {
+        let seed = Dice::seed();
+        println!("RNS_SEED={seed}");
+        let (mut dice, mut sides, mut stages, mut facts, mut is_good) = (Dice(seed), [anna, ben], vec![], vec![], true);
+        while stages.len() < KILLS {
+            let in_units = self.units(sides[1]).0 >= PRICES[0] && dice.below(2) == 0;
+            let (is_right, fact) = self.killed(sides, in_units, &mut dice, &mut stages);
+            is_good &= is_right;
+            facts.push(fact);
+            sides.reverse();
+        }
+        let fact = format!("seed {seed}, {} kills at {stages:?}: {}", stages.len(), facts.join("; "));
+        holds("RUN-17", "killed-programs", is_good, fact);
+    }
+
+    /// One sale of `fred` with kills of both wallets.
+    fn killed(
+        &self,
+        [seller, buyer]: [&Buyer; 2],
+        in_units: bool,
+        dice: &mut Dice,
+        stages: &mut Vec<&'static str>,
+    ) -> (bool, String) {
+        let before = self.money([seller, buyer]);
+        let offer = self.offer(seller, "fred", in_units);
+        let payment = buyer.folder.join("fred-offer-payment.json");
+        fs::remove_file(&payment).ok();
+        let buy = ["name", "buy", text(&offer), "--at-most", "40000", "--fee-rate", "5", "--out", text(&payment)];
+        let mut longest = 1_500;
+        let mut run = |wallet: &Buyer, words: &[&str], what: &'static str| {
+            let mut program = wallet.start(words);
+            thread::sleep(Duration::from_millis(dice.below(longest).into()));
+            let runs = program.try_wait().expect("the program").is_none();
+            program.kill().expect("the program is killed");
+            program.wait().expect("the program ends");
+            longest += longest / 3;
+            if runs {
+                stages.push(what);
+            }
+            runs
+        };
+        while run(buyer, &buy, "buy") {}
+        let payment = self.pay(buyer, &offer).expect("the same payment");
+        while run(seller, &["name", "sign", text(&payment)], "sign") {}
+        let signed = seller.run(&["name", "sign", text(&payment)]);
+        run(buyer, &["advance"], "advance");
+        self.shop.mine(CONFIRMATIONS);
+        run(buyer, &["advance"], "advance");
+        run(seller, &["advance"], "advance");
+        let said = [seller.advance(), buyer.advance()];
+        let after = self.money([seller, buyer]);
+        let price = if in_units { PRICES[0] } else { 0 };
+        let is_paid = after == Money { seller: before.seller + price, buyer: before.buyer - price };
+        let is_moved = seller.name("fred").is_empty() && !buyer.name("fred").is_empty();
+        let fact = format!("{price} units, before {before:?}, after {after:?}, {signed:?}, {said:?}");
+        (is_paid && is_moved, fact)
+    }
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().expect("a path in UTF-8")
+}
+
+fn read(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).expect("a file")).expect("JSON")
+}
+
+/// Another file with a change.
+fn changed(path: &Path, name: &str, change: impl FnOnce(&mut Value)) -> PathBuf {
+    let (mut file, new) = (read(path), path.with_file_name(format!("{name}.json")));
+    change(&mut file);
+    fs::write(&new, file.to_string()).expect("a file");
+    new
+}

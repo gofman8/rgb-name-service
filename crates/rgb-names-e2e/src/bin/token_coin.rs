@@ -24,7 +24,7 @@ use rgb_names_e2e::test_shop::{self, CONFIRMATIONS, asset_text};
 use rgb_names_e2e::{Servers, TestShop};
 use rgb_names_testkit::NETWORK;
 use rgb_names_wallet::rgb::sale::transaction_of;
-use rgb_names_wallet::service::{Question, Said, Service, Token};
+use rgb_names_wallet::service::{Ordered as Wished, Question, Said, Service};
 use rgbstd::containers::FileContent;
 use tempfile::TempDir;
 
@@ -148,7 +148,8 @@ impl Released {
         let refund = refund.expect("an invoice").invoice;
         let question = Question { root: &root, name, term: test_shop::UNIT };
         let currency = Currency::parse(&asset_text(&shop.asset)).expect("a currency");
-        let offer = registrar.order(question, currency, &refund, Token::New(&sale)).expect("an answer");
+        let offer =
+            registrar.order(question, currency, Wished::Sale { first: &sale, refund: &refund }).expect("an answer");
         let offer = offer.expect("an offer");
         let (transaction, file) = self.payment(&shop.asset, test_shop::UNITS, &offer.offer().pay_to);
         Ordered { first: sale.first_coin, offer, transaction, file }
@@ -356,7 +357,7 @@ fn two_assets_on_a_coin(stack: Stack) {
         let digest = ordered.offer.offer().digest();
         let ask = || registrar.pay(&digest, &ordered.transaction, Some(&ordered.file)).expect("an answer");
 
-        let is_yes = ask() == Said { no: None, append: None, refund: None };
+        let is_yes = ask() == Said { no: None, append: None, refund: None, transaction: None };
         wallet.accepted(&ordered);
         shop.mine(CONFIRMATIONS + test_shop::DEPTH);
         let said = ask();

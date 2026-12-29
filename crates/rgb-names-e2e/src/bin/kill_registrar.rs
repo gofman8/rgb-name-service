@@ -73,7 +73,8 @@ fn refused(shop: &TestShop, buyer: &mut TestBuyer, name: &str, is_asset: bool) -
 /// Waits until a transaction pays the place for the refund.
 fn wait_refund(shop: &TestShop, start: u64, paying: &Paying) {
     let offer = paying.offer.offer();
-    let script = script_of(&offer.currency, &offer.refund, Network::Regtest).expect("a script");
+    let script =
+        script_of(&offer.currency, offer.refund.as_deref().unwrap_or_default(), Network::Regtest).expect("a script");
     // the change of the payment can go to the same address
     wait("a refund", || paying_to(&shop.stack, start, &script).iter().any(|id| *id != paying.txid()));
 }

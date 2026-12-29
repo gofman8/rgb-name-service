@@ -9,6 +9,9 @@ pub use crate::token::Sale as FirstCoin;
 /// The most bytes of an entry.
 pub const MAX_ENTRY: usize = 65_535;
 
+/// The entry of an append that only makes the append before it final. It has no line.
+pub const NO_LINE: [u8; 1] = [SALE];
+
 const SALE: u8 = 1;
 const RENEWAL: u8 = 2;
 const KEY: u8 = 3;

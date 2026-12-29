@@ -13,6 +13,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::order::Way;
+
 /// The time for one answer. The registrar checks the history of an asset before it answers a payment.
 const ANSWER: Duration = Duration::from_secs(60);
 /// The most bytes of an answer about a price or an offer.
@@ -49,7 +51,12 @@ pub struct Reason(String);
 impl Reason {
     /// The same order can be good later.
     pub fn is_for_now(&self) -> bool {
-        matches!(self.0.as_str(), "log-coin" | "stopped" | "first-coin")
+        matches!(self.0.as_str(), "log-coin" | "stopped" | "first-coin" | "open-orders")
+    }
+
+    /// The registrar has not read the block with the entry of an exchange yet.
+    pub fn is_early(&self) -> bool {
+        self.0 == "not-written"
     }
 }
 
@@ -79,13 +86,15 @@ pub struct Question<'a> {
     pub term: u32,
 }
 
-/// The token of an order.
+/// What the order is for, with the address or the invoice for a refund.
 #[derive(Clone, Copy, Debug)]
-pub enum Token<'a> {
-    /// A sale to a new token.
-    New(&'a Sale),
+pub enum Ordered<'a> {
+    /// A sale to a new token of the wallet.
+    Sale { first: &'a Sale, refund: &'a str },
     /// A renewal of the name of this token.
-    Named(&'a [u8; 32]),
+    Renewal { token: &'a [u8; 32], refund: &'a str },
+    /// A token of the registrar for the payment.
+    Exchange,
 }
 
 /// What the registrar says about a payment.
@@ -95,6 +104,8 @@ pub struct Said {
     pub no: Option<Reason>,
     pub append: Option<Written>,
     pub refund: Option<Refund>,
+    /// The transaction of an exchange with the signature of the registrar.
+    pub transaction: Option<Transaction>,
 }
 
 /// The append with the line of the offer, as the registrar shows it.
@@ -137,6 +148,7 @@ struct SaidForm {
     no: Option<Reason>,
     append: Option<WrittenForm>,
     refund: Option<RefundForm>,
+    transaction: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -169,13 +181,13 @@ impl Service {
     }
 
     /// The price of a name in each currency of the registrar.
-    pub fn price(
-        &self,
-        question: Question,
-        renewal: bool,
-    ) -> Result<Result<BTreeMap<String, String>, Reason>, NoAnswer> {
+    pub fn price(&self, question: Question, way: Way) -> Result<Result<BTreeMap<String, String>, Reason>, NoAnswer> {
         let Question { root, name, term } = question;
-        let question = json!({ "root": root.to_lower_hex_string(), "name": name, "term": term, "renewal": renewal });
+        let (root, renewal) = (root.to_lower_hex_string(), way == Way::Renewal);
+        let mut question = json!({ "root": root, "name": name, "term": term, "renewal": renewal });
+        if way == Way::Exchange {
+            question["exchange"] = json!(true);
+        }
         let answer = self.ask("/v1/price", &question, MAX_TEXT)?;
         or_no(&answer, |Prices { amounts }| Ok(amounts))
     }
@@ -185,20 +197,23 @@ impl Service {
         &self,
         question: Question,
         currency: Currency,
-        refund: &str,
-        token: Token,
+        what: Ordered,
     ) -> Result<Result<SignedOffer, Reason>, NoAnswer> {
         let Question { root, name, term } = question;
         let (root, currency) = (root.to_lower_hex_string(), currency.to_string());
-        let mut question = json!({ "root": root, "name": name, "term": term, "currency": currency, "refund": refund });
-        let (field, token) = match token {
-            Token::New(Sale { first_coin, time, random_number }) => {
+        let mut question = json!({ "root": root, "name": name, "term": term, "currency": currency });
+        match what {
+            Ordered::Sale { first: Sale { first_coin, time, random_number }, refund } => {
                 let (txid, vout, random) = (first_coin.txid, first_coin.vout, random_number.to_string());
-                ("first", json!({ "txid": txid, "vout": vout, "time": time, "random": random }))
+                question["first"] = json!({ "txid": txid, "vout": vout, "time": time, "random": random });
+                question["refund"] = json!(refund);
             }
-            Token::Named(id) => ("token", json!(id.to_lower_hex_string())),
-        };
-        question[field] = token;
+            Ordered::Renewal { token, refund } => {
+                question["token"] = json!(token.to_lower_hex_string());
+                question["refund"] = json!(refund);
+            }
+            Ordered::Exchange => question["exchange"] = json!(true),
+        }
         let answer = self.ask("/v1/order", &question, MAX_TEXT)?;
         or_no(&answer, |Offered { offer }| SignedOffer::parse(&offer).map_err(|_| NoAnswer::Form))
     }
@@ -235,19 +250,20 @@ fn or_no<F: DeserializeOwned, T>(
 }
 
 fn read_said(answer: &[u8]) -> Result<Said, NoAnswer> {
-    let SaidForm { yes, no, append, refund } = read(answer)?;
+    let SaidForm { yes, no, append, refund, transaction } = read(answer)?;
     let bytes = |text: String| STANDARD.decode(text).map_err(|_| NoAnswer::Form);
     match (yes, &no) {
         (Some(true), None) => {}
-        // an append stands only beside a yes
-        (None, Some(_)) if append.is_none() => {}
+        // an append and a transaction stand only beside a yes
+        (None, Some(_)) if append.is_none() && transaction.is_none() => {}
         _ => return Err(NoAnswer::Form),
     }
     let append = append.map(|WrittenForm { txid, file }| bytes(file).map(|file| Written { txid, file })).transpose()?;
     let refund = refund.map(|RefundForm { txid, consignment }| {
         consignment.map(bytes).transpose().map(|consignment| Refund { txid, consignment })
     });
-    Ok(Said { no, append, refund: refund.transpose()? })
+    let transaction = transaction.map(|text| consensus::encode::deserialize_hex(&text)).transpose();
+    Ok(Said { no, append, refund: refund.transpose()?, transaction: transaction.map_err(|_| NoAnswer::Form)? })
 }
 
 #[cfg(test)]

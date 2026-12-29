@@ -53,6 +53,9 @@ impl Wallet {
             return Err(WalletError::Known);
         }
         let name = self.state.names.get(label).cloned().unwrap_or_default();
+        if name.purchase.as_ref().is_some_and(|purchase| purchase.exchange.is_some()) {
+            return Err(WalletError::PurchaseRuns);
+        }
         if let Some(purchase) = name.purchase {
             // nobody can pay the invoice of a failed receive any more
             let open = self.payment(&purchase)?.filter(|payment| payment.status != TransferStatus::Failed);
@@ -102,7 +105,7 @@ impl Wallet {
         let received = self.rgb.receive(order, target);
         let (text, receive) = self.with_free_output(received, request.fee_rate, SPARE_VALUE)?;
         let invoice = Invoice { text, expires };
-        let purchase = Purchase { token: token.clone(), invoice: invoice.clone(), receive };
+        let purchase = Purchase { token: token.clone(), invoice: invoice.clone(), receive, exchange: None };
         self.change_name(label, |name| (name.purchase, name.end) = (Some(purchase), None))?;
         Ok(TokenInvoice { token, invoice, end: held.end, is_final })
     }
@@ -128,7 +131,7 @@ impl Wallet {
         if self.state.names.get(label).is_some_and(|name| name.purchase.is_some()) {
             return Err(WalletError::PurchaseRuns);
         }
-        let transfers = self.rgb.transfers_of(&held.asset_id)?;
+        let transfers = self.rgb.moves_of(&held.asset_id)?;
         if transfers.iter().any(|transfer| !transfer.incoming && transfer.is_open()) {
             return Err(WalletError::SaleRuns);
         }
@@ -138,6 +141,9 @@ impl Wallet {
 
     /// Checks a bought name again when its token has arrived, and closes the purchase.
     pub(crate) fn advance_purchase(&mut self, label: &str, now: u64) -> Result<Vec<News>, WalletError> {
+        if let Some(news) = self.advance_exchange(label, now)? {
+            return Ok(news);
+        }
         let Some(purchase) = self.state.names.get(label).and_then(|name| name.purchase.clone()) else {
             return Ok(vec![]);
         };
@@ -204,7 +210,7 @@ impl Wallet {
 
     /// The receive of the invoice of a purchase.
     fn payment(&self, purchase: &Purchase) -> Result<Option<Moving>, WalletError> {
-        let transfers = self.rgb.transfers_of(&purchase.token)?;
+        let transfers = self.rgb.moves_of(&purchase.token)?;
         Ok(transfers.into_iter().find(|transfer| transfer.batch == purchase.receive))
     }
 
@@ -225,18 +231,19 @@ impl Wallet {
         Ok(outspent)
     }
 
-    fn end_purchase(&mut self, label: &str, end: End) -> Result<Vec<News>, WalletError> {
+    pub(crate) fn end_purchase(&mut self, label: &str, end: End) -> Result<Vec<News>, WalletError> {
         self.change_name(label, |name| (name.purchase, name.end) = (None, Some(end.to_string())))?;
         Ok(vec![News::Ended(end)])
     }
 
     /// Closes the name in this wallet when its token has left. The wallet signs no more records for it.
     pub(crate) fn advance_sale(&mut self, label: &str) -> Result<Vec<News>, WalletError> {
-        let Some(token) = self.state.names.get(label).and_then(|name| name.token.clone()) else {
+        let name = self.state.names.get(label).cloned().unwrap_or_default();
+        let Some(token) = name.token.filter(|_| !name.ask.is_some_and(|ask| ask.sold.is_some())) else {
             return Ok(vec![]);
         };
         // a sale that failed can be later than the one that confirmed
-        let mut last = self.rgb.transfers_of(&token)?.into_iter();
+        let mut last = self.rgb.moves_of(&token)?.into_iter();
         let last = last.rfind(|transfer| transfer.status != TransferStatus::Failed);
         let Some(last) = last.filter(|last| !last.incoming && last.status == TransferStatus::Settled) else {
             return Ok(vec![]);
@@ -248,7 +255,7 @@ impl Wallet {
         let deed = Deed::Sold { txid: last.txid.unwrap_or_default() };
         self.change(|state| {
             let name = state.names.entry(label.to_owned()).or_default();
-            (name.token, name.end) = (None, Some(deed.to_string()));
+            (name.token, name.ask, name.end) = (None, None, Some(deed.to_string()));
             if let Some(record) = state.records.remove(label) {
                 // a payer can still have the invoice
                 let invoices = record.invoices;

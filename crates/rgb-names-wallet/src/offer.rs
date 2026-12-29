@@ -4,6 +4,7 @@ use bitcoin::{Address, Network};
 use rgb_names::offer::{Currency, OfferError, SignedOffer};
 use rgb_names_verify::logs::Names;
 
+use crate::order::Way;
 use crate::rgb::check::{SaleInvoice, asset_id};
 
 /// The last append block of an offer is at most so many blocks away.
@@ -14,17 +15,16 @@ pub const MAX_WAIT: u32 = 144;
 pub struct Wanted<'a> {
     pub root: [u8; 32],
     pub label: &'a str,
-    /// The contract ID of the token.
-    pub token: [u8; 32],
+    /// The contract ID of the token. None: the registrar makes the token of an exchange.
+    pub token: Option<[u8; 32]>,
     /// The wanted blocks.
     pub term: u32,
-    /// The order is for a name that the token has already.
-    pub renewal: bool,
+    pub way: Way,
     pub currency: Currency,
     /// The price that the registrar told.
     pub price: u64,
-    /// The address or the invoice of the wallet for a refund.
-    pub refund: &'a str,
+    /// The address or the invoice of the wallet for a refund. An exchange has none.
+    pub refund: Option<&'a str>,
     /// The height of the newest block when the wallet sent the order.
     pub asked_at: u32,
 }
@@ -56,6 +56,10 @@ pub enum OfferFault {
     AppendBlock { until: u32, most: u64 },
     #[error("the last payment block {pay_until} is not below the last append block {append_until}")]
     BlockOrder { pay_until: u32, append_until: u32 },
+    #[error(
+        "the last payment block {pay_until} is not in the {MAX_WAIT} blocks above the last append block {append_until}"
+    )]
+    EntryFirst { pay_until: u32, append_until: u32 },
     #[error("it names no Bitcoin address of this network")]
     Address,
     #[error("it names no RGB invoice")]
@@ -93,9 +97,9 @@ pub fn check_offer(
     let same = [
         (offer.root == wanted.root, OfferFault::Root),
         (offer.label == wanted.label, OfferFault::Name),
-        (offer.token == wanted.token, OfferFault::Token),
+        (wanted.token.is_none_or(|token| offer.token == token), OfferFault::Token),
         (offer.currency == wanted.currency, OfferFault::Currency),
-        (offer.refund == wanted.refund, OfferFault::Refund),
+        (offer.refund.as_deref() == wanted.refund, OfferFault::Refund),
     ];
     if let Some((_, fault)) = same.into_iter().find(|(same, _)| !same) {
         return Err(fault);
@@ -104,7 +108,8 @@ pub fn check_offer(
         return Err(OfferFault::Amount { amount: offer.amount, price: wanted.price });
     }
 
-    let start = if wanted.renewal { can_renew(wanted, names, newest, offer.append_until)? } else { wanted.asked_at };
+    let is_renewal = wanted.way == Way::Renewal;
+    let start = if is_renewal { can_renew(wanted, names, newest, offer.append_until)? } else { wanted.asked_at };
     let least = u64::from(start) + u64::from(wanted.term);
     if u64::from(offer.end) < least {
         return Err(OfferFault::Term { end: offer.end, least });
@@ -120,7 +125,13 @@ pub fn check_offer(
     if u64::from(offer.append_until) > most {
         return Err(OfferFault::AppendBlock { until: offer.append_until, most });
     }
-    if offer.pay_until >= offer.append_until {
+    if wanted.way == Way::Exchange {
+        // the entry comes first
+        let most = u64::from(offer.append_until) + u64::from(MAX_WAIT);
+        if offer.pay_until <= offer.append_until || u64::from(offer.pay_until) > most {
+            return Err(OfferFault::EntryFirst { pay_until: offer.pay_until, append_until: offer.append_until });
+        }
+    } else if offer.pay_until >= offer.append_until {
         return Err(OfferFault::BlockOrder { pay_until: offer.pay_until, append_until: offer.append_until });
     }
     match &offer.currency {
@@ -139,7 +150,7 @@ fn can_renew(wanted: &Wanted, names: &Names, newest: u32, append_until: u32) -> 
     let label = wanted.label.as_bytes();
     let held = names.later.names.get(label).ok_or(OfferFault::NotHeld)?;
     let token = names.token(label, held).map_err(|_| OfferFault::NotHeld)?;
-    if token.to_byte_array() != wanted.token {
+    if Some(token.to_byte_array()) != wanted.token {
         return Err(OfferFault::NotHeld);
     }
     if held.is_over(u64::from(newest) + 1) {
@@ -209,7 +220,7 @@ mod tests {
         newest: u32,
         offer: Offer,
         refund: String,
-        renewal: bool,
+        way: Way,
         key: u8,
     }
 
@@ -228,11 +239,12 @@ mod tests {
                 currency: Currency::Asset(asset()),
                 amount: PRICE,
                 pay_to: example(1, "pay-to:"),
-                refund: example(1, "refund:"),
+                refund: Some(example(1, "refund:")),
                 pay_until: newest + 6,
                 append_until: newest + 12,
+                promise: None,
             };
-            Trade { names, newest, refund: offer.refund.clone(), offer, renewal: false, key: NEW_KEY }
+            Trade { names, newest, refund: offer.refund.clone().unwrap(), offer, way: Way::PayFirst, key: NEW_KEY }
         }
 
         /// The renewal of alice, whose end is the present one and the term.
@@ -242,20 +254,21 @@ mod tests {
             trade.offer.label = "alice".into();
             trade.offer.token = sold_token_id(&root, NETWORK, "alice", &first_coin(1)).unwrap();
             trade.offer.end = START + 30 + 11;
-            Trade { renewal: true, ..trade }
+            Trade { way: Way::Renewal, ..trade }
         }
 
         fn wanted(&self) -> Wanted<'_> {
-            let good = if self.renewal { Trade::renewal() } else { Trade::new() };
+            let is_renewal = self.way == Way::Renewal;
+            let good = if is_renewal { Trade::renewal() } else { Trade::new() };
             Wanted {
                 root: good.offer.root,
-                label: if self.renewal { "alice" } else { "bob" },
-                token: good.offer.token,
-                term: if self.renewal { 11 } else { TERM },
-                renewal: self.renewal,
+                label: if is_renewal { "alice" } else { "bob" },
+                token: (self.way != Way::Exchange).then_some(good.offer.token),
+                term: if is_renewal { 11 } else { TERM },
+                way: self.way,
                 currency: self.offer.currency,
                 price: PRICE,
-                refund: &self.refund,
+                refund: (self.way != Way::Exchange).then_some(&*self.refund),
                 asked_at: good.newest,
             }
         }
@@ -322,7 +335,7 @@ mod tests {
         assert_eq!(other.check(), Ok(()));
         let result = check_offer(&signed, &wanted, &other.names, other.newest, Network::Regtest);
         refused(ID, "other-currency-refused", result, "another currency");
-        let refund = |trade: &mut Trade| trade.offer.refund = trade.offer.pay_to.clone();
+        let refund = |trade: &mut Trade| trade.offer.refund = Some(trade.offer.pay_to.clone());
         refused(ID, "other-refund-refused", Trade::with(refund), "a refund would go to another");
         assert_eq!(Trade::with(|trade| trade.offer.amount -= 1), Err(OfferFault::InvoiceAmount));
         let more = Trade::with(|trade| trade.offer.amount += 1);

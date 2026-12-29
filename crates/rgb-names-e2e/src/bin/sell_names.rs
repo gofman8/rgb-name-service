@@ -83,14 +83,17 @@ fn orders(shop: &TestShop, buyer: &mut TestBuyer) -> Value {
     let (offer, height) = (signed.offer().clone(), shop.stack.height() as u32);
     signed.verify(&public_key(OFFER_KEY).serialize()).expect("the signature of the offer key");
     let currency = asset_text(&shop.asset);
-    let found = (offer.label.as_str(), offer.end, offer.currency.to_string(), offer.amount, offer.refund.as_str());
+    let found = (offer.label.as_str(), offer.end, offer.currency.to_string(), offer.amount, offer.refund.as_deref());
     let refund = order["refund"].as_str().expect("a text");
     let blocks = (offer.pay_until, offer.append_until);
     equal(
         "REQ-66",
         "order-ok",
         (found, blocks),
-        (("alice", height + 1 + LONGEST, currency, UNITS * 5, refund), (height + PAY_BLOCKS, height + APPEND_BLOCKS)),
+        (
+            ("alice", height + 1 + LONGEST, currency, UNITS * 5, Some(refund)),
+            (height + PAY_BLOCKS, height + APPEND_BLOCKS),
+        ),
         format!("{} units until block {}, the append until block {}", offer.amount, blocks.0, blocks.1),
     );
     let named = asset_name(&offer.token);

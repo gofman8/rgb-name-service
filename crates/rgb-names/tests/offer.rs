@@ -2,7 +2,7 @@
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::secp256k1::{Keypair, Secp256k1};
 use rgb_names::label::LabelError;
-use rgb_names::offer::{Currency, Offer, OfferError, SignedOffer};
+use rgb_names::offer::{Currency, Offer, OfferError, Promise, SignedOffer};
 use rgb_names::text::{MAX_SIGNED, SignatureError, TextError};
 use serde_json::Value;
 
@@ -32,9 +32,10 @@ fn sale() -> Offer {
         currency: Currency::Bitcoin,
         amount: 20_000,
         pay_to: "bcrt1pavwhj0em38gdhk5yhxxc53ncwhe59r58j0sd99z3gyrqvnh3lmms2j20n4".into(),
-        refund: golden()["messages"][1]["question"]["refund"].as_str().unwrap().into(),
+        refund: golden()["messages"][2]["question"]["refund"].as_str().map(str::to_owned),
         pay_until: 206,
         append_until: 212,
+        promise: None,
     }
 }
 
@@ -53,9 +54,10 @@ fn the_golden_offers() {
         assert_eq!(SignedOffer::parse(&signed.write()), Ok(signed));
     }
     let read = |i: usize| Offer::parse(offers[i]["text"].as_str().unwrap()).unwrap();
-    assert_eq!((offers.len(), read(0)), (2, sale()));
+    assert_eq!((offers.len(), read(0)), (3, sale()));
     let asset = id("41bb2072fd6add3cbdd0bd68109e822a5a502c032ce7b235856c9dbb5de90ee7");
     assert_eq!((read(1).currency, read(1).amount), (Currency::Asset(asset), 20));
+    assert_eq!([0, 1, 2].map(|i| read(i).is_exchange()), [false, false, true]);
 }
 
 #[test]
@@ -100,9 +102,12 @@ fn one_text_for_one_offer() {
         pay_until: 0,
         currency: Currency::Asset([0xab; 32]),
         pay_to: "!~".into(),
+        promise: Some(Promise { term: u32::MAX, amount: u64::MAX, until: u32::MAX }),
         ..sale()
     };
-    for offer in [sale(), largest] {
+    let exchange = Offer { refund: None, promise: Some(Promise { term: 55, amount: 0, until: 256 }), ..sale() };
+    assert!(exchange.write().contains("\nrefund:none\n") && exchange.write().ends_with("\nrenewal:55:0:256"));
+    for offer in [sale(), largest, exchange] {
         assert_eq!(Offer::parse(&offer.write()), Ok(offer));
     }
     let form = |error: TextError| OfferError::Text(error);
@@ -113,6 +118,14 @@ fn one_text_for_one_offer() {
         ("end:256\n", "", OfferError::Lines),
         ("end:256", "end:256\nend:256", OfferError::Lines),
         ("append-until:212", "append-until:212\n", OfferError::Lines),
+        ("\nrenewal:none", "", OfferError::Lines),
+        ("renewal:none", "renewal:", form(TextError::Number)),
+        ("renewal:none", "renewal:55:20", form(TextError::Number)),
+        ("renewal:none", "renewal:55:20:256:1", form(TextError::Number)),
+        ("renewal:none", "renewal:55:020:256", form(TextError::Number)),
+        ("renewal:none", "renewal:4294967296:20:256", form(TextError::Number)),
+        ("renewal:none", "renewal:55:20:4294967296", form(TextError::Number)),
+        ("renewal:none", "renewal:None", form(TextError::Number)),
         ("end:256", "end:256\r", form(TextError::Byte)),
         ("alice", "al\u{0456}ce", form(TextError::Byte)),
         ("end:256\ncurrency:bitcoin", "currency:bitcoin\nend:256", form(TextError::Field("end"))),
@@ -145,7 +158,7 @@ fn one_text_for_one_offer() {
         assert_eq!(text.matches(old).count(), 1, "{old}");
         assert_eq!(Offer::parse(&text.replace(old, new)), Err(why), "{new}");
     }
-    let without = Offer { refund: String::new(), ..sale() };
+    let without = Offer { refund: Some(String::new()), ..sale() };
     assert_eq!(Offer::parse(&without.write()), Err(OfferError::Receiver("refund")));
     // an offer that the parser would not read gets no signature
     let hidden = Offer { pay_to: "a\nrefund:b".into(), ..sale() };
@@ -193,7 +206,7 @@ fn a_long_or_hostile_text_gives_a_reason() {
         }
     }
     assert!(refused > 10_000 && read > refused, "{refused} of {read}");
-    for text in ["", "\n", "sig:", "\nsig:", "rgb-names/1/offer", &"\n".repeat(10), &"\u{20bf}".repeat(20)] {
+    for text in ["", "\n", "sig:", "\nsig:", "rgb-names/1/offer", &"\n".repeat(11), &"\u{20bf}".repeat(20)] {
         assert!(Offer::parse(text).is_err() && SignedOffer::parse(text).is_err(), "{text:?}");
     }
 }

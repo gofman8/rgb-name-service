@@ -16,6 +16,7 @@ use rgb_names::audit_log::file::{self, MAX_FILE};
 use rgb_names::spec::RULE_SET;
 use rgb_names::token::token_genesis;
 use rgb_names_registrar::fees::MAX_WAITING;
+use rgb_names_registrar::journal::Origin;
 use rgb_names_registrar::sales::LogState;
 use rgb_names_registrar::writer::Step;
 use rgb_names_testkit::uploads::Uploads;
@@ -77,6 +78,40 @@ fn a_stop_at_any_place_gives_the_same_transaction() {
     assert_eq!(office.lab.core.waiting().iter().map(|tx| tx.compute_txid()).collect::<Vec<_>>(), [tx]);
     assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
     assert_eq!((office.journal().len(), sales.answers.len()), (1, 1));
+}
+
+/// A buyer waits until the append is final. If no other line comes, an append without a line stands behind it, once.
+#[test]
+fn an_append_without_a_line_makes_the_last_one_final() {
+    let mut office = Office::usual();
+    let mut sales = TestSales { waits_for_final: true, ..TestSales::default() };
+    assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
+    let alice = sales.pay(sale("alice", 1, 130), 1_000);
+    let first = office.sent(&mut sales);
+    // a stop before the signatures gives the same transaction again
+    office.lab.signers[1].stop();
+    assert!(matches!(office.step(&mut sales), Ok(Step::Waits(_))));
+    let begun = office.journal();
+    assert_eq!((begun.len(), begun[1].line(), begun[1].origin), (2, None, Some(Origin::Next)));
+    office.start_signer_again(1);
+    let second = office.sent(&mut sales);
+    assert_eq!((second, office.step(&mut sales)), (begun[1].id(), Ok(Step::Nothing)));
+    assert_eq!(sales.answers.iter().map(|(offer, append)| (*offer, append.txid)).collect::<Vec<_>>(), [(alice, first)]);
+
+    // another line does it as well
+    let is_last = |office: &Office, offer| {
+        let mut writer = office.writer();
+        writer.refresh().unwrap();
+        writer.board().status().append(&offer).unwrap().is_last
+    };
+    sales.waits_for_final = false;
+    let bob = sales.pay(sale("bob", 2, 130), 1_000);
+    office.sent(&mut sales);
+    assert_eq!((is_last(&office, alice), is_last(&office, bob)), (false, true));
+    let carol = sales.pay(sale("carol", 3, 130), 1_000);
+    office.sent(&mut sales);
+    assert_eq!((is_last(&office, bob), is_last(&office, carol)), (false, true));
+    assert_eq!((office.step(&mut sales), office.journal().len()), (Ok(Step::Nothing), 4));
 }
 
 /// Somebody takes the signed append from a nameserver and sends it before the program does. The buyer still gets the

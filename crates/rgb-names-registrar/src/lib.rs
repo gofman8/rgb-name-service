@@ -6,6 +6,7 @@
 //! writer and the seller behind the HTTP interface of `service_http`.
 pub mod desk;
 pub mod effect;
+pub mod exchange;
 pub mod fees;
 pub mod journal;
 pub mod keys;

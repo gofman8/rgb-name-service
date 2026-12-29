@@ -6,7 +6,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use bitcoin::consensus::serde::{Hex, With};
-use bitcoin::{Amount, BlockHash, FeeRate, ScriptBuf, Transaction, TxIn, TxOut, Txid};
+use bitcoin::{Amount, BlockHash, FeeRate, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
 use rgb_names::audit_log::reader_depth;
 use rgb_names::root::ChainNet;
 use serde::de::DeserializeOwned;
@@ -244,6 +244,8 @@ pub struct Name {
     pub token: Option<String>,
     /// The wallet waits for the token of the name from its seller.
     pub purchase: Option<Purchase>,
+    /// The price that the wallet asks for the name.
+    pub ask: Option<Ask>,
     /// How the last work for the name ended, if it did not end with the name in this wallet.
     pub end: Option<String>,
 }
@@ -257,6 +259,54 @@ pub struct Purchase {
     pub invoice: Invoice,
     /// The receive of rgb-lib for the invoice.
     pub receive: i32,
+    /// The token comes in one transaction with the payment of this wallet.
+    pub exchange: Option<Exchange>,
+}
+
+/// A payment of this wallet that nobody can send without the signature of the seller.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Exchange {
+    /// It has the signatures of the seller too as soon as the wallet finds them.
+    #[serde(with = "With::<Hex>")]
+    pub tx: Transaction,
+    /// The send of rgb-lib for the payment.
+    pub send: i32,
+    /// `bitcoin` or the contract ID of an asset.
+    pub currency: String,
+    /// The address or the invoice of the seller.
+    pub pay_to: String,
+    /// The seller signs below this height.
+    pub until: u32,
+}
+
+/// What this wallet asks for an own name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Ask {
+    /// The output with the token.
+    pub coin: OutPoint,
+    /// `bitcoin` or the contract ID of an asset.
+    pub currency: String,
+    /// In satoshis or in the smallest unit of the asset.
+    pub amount: u64,
+    /// An address or an invoice of this wallet.
+    pub pay_to: String,
+    /// The receive of rgb-lib for the invoice.
+    pub receive: Option<i32>,
+    /// The wallet signs below this height.
+    pub until: u32,
+    pub sold: Option<Sold>,
+}
+
+/// A payment for an own name that this wallet has signed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Sold {
+    #[serde(with = "With::<Hex>")]
+    pub tx: Transaction,
+    /// The transfer file with the units in Base64.
+    pub transfer: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

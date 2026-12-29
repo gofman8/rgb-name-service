@@ -9,7 +9,7 @@ use bitcoin::script::Builder;
 use bitcoin::secp256k1::{Keypair, Secp256k1};
 use bitcoin::taproot::TaprootBuilder;
 use bitcoin::{Network, OutPoint, ScriptBuf, Transaction, XOnlyPublicKey};
-use rgb_names::offer::{Currency, SignedOffer};
+use rgb_names::offer::{Currency, Promise, SignedOffer};
 use rgb_names::text::{Signed, Signer};
 use rgb_names::token::{Sale, sold_token_id};
 use rgb_names::uri::{self, InvoiceState};
@@ -93,7 +93,10 @@ fn each_request_has_an_example_of_each_answer() {
     for (request, expected) in [
         ("POST /v1/price", vec!["200 amounts", "200 no"]),
         ("POST /v1/order", vec!["200 no", "200 offer"]),
-        ("POST /v1/payment", vec!["200 append yes", "200 no", "200 no refund", "200 refund yes", "200 yes"]),
+        (
+            "POST /v1/payment",
+            vec!["200 append yes", "200 no", "200 no refund", "200 refund yes", "200 transaction yes", "200 yes"],
+        ),
         ("POST /v1/sign", vec!["200 later", "200 no", "200 signatures"]),
         ("GET /v1/root", vec!["200 logs network others root tip"]),
         ("GET /v1/logs/{id}?after={txid}", vec!["200 file", "404 error reason"]),
@@ -116,7 +119,7 @@ fn the_messages_of_a_sale_and_of_a_renewal() {
     let key = id(text(&golden["keys"]["offer"][0], "public"));
     let (prices, orders) = (examples(&golden, "POST /v1/price"), examples(&golden, "POST /v1/order"));
     let payments = examples(&golden, "POST /v1/payment");
-    assert_eq!((orders.len(), payments.len()), (2, 2));
+    assert_eq!((orders.len(), payments.len()), (3, 3));
     for i in 0..2 {
         let (order, payment) = (&orders[i]["question"], &payments[i]["question"]);
         let signed = SignedOffer::parse(text(&orders[i]["answers"][0]["body"], "offer")).unwrap();
@@ -126,7 +129,7 @@ fn the_messages_of_a_sale_and_of_a_renewal() {
         assert_eq!(signed.write(), format!("{}\nsig:{}", text(entry, "text"), text(entry, "signature")));
         assert_eq!((offer.root, &offer.label[..]), (id(text(order, "root")), text(order, "name")));
         assert_eq!(
-            (offer.currency.to_string(), &offer.refund[..]),
+            (offer.currency.to_string(), offer.refund.as_deref().unwrap()),
             (text(order, "currency").into(), text(order, "refund"))
         );
         let price = &prices[0]["answers"][0]["body"]["amounts"][text(order, "currency")];
@@ -152,12 +155,12 @@ fn the_messages_of_a_sale_and_of_a_renewal() {
             let pays = |output: &&bitcoin::TxOut| output.script_pubkey == script(&offer.pay_to);
             let paid: Vec<_> = transaction.output.iter().filter(pays).map(|output| output.value.to_sat()).collect();
             assert_eq!(paid, [offer.amount]);
-            assert_ne!(script(&offer.pay_to), script(&offer.refund));
+            assert_ne!(script(&offer.pay_to), script(offer.refund.as_ref().unwrap()));
             assert!(payment.get("consignment").is_none());
         } else {
             assert_eq!(text(order, "token"), offer.token.to_lower_hex_string());
             let read = |invoice: &str| uri::invoice(&uri::from_invoice(invoice).unwrap()).unwrap();
-            let (pay_to, refund) = (read(&offer.pay_to), read(&offer.refund));
+            let (pay_to, refund) = (read(&offer.pay_to), read(offer.refund.as_ref().unwrap()));
             for invoice in [&pay_to, &refund] {
                 let asset = Currency::Asset(invoice.asset.unwrap().to_byte_array());
                 assert_eq!((invoice.network, asset), (ChainNet::BitcoinRegtest, offer.currency));
@@ -175,4 +178,34 @@ fn the_messages_of_a_sale_and_of_a_renewal() {
     let Signer::Output(holder) = record.statement().signer else { panic!("no output") };
     assert_eq!(holder.to_string(), format!("{}:{}", text(first, "txid"), first["vout"]));
     assert_eq!((record.statement().root, &record.statement().name[..]), (id(text(name, "root")), text(name, "name")));
+}
+
+#[test]
+fn the_messages_of_an_exchange() {
+    let golden = golden();
+    let (prices, orders) = (examples(&golden, "POST /v1/price"), examples(&golden, "POST /v1/order"));
+    let (order, payment) = (orders[2], examples(&golden, "POST /v1/payment")[2]);
+    let entry = &golden["offers"][2];
+    let signed = SignedOffer::parse(text(&order["answers"][0]["body"], "offer")).unwrap();
+    assert_eq!(signed.write(), format!("{}\nsig:{}", text(entry, "text"), text(entry, "signature")));
+    assert_eq!(signed.verify(&id(text(&golden["keys"]["offer"][0], "public"))), Ok(()));
+    let offer = signed.offer();
+    assert!(offer.is_exchange() && offer.pay_until > offer.append_until);
+    assert_eq!(offer.promise, Some(Promise { term: 55, amount: 20, until: 256 }));
+    for question in [&prices[1]["question"], &order["question"]] {
+        assert_eq!((&question["exchange"], &question["term"]), (&true.into(), &55.into()));
+    }
+    for field in ["refund", "first", "token"] {
+        assert!(order["question"].get(field).is_none(), "{field}");
+    }
+
+    let read = |hex: &str| -> Transaction { bitcoin::consensus::encode::deserialize_hex(hex).unwrap() };
+    let (asked, done) = (&payment["question"], &payment["answers"][0]["body"]);
+    assert_eq!(text(asked, "offer"), offer.digest().to_lower_hex_string());
+    let (asked, done) = (read(text(asked, "transaction")), read(text(done, "transaction")));
+    let first = &orders[0]["question"]["first"];
+    let coin = OutPoint::from_str(&format!("{}:{}", text(first, "txid"), first["vout"])).unwrap();
+    assert_eq!((asked.input[0].previous_output, asked.compute_txid()), (coin, done.compute_txid()));
+    let signed = |tx: &Transaction| tx.input.iter().map(|input| !input.witness.is_empty()).collect::<Vec<_>>();
+    assert_eq!((signed(&asked), signed(&done)), (vec![false, true], vec![true, true]));
 }

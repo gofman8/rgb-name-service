@@ -21,8 +21,7 @@ pub struct Order {
     pub name: String,
     /// The wanted blocks.
     pub term: u32,
-    /// The order is for more blocks of the name that its token has.
-    pub renewal: bool,
+    pub way: Way,
     #[serde(with = "currency_text")]
     pub currency: Currency,
     /// The fee rate that the user set, in sat/vB.
@@ -45,13 +44,25 @@ pub struct Order {
     pub end: Option<String>,
 }
 
+/// How a name and its price change hands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Way {
+    /// The registrar writes the entry first. Then the token and the payment move in one transaction.
+    Exchange,
+    /// The wallet pays, and then the registrar writes the entry for a token of the wallet.
+    PayFirst,
+    /// The wallet pays first for more blocks of the name that a token has.
+    Renewal,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Token {
     /// The contract ID.
     #[serde(with = "hex_id")]
     pub id: [u8; 32],
-    /// The values of a token that this wallet made. A renewal has none.
+    /// The values of a token that this wallet made.
     pub first: Option<First>,
 }
 
@@ -87,8 +98,8 @@ impl From<First> for Sale {
 pub struct Asked {
     /// The price that the registrar told.
     pub price: u64,
-    /// The address or the invoice of the wallet for a refund.
-    pub refund: String,
+    /// The address or the invoice of the wallet for a refund, or its invoice for the token of an exchange.
+    pub own: String,
     /// The receive of rgb-lib for this invoice.
     pub receive: Option<i32>,
     /// The newest block at the first try.
@@ -131,6 +142,8 @@ pub enum PaidFrom {
     Transfer(i32),
     /// The signed PSBT of a payment in bitcoin.
     Bitcoin(String),
+    /// The number of the transfer of an exchange, in an asset or in bitcoin.
+    Exchange(i32),
 }
 
 /// What the registrar program said to the payment.
@@ -159,11 +172,11 @@ pub enum Step {
 }
 
 impl Order {
-    pub fn new(name: &str, term: u32, renewal: bool, currency: Currency, at_most: u64) -> Self {
+    pub fn new(name: &str, term: u32, way: Way, currency: Currency, at_most: u64) -> Self {
         Order {
             name: name.to_owned(),
             term,
-            renewal,
+            way,
             currency,
             fee_rate: None,
             at_most,
@@ -197,7 +210,7 @@ impl Order {
     pub(crate) fn held_transaction(&self) -> Option<&Transaction> {
         let payment = self.payment.as_ref()?;
         let is_held = matches!(self.next(), Some(Step::HandIn | Step::Follow));
-        (is_held && matches!(payment.paid_from, PaidFrom::Bitcoin(_))).then_some(&payment.transaction)
+        (is_held && !matches!(payment.paid_from, PaidFrom::Transfer(_))).then_some(&payment.transaction)
     }
 
     /// The order as it was before the wallet asked for an offer. Its token stays.
@@ -211,7 +224,7 @@ impl fmt::Display for Order {
         write!(
             f,
             "{} of {} blocks for {}: ",
-            if self.renewal { "renewal" } else { "purchase" },
+            if self.way == Way::Renewal { "renewal" } else { "purchase" },
             self.term,
             self.currency
         )?;
@@ -388,9 +401,10 @@ pub(crate) mod tests {
             currency: Currency::Bitcoin,
             amount: 1,
             pay_to: ADDRESS.into(),
-            refund: ADDRESS.into(),
+            refund: Some(ADDRESS.into()),
             pay_until: START + 6,
             append_until: START + 12,
+            promise: None,
         }
     }
 
@@ -481,7 +495,7 @@ pub(crate) mod tests {
         let transaction = Transaction { version, lock_time, input: vec![TxIn::default()], output: vec![] };
         let paid_from = PaidFrom::Bitcoin("a PSBT".into());
         let payment = Payment { txid: transaction.compute_txid(), transaction, paid_from };
-        let mut order = Order::new("alice", TERM, false, Currency::Bitcoin, 1);
+        let mut order = Order::new("alice", TERM, Way::PayFirst, Currency::Bitcoin, 1);
         let mut steps = vec![order.next()];
         order.offer = Some(Offered(signed));
         steps.push(order.next());

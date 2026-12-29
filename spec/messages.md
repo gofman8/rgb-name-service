@@ -6,7 +6,7 @@ All bodies of the registrar and of the signers are JSON. A program refuses an un
 
 ## 1. The offer
 
-An offer is an ASCII text of eleven lines, with one line feed between two lines and none at the end:
+An offer is an ASCII text of twelve lines, with one line feed between two lines and none at the end:
 
 ```
 rgb-names/1/offer
@@ -17,9 +17,10 @@ end:<height>
 currency:<bitcoin, or the contract ID of the asset>
 amount:<satoshis or units>
 pay-to:<Bitcoin address or RGB invoice>
-refund:<Bitcoin address or RGB invoice of the order>
+refund:<Bitcoin address or RGB invoice of the order, or none>
 pay-until:<height>
 append-until:<height>
+renewal:<term>:<amount>:<height>, or none
 ```
 
 - A number is decimal without a leading zero. A parser writes the text again from the fields and refuses a text that differs in one byte.
@@ -30,7 +31,12 @@ append-until:<height>
 - `append-until` is the last append block. An entry is in time if the height `r` of its append is not above it.
 - An RGB invoice is a witness invoice without a transport endpoint. For the payment it names the asset and the amount.
 
-The offer promises an entry in the log with this name, this token and this end, or a refund.
+- `renewal` is a promise for later: until this height the registrar takes an order for a renewal of this token by `term` blocks, for at most `amount` in the currency of the offer. `none` means that it promises no renewal.
+
+There are two kinds of offers:
+
+- **Payment first.** The offer promises an entry in the log with this name, this token and this end, or a refund.
+- **Exchange.** `refund` is `none`. The registrar holds the token itself and writes the entry before anybody pays. Then the token and the payment move in one transaction, so nobody can have both. `pay-until` is above `append-until`. If the entry does not come in time, the offer ends, and nobody has paid.
 
 ## 2. The service of the registrar
 
@@ -44,8 +50,9 @@ The wallet always begins. It can send each question again. A refusal is `200 {"n
 | `name` | the label |
 | `term` | blocks, a multiple of the unit of the registrar |
 | `renewal` | `true` for a renewal, `false` for a sale |
+| `exchange` | only for a sale: `true` for an exchange |
 
-The answer is `{"amounts": {"bitcoin": "<satoshis>", "<contract ID>": "<units>"}}` with one amount for each currency of the registrar, or a no.
+The answer is `{"amounts": {"bitcoin": "<satoshis>", "<contract ID>": "<units>"}}` with one amount for each currency of the registrar, or a no. While an exchange of the name waits for its payment, the answer has only the currency of this exchange, and only for its term.
 
 ### `POST /v1/order`
 
@@ -56,18 +63,27 @@ The answer is `{"amounts": {"bitcoin": "<satoshis>", "<contract ID>": "<units>"}
 | `refund` | the Bitcoin address or the RGB witness invoice of the wallet for a refund. An invoice is valid for 30 more days or longer |
 | `first` | only for a sale: `txid`, `vout`, `time` and `random` of the token |
 | `token` | only for a renewal: the token ID of the name |
+| `exchange` | only for an exchange: `true`. The order has no `refund`, no `first` and no `token` then |
 
-The answer is `{"offer": "<signed offer>"}` or a no. The same order gets the same offer until this offer has ended, and then a new one. An offer has ended if its last payment block has passed without an accepted payment, or if its append or its refund has a block.
+The answer is `{"offer": "<signed offer>"}` or a no. The same order gets the same offer until this offer has ended, and then a new one. An offer has ended if its last payment block has passed without an accepted payment, or if its append or its refund has a block. An exchange ends with its last payment block, or with its last append block if the entry did not come. Two buyers with the same order of an exchange get the same offer, and the first good payment gets the name.
 
 ### `POST /v1/payment`
 
 | Field | Content |
 | --- | --- |
 | `offer` | the digest of the offer, 64 hexadecimal digits |
-| `transaction` | the signed transaction in hexadecimal digits |
+| `transaction` | the signed transaction in hexadecimal digits. In an exchange the input with the coin of the registrar has no signature |
 | `consignment` | only for an asset: the transfer file |
 
 The answer is `{"yes": true}` or `{"no": "<reason>"}`. The wallet asks the same question again to learn more. Beside the yes stands later `"append": {"txid": "<transaction ID>", "file": "<file of section 4>"}`. Beside a yes or a no stands later `"refund": {"txid": "<transaction ID>", "consignment": "<transfer file, only for an asset>"}`.
+
+In an exchange the buyer builds the transaction, and the registrar signs last:
+
+- One input spends the coin that holds the token. The log names it: it is the first coin of the sale. No other input belongs to the registrar.
+- One output pays the registrar at `pay-to`. In an asset it has the satoshis of this coin and the units of the offer. In bitcoin it has the satoshis of this coin and the amount of the offer.
+- All other inputs, outputs and the fee are the ones of the buyer, also the output that takes the token.
+- Beside the yes stands `"transaction": "<the transaction with all signatures>"`. The registrar has sent it. A buyer without an answer finds the transaction in the chain.
+- After a no the offer stays open, because nobody can send the transaction without the signature of the registrar.
 
 ### Reasons of a no
 
@@ -76,11 +92,14 @@ The answer is `{"yes": true}` or `{"no": "<reason>"}`. The wallet asks the same 
 | `other-root` | The registrar does not sell names of this root |
 | `label` | The label breaks the label rules |
 | `refused-name` | The name is on the list of names that the registrar refuses |
-| `taken` | The name is not free, or another accepted payment holds it |
+| `taken` | The name is not free, or another accepted payment or another exchange holds it |
+| `exchange` | The registrar makes no exchange |
+| `in-stock <blocks>` | The registrar holds the name itself, and for longer than this term. It sells the name for this term or a longer one |
+| `open-orders` | Too many exchanges wait for their payment |
 | `not-held` | A renewal of a name that no token has |
 | `other-token` | A renewal for another token than the one that has the name |
 | `term-unit <blocks>` | The term is no multiple of this unit |
-| `term-maximum` | The rules would cut the end |
+| `term-maximum` | The rules would cut the end, or the term is above the largest one of an exchange |
 | `too-late` | The append could come after the last grace block |
 | `currency` | The registrar does not take this currency |
 | `refund` | The refund address or invoice is not for this currency and network, or the invoice is valid for less than 30 days |
@@ -91,6 +110,8 @@ The answer is `{"yes": true}` or `{"no": "<reason>"}`. The wallet asks the same 
 | `late` | The last payment block has come |
 | `paid` | The offer has another payment |
 | `line` | The line of the offer would not do what it says any more |
+| `not-written` | The entry of the exchange does not stand in the log yet |
+| `token-coin` | The transaction of the exchange does not spend the coin that holds the token |
 | `amount` | No output pays exactly this amount to the address or the invoice of the offer |
 | `transaction <reason of the node>` | The Bitcoin Core node of the registrar refuses the transaction |
 | `low-fee` | The fee rate of the payment is too low |
@@ -133,7 +154,7 @@ A part of a log is a file with the genesis and the operations behind a transacti
 
 ## 6. The proof of a payment
 
-The file with which a buyer shows a third person that an accepted offer is paid. It is JSON with at most 16 MiB:
+The file with which a buyer shows a third person that an accepted offer is paid. An exchange needs none, because the buyer has the token as soon as the registrar has the payment. It is JSON with at most 16 MiB:
 
 | Field | Content |
 | --- | --- |
@@ -160,6 +181,6 @@ The file with which a buyer shows a third person that an accepted offer is paid.
 - **`log`** is the log address `tr(H,{multi_a(2,D1,D2,D3),multi_a(2,O1,O2,O3)})`. Two daily keys or two offline keys spend a log coin.
 - **`link`** is the link address `tr(H,multi_a(2,O1,O2,O3))`. Two offline keys spend a link coin.
 
-`offers` has an offer of a sale for bitcoin and an offer of a renewal for an asset, each with its text, its digest and its signature with the offer key.
+`offers` has an offer of a sale for bitcoin, an offer of a renewal for an asset, and an offer of an exchange for an asset with a promise, each with its text, its digest and its signature with the offer key.
 
 `messages` has the questions and the answers of sections 2, 3 and 5, each answer with its status. A body that is a file stands there as Base64 text. An answer 400, 413, 429 or 503 has no example. The root, the name, the token and the first coin are the ones of `registrar-v1/tokens.json`. The other IDs, transactions and signatures are made up, and a file is a short ASCII text in the place of an RGB file.

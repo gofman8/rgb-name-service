@@ -109,12 +109,17 @@ impl Stand {
 
     /// The program also sells for the asset of the payer.
     pub fn with_asset() -> (Self, Payer) {
-        let mut stand = Stand::new(|_| {});
+        Stand::with_asset_and(|_| {})
+    }
+
+    /// The same with more changes of the settings.
+    pub fn with_asset_and(change: impl FnOnce(&mut Value)) -> (Self, Payer) {
+        let mut stand = Stand::new(change);
         let payer = Payer::new(stand.core());
         stand.change(|settings| settings["sales"]["assets"] = payer.sold());
         stand.fund(1_000_000);
         stand.start();
-        let enough = |tx: &Transaction| tx.output.iter().filter(|output| output.value.to_sat() == 3_000).count() == 5;
+        let enough = |tx: &Transaction| tx.output.iter().filter(|output| output.value.to_sat() == 3_000).count() >= 5;
         wait("the outputs for refunds", || stand.core().waiting().iter().any(enough).then_some(()));
         stand.core().mine();
         (stand, payer)
@@ -384,11 +389,20 @@ impl Payer {
         self.asset.parse::<ContractId>().unwrap().to_byte_array().to_lower_hex_string()
     }
 
+    /// The contract ID in the form of rgb-lib.
+    pub fn asset(&self) -> String {
+        self.asset.clone()
+    }
+
     /// The asset in the settings of a program that sells for it.
     pub fn sold(&self) -> Value {
-        let folder = self.folder.path().to_str().unwrap().to_owned();
-        let file = self.wallet.export_contract(self.asset.clone(), folder).unwrap();
-        json!([{ "id": self.id(), "units": UNITS, "contractFile": file }])
+        json!([{ "id": self.id(), "units": UNITS, "contractFile": self.contract() }])
+    }
+
+    /// The file with the contract of the asset.
+    pub fn contract(&self) -> String {
+        let folder = tempfile::tempdir_in(self.folder.path()).unwrap().keep();
+        self.wallet.export_contract(self.asset.clone(), folder.to_str().unwrap().to_owned()).unwrap()
     }
 
     /// A witness invoice for a refund.

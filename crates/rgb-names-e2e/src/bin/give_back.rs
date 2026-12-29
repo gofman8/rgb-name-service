@@ -103,7 +103,7 @@ fn returned(shop: &TestShop, buyer: &mut TestBuyer, other: &mut TestBuyer) {
     let at = shop.block(&[&late.transaction, &late_bitcoin.transaction, &instead]);
     (1..CONFIRMATIONS).for_each(|_| assert!(shop.block(&[]) > at));
     let back = refund(shop, &late_bitcoin).expect("a refund");
-    let paid_back = pays(shop, back, &script(&late_bitcoin.offer.offer().refund));
+    let paid_back = pays(shop, back, &script(late_bitcoin.refund_to()));
     let amount = late_bitcoin.offer.offer().amount;
     let text = format!("{} sat of {amount} sat come back with a fee of {} sat", paid_back.0, paid_back.1);
     let is_whole = paid_back.0 + paid_back.1 == amount && paid_back.1 > 0;

@@ -579,9 +579,10 @@ fn a_changed_byte_is_refused() {
 /// An offer for the name `alice` of the root, signed with this key.
 fn offer(root: [u8; 32], key: &Keypair) -> SignedOffer {
     let (label, currency) = ("alice".to_owned(), Currency::Bitcoin);
-    let (pay_to, refund) = ("bcrt1qregistrar".to_owned(), "bcrt1qbuyer".to_owned());
+    let (pay_to, refund, promise) = ("bcrt1qregistrar".to_owned(), Some("bcrt1qbuyer".to_owned()), None);
     let (end, amount, pay_until, append_until) = (256, 20_000, 206, 212);
-    let offer = Offer { root, label, token: [3; 32], end, currency, amount, pay_to, refund, pay_until, append_until };
+    let token = [3; 32];
+    let offer = Offer { root, label, token, end, currency, amount, pay_to, refund, pay_until, append_until, promise };
     offer.sign(key).unwrap()
 }
 

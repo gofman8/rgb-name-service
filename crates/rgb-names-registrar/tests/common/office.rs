@@ -36,6 +36,8 @@ pub struct TestSales {
     pub returned: Vec<(Id, String)>,
     /// It can write no answer.
     pub is_broken: bool,
+    /// The buyers pay only for a final append.
+    pub waits_for_final: bool,
 }
 
 impl Sales for TestSales {
@@ -55,6 +57,10 @@ impl Sales for TestSales {
     fn give_back(&mut self, offer: &Id, reason: &str) -> Result<(), SalesError> {
         self.returned.push((*offer, reason.into()));
         Ok(())
+    }
+
+    fn needs_next(&mut self, _offer: &Id) -> Result<bool, SalesError> {
+        Ok(self.waits_for_final)
     }
 }
 

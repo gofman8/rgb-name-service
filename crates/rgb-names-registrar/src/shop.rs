@@ -62,6 +62,16 @@ pub enum No {
     Consignment,
     #[error("young-history")]
     YoungHistory,
+    #[error("exchange")]
+    Exchange,
+    #[error("in-stock {0}")]
+    InStock(u32),
+    #[error("open-orders")]
+    OpenOrders,
+    #[error("not-written")]
+    NotWritten,
+    #[error("token-coin")]
+    TokenCoin,
 }
 
 /// Why a question gets no good answer.
@@ -90,6 +100,8 @@ pub enum Kind {
     Sale(Option<FirstCoin>),
     /// A question for a price names no token.
     Renewal(Option<Id>),
+    /// The registrar makes the token itself. A question for a price names no first coin.
+    Exchange(Option<FirstCoin>),
 }
 
 /// The line that a wish gives now, and the last blocks of its offer.
@@ -102,12 +114,33 @@ pub struct Plan {
     pub append_until: u32,
 }
 
-/// What the accepted payments hold.
+/// An exchange that waits for its payment. Everybody can pay it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Open {
+    pub term: u32,
+    pub currency: String,
+    pub amount: u64,
+}
+
+/// What the accepted payments and the exchanges hold.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Held {
     pub names: BTreeSet<String>,
-    /// The accepted payments whose append has not begun.
+    /// The appends that the accepted payments and the exchanges still need.
     pub waiting: u64,
+    /// The exchanges that wait for their payment, by their names.
+    pub open: BTreeMap<String, Open>,
+    /// The names in the log whose tokens the registrar holds because nobody paid, with these tokens.
+    pub stock: BTreeMap<String, Id>,
+}
+
+/// The limits of the exchanges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Exchanges {
+    pub open_orders: u32,
+    pub open_orders_per_client: u32,
+    pub pay_blocks: u32,
+    pub largest_term: u32,
 }
 
 /// The settings of a sale.
@@ -124,7 +157,12 @@ pub struct Shop {
     /// The blocks from an offer to its last payment block and to its last append block.
     pub pay_blocks: u32,
     pub append_blocks: u32,
+    /// None: the registrar makes no exchange.
+    pub exchange: Option<Exchanges>,
 }
+
+/// The appends that an exchange needs: its line, and one more that makes it final.
+pub const EXCHANGE_APPENDS: u64 = 2;
 
 /// The first coin of a question for a price: any output but the null output gives the same answer.
 fn any_coin() -> FirstCoin {
@@ -155,6 +193,24 @@ impl Shop {
         (pay > tip).then_some((pay, append))
     }
 
+    /// The amounts for a wish, or why there are none. An exchange that waits for its payment has one amount.
+    pub fn price(&self, wish: &Wish, status: &Status, held: &Held) -> Result<BTreeMap<String, String>, Refusal> {
+        if let (Kind::Exchange(_), Some(open)) = (wish.kind, held.open.get(&wish.label)) {
+            let is_same = wish.root == self.root && wish.term == open.term;
+            let amounts = BTreeMap::from([(open.currency.clone(), open.amount.to_string())]);
+            return if is_same { Ok(amounts) } else { Err(No::Taken.into()) };
+        }
+        self.plan(wish, status, held).map(|_| self.amounts(wish.term))
+    }
+
+    /// The last append block and the last payment block of an exchange that is made at the newest block `tip`.
+    fn last_blocks_of_exchange(&self, limits: &Exchanges, tip: u32, end: u32, last: Option<u64>) -> Option<(u32, u32)> {
+        let last = last.map_or(u32::MAX, |last| u32::try_from(last).unwrap_or(u32::MAX));
+        let append = tip.saturating_add(self.append_blocks).min(end.checked_sub(1)?).min(last);
+        let pay = append.saturating_add(limits.pay_blocks).min(end);
+        (append > tip && pay > append).then_some((pay, append))
+    }
+
     /// The line and the last blocks of an offer for this wish, or why there is none.
     pub fn plan(&self, wish: &Wish, status: &Status, held: &Held) -> Result<Plan, Refusal> {
         if wish.root != self.root {
@@ -171,10 +227,19 @@ impl Shop {
         if wish.term == 0 || !wish.term.is_multiple_of(self.unit) {
             return Err(No::TermUnit(self.unit).into());
         }
-        self.writes(status, held)?;
+        let limits = match (wish.kind, self.exchange) {
+            (Kind::Exchange(_), None) => return Err(No::Exchange.into()),
+            (Kind::Exchange(_), Some(limits)) if wish.term > limits.largest_term => {
+                return Err(No::TermMaximum.into());
+            }
+            (Kind::Exchange(_), limits) => limits,
+            _ => None,
+        };
+        self.writes(status, held, if limits.is_some() { EXCHANGE_APPENDS } else { 1 })?;
         if held.names.contains(&wish.label) {
             return Err(No::Taken.into());
         }
+        let stock = held.stock.get(&wish.label).filter(|_| limits.is_some());
         // the height of the next append
         let height = names.tip.saturating_add(1);
         let held = names.later.names.get(label).filter(|held| !held.is_over(height.into()));
@@ -183,7 +248,19 @@ impl Shop {
             Ok::<_, Refusal>(token.to_byte_array())
         };
         let (line, end, token, last) = match (wish.kind, held) {
-            (Kind::Sale(first), _) => {
+            (Kind::Exchange(_), Some(held))
+                if stock.is_some_and(|own| token(held).is_ok_and(|token| token == *own)) =>
+            {
+                // the registrar renews its own name, so that the buyer gets the whole term
+                let (token, end) = (token(held)?, height.saturating_add(wish.term));
+                if end <= held.end {
+                    let missing = held.end.saturating_add(1).saturating_sub(height);
+                    let blocks = missing.div_ceil(self.unit.max(1)).saturating_mul(self.unit);
+                    return Err(No::InStock(blocks).into());
+                }
+                (Line::Renewal { label: label.into(), token, end }, end, token, Some(held.last))
+            }
+            (Kind::Sale(first) | Kind::Exchange(first), _) => {
                 let (first, end) = (first.unwrap_or_else(any_coin), height.saturating_add(wish.term));
                 let own = rgb_names_verify::logs::Held { first, end, last: 0, append: 0 };
                 (Line::Sale { label: label.into(), first, end }, end, token(&own)?, None)
@@ -202,14 +279,18 @@ impl Shop {
             Some(Err(why)) => return Err(no_effect(why).into()),
             None => return Err(Refusal::Later("the log is not read yet".into())),
         }
-        let (pay_until, append_until) = self.last_blocks(names.tip, end, last).ok_or(No::TooLate)?;
+        let blocks = match &limits {
+            Some(limits) => self.last_blocks_of_exchange(limits, names.tip, end, last),
+            None => self.last_blocks(names.tip, end, last),
+        };
+        let (pay_until, append_until) = blocks.ok_or(No::TooLate)?;
         Ok(Plan { line, end, token, pay_until, append_until })
     }
 
-    /// Ok if the program can write one more line than the ones that are paid.
-    pub fn writes(&self, status: &Status, held: &Held) -> Result<(), Refusal> {
+    /// Ok if the program can write so many more appends than the ones that wait.
+    pub fn writes(&self, status: &Status, held: &Held, more: u64) -> Result<(), Refusal> {
         match status.state {
-            LogState::Open if status.can_pay > held.waiting => Ok(()),
+            LogState::Open if status.can_pay >= held.waiting.saturating_add(more) => Ok(()),
             LogState::Open => Err(No::LogCoin.into()),
             LogState::Unknown => Err(Refusal::Later("the state of the log is unknown".into())),
             LogState::Link | LogState::Alarm(_) | LogState::Ended(_) => Err(No::Stopped.into()),
@@ -256,6 +337,7 @@ mod tests {
             confirmations: 3,
             pay_blocks: 6,
             append_blocks: 12,
+            exchange: Some(Exchanges { open_orders: 3, open_orders_per_client: 2, pay_blocks: 20, largest_term: 44 }),
         }
     }
 
@@ -336,7 +418,7 @@ mod tests {
         assert_eq!(no(&sale("bob", 66), &status, &free), No::TermMaximum);
         let null = FirstCoin { first_coin: OutPoint::null(), ..first };
         assert_eq!(no(&wish("bob", 55, Kind::Sale(Some(null))), &status, &free), No::FirstCoin);
-        let held = Held { names: ["bob".to_owned()].into(), waiting: 1 };
+        let held = Held { names: ["bob".to_owned()].into(), waiting: 1, ..Held::default() };
         assert_eq!(no(&sale("bob", 55), &status, &held), No::Taken);
         assert!(shop().plan(&sale("carol", 55), &status, &held).is_ok());
     }
@@ -357,6 +439,63 @@ mod tests {
         assert!(shop().plan(&renewal(11, None), &status(113), &free).is_ok());
         assert_eq!(no(&renewal(11, None), &status(114), &free), No::TooLate);
         assert_eq!(no(&renewal(11, None), &status(118), &free), No::NotHeld);
+    }
+
+    #[test]
+    fn a_plan_for_an_exchange() {
+        let (status, free, first) = (status(TIP), Held::default(), first_coin(2));
+        let ask = |label: &str, term| wish(label, term, Kind::Exchange(Some(first)));
+        let plan = shop().plan(&ask("bob", 44), &status, &free).unwrap();
+        assert_eq!(plan.line, Line::Sale { label: b"bob".into(), first, end: 145 });
+        // the payment comes behind the entry
+        assert_eq!((plan.end, plan.append_until, plan.pay_until), (145, 112, 132));
+        let short = shop().plan(&ask("bob", 11), &status, &free).unwrap();
+        assert_eq!((short.end, short.append_until, short.pay_until), (112, 111, 112));
+        assert_eq!(no(&ask("bob", 55), &status, &free), No::TermMaximum);
+        assert_eq!(no(&ask("alice", 44), &status, &free), No::Taken);
+        assert_eq!(no(&ask("admin", 44), &status, &free), No::RefusedName);
+        let none = Shop { exchange: None, ..shop() };
+        assert_eq!(none.plan(&ask("bob", 44), &status, &free), Err(No::Exchange.into()));
+        // it needs two appends
+        let can_pay = |can_pay| Status { can_pay, ..status.clone() };
+        let held = Held { waiting: 3, ..Held::default() };
+        assert_eq!(no(&ask("bob", 44), &can_pay(4), &held), No::LogCoin);
+        assert!(shop().plan(&ask("bob", 44), &can_pay(5), &held).is_ok());
+    }
+
+    /// Nobody paid for alice, so the registrar still holds the token.
+    #[test]
+    fn a_plan_for_a_name_in_stock() {
+        let status = status(TIP);
+        let token = shop().plan(&wish("alice", 11, Kind::Renewal(None)), &status, &Held::default()).unwrap().token;
+        let held = Held { stock: [("alice".to_owned(), token)].into(), ..Held::default() };
+        let ask = |term| wish("alice", term, Kind::Exchange(None));
+        let plan = shop().plan(&ask(22), &status, &held).unwrap();
+        assert_eq!(plan.line, Line::Renewal { label: b"alice".into(), token, end: 123 });
+        assert_eq!((plan.token, plan.append_until, plan.pay_until), (token, 112, 123));
+        // the name runs until 110, and 11 blocks end at 112
+        assert!(shop().plan(&ask(11), &status, &held).is_ok());
+        let longer = Shop { unit: 3, ..shop() };
+        assert_eq!(longer.plan(&ask(6), &status, &held), Err(No::InStock(12).into()));
+        assert_eq!(longer.plan(&ask(9), &status, &held), Err(No::InStock(12).into()));
+        assert!(longer.plan(&ask(12), &status, &held).is_ok());
+        // only an exchange sells it, and only its own token
+        assert_eq!(no(&wish("alice", 22, Kind::Sale(None)), &status, &held), No::Taken);
+        let other = Held { stock: [("alice".to_owned(), [1; 32])].into(), ..Held::default() };
+        assert_eq!(no(&ask(22), &status, &other), No::Taken);
+    }
+
+    #[test]
+    fn an_exchange_that_waits_has_one_price() {
+        let (status, asset) = (status(TIP), Currency::Asset([7; 32]).to_string());
+        let open = Open { term: 22, currency: asset.clone(), amount: 40 };
+        let held =
+            Held { names: ["bob".to_owned()].into(), open: [("bob".to_owned(), open)].into(), ..Held::default() };
+        let price = |label: &str, term, kind| shop().price(&wish(label, term, kind), &status, &held);
+        assert_eq!(price("bob", 22, Kind::Exchange(None)), Ok([(asset, "40".to_owned())].into()));
+        assert_eq!(price("bob", 11, Kind::Exchange(None)), Err(No::Taken.into()));
+        assert_eq!(price("bob", 22, Kind::Sale(None)), Err(No::Taken.into()));
+        assert_eq!(price("carol", 22, Kind::Exchange(None)), Ok(shop().amounts(22)));
     }
 
     #[test]

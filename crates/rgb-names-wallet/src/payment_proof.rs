@@ -126,6 +126,7 @@ impl Wallet {
             return Err(WalletError::NotPaid);
         };
         let paid = match payment.paid_from {
+            PaidFrom::Exchange(_) => return Err(WalletError::Exchanged),
             PaidFrom::Transfer(_) => {
                 Paid::Consignment(STANDARD.encode(read_file(&transfer_file(&self.folder, *number, name))?))
             }
@@ -312,9 +313,10 @@ mod tests {
             currency: Currency::Bitcoin,
             amount: 1,
             pay_to: "address".into(),
-            refund: "address".into(),
+            refund: Some("address".into()),
             pay_until: START + 6,
             append_until: UNTIL,
+            promise: None,
         };
         let source = TestSource::new(&registrar.chain);
         at_newest_block(&source, NOW, |chain| promise(&offer, copy, &names(copy, chain)?, chain)).unwrap()

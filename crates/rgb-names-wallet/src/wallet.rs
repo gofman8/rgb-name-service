@@ -253,6 +253,7 @@ impl Wallet {
         let labels: Vec<String> = self.state.names.keys().cloned().collect();
         for label in &labels {
             add(Some(label), self.advance_purchase(label, now))?;
+            add(Some(label), self.advance_ask(label, now))?;
             add(Some(label), self.advance_sale(label))?;
         }
         self.asked = Asked::default();
@@ -373,7 +374,7 @@ impl Wallet {
 
     /// The token if an output of this wallet holds it, and true if it has moved to the wallet.
     fn own_token(&mut self, asset_id: String, work: &mut Vec<String>) -> Result<Option<(String, bool)>, WalletError> {
-        let transfers = self.rgb.transfers_of(&asset_id)?;
+        let transfers = self.rgb.moves_of(&asset_id)?;
         let sent = transfers.last().filter(|last| !last.incoming && last.can_confirm());
         let txid = sent.and_then(|sent| sent.txid.as_deref());
         let left = txid.map(|txid| self.rgb.is_confirmed(txid)).transpose()?.unwrap_or_default();

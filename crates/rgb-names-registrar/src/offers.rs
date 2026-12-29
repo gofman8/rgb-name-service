@@ -36,13 +36,18 @@ pub struct OrderForm {
     pub name: String,
     pub term: u32,
     pub currency: String,
-    pub refund: String,
+    /// Where a refund goes, only for a payment that comes first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refund: Option<String>,
     /// The values of the token, only for a sale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<FirstForm>,
     /// The token of the name, only for a renewal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// The token and the payment move in one transaction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exchange: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,14 +70,31 @@ pub fn read_id(text: &str) -> Option<Id> {
 impl OrderForm {
     /// What the buyer wants, and the currency. None: a field has a wrong form.
     pub fn read(&self) -> Option<(Wish, Currency)> {
-        let kind = match (&self.first, &self.token) {
-            (Some(first), None) => Kind::Sale(Some(first.read()?)),
-            (None, Some(token)) => Kind::Renewal(Some(read_id(token)?)),
+        let kind = match (self.exchange, &self.refund, &self.first, &self.token) {
+            (false, Some(_), Some(first), None) => Kind::Sale(Some(first.read()?)),
+            (false, Some(_), None, Some(token)) => Kind::Renewal(Some(read_id(token)?)),
+            (true, None, None, None) => Kind::Exchange(None),
             _ => return None,
         };
         let wish = Wish { root: read_id(&self.root)?, label: self.name.clone(), term: self.term, kind };
         Some((wish, Currency::parse(&self.currency).ok()?))
     }
+}
+
+impl From<FirstCoin> for FirstForm {
+    fn from(first: FirstCoin) -> Self {
+        let OutPoint { txid, vout } = first.first_coin;
+        FirstForm { txid, vout, time: first.time, random: first.random_number.to_string() }
+    }
+}
+
+/// The token of an exchange, which stays on its first coin until somebody pays.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TokenForm {
+    pub first: FirstForm,
+    /// The log had the name for this token before the offer, so the line renews it.
+    pub in_stock: bool,
 }
 
 impl FirstForm {
@@ -91,6 +113,9 @@ pub struct Entry {
     pub order: OrderForm,
     /// The lines of the signed offer.
     pub offer: Vec<String>,
+    /// Only for an exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<TokenForm>,
     /// The number of the receive in the wallet, only for an asset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receive: Option<i32>,
@@ -98,7 +123,7 @@ pub struct Entry {
     pub payment: Option<Payment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub append: Option<AppendForm>,
-    /// Why the payment goes back.
+    /// Why the payment goes back, or why the exchange has ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goes_back: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,13 +208,30 @@ impl Deal {
         let line = match entry.order.read()?.0.kind {
             Kind::Sale(first) => Line::Sale { label, first: first?, end: offer.end },
             Kind::Renewal(_) => Line::Renewal { label, token: offer.token, end: offer.end },
+            Kind::Exchange(_) => match entry.token.as_ref()? {
+                TokenForm { in_stock: true, .. } => Line::Renewal { label, token: offer.token, end: offer.end },
+                token => Line::Sale { label, first: token.first.read()?, end: offer.end },
+            },
         };
+        if entry.token.is_some() != offer.is_exchange() {
+            return None;
+        }
         let script = script_of(&offer.currency, &offer.pay_to, network)?;
         Some(Deal { id: offer.digest(), line, script, signed, entry })
     }
 
     pub fn offer(&self) -> &Offer {
         self.signed.offer()
+    }
+
+    /// Where a refund goes. An exchange has none, because nobody pays before it.
+    pub fn refund_to(&self) -> &str {
+        self.offer().refund.as_deref().unwrap_or_default()
+    }
+
+    /// The coin that holds the token of an exchange.
+    pub fn token_coin(&self) -> Option<OutPoint> {
+        self.entry.token.as_ref().map(|token| OutPoint::new(token.first.txid, token.first.vout))
     }
 
     /// The transaction of the payment.
@@ -220,6 +262,10 @@ impl Deal {
     pub fn answer(&self, refund_file: Option<Vec<u8>>) -> Option<Value> {
         let mut answer = match &self.entry.payment.as_ref()?.answer {
             Answer::YesNotSent => return None,
+            // the buyer needs the signature of the registrar
+            Answer::Yes if self.offer().is_exchange() => {
+                json!({ "yes": true, "transaction": self.entry.payment.as_ref()?.transaction })
+            }
             Answer::Yes => json!({ "yes": true }),
             Answer::No(reason) => json!({ "no": reason }),
         };

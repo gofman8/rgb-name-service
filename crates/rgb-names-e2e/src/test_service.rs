@@ -250,9 +250,10 @@ impl Script {
             currency: Currency::parse(&currency).expect("a currency"),
             amount: self.prices[&currency],
             pay_to: self.pay_to[&currency].clone(),
-            refund: text("refund"),
+            refund: Some(text("refund")),
             pay_until: newest + self.pay_for,
             append_until: newest + self.append_for,
+            promise: None,
         };
         (self.fault)(&mut offer);
         offer

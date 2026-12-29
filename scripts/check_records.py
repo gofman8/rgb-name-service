@@ -727,7 +727,8 @@ NO_KEY = bytes.fromhex("50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9a
 RECEIVER = "[!-~]+"
 OFFER = re.compile(
     rf"rgb-names/1/offer\nroot:{HEX}\nname:[a-z0-9-]{{1,63}}\ntoken:{HEX}\nend:{NUMBER}\ncurrency:(?:bitcoin|{HEX})\n"
-    rf"amount:{NUMBER}\npay-to:{RECEIVER}\nrefund:{RECEIVER}\npay-until:{NUMBER}\nappend-until:{NUMBER}")
+    rf"amount:{NUMBER}\npay-to:{RECEIVER}\nrefund:{RECEIVER}\npay-until:{NUMBER}\nappend-until:{NUMBER}\n"
+    rf"renewal:(?:none|{NUMBER}:{NUMBER}:{NUMBER})")
 
 
 def tree_script(*groups):

@@ -1,5 +1,6 @@
 //! Makes the offers, checks the payments, and gives money back. One thread owns it, with the wallet and the files.
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
@@ -11,6 +12,7 @@ use rgb_lib::{Error as RgbError, TransferStatus};
 use rgb_names::audit_log::{Id, Line};
 use rgb_names::clock::now;
 use rgb_names::offer::{Currency, Offer};
+use rgb_names::root::ChainNet;
 use rgb_names_chain::{Electrum, Limits, SourceError};
 use rgb_names_verify::logs::Names;
 use rgb_names_wallet::WalletError;
@@ -21,14 +23,16 @@ use crate::desk::{Desk, SellerError};
 use crate::keys::OwnKey;
 use crate::next::{Facts, FirstCoinState, Next, Said};
 use crate::node::{self, Judgement};
-use crate::offers::{Answer, AppendForm, Deal, Entry, OrderForm, Payment, Refund, script_of};
+use crate::offers::{Answer, AppendForm, Deal, Entry, OrderForm, Payment, Refund, TokenForm, script_of};
 use crate::sales::{Append, Board, LogState, Paid, Sales, SalesError, Status};
-use crate::shop::{Held, Kind, No, Refusal, Shop, no_line};
+use crate::shop::{EXCHANGE_APPENDS, Held, Kind, No, Open, Refusal, Shop, no_line};
 
 /// A refund invoice stays valid for at least so many seconds behind the order.
 const REFUND_TIME: u64 = 30 * 24 * 60 * 60;
 /// The free outputs that the wallet keeps for refunds in an asset.
 const OUTPUTS: u8 = 5;
+/// The most free outputs that it keeps for the tokens of new exchanges.
+const MOST_TOKENS: u32 = 10;
 /// The satoshis of such an output: a base, a part for the fee rate, and the least value.
 const OUTPUT_BASE: u64 = 1_000;
 const OUTPUT_SIZE: u64 = 300;
@@ -45,6 +49,7 @@ type Place = (u32, BlockHash);
 /// The settings of a seller beside the shop.
 pub struct Ways {
     pub network: Network,
+    pub chain: ChainNet,
     /// `host:port` of the Electrum server of the wallet.
     pub electrum: String,
     /// The fee rate of the refunds.
@@ -54,25 +59,27 @@ pub struct Ways {
 }
 
 pub struct Seller {
-    shop: Arc<Shop>,
-    ways: Ways,
+    pub(crate) shop: Arc<Shop>,
+    pub(crate) ways: Ways,
     key: OwnKey,
     check: TransferCheck,
     pub(crate) desk: Desk,
-    board: Board,
+    pub(crate) board: Board,
     /// The names that accepted payments hold, for every thread.
     held: Arc<RwLock<Arc<Held>>>,
     /// The newest block that the seller has looked at.
-    tip: u32,
+    pub(crate) tip: u32,
     pub(crate) seen: Option<BlockHash>,
     /// The blocks of payments and refunds, by their transactions.
     places: HashMap<Txid, Place>,
     /// The offers whose refund can only go on with a new block or a new transfer file.
     resting: HashSet<Id>,
+    /// The clients of the exchanges that wait for their payment. A new start forgets them.
+    pub(crate) clients: HashMap<Id, IpAddr>,
 }
 
 /// Notes an error, and the wallet asks again.
-fn later(e: SellerError) -> Refusal {
+pub(crate) fn later(e: SellerError) -> Refusal {
     Refusal::Later(e.to_string())
 }
 
@@ -92,8 +99,8 @@ fn is_wrong_file(e: &RgbError) -> bool {
 
 impl Seller {
     pub fn new(shop: Arc<Shop>, ways: Ways, key: OwnKey, check: TransferCheck, desk: Desk, board: Board) -> Self {
-        let (held, places, resting) = Default::default();
-        Seller { shop, ways, key, check, desk, board, held, tip: 0, seen: None, places, resting }
+        let (held, places, resting, clients) = Default::default();
+        Seller { shop, ways, key, check, desk, board, held, tip: 0, seen: None, places, resting, clients }
     }
 
     pub fn held(&self) -> Arc<RwLock<Arc<Held>>> {
@@ -112,7 +119,8 @@ impl Seller {
         if there != Some(hash) {
             return Ok(false);
         }
-        if self.shop.prices.values().any(|(currency, _)| matches!(currency, Currency::Asset(_))) {
+        let is_asset = |(currency, _): &(Currency, u64)| matches!(currency, Currency::Asset(_));
+        if self.shop.exchange.is_some() || self.shop.prices.values().any(is_asset) {
             self.desk.follow()?;
         }
         self.tip = tip;
@@ -131,15 +139,20 @@ impl Seller {
     }
 
     /// Without the newest block of the node, the seller knows too little about its payments for a new answer.
-    fn has_newest(&self) -> Outcome<()> {
+    pub(crate) fn has_newest(&self) -> Outcome<()> {
         let newest = node::newest(&self.desk.node).map_err(|e| later(e.into()))?;
         if self.seen == Some(newest.1) { Ok(()) } else { Err(Refusal::Later(BEHIND.into())) }
     }
 
     /// Nothing happens to the offer any more: its append or its refund stands deep in the chain. An append whose line
-    /// does not count gets a refund too.
+    /// does not count gets a refund too. An exchange is done if nobody can pay it any more, or if its payment stands deep
+    /// in the chain.
     fn is_done(&self, deal: &Deal) -> bool {
         let is_deep = |height: u32| self.tip >= height.saturating_add(u32::from(self.shop.confirmations));
+        if deal.offer().is_exchange() {
+            let facts = self.facts(deal, &self.board.status());
+            return !facts.holds_name() || facts.paid_at.is_some_and(is_deep);
+        }
         let block = match (&deal.entry.refund, &deal.entry.goes_back) {
             (Some(refund), _) => self.place(&refund.txid),
             (None, Some(_)) => None,
@@ -170,7 +183,7 @@ impl Seller {
     }
 
     /// What is known about an offer. The first coin counts as good until [`Seller::next`] asks for it.
-    fn facts(&self, deal: &Deal, status: &Status) -> Facts {
+    pub(crate) fn facts(&self, deal: &Deal, status: &Status) -> Facts {
         let payment = deal.entry.payment.as_ref();
         let said = payment.map_or(Said::Nothing, |payment| match payment.answer {
             Answer::YesNotSent => Said::YesOnDisk,
@@ -178,6 +191,7 @@ impl Seller {
             Answer::No(_) => Said::No,
         });
         Facts {
+            is_exchange: deal.offer().is_exchange(),
             tip: self.tip,
             confirmations: self.shop.confirmations.into(),
             pay_until: deal.offer().pay_until,
@@ -211,34 +225,49 @@ impl Seller {
         })
     }
 
-    /// Tells every thread what the accepted payments hold.
+    /// Tells every thread what the accepted payments and the exchanges hold.
     pub fn publish(&mut self) {
         let status = self.board.status();
-        let mut held = Held::default();
+        let (mut held, mut sold) = (Held::default(), HashSet::new());
         for deal in self.desk.shelf.all() {
-            if !self.facts(&deal, &status).holds_name() {
+            let (offer, facts, append) = (deal.offer(), self.facts(&deal, &status), status.append(&deal.id));
+            let has_line = status.names.as_ref().is_some_and(|names| stands(names, &deal.line));
+            if facts.is_open() {
+                let open =
+                    Open { term: deal.entry.order.term, currency: offer.currency.to_string(), amount: offer.amount };
+                held.open.insert(offer.label.clone(), open);
+                held.names.insert(offer.label.clone());
+                held.waiting += append.map_or(EXCHANGE_APPENDS, |begun| u64::from(begun.is_last));
+            } else if facts.is_exchange && facts.holds_name() {
+                sold.insert(offer.token);
+            } else if facts.is_exchange && has_line {
+                held.stock.insert(offer.label.clone(), offer.token);
+            }
+            // the name of a sale that is done can have a later owner
+            if facts.is_open() || !facts.holds_name() || self.is_done(&deal) {
                 continue;
             }
-            held.waiting += u64::from(status.append(&deal.id).is_none());
-            if !status.names.as_ref().is_some_and(|names| stands(names, &deal.line)) {
-                held.names.insert(deal.offer().label.clone());
+            held.waiting += u64::from(append.is_none());
+            if !has_line {
+                held.names.insert(offer.label.clone());
             }
         }
+        held.stock.retain(|_, token| !sold.contains(token));
         *self.held.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(held);
     }
 
     /// The offer for an order: the one that the same order has, or a new one. Gives the signed text.
-    pub fn order(&mut self, order: &OrderForm) -> Outcome<String> {
-        let Some((wish, currency)) = order.read() else {
+    pub fn order(&mut self, order: &OrderForm, client: IpAddr) -> Outcome<String> {
+        let Some((mut wish, currency)) = order.read() else {
             return Err(Refusal::Later("the order has a wrong form".into()));
         };
         let status = self.board.status();
         if let Some(deal) = self.same(order, &status) {
             return Ok(deal.signed.write());
         }
-        let plan = self.shop.plan(&wish, &status, &self.holds())?;
+        let mut plan = self.shop.plan(&wish, &status, &self.holds())?;
         let amount = self.shop.amount(&currency, wish.term).ok_or(No::Currency)?;
-        if !self.is_refund(&currency, &order.refund) {
+        if order.refund.as_ref().is_some_and(|refund| !self.is_refund(&currency, refund)) {
             return Err(No::Refund.into());
         }
         if let Kind::Sale(Some(first)) = wish.kind {
@@ -247,6 +276,20 @@ impl Seller {
         }
         if status.names.as_ref().map(|names| names.key) != Some(self.key.public().serialize()) {
             return Err(Refusal::Later("the log names another offer key than the file of this program".into()));
+        }
+        let mut token = None;
+        if let (Kind::Exchange(_), Some(limits)) = (wish.kind, self.shop.exchange) {
+            self.has_newest()?;
+            self.has_room(&limits, client, &status)?;
+            let (id, first) = self.token_for(&wish.label).map_err(later)?;
+            self.has_token_coin(&first)?;
+            wish.kind = Kind::Exchange(Some(first));
+            plan = self.shop.plan(&wish, &status, &self.holds())?;
+            if plan.token != id {
+                return Err(No::Taken.into());
+            }
+            let in_stock = matches!(plan.line, Line::Renewal { .. });
+            token = Some(TokenForm { first: first.into(), in_stock });
         }
         let (pay_to, receive) = self.receiver(&currency, amount).map_err(later)?;
         let offer = Offer {
@@ -260,13 +303,17 @@ impl Seller {
             refund: order.refund.clone(),
             pay_until: plan.pay_until,
             append_until: plan.append_until,
+            promise: None,
         };
         let signed = self.key.sign_offer(offer).map_err(|e| Refusal::Later(e.to_string()))?;
         let number = self.desk.shelf.all().last().map_or(1, |last| last.entry.number + 1);
         let offer = signed.write().lines().map(str::to_owned).collect();
         let (payment, append, goes_back, refund) = Default::default();
-        let entry = Entry { number, order: order.clone(), offer, receive, payment, append, goes_back, refund };
-        self.desk.write(entry).map_err(later)?;
+        let entry = Entry { number, order: order.clone(), offer, token, receive, payment, append, goes_back, refund };
+        let deal = self.desk.write(entry).map_err(later)?;
+        if deal.offer().is_exchange() {
+            self.clients.insert(deal.id, client);
+        }
         Ok(signed.write())
     }
 
@@ -279,6 +326,9 @@ impl Seller {
             let facts = self.facts(deal, status);
             let has_append = status.append(&deal.id).is_some_and(|begun| begun.block.is_some());
             let has_refund = deal.entry.refund.as_ref().is_some_and(|refund| has_block(&refund.txid));
+            if facts.is_exchange {
+                return facts.is_open();
+            }
             let waits = facts.holds_name() || facts.goes_back;
             !has_append && !has_refund && (tip < facts.pay_until || waits)
         };
@@ -337,6 +387,9 @@ impl Seller {
                 }
             };
         }
+        if deal.offer().is_exchange() {
+            return self.pay_exchange(&deal, tx, file);
+        }
         self.has_newest()?;
         // the change of the wallet can stand at the address of an offer
         if deal.satoshis(tx) > 0 && self.made(txid).map_err(later)? {
@@ -360,7 +413,7 @@ impl Seller {
     }
 
     /// Keeps the transfer file of a payment in an asset. The last one counts, as long as no refund has begun.
-    fn keep_file(&mut self, deal: &Deal, file: Option<&[u8]>) -> Result<(), SellerError> {
+    pub(crate) fn keep_file(&mut self, deal: &Deal, file: Option<&[u8]>) -> Result<(), SellerError> {
         let (Some(file), Some(_), None) = (file, deal.asset(), &deal.entry.refund) else { return Ok(()) };
         if self.desk.shelf.transfer(&deal.id).is_ok_and(|kept| kept == file) {
             return Ok(());
@@ -377,7 +430,7 @@ impl Seller {
         if names.tip >= offer.pay_until {
             return Err(No::Late.into());
         }
-        self.shop.writes(&status, &held)?;
+        self.shop.writes(&status, &held, 1)?;
         if held.names.contains(&offer.label) {
             return Err(No::Taken.into());
         }
@@ -413,7 +466,7 @@ impl Seller {
         }
     }
 
-    fn spends_a_paid_coin(&self, tx: &Transaction, status: &Status) -> bool {
+    pub(crate) fn spends_a_paid_coin(&self, tx: &Transaction, status: &Status) -> bool {
         let coins: BTreeSet<_> = tx.input.iter().map(|input| input.previous_output).collect();
         let is_accepted = |deal: &Arc<Deal>| self.facts(deal, status).holds_name();
         let payments = self.desk.shelf.all().into_iter().filter(is_accepted).filter_map(|deal| deal.payment());
@@ -421,7 +474,7 @@ impl Seller {
     }
 
     /// Checks the units of a payment in an asset.
-    fn check_file(&self, deal: &Deal, asset: &Id, tx: &Transaction, file: &[u8]) -> Outcome<()> {
+    pub(crate) fn check_file(&self, deal: &Deal, asset: &Id, tx: &Transaction, file: &[u8]) -> Outcome<()> {
         if !self.has_receive(deal).map_err(later)? {
             return Err(No::NoOffer.into());
         }
@@ -534,7 +587,7 @@ impl Seller {
 
     /// Goes on behind a yes on the disk: the wallet takes the payment, the copy gets the wallet, and the network gets the
     /// payment. The yes counts only then.
-    fn send(&mut self, deal: &Arc<Deal>) -> Result<Arc<Deal>, SellerError> {
+    pub(crate) fn send(&mut self, deal: &Arc<Deal>) -> Result<Arc<Deal>, SellerError> {
         let damaged = || SellerError::Other("the entry has no readable payment".into());
         let (tx, offer) = (deal.payment().ok_or_else(damaged)?, deal.offer());
         if !self.is_sent(deal)? && node::newest(&self.desk.node)?.0 >= offer.pay_until {
@@ -544,6 +597,9 @@ impl Seller {
             && !self.take(deal, receive)?.is_some_and(|taken| taken.units == offer.amount)
         {
             return self.set_answer(deal, Answer::No(No::Consignment.to_string()));
+        }
+        if offer.is_exchange() {
+            self.give_token(deal, &tx)?;
         }
         self.desk.backup()?;
         if !self.is_sent(deal)? {
@@ -599,6 +655,7 @@ impl Seller {
             }
             let name = format!("{} ({})", deal.offer().label, deal.id.as_hex());
             let done = self.next(&deal, &status).and_then(|next| match next {
+                Next::Wait if deal.offer().is_exchange() => self.follow_exchange(&deal),
                 Next::Wait | Next::Append => self.send_again(&deal).map(|()| None),
                 Next::Send => self.send(&deal).map(|deal| match &deal.entry.payment {
                     Some(Payment { answer: Answer::No(why), .. }) => Some(format!("the payment gets a no: {why}")),
@@ -634,7 +691,7 @@ impl Seller {
     }
 
     /// A block has the transaction, or it waits for one.
-    fn is_known(&self, tx: &Txid) -> bool {
+    pub(crate) fn is_known(&self, tx: &Txid) -> bool {
         self.place(tx).is_some() || matches!(node::entry(&self.desk.node, *tx), Ok(Some(_)))
     }
 
@@ -712,7 +769,7 @@ impl Seller {
     /// Signs the refund of a payment in bitcoin. It spends the payment itself, so nothing else can take its coin away, and
     /// two of them can never both have a block. None: the payment is too small.
     fn begin_bitcoin(&mut self, deal: &Deal) -> Result<Option<String>, SellerError> {
-        let to = script_of(&Currency::Bitcoin, &deal.offer().refund, self.ways.network)
+        let to = script_of(&Currency::Bitcoin, deal.refund_to(), self.ways.network)
             .ok_or_else(|| SellerError::Other("the offer has no readable refund address".into()))?;
         // a wallet from an older backup gives its later addresses out again
         for _ in self.desk.shelf.all() {
@@ -755,7 +812,7 @@ impl Seller {
         if !self.has_firm_outputs()? {
             return Err(next_block("the refund waits, because an output of the wallet has no block yet"));
         }
-        let to = SaleInvoice::parse(&deal.offer().refund)?.recipient_id;
+        let to = SaleInvoice::parse(deal.refund_to())?.recipient_id;
         // a stop left this one behind
         if let Some(sent) = self.desk.rgb.payment_to(&to)?
             && sent.status == TransferStatus::Initiated
@@ -766,7 +823,7 @@ impl Seller {
         let order = PaymentOrder {
             asset_id: &asset_id(asset),
             units: taken.units,
-            invoice: &deal.offer().refund,
+            invoice: deal.refund_to(),
             confirmations: self.shop.confirmations,
             fee_rate: self.ways.fee_rate,
             at_once: true,
@@ -796,24 +853,26 @@ impl Seller {
     fn send_units(&mut self, deal: &Deal, asset: &Id, refund: &Refund) -> Result<(), SellerError> {
         self.desk.backup()?;
         self.desk.end_asset(&refund.signed)?;
-        let to = SaleInvoice::parse(&deal.offer().refund)?.recipient_id;
+        let to = SaleInvoice::parse(deal.refund_to())?.recipient_id;
         let sent = self.desk.rgb.payment_to(&to)?.filter(|sent| sent.txid == Some(refund.txid));
         let sent = sent.ok_or_else(|| SellerError::Other("the wallet does not know the refund".into()))?;
         let files = self.desk.rgb.payment_files(&asset_id(asset), &sent)?;
         self.desk.write_refund(&deal.id, &files.consignment)
     }
 
-    /// Keeps free outputs in the wallet for the refunds in an asset. Gives the number of new ones.
+    /// Keeps free outputs in the wallet for the refunds in an asset and for new tokens. Gives the number of new ones.
     pub fn keep_outputs(&mut self) -> Result<u8, SellerError> {
         let value = OUTPUT_BASE.saturating_add(OUTPUT_SIZE.saturating_mul(self.ways.fee_rate)).max(LEAST_OUTPUT);
         let (value, rate) = (u32::try_from(value).unwrap_or(u32::MAX), self.ways.fee_rate);
+        let tokens = self.shop.exchange.map_or(0, |limits| limits.open_orders.min(MOST_TOKENS));
+        let count = OUTPUTS.saturating_add(u8::try_from(tokens).unwrap_or(u8::MAX));
         // without a coin the wallet only says if it has enough
-        match self.desk.rgb.create_outputs(&[], OUTPUTS, value, true, rate) {
+        match self.desk.rgb.create_outputs(&[], count, value, true, rate) {
             Err(RgbError::InsufficientBitcoins { .. }) => {}
             enough => return Ok(enough?),
         }
         let coins = self.free_coins()?;
-        let count = self.desk.outputs(&coins, OUTPUTS, value, rate)?;
+        let count = self.desk.outputs(&coins, count, value, rate)?;
         // a lost wallet would not know its own change
         self.desk.backup()?;
         Ok(count)
@@ -834,7 +893,7 @@ impl Seller {
 }
 
 /// The list has this line, also in an append that waits.
-fn stands(names: &Names, line: &Line) -> bool {
+pub(crate) fn stands(names: &Names, line: &Line) -> bool {
     let held = line.label().and_then(|label| Some((label, names.later.names.get(label)?)));
     held.is_some_and(|(label, held)| match line {
         Line::Sale { first, end, .. } => held.first == *first && held.end >= *end,
@@ -859,11 +918,16 @@ impl Sales for Seller {
             if self.is_done(&deal) || self.next(&deal, &status)? != Next::Append {
                 continue;
             }
+            let line = Paid { offer: deal.id, line: deal.line.clone(), append_until: deal.offer().append_until };
+            if deal.offer().is_exchange() {
+                paid.push(line);
+                continue;
+            }
             // the block can have left the chain since the last look
             let place = deal.entry.payment.as_ref().and_then(|payment| self.places.get(&payment.txid));
             let Some((height, hash)) = place else { continue };
             if node::hash_at(&self.desk.node, *height).map_err(SellerError::from)? == Some(*hash) {
-                paid.push(Paid { offer: deal.id, line: deal.line.clone(), append_until: deal.offer().append_until });
+                paid.push(line);
             }
         }
         Ok(paid)
@@ -885,6 +949,11 @@ impl Sales for Seller {
             self.desk.write(entry)?;
         }
         Ok(())
+    }
+
+    fn needs_next(&mut self, offer: &Id) -> Result<bool, SalesError> {
+        let deal = self.deal(offer)?;
+        Ok(self.facts(&deal, &self.board.status()).is_open())
     }
 }
 

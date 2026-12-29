@@ -61,7 +61,7 @@ fn main() {
     let refund = refund(&shop);
     let file = BASE64_STANDARD.decode(refund["consignment"].as_str().expect("a transfer file")).expect("Base64");
     let before = buyer.units();
-    buyer.take_refund(&paying.offer.offer().refund, &file);
+    buyer.take_refund(paying.refund_to(), &file);
     shop.mine(1);
     let units = buyer.units() - before;
     let text = format!("{units} units come back with {}", refund["txid"]);

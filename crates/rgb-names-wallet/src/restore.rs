@@ -208,7 +208,7 @@ mod tests {
     use rgb_names_chain::Limits;
 
     use super::*;
-    use crate::order::{Order, PaidFrom, Payment};
+    use crate::order::{Order, PaidFrom, Payment, Way};
     use crate::store::{Invoice, Name, RecordOrder, Sent};
 
     const NOW: u64 = 1_900_000_000;
@@ -304,7 +304,7 @@ mod tests {
         let mut wallet = open("first");
         let carol = Name { token: Some("rgb:token".into()), ..Name::default() };
         wallet.change_name("carol", |name| *name = carol.clone()).expect("a write");
-        let order = Order::new("alice", 11, false, Currency::Bitcoin, 1);
+        let order = Order::new("alice", 11, Way::PayFirst, Currency::Bitcoin, 1);
         let paid_from = PaidFrom::Bitcoin("a PSBT".into());
         let payment = Payment { txid: transaction().compute_txid(), transaction: transaction(), paid_from };
         let paid = Order { payment: Some(payment), ..order.clone() };

@@ -11,7 +11,7 @@ use bitcoin::{Amount, OutPoint, Txid};
 use rgb_names::audit_log::file::FileError;
 use rgb_names::audit_log::schema::{APPEND, LINK};
 use rgb_names::audit_log::writer::{WriteError, append};
-use rgb_names::audit_log::{Id, Line, read_entry, reader_depth, write_entry};
+use rgb_names::audit_log::{Id, Line, NO_LINE, read_entry, reader_depth, write_entry};
 use rgb_names_chain::SourceError;
 use rgb_names_resolver::logs::id_text;
 use rgb_names_verify::log_files::{LogFilesError, replace};
@@ -195,7 +195,7 @@ impl Writer {
         let status = |network: &mut Self| {
             let (view, names) = network.network.look()?;
             let (state, can_pay) = (network.state(&view, &names), network.can_pay(&view)?);
-            let offers = network.offers();
+            let offers = network.offers(view.last);
             Ok::<_, WriterError>((Status { names: Some(names.clone()), state, can_pay, offers }, (view, names)))
         };
         match status(self) {
@@ -232,7 +232,7 @@ impl Writer {
     }
 
     /// How far the append of each offer is: the version in the network, else the newest one.
-    fn offers(&self) -> HashMap<Id, Begun> {
+    fn offers(&self, last: Option<Txid>) -> HashMap<Id, Begun> {
         let (journal, there) = (&self.network.journal, self.in_network());
         let mut offers: HashMap<Id, Begun> = HashMap::new();
         for built in &journal.operations {
@@ -240,7 +240,8 @@ impl Writer {
             let id = built.id();
             let found = offers.get(&offer).is_some_and(|begun| there.contains(&begun.tx));
             if !found || there.contains(&id) {
-                offers.insert(offer, Begun { tx: id, block: journal.places.get(&id).map(|place| place.height()) });
+                let block = journal.places.get(&id).map(|place| place.height());
+                offers.insert(offer, Begun { tx: id, block, is_last: last == Some(id) });
             }
         }
         offers
@@ -296,8 +297,11 @@ impl Writer {
             return self.carry_on(&view, coin, sales);
         }
         match self.next_line(&view, &names, &paid, sales)? {
-            Next::Line(line, origin) => self.begin(&view, coin, value, &line, origin, sales),
+            Next::Line(line, origin) => self.begin(&view, coin, value, Some(&line), origin, sales),
             Next::Done(step) => Ok(step),
+            Next::Nothing if self.needs_next(&view, sales)? => {
+                self.begin(&view, coin, value, None, Origin::Next, sales)
+            }
             Next::Nothing => self.raise(&view, sales),
         }
     }
@@ -458,6 +462,13 @@ impl Writer {
         })
     }
 
+    /// Somebody waits until the last append is final, and no other line comes behind it.
+    fn needs_next(&self, view: &View, sales: &mut dyn Sales) -> Result<bool, WriterError> {
+        let built = view.last.and_then(|last| self.network.journal.operation(&last));
+        let Some(Origin::Offer(offer)) = built.and_then(|built| built.origin) else { return Ok(false) };
+        Ok(sales.needs_next(&offer)?)
+    }
+
     /// The lines whose appends are in the journal and not in the network, in their order. No version of them stands on
     /// the last log coin.
     fn lost_lines(&self) -> Vec<(Origin, Line)> {
@@ -472,13 +483,13 @@ impl Writer {
         lost.into_iter().filter_map(|origin| Some((origin, newest(origin)?))).collect()
     }
 
-    /// Makes the append of a line and carries it.
+    /// Makes the append of a line, or one without a line, and carries it.
     fn begin(
         &mut self,
         view: &View,
         coin: OutPoint,
         value: Amount,
-        line: &Line,
+        line: Option<&Line>,
         origin: Origin,
         sales: &mut dyn Sales,
     ) -> Result<Step, WriterError> {
@@ -493,7 +504,10 @@ impl Writer {
                 step => step,
             });
         }
-        let entry = write_entry(std::slice::from_ref(line)).map_err(LineError::from)?;
+        let entry = match line {
+            Some(line) => write_entry(std::slice::from_ref(line)).map_err(LineError::from)?,
+            None => NO_LINE.to_vec(),
+        };
         let (refills, rate) = (self.refills(view, coin, value)?, self.form.fee_rate);
         let own = self.network.log(view.log)?;
         let address = own.keys.log_address();

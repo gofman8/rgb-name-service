@@ -6,7 +6,7 @@ use std::fs;
 use bitcoin::absolute::LockTime;
 use bitcoin::{OutPoint, ScriptBuf, Sequence};
 use common::{FEE, HIGHEST, Lab, body, pays, records, run};
-use rgb_names::audit_log::{FirstCoin, Id, Line};
+use rgb_names::audit_log::{FirstCoin, Id, Line, NO_LINE};
 use rgb_names::token::token_genesis;
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_testkit::{NETWORK, entry, first_coin, public_key, sale};
@@ -60,6 +60,20 @@ fn only_a_line_that_does_what_it_says() {
     unknown[0] = 9;
     refused("REQ-87", "unknown-kind-refused", lab.write(&[unknown]), "a known kind");
     lab.write(&entries[..1]).unwrap();
+}
+
+/// An append without a line changes no name, and two signers sign it.
+#[test]
+fn an_append_without_a_line() {
+    let mut lab = Lab::with_signers(100, 2);
+    lab.write_line(sale("alice", 1, 130)).unwrap();
+    let empty = NO_LINE.to_vec();
+    refused("REQ-87", "two-entries-without-a-line-refused", lab.write(&[empty.clone(), empty.clone()]), "one entry");
+    refused("REQ-87", "unknown-kind-without-a-line-refused", lab.write(&[vec![9]]), "a known kind");
+    let done = [lab.write(std::slice::from_ref(&empty)).is_ok(), lab.write(&[empty]).is_ok()];
+    holds("REQ-87", "append-without-a-line-signed", done == [true; 2], "two signers signed two appends without a line");
+    let line = renewal(&lab, "alice", 1, 140);
+    lab.write_line(line).unwrap();
 }
 
 #[test]

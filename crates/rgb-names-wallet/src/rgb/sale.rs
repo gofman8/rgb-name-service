@@ -44,7 +44,7 @@ pub struct Sent {
     pub batch: i32,
     pub status: TransferStatus,
     pub txid: Option<Txid>,
-    psbt: Option<PathBuf>,
+    pub(super) psbt: Option<PathBuf>,
 }
 
 /// A payment before anybody else has it.

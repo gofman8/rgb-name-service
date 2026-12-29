@@ -8,7 +8,7 @@ use bitcoin::secp256k1::schnorr::Signature;
 use bitcoin::{Amount, OutPoint, Transaction, TxOut};
 use rgb_names::audit_log::file::{self, FileError, MAX_FILE};
 use rgb_names::audit_log::writer::{Step, WriteError, write};
-use rgb_names::audit_log::{Log, LogKeys, Tx, read_entry, reader_depth};
+use rgb_names::audit_log::{Log, LogKeys, NO_LINE, Tx, read_entry, reader_depth};
 use rgb_names::clock::now;
 use rgb_names::spec::RULE_SET;
 use rgb_names_chain::{Chain, ChainAt, Core, SourceError, at_newest_block};
@@ -71,7 +71,7 @@ pub enum Refusal {
     Read(#[from] ReadError),
     #[error("the complete log does not end at a log coin that exists and that nothing spends")]
     NotTheEnd,
-    #[error("an append has one entry with one line of a known kind")]
+    #[error("an append has one entry with one line of a known kind, or without a line")]
     OneLine,
     #[error("the line does not do what it says: {0}")]
     Line(#[from] NoEffect),
@@ -276,7 +276,8 @@ impl Signer {
         Ok(spent)
     }
 
-    /// The checks 6 and 7: the log ends at this coin, and the line does exactly what it says.
+    /// The checks 6 and 7: the log ends at this coin, and the line does exactly what it says. An entry without a line
+    /// does nothing.
     fn check_log(&self, asked: &Asked, coin: OutPoint, chain: &ChainAt) -> Result<(), Refusal> {
         let names = read(self.network, self.root, &RULE_SET, asked.files.copy(), None, &self.known, chain)?;
         if names.old {
@@ -286,6 +287,9 @@ impl Signer {
             return Err(Refusal::NotTheEnd);
         }
         let [entry] = &asked.entries[..] else { return Err(Refusal::OneLine) };
+        if *entry == NO_LINE {
+            return Ok(());
+        }
         let lines = read_entry(entry).ok_or(Refusal::OneLine)?;
         let [line] = &lines[..] else { return Err(Refusal::OneLine) };
         effect::check(&names, line, asked.lock)?;

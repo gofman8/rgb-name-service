@@ -502,7 +502,7 @@ impl Stopped {
                 receive().is_none_or(is_taken)
             }
             Did::Wrote(Written::Nothing) => {
-                let to = SaleInvoice::parse(&deal.offer().refund).expect("an invoice").recipient_id;
+                let to = SaleInvoice::parse(deal.refund_to()).expect("an invoice").recipient_id;
                 let sent = wallet(shop).payment_to(&to).expect("the payments");
                 sent.is_some_and(|sent| sent.status == TransferStatus::Initiated)
             }
@@ -622,12 +622,13 @@ pub fn back(shop: &TestShop, buyer: &mut TestBuyer, start: u64, paying: &Paying)
     let refund = shop.ask_as("192.0.2.1", "payment", &paying.question()).1["refund"].take();
     let named = refund["txid"].as_str().map(|id| id.parse().expect("an ID"));
     let offer = paying.offer.offer();
-    let script = script_of(&offer.currency, &offer.refund, Network::Regtest).expect("a script");
+    let to = offer.refund.as_deref().expect("a refund");
+    let script = script_of(&offer.currency, to, Network::Regtest).expect("a script");
     let mut refunds = paying_to(&shop.stack, start, &script);
     // the change of the payment can go to the same address
     refunds.retain(|id| *id != paying.txid());
     let (amount, fee) = match (&offer.currency, named) {
-        (Currency::Asset(_), _) => (take_units(shop, buyer, &offer.refund, &refund), 0),
+        (Currency::Asset(_), _) => (take_units(shop, buyer, to, &refund), 0),
         (Currency::Bitcoin, Some(tx)) => satoshis(shop, tx, &script),
         (Currency::Bitcoin, None) => (0, 0),
     };

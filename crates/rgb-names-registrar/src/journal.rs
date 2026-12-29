@@ -44,6 +44,8 @@ pub enum Origin {
     Offer(#[serde(with = "hex")] Id),
     /// The number of a key line or a settings line of a person.
     Person(#[serde(with = "hex")] Id),
+    /// Nobody: the append has no line and makes the one before it final.
+    Next,
     /// The offline keys signed it.
     Offline,
 }
@@ -132,7 +134,7 @@ impl Built {
         self.witness.tx.input.iter().all(|input| !input.witness.is_empty())
     }
 
-    /// The only line of an append.
+    /// The only line of an append. None: it has none.
     pub fn line(&self) -> Option<Line> {
         let mut lines =
             entries(&self.witness).iter().filter_map(|entry| read_entry(entry)).flatten().collect::<Vec<_>>();

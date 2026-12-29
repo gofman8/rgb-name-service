@@ -193,10 +193,26 @@ pub struct SalesForm {
     pub append_blocks: u32,
     /// The least satoshis for a virtual byte of a payment.
     pub lowest_fee_rate: u64,
+    /// Without it the program sells only for a payment that comes first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<ExchangeSettings>,
     pub wallet: WalletForm,
     /// The file with the password of the wallet backups in the folder `copy` of the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_password_file: Option<PathBuf>,
+}
+
+/// The limits of the exchanges, in which the token and the payment move in one transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExchangeSettings {
+    /// The most exchanges that wait for their payment, all together and for each client address.
+    pub open_orders: u32,
+    pub open_orders_per_client: u32,
+    /// The blocks from the last append block to the last payment block.
+    pub pay_blocks: u32,
+    /// The largest term of an exchange, in blocks.
+    pub largest_term: u32,
 }
 
 /// An RGB asset that pays for names.
@@ -239,6 +255,7 @@ impl SalesForm {
             return Err(SettingsError::Listen(self.listen));
         }
         let header = self.client_header.as_ref().is_none_or(|name| HeaderName::try_from(name).is_ok());
+        let is_exchange = |is_good: fn(&ExchangeSettings) -> bool| self.exchange.as_ref().is_none_or(is_good);
         let ids: BTreeSet<_> = self.assets.iter().map(|asset| &asset.id).collect();
         let is_id = |id: &String| root_of(id).is_ok() && *id == id.to_lowercase();
         for (name, is_good) in [
@@ -255,6 +272,9 @@ impl SalesForm {
             ("appendBlocks", self.append_blocks > u32::from(self.confirmations) + 1),
             // no wallet takes an offer that ends later
             ("appendBlocks", self.append_blocks <= MAX_WAIT),
+            ("openOrders", is_exchange(|exchange| exchange.open_orders > 0)),
+            ("openOrdersPerClient", is_exchange(|exchange| exchange.open_orders_per_client > 0)),
+            ("payBlocks", is_exchange(|exchange| (1..=MAX_WAIT).contains(&exchange.pay_blocks))),
             ("copyPasswordFile", self.copy_password_file.is_some() == log.copy.is_some()),
         ] {
             if !is_good {

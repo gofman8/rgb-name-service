@@ -129,7 +129,7 @@ impl Wallet {
 
     /// The consignment that shows the output with the token, with the block proof of each transaction. A token that never
     /// moved needs none.
-    fn consignment(&mut self, held: &Held, now: u64) -> Result<Option<Vec<u8>>, WalletError> {
+    pub(crate) fn consignment(&mut self, held: &Held, now: u64) -> Result<Option<Vec<u8>>, WalletError> {
         if held.output == held.first_coin {
             return Ok(None);
         }

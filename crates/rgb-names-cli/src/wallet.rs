@@ -14,7 +14,7 @@ use rgb_names_verify::logs::Says;
 use rgb_names_wallet::report::unit;
 use rgb_names_wallet::{
     Asset, CoreLogin, Kind, NameStatus, News, OrderRequest, OrderStatus, Own, Pause, ReceiveRequest, Report,
-    RestoreOrder, SendRequest, SentAsset, Settings, Wallet, WalletError, store::Sent,
+    RestoreOrder, SendRequest, SentAsset, Settings, Wallet, WalletError, Way, store::Sent,
 };
 use rgbstd::ContractId;
 
@@ -436,12 +436,20 @@ pub struct Price {
     /// The price of more blocks for a name that has a token
     #[arg(long)]
     renewal: bool,
+    /// The price for a payment that comes before the entry
+    #[arg(long, conflicts_with = "renewal")]
+    pay_first: bool,
 }
 
 impl Price {
     fn run(self) -> Outcome {
         let Term { term, currency } = self.term;
-        let price = self.folder.open()?.price(&self.name, term, &currency, self.renewal)?;
+        let way = match (self.renewal, self.pay_first) {
+            (true, _) => Way::Renewal,
+            (_, true) => Way::PayFirst,
+            _ => Way::Exchange,
+        };
+        let price = self.folder.open()?.price(&self.name, term, &currency, way)?;
         line(format_args!("price: {price} {}", unit(&currency.to_string())))
     }
 }
@@ -474,13 +482,18 @@ pub struct Buy {
     folder: Folder,
     /// The name to buy, without a domain
     name: String,
+    /// Pay before the registrar writes the entry. Without it the name and the payment change hands in one transaction,
+    /// when the entry is final
+    #[arg(long)]
+    pay_first: bool,
     #[command(flatten)]
     order: Order,
 }
 
 impl Buy {
     fn run(self) -> Outcome {
-        self.order.open(&self.folder, &self.name, Kind::Sale)
+        let kind = if self.pay_first { Kind::PayFirst } else { Kind::Exchange };
+        self.order.open(&self.folder, &self.name, kind)
     }
 }
 

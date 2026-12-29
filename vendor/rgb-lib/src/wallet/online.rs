@@ -1631,7 +1631,7 @@ pub trait WalletOnline: WalletOffline {
         };
         let tx = self.get_signed_tx(&self.get_transfer_dir(txid))?;
         let inputs: HashSet<BdkOutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
-        Ok(self.bdk_wallet().transactions().any(|wallet_tx| {
+        let spent_by_wallet_tx = self.bdk_wallet().transactions().any(|wallet_tx| {
             (wallet_tx.chain_position.is_confirmed() || !confirmed)
                 && wallet_tx.tx_node.txid.to_string() != *txid
                 && wallet_tx
@@ -1640,7 +1640,21 @@ pub trait WalletOnline: WalletOffline {
                     .input
                     .iter()
                     .any(|i| inputs.contains(&i.previous_output))
-        }))
+        });
+        if spent_by_wallet_tx || !confirmed {
+            return Ok(spent_by_wallet_tx);
+        }
+        // the TX of an exchange has inputs of another wallet
+        for input in &inputs {
+            if self.indexer().output_spent_on_chain(input)? {
+                // the TX itself spends it if it has been confirmed meanwhile
+                return Ok(self
+                    .indexer()
+                    .get_tx_confirmations(txid)?
+                    .is_none_or(|confirmations| confirmations == 0));
+            }
+        }
+        Ok(false)
     }
 
     /// Whether one of the inputs of the TX of the given accepted receive has been spent by another

@@ -391,9 +391,10 @@ fn the_offer_key_is_the_last_one_in_the_chain() {
         currency: Currency::Bitcoin,
         amount: 1_000,
         pay_to: PAY_TO.into(),
-        refund: PAY_TO.into(),
+        refund: Some(PAY_TO.into()),
         pay_until: START + 100,
         append_until: START + 100,
+        promise: None,
     };
     let offer = offer.sign(&key_pair(26)).unwrap();
     registrar.append(&[entry(&[Line::Key([0xff; 32])])]);

@@ -1,5 +1,5 @@
 //! The calls of rgb-lib. Each function that names `online` sends requests to the Electrum server.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -21,6 +21,7 @@ use crate::report::Move;
 use crate::transactions::{ASSET_VALUE, Coin};
 
 pub mod check;
+pub mod exchange;
 pub mod sale;
 
 /// One output holds at most one token, so a transfer of one asset never moves another one.
@@ -101,9 +102,13 @@ impl Moving {
     }
 }
 
+fn is_receive(kind: &TransferKind) -> bool {
+    matches!(kind, TransferKind::ReceiveBlind | TransferKind::ReceiveWitness)
+}
+
 impl From<Transfer> for Moving {
     fn from(transfer: Transfer) -> Self {
-        let incoming = matches!(transfer.kind, TransferKind::ReceiveBlind | TransferKind::ReceiveWitness);
+        let incoming = is_receive(&transfer.kind);
         let Transfer { idx, batch_transfer_idx: batch, txid, status, invoice_string: invoice, .. } = transfer;
         Moving { idx, batch, incoming, txid, status, invoice, consignment: transfer.consignment_path }
     }
@@ -364,10 +369,32 @@ impl Rgb {
     }
 
     fn list(&self, filter: AssetFilter) -> Result<Vec<Moving>, Error> {
+        self.list_if(filter, |transfer| !transfer.transport_endpoints.is_empty())
+    }
+
+    fn list_if(&self, filter: AssetFilter, takes: impl Fn(&Transfer) -> bool) -> Result<Vec<Moving>, Error> {
         let mut found = self.wallet.list_transfers(filter, TransferScope::All)?;
-        found.retain(|transfer| !transfer.transport_endpoints.is_empty());
+        found.retain(takes);
         found.sort_by_key(|transfer| transfer.idx);
         Ok(found.into_iter().map(Moving::from).collect())
+    }
+
+    /// The transfers that brought a token to this wallet or took it away, the oldest first, also those of an exchange.
+    pub fn moves_of(&self, token: &str) -> Result<Vec<Moving>, Error> {
+        let all = self.wallet.list_transfers(AssetFilter::AnyOrNone, TransferScope::All)?;
+        let receives = all.into_iter().filter(|transfer| is_receive(&transfer.kind));
+        let own: HashSet<String> = receives.filter_map(|transfer| transfer.recipient_id).collect();
+        // the buyer in an exchange also builds the send of the token to its own invoice
+        let is_to_own = |to: &Option<String>| to.as_ref().is_some_and(|to| own.contains(to));
+        let moves = |transfer: &Transfer| match transfer.kind {
+            TransferKind::Issuance => false,
+            TransferKind::Send => !transfer.transport_endpoints.is_empty() || !is_to_own(&transfer.recipient_id),
+            _ => true,
+        };
+        match self.list_if(AssetFilter::Id(token.to_owned()), moves) {
+            Err(Error::AssetNotFound { .. }) => Ok(vec![]),
+            found => found,
+        }
     }
 
     /// The transfers that began and whose consignment is not known to be sent.

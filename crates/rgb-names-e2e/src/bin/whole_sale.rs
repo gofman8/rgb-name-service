@@ -55,7 +55,7 @@ fn sale(shop: &TestShop, wallet: &Buyer, name: &str, currency: &str, amount: u64
     let free = shop.names().says(name.as_bytes());
     assert_eq!(free, Says::Free);
     let term = UNIT.to_string();
-    let price = wallet.ok(&["price", name, "--term", &term, "--currency", currency]);
+    let price = wallet.ok(&["price", name, "--pay-first", "--term", &term, "--currency", currency]);
     let price = price.trim_end();
     let unit = if currency == BITCOIN { "sat" } else { "units" };
     assert!(price.starts_with(&format!("price: {amount} {unit}")), "{price}");

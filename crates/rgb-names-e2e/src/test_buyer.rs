@@ -49,6 +49,11 @@ pub struct Paying {
 }
 
 impl Paying {
+    /// The address or the invoice of the buyer for a refund.
+    pub fn refund_to(&self) -> &str {
+        self.offer.offer().refund.as_deref().expect("a refund")
+    }
+
     /// The body of the question about it.
     pub fn question(&self) -> Value {
         let offer = self.offer.offer().digest().to_lower_hex_string();
@@ -238,7 +243,7 @@ impl TestBuyer {
         let file = BASE64_STANDARD.decode(refund["consignment"].as_str().expect("a transfer file")).expect("Base64");
         let id: Txid = refund["txid"].as_str().expect("an ID").parse().expect("an ID");
         let before = self.units();
-        self.take_refund(&paying.offer.offer().refund, &file);
+        self.take_refund(paying.refund_to(), &file);
         if shop.stack.confirmations(&id) == 0 {
             shop.block(&[&shop.stack.transaction(&id)]);
         }

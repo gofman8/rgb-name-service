@@ -26,6 +26,8 @@ pub enum FirstCoinState {
 /// What is known about an offer at the newest block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Facts {
+    /// The payment comes behind the append, in the transaction that also moves the token.
+    pub is_exchange: bool,
     /// The height of the newest block.
     pub tip: u32,
     /// The confirmations of the settings.
@@ -38,7 +40,7 @@ pub struct Facts {
     pub first_coin: FirstCoinState,
     /// The append of the offer stands in the journal, or this is not known.
     pub has_append: bool,
-    /// The program has decided before that the payment goes back.
+    /// The program has decided before that the payment goes back, or that the exchange has ended.
     pub goes_back: bool,
 }
 
@@ -77,16 +79,31 @@ impl Facts {
         self.tip < self.pay_until
     }
 
-    /// An accepted payment holds its name. Without a block it does so only until its last payment block has passed.
+    /// An exchange that waits for its append or for its payment.
+    pub fn is_open(&self) -> bool {
+        let is_in_time = self.is_payable() && (self.has_append || self.tip < self.append_until);
+        self.is_exchange && self.said == Said::Nothing && !self.goes_back && is_in_time
+    }
+
+    /// An accepted payment holds its name. Without a block it does so only until its last payment block has passed. An
+    /// exchange holds its name from the offer on, and the transaction that also moves the token keeps it.
     pub fn holds_name(&self) -> bool {
+        if self.is_exchange {
+            return self.is_open() || matches!(self.said, Said::Yes | Said::YesOnDisk) && !self.goes_back;
+        }
         let is_in_time = self.paid_at.map_or(self.is_payable(), |height| height <= self.pay_until);
         matches!(self.said, Said::Yes | Said::YesOnDisk) && !self.goes_back && is_in_time
     }
 
     pub fn next(&self) -> Next {
         match self.said {
-            Said::Nothing => return Next::Wait,
+            Said::Nothing => {
+                let is_ready = self.is_open() && !self.has_append && self.first_coin == FirstCoinState::Good;
+                return if is_ready { Next::Append } else { Next::Wait };
+            }
             Said::YesOnDisk => return Next::Send,
+            // nobody has paid without the token
+            Said::Yes | Said::No if self.is_exchange => return Next::Wait,
             Said::Yes | Said::No => {}
         }
         let Some(height) = self.paid_at else { return Next::Wait };
@@ -116,6 +133,7 @@ mod tests {
 
     /// A sale whose payment has the block 101 and 3 confirmations.
     const PAID: Facts = Facts {
+        is_exchange: false,
         tip: 103,
         confirmations: 3,
         pay_until: 106,
@@ -173,6 +191,36 @@ mod tests {
         ] {
             assert_eq!(Facts { has_append: true, ..facts }.next(), Next::Wait, "{facts:?}");
         }
+    }
+
+    /// The entry comes first, and nothing ever goes back.
+    #[test]
+    fn an_exchange_waits_for_its_payment_behind_the_append() {
+        let fresh = Facts {
+            is_exchange: true,
+            append_until: 106,
+            pay_until: 112,
+            said: Said::Nothing,
+            paid_at: None,
+            tip: 100,
+            ..PAID
+        };
+        assert_eq!((fresh.next(), fresh.is_open(), fresh.holds_name()), (Next::Append, true, true));
+        assert_eq!(Facts { first_coin: FirstCoinState::Young, ..fresh }.next(), Next::Wait);
+        let late = Facts { tip: 106, ..fresh };
+        assert_eq!((late.next(), late.is_open(), late.holds_name()), (Next::Wait, false, false));
+        let written = Facts { has_append: true, tip: 111, ..fresh };
+        assert_eq!((written.next(), written.is_open(), written.holds_name()), (Next::Wait, true, true));
+        let over = Facts { tip: 112, ..written };
+        assert_eq!((over.next(), over.is_open(), over.holds_name()), (Next::Wait, false, false));
+        assert_eq!(Facts { said: Said::YesOnDisk, ..over }.next(), Next::Send);
+        let sold = Facts { said: Said::Yes, tip: 200, ..written };
+        assert_eq!((sold.next(), sold.is_open(), sold.holds_name()), (Next::Wait, false, true));
+        let gone = Facts { goes_back: true, ..sold };
+        assert_eq!((gone.next(), gone.holds_name()), (Next::Wait, false));
+        assert_eq!(Facts { said: Said::No, paid_at: Some(101), ..written }.next(), Next::Wait);
+        // a payment that comes first needs no open exchange
+        assert!(!PAID.is_open() && !Facts { said: Said::Nothing, ..PAID }.is_open());
     }
 
     #[test]

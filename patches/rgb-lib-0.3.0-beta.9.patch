@@ -690,14 +690,33 @@
          };
          let tx = self.get_signed_tx(&self.get_transfer_dir(txid))?;
          let inputs: HashSet<BdkOutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
-         Ok(self.bdk_wallet().transactions().any(|wallet_tx| {
+-        Ok(self.bdk_wallet().transactions().any(|wallet_tx| {
 -            wallet_tx.chain_position.is_confirmed()
++        let spent_by_wallet_tx = self.bdk_wallet().transactions().any(|wallet_tx| {
 +            (wallet_tx.chain_position.is_confirmed() || !confirmed)
                  && wallet_tx.tx_node.txid.to_string() != *txid
                  && wallet_tx
                      .tx_node
-@@ -1587,9 +1643,9 @@
-         }))
+@@ -1584,12 +1640,26 @@
+                     .input
+                     .iter()
+                     .any(|i| inputs.contains(&i.previous_output))
+-        }))
++        });
++        if spent_by_wallet_tx || !confirmed {
++            return Ok(spent_by_wallet_tx);
++        }
++        // the TX of an exchange has inputs of another wallet
++        for input in &inputs {
++            if self.indexer().output_spent_on_chain(input)? {
++                // the TX itself spends it if it has been confirmed meanwhile
++                return Ok(self
++                    .indexer()
++                    .get_tx_confirmations(txid)?
++                    .is_none_or(|confirmations| confirmations == 0));
++            }
++        }
++        Ok(false)
      }
  
 -    /// Whether one of the inputs of the TX of the mint received by the given transfer has been
@@ -709,7 +728,7 @@
          &self,
          batch_transfer: &DbBatchTransfer,
          transfer: &DbTransfer,
-@@ -1611,7 +1667,7 @@
+@@ -1611,7 +1681,7 @@
                  .indexer()
                  .output_spent_on_chain(&input.previous_output)?
              {
@@ -718,7 +737,7 @@
                  return Ok(self
                      .indexer()
                      .get_tx_confirmations(txid)?
-@@ -1756,9 +1812,77 @@
+@@ -1756,9 +1826,77 @@
          })
      }
  
@@ -797,7 +816,7 @@
          sender_proxy: &str,
          transfer_id: &str,
          ack: bool,
-@@ -1771,8 +1895,9 @@
+@@ -1771,8 +1909,9 @@
          let sk = ed25519_from_seed(&seed);
          let digest = Self::ack_digest(transfer_id, ack, consignment_hash);
          let sig = hex::encode(sign_ed25519(&sk, &digest));
@@ -809,7 +828,7 @@
          if let Some(err) = res.error {
              return Err(map_proxy_error(err));
          }
-@@ -1900,6 +2025,7 @@
+@@ -1900,6 +2039,7 @@
              && !mint_consignment
          {
              match self.sign_and_post_ack(
@@ -817,7 +836,7 @@
                  &data.sender_proxy,
                  &data.transfer_id,
                  false,
-@@ -1912,10 +2038,8 @@
+@@ -1912,10 +2052,8 @@
                  }
                  // the sender proxy may have no operation (e.g. donation): just fail locally
                  Err(Error::OperationNotFound) => {}
@@ -830,7 +849,7 @@
              };
          }
  
-@@ -1927,7 +2051,7 @@
+@@ -1927,7 +2065,7 @@
              let scripts = script_buf_from_recipient_id(recipient_id.to_string())?
                  .into_iter()
                  .collect();
@@ -839,7 +858,7 @@
          }
          self.delete_valid_consignment(transfer)?;
          updated_batch_transfer.status = ActiveValue::Set(TransferStatus::Failed);
-@@ -2413,7 +2537,14 @@
+@@ -2413,7 +2551,14 @@
              && donation_tx.is_none()
              && !mint_consignment
          {
@@ -855,7 +874,7 @@
              if grace < min_sender_retention_grace() {
                  warn!(
                      self.logger(),
-@@ -2459,6 +2590,7 @@
+@@ -2459,6 +2604,7 @@
              }
              ReceiveMode::Proxy(data) => {
                  let res = match self.sign_and_post_ack(
@@ -863,7 +882,7 @@
                      &data.sender_proxy,
                      &data.transfer_id,
                      true,
-@@ -2484,7 +2616,7 @@
+@@ -2484,7 +2630,7 @@
                          );
                          return Ok(Some(self.fail_batch_transfer(txn, batch_transfer)?));
                      }
@@ -872,7 +891,7 @@
                  };
                  debug!(self.logger(), "Consignment ACK response: {:?}", res);
  
-@@ -2569,6 +2701,19 @@
+@@ -2569,6 +2715,19 @@
          Ok(Some(txn.update_batch_transfer(updated_batch_transfer)?))
      }
  
@@ -892,7 +911,7 @@
      /// the canonical ACK/NACK content message digest used both when signing (recipient) and
      /// verifying (sender) an ACK (SHA-256 of `recipient_id || true|false || consignment_hash`)
      fn ack_digest(transfer_id: &str, ack: bool, consignment_hash: &str) -> [u8; 32] {
-@@ -3130,6 +3275,7 @@
+@@ -3130,6 +3289,7 @@
                              if let Ok(sender_proxy) = self
                                  .convert_transport_endpoint_url(&result.sender_transport_endpoint)
                                  && let Err(e) = self.sign_and_post_ack(
@@ -900,7 +919,7 @@
                                      &sender_proxy,
                                      &transfer_id,
                                      false,
-@@ -4914,11 +5060,9 @@
+@@ -4914,11 +5074,9 @@
          // don't broadcast a transfer that has expired: past its expiration the recipient is allowed
          // to fail it, so broadcasting now could complete a transfer the recipient has already given
          // up on. When every ACK came (signed) from the sender proxy, the proxy released the TX to
@@ -915,7 +934,7 @@
          let released = transfers.iter().all(|t| t.ack_signature.is_some());
          let now = now().unix_timestamp();
          if !released && batch_transfer.is_expired(now) {
-@@ -4928,62 +5072,68 @@
+@@ -4928,62 +5086,68 @@
              );
              return Ok(Some(self.fail_batch_transfer(txn, batch_transfer)?));
          }
@@ -1014,7 +1033,7 @@
      }
  
      /// Settle an outgoing batch transfer whose sender proxy can no longer be relied upon to tell
-@@ -5039,7 +5189,65 @@
+@@ -5039,7 +5203,65 @@
              self.logger(),
              "TX of a transfer waiting for the counterparty found on-chain"
          );
@@ -1081,7 +1100,7 @@
      }
  
      fn provide_out_of_band_ack_impl(
-@@ -5205,28 +5413,36 @@
+@@ -5205,28 +5427,36 @@
          let confirmations = self.indexer().get_tx_confirmations(&txid)?;
          debug!(self.logger(), "Confirmations: {:?}", confirmations);
  
@@ -1135,7 +1154,7 @@
              }
          }
  
-@@ -5389,6 +5605,7 @@
+@@ -5389,6 +5619,7 @@
              TransferStatus::WaitingConfirmations => {
                  self.wait_confirmations(txn, transfer, db_data, incoming, skip_sync)
              }
@@ -1143,7 +1162,7 @@
              _ => Ok(None),
          }
      }
-@@ -5427,7 +5644,7 @@
+@@ -5427,7 +5658,7 @@
          // for until its TX is broadcast (detected by wait_confirmations, tried before this on
          // every refresh), or failed once the TX can never confirm
          if self.is_mint(batch_transfer, db_data)? {
@@ -1152,7 +1171,7 @@
                  info!(
                      self.logger(),
                      "An input of the mint TX has been spent by another confirmed transaction, \
-@@ -5488,6 +5705,7 @@
+@@ -5488,6 +5719,7 @@
              Ok(None)
          };
          let res = match self.sign_and_post_ack(
@@ -1160,7 +1179,7 @@
              &sender_proxy,
              &transfer_id,
              true,
-@@ -5510,6 +5728,16 @@
+@@ -5510,6 +5742,16 @@
                  if let Some(updated) = fail_if_past_deadline(self)? {
                      return Ok(Some(updated));
                  }
@@ -1177,7 +1196,7 @@
                  return Err(e);
              }
          };
-@@ -5521,7 +5749,8 @@
+@@ -5521,7 +5763,8 @@
          if batch_transfer.broadcast_deadline.is_none()
              && let Some(deadline) = broadcast_deadline(
                  res.expires_at.as_deref(),
@@ -1187,7 +1206,7 @@
                  batch_transfer.expiration,
              )
          {
-@@ -5575,6 +5804,11 @@
+@@ -5575,6 +5818,11 @@
          filter: Vec<RefreshFilter>,
          skip_sync: bool,
      ) -> Result<RefreshResult, Error> {
@@ -1199,7 +1218,7 @@
          // the transfers to reusable invoices are discovered as new incoming transfers waiting for
          // the counterparty
          let discover = filter.is_empty()
-@@ -5598,7 +5832,10 @@
+@@ -5598,7 +5846,10 @@
                  .batch_transfers
                  .retain(|t| batch_transfers_ids.contains(&t.idx));
          };
@@ -1211,7 +1230,7 @@
  
          let mut refresh_result = HashMap::new();
          for transfer in &db_data.batch_transfers {
-@@ -5835,10 +6072,12 @@
+@@ -5835,10 +6086,12 @@
  
      fn prepare_psbt(
          &mut self,
@@ -1225,7 +1244,7 @@
          let change_addr = self
              .get_output_address(KeychainKind::External)?
              .script_pubkey();
-@@ -5850,6 +6089,17 @@
+@@ -5850,6 +6103,17 @@
              .manually_selected_only()
              .fee_rate(fee_rate)
              .ordering(bdk_wallet::tx_builder::TxOrdering::Untouched);
@@ -1243,7 +1262,7 @@
          for (script_buf, amount_sat) in witness_recipients {
              builder.add_recipient(script_buf.clone(), BdkAmount::from_sat(*amount_sat));
          }
-@@ -5891,9 +6141,15 @@
+@@ -5891,9 +6155,15 @@
          all_inputs: &mut HashSet<BdkOutPoint>,
          witness_recipients: &Vec<(ScriptBuf, u64)>,
          fee_rate: FeeRate,
@@ -1260,7 +1279,7 @@
                  Ok(res) => res,
                  Err(Error::InsufficientBitcoins { .. }) => {
                      let used_txos: Vec<Outpoint> =
-@@ -7651,6 +7907,7 @@
+@@ -7651,6 +7921,7 @@
                  &mut rejected,
                  &mut reject_lists,
                  dry_run,
@@ -1268,7 +1287,7 @@
              )? {
                  PrepareTransferPsbtResult::Retry => {
                      // start over from the original transfer info, with the assignments needed
-@@ -7699,6 +7956,7 @@
+@@ -7699,6 +7970,7 @@
          rejected: &mut HashSet<Opout>,
          reject_lists: &mut HashMap<RejectListSource, RejectList>,
          dry_run: bool,
@@ -1276,7 +1295,7 @@
      ) -> Result<PrepareTransferPsbtResult, Error> {
          // prepare BDK PSBT
          let mut all_inputs: HashSet<BdkOutPoint> = transfer_info_map
-@@ -7709,12 +7967,14 @@
+@@ -7709,12 +7981,14 @@
                      .iter()
                      .map(|o| o.clone().into())
              })
@@ -1291,7 +1310,7 @@
          )?;
          psbt.unsigned_tx.output[0].script_pubkey = ScriptBuf::new_op_return([]);
  
-@@ -7740,6 +8000,15 @@
+@@ -7740,6 +8014,15 @@
  
          // a dry run saves nothing, so its PSBT cannot be used to end the operation
          let mut begin_operation_data = begin_operation_data;
@@ -1307,7 +1326,7 @@
          if !dry_run {
              // save what is needed to end the operation to its transfer directory
              let txid = psbt
-@@ -7823,6 +8092,7 @@
+@@ -7823,6 +8106,7 @@
          expiration_timestamp: Option<i64>,
          sender_transport_endpoint: Option<String>,
          dry_run: bool,
@@ -1315,7 +1334,7 @@
      ) -> Result<BeginOperationData, Error> {
          if recipient_map.is_empty() || recipient_map.values().any(|v| v.is_empty()) {
              return Err(Error::InvalidRecipientMap);
-@@ -7942,6 +8212,13 @@
+@@ -7942,6 +8226,13 @@
              );
          }
  
@@ -1329,7 +1348,7 @@
          // the operation must expire sufficiently before every invoice, so its TX can only be
          // released while the recipients are still waiting for it (v1.0-changes-spec.md 6.1)
          if !donation
-@@ -7984,13 +8261,21 @@
+@@ -7984,13 +8275,21 @@
                      };
  
                  // if no more assignments this returns an error that makes the loop stop
@@ -1358,7 +1377,7 @@
  
                  let transfer_info = InfoAssetTransfer {
                      asset_info,
-@@ -8075,6 +8360,7 @@
+@@ -8075,6 +8374,7 @@
                  &mut rejected,
                  &mut reject_lists,
                  dry_run,
@@ -1366,7 +1385,7 @@
              )? {
                  PrepareTransferPsbtResult::Retry => continue,
                  PrepareTransferPsbtResult::Success(begin_operation_data) => {
-@@ -8227,7 +8513,8 @@
+@@ -8227,7 +8527,8 @@
                      })?;
              let sender_proxy_url =
                  self.convert_transport_endpoint_url(sender_transport_endpoint)?;

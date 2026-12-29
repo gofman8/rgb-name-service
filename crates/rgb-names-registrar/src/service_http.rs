@@ -14,7 +14,7 @@ use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::serve::IncomingStream;
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
 use bitcoin::consensus::encode::deserialize_hex;
 use rgb_names_nameserver::net::{Gate, Times};
@@ -51,6 +51,8 @@ struct PriceForm {
     name: String,
     term: u32,
     renewal: bool,
+    #[serde(default)]
+    exchange: bool,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +89,10 @@ impl Limits {
 #[derive(Clone, Copy)]
 struct Peer(IpAddr);
 
+/// The address of the client that asks.
+#[derive(Clone, Copy)]
+struct Client(IpAddr);
+
 impl Connected<IncomingStream<'_, Gate>> for Peer {
     fn connect_info(stream: IncomingStream<Gate>) -> Self {
         Peer(stream.remote_addr().ip())
@@ -113,10 +119,12 @@ pub async fn serve(front: Front, limits: Limits, listener: TcpListener) -> io::R
 async fn count(
     State(limits): State<Arc<Limits>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    match limits.questions.count(limits.client(peer, request.headers())) {
+    let client = limits.client(peer, request.headers());
+    request.extensions_mut().insert(Client(client));
+    match limits.questions.count(client) {
         Ok(()) => next.run(request).await,
         Err(wait) => match read_body(request.into_body(), 0).await {
             Ok(_) => (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, wait.to_string())]).into_response(),
@@ -174,15 +182,20 @@ async fn in_time<T>(outcome: impl Future<Output = Outcome<T>>) -> Outcome<T> {
 
 async fn price(State(front): State<Front>, body: Bytes) -> Response {
     let wish = read::<PriceForm>(&body).and_then(|form| {
-        let kind = if form.renewal { Kind::Renewal(None) } else { Kind::Sale(None) };
+        let kind = match (form.renewal, form.exchange) {
+            (true, true) => return None,
+            (true, false) => Kind::Renewal(None),
+            (false, true) => Kind::Exchange(None),
+            (false, false) => Kind::Sale(None),
+        };
         Some(Wish { root: read_id(&form.root)?, label: form.name, term: form.term, kind })
     });
     answer(wish.map(|wish| Ok(json!({ "amounts": front.price(&wish)? }))))
 }
 
-async fn order(State(front): State<Front>, body: Bytes) -> Response {
+async fn order(State(front): State<Front>, Extension(client): Extension<Client>, body: Bytes) -> Response {
     let Some(form) = read::<OrderForm>(&body).filter(|form| form.read().is_some()) else { return answer(None) };
-    answer(Some(in_time(front.order(form)).await.map(|offer| json!({ "offer": offer }))))
+    answer(Some(in_time(front.order(form, client.0)).await.map(|offer| json!({ "offer": offer }))))
 }
 
 impl PaymentForm {
@@ -202,7 +215,7 @@ mod tests {
     use std::io::{ErrorKind, Read, Write};
     use std::net::TcpStream;
 
-    use rgb_names_resolver::http::{Address, Client, HttpError};
+    use rgb_names_resolver::http::{self, Address, HttpError};
     use tokio::runtime::Runtime;
 
     use super::*;
@@ -216,7 +229,7 @@ mod tests {
         let size = |body: Bytes| async move { body.len().to_string() };
         let router = Router::new().route("/", post(size)).layer(from_fn_with_state(MAX_PAYMENT, receive));
         runtime.spawn(axum::serve(listener, router.layer(DefaultBodyLimit::disable())).into_future());
-        let ask = |size: usize| Client::new(PATIENCE).post(&address, "/", &"a".repeat(size), 100);
+        let ask = |size: usize| http::Client::new(PATIENCE).post(&address, "/", &"a".repeat(size), 100);
         for _ in 0..50 {
             assert_eq!(ask(MAX_PAYMENT), Ok(MAX_PAYMENT.to_string().into_bytes()));
             for size in [MAX_PAYMENT + 1, 3 << 20, THROWN_AWAY] {

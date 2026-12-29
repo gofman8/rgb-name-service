@@ -114,7 +114,7 @@ fn prices(w: &mut World, bob: &Buyer) {
     w.next_offer(Word::Yes);
     let term = TERM.to_string();
     let ask = |more: &[&str]| bob.run(&[&["price", "bella", "--term", &term, "--currency"], more].concat());
-    assert_eq!(ask(&[BITCOIN]), Ok(format!("price: {SATS} sat")));
+    assert_eq!(ask(&[BITCOIN, "--pay-first"]), Ok(format!("price: {SATS} sat")));
     assert_eq!(ask(&[&w.units, "--renewal"]), Ok(format!("price: {UNITS} units of the asset")));
     let asked: Vec<Value> = w.service.asked(PRICE).iter().map(|asked| asked.body["renewal"].clone()).collect();
     assert_eq!(asked, [json!(false), json!(true)]);
@@ -386,9 +386,10 @@ fn missing_entry(w: &mut World, erin: &Buyer) {
 
     // the first payment of a wallet has its change on the address for the refund
     let payment = w.payment().transaction();
-    let to = script(&offer.refund);
+    let refund = offer.refund.as_deref().expect("a refund");
+    let to = script(refund);
     assert!(payment.output.iter().any(|output| output.script_pubkey == to));
-    let own = erin.ok(&["send", &offer.refund, "--amount", &SATS.to_string()]);
+    let own = erin.ok(&["send", refund, "--amount", &SATS.to_string()]);
     let own: Txid = own.lines().next().and_then(|line| line.parse().ok()).expect("an ID");
     w.blocks(DEPTH.into());
     let refund_with = |txid: Txid| {

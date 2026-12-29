@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -31,7 +32,7 @@ use crate::offers::{self, Answer, Deal, OffersError, OrderForm, Shelf, read_id};
 use crate::sales::Board;
 use crate::seller::{BEHIND, Outcome, Seller, Ways};
 use crate::settings::{RegistrarForm, SalesForm, SettingsError, network_of, read_secret, root_of};
-use crate::shop::{Held, Refusal, Shop, Wish};
+use crate::shop::{Exchanges, Held, Refusal, Shop, Wish};
 use crate::writer::{Step, Writer, WriterError};
 
 /// The questions that wait for the thread of the seller.
@@ -111,7 +112,7 @@ fn prices(form: &SalesForm) -> BTreeMap<String, (Currency, u64)> {
 }
 
 enum Question {
-    Order(Box<OrderForm>, oneshot::Sender<Outcome<String>>),
+    Order(Box<OrderForm>, IpAddr, oneshot::Sender<Outcome<String>>),
     Pay(Box<Paying>, oneshot::Sender<Outcome<Arc<Deal>>>),
 }
 
@@ -136,12 +137,12 @@ impl Front {
     /// The amounts for a term in each currency.
     pub fn price(&self, wish: &Wish) -> Outcome<BTreeMap<String, String>> {
         let held = self.held.read().unwrap_or_else(PoisonError::into_inner).clone();
-        self.shop.plan(wish, &self.board.status(), &held)?;
-        Ok(self.shop.amounts(wish.term))
+        self.shop.price(wish, &self.board.status(), &held)
     }
 
-    pub async fn order(&self, order: OrderForm) -> Outcome<String> {
-        self.ask(|reply| Question::Order(Box::new(order), reply)).await
+    /// The offer for an order of this client.
+    pub async fn order(&self, order: OrderForm, client: IpAddr) -> Outcome<String> {
+        self.ask(|reply| Question::Order(Box::new(order), client, reply)).await
     }
 
     /// The answer about a payment, as `spec/messages.md` has it.
@@ -183,7 +184,8 @@ pub struct Worker {
     writer: Writer,
     seller: Seller,
     questions: Receiver<Question>,
-    sells_for_assets: bool,
+    /// The wallet needs free outputs for refunds in an asset or for tokens.
+    needs_outputs: bool,
     /// The newest block of the last step.
     stepped: Option<BlockHash>,
     /// The seller has looked at a block, and its steps have not come since.
@@ -232,6 +234,12 @@ pub fn open(folder: &Path) -> Result<(Front, Worker), ServiceError> {
         confirmations: form.confirmations,
         pay_blocks: form.pay_blocks,
         append_blocks: form.append_blocks,
+        exchange: form.exchange.as_ref().map(|limits| Exchanges {
+            open_orders: limits.open_orders,
+            open_orders_per_client: limits.open_orders_per_client,
+            pay_blocks: limits.pay_blocks,
+            largest_term: limits.largest_term,
+        }),
     });
     let check = TransferCheck {
         network: BitcoinNetwork::try_from(chain).map_err(|_| ServiceError::Network)?,
@@ -241,6 +249,7 @@ pub fn open(folder: &Path) -> Result<(Front, Worker), ServiceError> {
     };
     let ways = Ways {
         network,
+        chain,
         electrum: form.wallet.electrum.clone(),
         fee_rate: log.fee_rate,
         lowest_fee_rate: form.lowest_fee_rate,
@@ -262,7 +271,7 @@ pub fn open(folder: &Path) -> Result<(Front, Worker), ServiceError> {
         writer,
         seller,
         questions: waiting,
-        sells_for_assets: !form.assets.is_empty(),
+        needs_outputs: !form.assets.is_empty() || form.exchange.is_some(),
         stepped: None,
         is_new: false,
         is_behind: None,
@@ -309,7 +318,7 @@ impl Worker {
     fn answer(&mut self, question: Question) {
         // nobody waits for the answer any more, and the wallet asks again
         let is_over = match &question {
-            Question::Order(_, reply) => reply.is_closed(),
+            Question::Order(_, _, reply) => reply.is_closed(),
             Question::Pay(_, reply) => reply.is_closed(),
         };
         if is_over {
@@ -319,9 +328,11 @@ impl Worker {
             self.tell(e.to_string());
         }
         match question {
-            Question::Order(order, reply) => {
-                let offer = self.seller.order(&order);
+            Question::Order(order, client, reply) => {
+                let offer = self.seller.order(&order, client);
                 self.seller.publish();
+                // the entry of an exchange waits for no payment
+                self.is_due |= offer.is_ok() && order.exchange;
                 self.tell_later("an order", &offer);
                 let _ = reply.send(offer);
             }
@@ -427,11 +438,11 @@ impl Worker {
             });
             self.tell(line);
         }
-        if is_new && self.sells_for_assets {
+        if is_new && self.needs_outputs {
             match self.seller.keep_outputs() {
                 Ok(0) => {}
-                Ok(count) => self.tell(format!("the wallet makes {count} outputs for refunds")),
-                Err(e) => self.tell(format!("the wallet has no outputs for refunds: {e}")),
+                Ok(count) => self.tell(format!("the wallet makes {count} outputs for refunds and tokens")),
+                Err(e) => self.tell(format!("the wallet has no outputs for refunds and tokens: {e}")),
             }
         }
     }

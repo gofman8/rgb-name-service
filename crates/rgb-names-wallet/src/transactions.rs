@@ -1,6 +1,7 @@
 //! The transactions that only move bitcoin: a payment, its next version, and one that takes a payment back.
 use bitcoin::{
-    Amount, FeeRate, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Weight, Witness, absolute, transaction,
+    Amount, FeeRate, OutPoint, Script, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Weight, Witness, absolute,
+    transaction,
 };
 
 /// The value of an output that takes an asset, in satoshis.
@@ -54,6 +55,12 @@ fn sum(mut values: impl Iterator<Item = u64>) -> Option<u64> {
 /// The fee for the virtual size, as a node counts it.
 pub fn fee_of(rate: FeeRate, weight: Weight) -> Result<u64, BuildError> {
     rate.fee_vb(weight.to_vbytes_ceil()).map(Amount::to_sat).ok_or(BuildError::Amount)
+}
+
+/// True if an output gives the script these satoshis and those of the output with a token, which the transaction spends.
+pub fn gives(tx: &Transaction, to: &Script, token: &TxOut, satoshis: u64) -> bool {
+    let wanted = token.value.to_sat().saturating_add(satoshis);
+    tx.output.iter().any(|output| *output.script_pubkey == *to && output.value.to_sat() == wanted)
 }
 
 /// True if a transaction with this fee can take the place of one with the fee `replaced`.

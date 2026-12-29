@@ -403,17 +403,18 @@ impl World {
             self.till.follow().expect("a refresh");
             self.till.status(receive).expect("a receive") == Some(TransferStatus::Settled)
         });
+        let to = offer.refund.as_deref().expect("a refund");
         let order = PaymentOrder {
             asset_id: &self.asset,
             units: offer.amount,
-            invoice: &offer.refund,
+            invoice: to,
             confirmations: DEPTH,
             fee_rate: 2,
             at_once: true,
         };
         let signed = self.till.begin_payment(&order, now()).expect("a refund");
         self.till.end_payment(&signed).expect("a refund");
-        let to = SaleInvoice::parse(&offer.refund).expect("an invoice").recipient_id;
+        let to = SaleInvoice::parse(to).expect("an invoice").recipient_id;
         let sent = self.till.payment_to(&to).expect("the payments").expect("the refund");
         let files = self.till.payment_files(&self.asset, &sent).expect("the refund");
         (transaction_of(&signed).expect("a transaction").compute_txid(), Some(files.consignment))
@@ -470,10 +471,15 @@ impl Buyer {
         Proof::from_json(&fs::read(file).expect("a proof")).expect("a proof")
     }
 
-    /// The words of the command `buy` or `renew` for a name.
+    /// The words to get a name by `exchange`, to `buy` it with a payment before the entry, or to `renew` it.
     pub fn order(command: &str, name: &str, currency: &str, more: &[&str]) -> Vec<String> {
         let term = TERM.to_string();
-        let mut order = [&[command, name, "--currency", currency], more].concat();
+        let words: &[&str] = match command {
+            "exchange" => &["buy"],
+            "buy" => &["buy", "--pay-first"],
+            _ => &[command],
+        };
+        let mut order = [words, &[name, "--currency", currency], more].concat();
         for (field, value) in [("--term", &*term), ("--at-most", AT_MOST)] {
             if !more.contains(&field) {
                 order.extend([field, value]);

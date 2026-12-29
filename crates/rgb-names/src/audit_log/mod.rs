@@ -11,7 +11,7 @@ pub mod state;
 pub mod writer;
 
 pub use address::{Leaf, LogKeys, SpendError};
-pub use entry::{EntryError, FirstCoin, Line, read_entry, write_entry};
+pub use entry::{EntryError, FirstCoin, Line, NO_LINE, read_entry, write_entry};
 pub use log::{Append, Link, Log, LogError, Refused, Tx, has_append, is_whole};
 pub use rules::{Limits, Rules, RulesError, reader_depth};
 pub use state::{Held, OfferKey, State};

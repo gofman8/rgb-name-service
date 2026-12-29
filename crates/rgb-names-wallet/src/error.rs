@@ -14,6 +14,7 @@ use rgb_names_resolver::http::plain;
 use rgb_names_verify::Refusal;
 use rgb_names_verify::logs::Says;
 
+use crate::market::SaleFault;
 use crate::names::NAMESERVERS;
 use crate::nameserver::NameserverError;
 use crate::transactions::BuildError;
@@ -86,6 +87,8 @@ pub enum WalletError {
     NoOrder,
     #[error("the wallet has no payment for this name that the registrar accepted")]
     NotPaid,
+    #[error("an exchange needs no proof: the payment and the token moved in the same transaction")]
+    Exchanged,
     #[error("the Electrum server shows no block with the payment {0} yet")]
     NoBlock(Txid),
     #[error("the address is damaged or belongs to another network")]
@@ -160,6 +163,8 @@ pub enum WalletError {
     BadToken(#[from] Refusal),
     #[error("the token of the name is on its way to another wallet")]
     SaleRuns,
+    #[error(transparent)]
+    Sale(#[from] SaleFault),
     #[error("the purchase of the name is not finished: advance the work of the wallet first")]
     PurchaseRuns,
     #[error(

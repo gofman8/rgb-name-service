@@ -1,6 +1,7 @@
 //! What the checks of the signer, the writer and the offline program share: a log on a made-up chain, its test keys,
 //! and the built program with its folders.
 #![allow(dead_code)]
+pub mod buyer;
 pub mod office;
 pub mod stand;
 

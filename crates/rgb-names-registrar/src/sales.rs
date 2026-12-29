@@ -40,6 +40,10 @@ pub trait Sales {
     fn answer(&mut self, offer: &Id, append: &Append) -> Result<(), SalesError>;
     /// The line gets no append any more: the payment goes back.
     fn give_back(&mut self, offer: &Id, reason: &str) -> Result<(), SalesError>;
+    /// The append of this offer is the last one of the log, and somebody waits until it is final.
+    fn needs_next(&mut self, _offer: &Id) -> Result<bool, SalesError> {
+        Ok(false)
+    }
 }
 
 /// A program that sells nothing. It still writes the lines of a person.
@@ -82,6 +86,8 @@ pub struct Begun {
     pub tx: Txid,
     /// The height of its block.
     pub block: Option<u32>,
+    /// No other append of the log stands behind it in the network.
+    pub is_last: bool,
 }
 
 /// The log as the last step left it.

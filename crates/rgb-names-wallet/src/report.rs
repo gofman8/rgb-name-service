@@ -101,6 +101,18 @@ pub enum Wait {
     },
     /// The append with the entry waits for the confirmation depth.
     Append(Txid),
+    /// The entry of an exchange is not final yet. The wallet pays when it is, before this block.
+    Written {
+        until: u32,
+    },
+    /// The transaction with the payment and the token does not have the confirmation depth yet.
+    Exchange(Txid),
+    /// The seller of a name has not signed the payment yet.
+    Seller {
+        until: u32,
+    },
+    /// The seller did not sign the payment in time, and can still do so.
+    Unsigned(Txid),
     /// The name works until this height, and its sale is final with the next append.
     NextAppend {
         end: u32,
@@ -199,6 +211,8 @@ impl News {
                 | Wait::Registrar(_)
                 | Wait::Later(_)
                 | Wait::Entry { .. }
+                | Wait::Written { .. }
+                | Wait::Seller { .. }
                 | Wait::Broken { .. }
                 | Wait::WrongAppend { .. }
                 | Wait::WrongEntry(_)
@@ -261,6 +275,12 @@ pub enum End {
     NoToken,
     /// Another transaction spent the token before the one that the wallet accepted.
     Outspent(String),
+    /// Another transaction spent a coin of the payment before the seller of the name signed it.
+    Unsigned(Txid),
+    /// Nobody paid the price for the name in time.
+    NoBuyer,
+    /// Another transaction spent a coin of the signed payment for the name, so the name stays here.
+    Unsold(Txid),
     /// The wallet refused what came to the invoice for the token.
     Refused {
         /// The contract of the refused consignment, if it is another one.
@@ -396,6 +416,20 @@ impl fmt::Display for Wait {
             }
             Wait::Entry { until } => write!(f, "the registrar has time up to block {until} to write the entry"),
             Wait::Append(txid) => write!(f, "the append {txid} has the entry and waits for the confirmation depth"),
+            Wait::Written { until } => write!(
+                f,
+                "the log has the entry, and the wallet pays when it is final, which has to come before block {until}"
+            ),
+            Wait::Exchange(txid) => write!(
+                f,
+                "the transaction {txid} with the payment and the token does not have the confirmation depth yet"
+            ),
+            Wait::Seller { until } => write!(f, "the seller has time before block {until} to sign the payment"),
+            Wait::Unsigned(txid) => write!(
+                f,
+                "the seller did not sign the payment {txid} in time, and can still do so until another transaction \
+                 spends one of its coins"
+            ),
             Wait::NextAppend { end } => {
                 write!(f, "the name works until height {end}, and this is final with the next append")
             }
@@ -522,6 +556,16 @@ impl fmt::Display for End {
                  order again",
             ),
             End::NoToken => f.write_str("the invoice for the token ended, and no token came"),
+            End::Unsigned(txid) => write!(
+                f,
+                "another transaction spent a coin of the payment {txid}, which the seller had not signed, so it can never \
+                 confirm"
+            ),
+            End::NoBuyer => f.write_str("nobody paid the price for the name in time, and the wallet still has it"),
+            End::Unsold(txid) => write!(
+                f,
+                "the buyer spent a coin of the payment {txid} in another transaction, so the wallet still has the name"
+            ),
             End::Outspent(txid) => {
                 write!(f, "the seller spent the token in another transaction, so {txid} can never confirm")
             }
