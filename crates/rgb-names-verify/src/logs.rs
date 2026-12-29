@@ -28,9 +28,16 @@ pub struct Copy {
     pub logs: HashMap<ContractId, Log>,
     /// Transactions that spent a log coin and that no log shows, with their block proofs.
     pub others: Vec<Tx>,
+    /// The confirmation depth that the reader wants. It comes from the reader alone.
+    pub depth: u8,
 }
 
 impl Copy {
+    /// The confirmation depth of the reader, and never less than the root allows.
+    pub fn depth(&self, rules: &Rules) -> u8 {
+        self.depth.max(rules.smallest_depth)
+    }
+
     /// Takes the file of a log. The first file with an ID counts, and a further one gives nothing.
     pub fn add(&mut self, net: ChainNet, rule_set: &Id, file: &Transfer) -> Result<(), LogError> {
         if !self.logs.contains_key(&file.genesis.contract_id()) {
@@ -44,7 +51,7 @@ impl Copy {
     /// such a link that does not count gives none: the copy can lack an operation in front of the link.
     pub(crate) fn settled(&self, root: &Log, chain: &impl Chain) -> Result<HashMap<ContractId, usize>, SourceError> {
         let reader = Reader::new(self, root, chain)?;
-        let depth = Some(u32::from(root.rules().depth));
+        let depth = Some(u32::from(self.depth(root.rules())));
         let settled = |log: &Log| {
             let deep = log.txs().iter().take_while(|tx| reader.confirmed.get(tx.id()) >= depth).count();
             let appends = reader.in_chain(log).count();
@@ -167,6 +174,7 @@ struct Reader<'a> {
     confirmed: Confirmed,
     /// The transactions of the copy that spend an output.
     spenders: HashMap<OutPoint, Vec<&'a Tx>>,
+    depth: u8,
 }
 
 impl<'a> Reader<'a> {
@@ -177,6 +185,7 @@ impl<'a> Reader<'a> {
             .values()
             .filter(|log| log.network() == root.network() && log.rules().rule_set == root.rules().rule_set);
         let logs: HashMap<_, _> = logs.map(|log| (log.id(), log)).collect();
+        let depth = copy.depth(root.rules());
         let txs: Vec<&Tx> = logs.values().flat_map(|log| log.txs()).chain(&copy.others).collect();
         let mut spenders: HashMap<OutPoint, Vec<&Tx>> = HashMap::new();
         for tx in &txs {
@@ -184,7 +193,7 @@ impl<'a> Reader<'a> {
                 spenders.entry(input).or_default().push(tx);
             }
         }
-        Ok(Reader { confirmed: Confirmed::read(&txs, root.rules().depth, chain)?, logs, spenders })
+        Ok(Reader { confirmed: Confirmed::read(&txs, depth, chain)?, logs, spenders, depth })
     }
 
     fn spending(&self, coin: OutPoint) -> impl Iterator<Item = &'a Tx> {
@@ -231,7 +240,7 @@ impl<'a> Reader<'a> {
     }
 
     fn list(&self, root: &'a Log) -> List<'a> {
-        let depth = u32::from(root.rules().depth);
+        let depth = u32::from(self.depth);
         let mut list = List { appends: vec![], waiting: &[], end: None, is_open: false, links: 0, settled: 0 };
         let (mut log, mut least, mut seen) = (root, u32::MAX, HashSet::from([root.id()]));
         loop {
@@ -306,6 +315,8 @@ pub struct Names {
     /// The newest block does not count.
     pub old: bool,
     pub rules: Rules,
+    /// The confirmation depth that the reader took.
+    pub depth: u8,
     /// The state behind the appends with the confirmation depth.
     pub now: State,
     /// The state behind the longer list.
@@ -343,13 +354,14 @@ pub fn read(
         return Err(ReadError::NoRoot);
     }
     let rules = *first.rules();
+    let depth = copy.depth(&rules);
     let mut list = Reader::new(copy, first, chain)?.list(first);
 
     let token = |label: &[u8], first: &FirstCoin| known.token(net, root, label, first);
     let apply = |state: &mut State, append: &Append| state.apply(append, &rules, only, &token);
     let deep_state = |appends: &[(&Append, u32)]| {
         let mut state = State::new(&rules);
-        let deep = appends.iter().take_while(|(_, confirmations)| *confirmations >= rules.depth.into());
+        let deep = appends.iter().take_while(|(_, confirmations)| *confirmations >= depth.into());
         deep.for_each(|(append, _)| apply(&mut state, append));
         state
     };
@@ -396,6 +408,7 @@ pub fn read(
         tip: chain.tip(),
         old: chain.old(),
         rules,
+        depth,
         deep: now.appends,
         now,
         later: state,

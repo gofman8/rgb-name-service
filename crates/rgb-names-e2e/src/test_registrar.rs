@@ -56,7 +56,7 @@ pub fn paid(stack: &Stack, script: &ScriptBuf, value: Amount) -> (OutPoint, TxOu
 fn new_log(stack: &Stack, rules: &Rules, keys: &LogKeys) -> (Genesis, [(OutPoint, TxOut); 2]) {
     let address = keys.log_address();
     let coins = [paid(stack, &address, LOG_COIN), paid(stack, &keys.link_address(), LINK_COIN)];
-    stack.mine(rules.depth.into());
+    stack.mine(rules.smallest_depth.into());
     let genesis = writer::genesis(NETWORK, rules, &address, coins[0].0, coins[1].0);
     (genesis.expect("the rules field of a root"), coins)
 }
@@ -66,7 +66,7 @@ impl TestRegistrar {
     pub fn new(stack: &Stack, rules: Rules, keys: TestKeys) -> Self {
         let (genesis, coins) = new_log(stack, &rules, &keys.public());
         let log = genesis.contract_id();
-        let files = LogFiles::new(NETWORK, rules.rule_set, log);
+        let files = LogFiles::new(NETWORK, rules.rule_set, log, 1);
         let (no_keys, no_coins, blocks) = Default::default();
         let mut registrar = TestRegistrar { files, rules, log, keys: no_keys, coins: no_coins, blocks };
         registrar.add_log(&genesis, coins, keys);

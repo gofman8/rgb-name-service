@@ -170,7 +170,12 @@ impl<'a> TestOffice<'a> {
         secret_file(folder.path().join("registrar").join(LOGIN), &format!("{USER}:{PASSWORD}"));
         let root = new_log(stack, folder.path(), &rules, 0, coins);
         for key in OFFLINE {
-            let form = OfflineForm { network: "regtest".into(), root: id(root), key_file: KEY.into() };
+            let form = OfflineForm {
+                confirmation_depth: None,
+                network: "regtest".into(),
+                root: id(root),
+                key_file: KEY.into(),
+            };
             write_settings(&folder.path().join(format!("offline-{key}")), &form, Some(key));
         }
         stack.wait_same_tip();
@@ -216,6 +221,7 @@ impl<'a> TestOffice<'a> {
         for (n, node) in [&**self.stack, self.stack.second()].into_iter().enumerate() {
             let folder = self.path(&format!("signer-{number}-{n}"));
             let form = SignerForm {
+                confirmation_depth: None,
                 network: "regtest".into(),
                 root: id(self.root),
                 node: node_form(node),
@@ -230,6 +236,7 @@ impl<'a> TestOffice<'a> {
             self.signers[n].start();
         }
         let log = LogForm {
+            confirmation_depth: None,
             network: "regtest".into(),
             root: id(self.root),
             node: node_form(self.stack),
@@ -388,7 +395,7 @@ impl<'a> TestOffice<'a> {
 
     /// The logs, as a new client gets them from a nameserver.
     pub fn files(&self, nameserver: usize) -> LogFiles {
-        self.nameservers[nameserver].logs(&LogFiles::new(NETWORK, RULE_SET, self.root))
+        self.nameservers[nameserver].logs(&LogFiles::new(NETWORK, RULE_SET, self.root, 1))
     }
 
     /// The operations of a log at both nameservers.

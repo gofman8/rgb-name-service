@@ -132,11 +132,11 @@ fn own(rules: Rules) -> Rules {
 fn a_log_has_the_rules_and_the_coins_of_its_payment() {
     for (case, numbers, rules) in [
         ("regtest-numbers-ok", "regtest.json", own(regtest_rules(2))),
-        ("recommended-numbers-ok", "recommended.json", own(recommended_rules(3))),
+        ("recommended-numbers-ok", "recommended.json", own(recommended_rules(1))),
     ] {
         let field = rules_of(&spec(numbers)).unwrap();
         assert_eq!(Vec::from_hex(&field).unwrap(), rules.write());
-        let payment = Payment::of(100_000, 100_000, TIP + 1 - u64::from(rules.depth));
+        let payment = Payment::of(100_000, 100_000, TIP + 1 - u64::from(rules.smallest_depth));
         let (text, bytes) = payment.log(&field, "log").unwrap();
         let log = file::load(&bytes, file::MAX_FILE).unwrap();
         assert!(log.bundles.is_empty());
@@ -173,7 +173,7 @@ fn the_program_refuses_each_broken_bound_before_it_asks_the_node() {
     let cases = [
         ("field-of-90-bytes-refused", field(good)[..90].to_vec(), "the rules field has 90 bytes and not 91"),
         ("field-of-92-bytes-refused", long, "the rules field has 92 bytes and not 91"),
-        ("depth-0-refused", field(Rules { depth: 0, ..good }), "the confirmation depth is 0"),
+        ("depth-0-refused", field(Rules { smallest_depth: 0, ..good }), "the smallest confirmation depth is 0"),
         ("label-length-0-refused", field(Rules { smallest_label: 0, ..good }), "the smallest length of a label is 0"),
         (
             "label-length-64-refused",
@@ -327,8 +327,8 @@ fn numbers_outside_of_a_bound_give_no_rules_field() {
     let path = folder.path().join("numbers.json");
     let good = fs::read_to_string(spec("regtest.json")).unwrap();
     for (from, to, reason) in [
-        ("\"confirmationDepth\": 2", "\"confirmationDepth\": 0", "the confirmation depth is 0"),
-        ("\"confirmationDepth\": 2", "\"confirmationDepth\": 256", "expected u8"),
+        ("\"smallestDepth\": 2", "\"smallestDepth\": 0", "the smallest confirmation depth is 0"),
+        ("\"smallestDepth\": 2", "\"smallestDepth\": 256", "expected u8"),
         ("\"smallestLabel\": 1", "\"smallestLabel\": 1, \"price\": 5", "unknown field `price`"),
         ("\"first\": 55", "\"first\": 111", "the first maximum term, 111, is above the largest one, 110"),
     ] {

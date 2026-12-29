@@ -55,7 +55,7 @@ pub fn public_key(byte: u8) -> XOnlyPublicKey {
 pub fn regtest_rules(depth: u8) -> Rules {
     Rules {
         rule_set: RULE_SET,
-        depth,
+        smallest_depth: depth,
         smallest_label: 1,
         largest_label: 63,
         term: Limits { first: 55, smallest: 11, largest: 110 },

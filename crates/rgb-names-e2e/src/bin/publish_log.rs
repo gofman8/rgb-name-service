@@ -129,7 +129,7 @@ impl Running {
 
     /// All logs, as a client without a log gets them.
     fn fetch(&self) -> LogFiles {
-        self.client.fetch_logs(&self.address, &LogFiles::new(NETWORK, RULE_SET, self.root)).unwrap()
+        self.client.fetch_logs(&self.address, &LogFiles::new(NETWORK, RULE_SET, self.root, 1)).unwrap()
     }
 
     /// The answer about the root and the bytes of each log.

@@ -50,6 +50,10 @@ pub struct Query {
     /// Folder that keeps the logs of the roots, so that the next check gets only what is new
     #[arg(long, value_name = "FOLDER", requires = "full_mode")]
     logs: Option<PathBuf>,
+    /// Confirmations that an entry of the log needs before it counts for you. Without it 6, and on regtest the smallest
+    /// number of the root
+    #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u8).range(1..))]
+    confirmations: Option<u8>,
     #[command(flatten)]
     source: Source,
 }
@@ -157,6 +161,7 @@ impl Query {
                 self.root.nameservers = settings.nameservers.iter().filter_map(|text| text.parse().ok()).collect();
             }
         }
+        self.confirmations = self.confirmations.or(settings.confirmation_depth);
         if self.source.core.is_none() && self.source.electrum.is_none() {
             self.source = Source::of(settings);
         }
@@ -183,7 +188,7 @@ impl Query {
         let config = self.source.config();
         let open = config.as_ref().map(|config| || open_source(config, network));
         let source = open.as_ref().map(|open| open as rgb_names_resolver::full::Open);
-        let mut full = Full::new(resolver, domains);
+        let mut full = Full::new(resolver, domains).with_depth(self.confirmations);
         if let Some(folder) = self.logs {
             full = full.with_logs(folder);
         }

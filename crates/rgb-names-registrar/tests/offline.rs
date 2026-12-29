@@ -464,7 +464,7 @@ fn a_damaged_request_ends_no_program() {
     let value = Amount::from_sat(VALUE);
     let witness = link(&log, next.id(), true, &coins[1..], next.read().address(), value).unwrap();
     let good = form(&office, &witness, Some(&next), &coins);
-    let is_good = |form: &RequestForm| match check(form, NETWORK, office.root()) {
+    let is_good = |form: &RequestForm| match check(form, NETWORK, office.root(), 1) {
         Ok(checked) => assert_eq!(checked.witness.tx.compute_txid(), witness.tx.compute_txid()),
         Err(e) => assert!(!e.to_string().is_empty()),
     };

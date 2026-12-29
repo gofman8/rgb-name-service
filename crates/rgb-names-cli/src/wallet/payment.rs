@@ -4,6 +4,7 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
+use rgb_names::audit_log::reader_depth;
 use rgb_names::offer::Currency;
 use rgb_names::root::ChainNet;
 use rgb_names::spec::RULE_SET;
@@ -90,6 +91,10 @@ pub struct Check {
     /// Server of another chain on which an asset is locked, as CHAIN=URL; repeat it for each chain
     #[arg(long = "chain", value_name = "CHAIN=URL", value_parser = chain)]
     chains: Vec<(u64, String)>,
+    /// Confirmations that an entry of the log needs before it counts for you. Without it 6, and on regtest the smallest
+    /// number of the root
+    #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u8).range(1..))]
+    confirmations: Option<u8>,
 }
 
 impl Check {
@@ -100,9 +105,10 @@ impl Check {
         let core = self.core.zip(self.core_login).map(|(url, login_file)| SourceConfig::Core { url, login_file });
         let electrum = || SourceConfig::Electrum { address: self.electrum.clone(), trusted: self.trust_electrum };
         let source = open_source(&core.unwrap_or_else(electrum), self.network)?;
+        let depth = reader_depth(self.network, self.confirmations);
         let logs = match &self.logs {
-            Some(folder) => LogFiles::load(self.network, RULE_SET, self.root_id.into(), folder)?,
-            None => LogFiles::new(self.network, RULE_SET, self.root_id.into()),
+            Some(folder) => LogFiles::load(self.network, RULE_SET, self.root_id.into(), depth, folder)?,
+            None => LogFiles::new(self.network, RULE_SET, self.root_id.into(), depth),
         };
         let (client, known) = (Client::default(), Known::default());
         let asked = client.newest_logs(&self.nameservers, logs, &*source, None, &known, now()?)?;

@@ -1,5 +1,5 @@
 //! What the entries of a list do to the names. The token of a sale is computed only if a renewal needs it.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::entry::{FirstCoin, Line, read_entry};
 use super::log::Append;
@@ -41,6 +41,10 @@ pub type TokenId<'a> = &'a dyn Fn(&[u8], &FirstCoin) -> Option<Id>;
 pub struct State {
     /// Every name that was sold, also those that are free again.
     pub names: HashMap<Vec<u8>, Held>,
+    /// The contract ID of the first log of the names below a name.
+    pub zones: HashMap<Vec<u8>, Id>,
+    /// The names that the newest append sold.
+    pub new: HashSet<Vec<u8>>,
     /// The key of the rules field and the one of each key line. The last one is the offer key.
     pub keys: Vec<OfferKey>,
     /// The maximum term.
@@ -58,6 +62,8 @@ impl State {
     pub fn new(rules: &Rules) -> Self {
         State {
             names: HashMap::new(),
+            zones: HashMap::new(),
+            new: HashSet::new(),
             keys: vec![OfferKey { from: 0, key: rules.offer_key.serialize() }],
             term: rules.term.first,
             grace: rules.grace.first,
@@ -73,6 +79,7 @@ impl State {
     /// Applies the next append of the list. `only`: sales and renewals of other names are left out.
     pub fn apply(&mut self, append: &Append, rules: &Rules, only: Option<&[u8]>, token_id: TokenId) {
         self.height = append.lock.map_or(self.height, |lock| self.height.max(lock.saturating_add(1)));
+        self.new.clear();
         for line in append.entries.iter().filter_map(|entry| read_entry(entry)).flatten() {
             if only.is_none() || line.label().is_none_or(|label| only == Some(label)) {
                 self.apply_line(line, rules, token_id);
@@ -91,6 +98,8 @@ impl State {
                 if good && u64::from(end) > height && self.is_free(&label, height) {
                     let end = cut(end);
                     let held = Held { first, end, last: u64::from(end) + grace, append: self.appends };
+                    self.zones.remove(&label);
+                    self.new.insert(label.clone());
                     self.names.insert(label, held);
                 }
             }
@@ -107,6 +116,11 @@ impl State {
             Line::Settings { term, grace, .. } => {
                 if rules.term.allow(term) && rules.grace.allow(grace) {
                     (self.term, self.grace) = (term, grace);
+                }
+            }
+            Line::Zone { label, root } => {
+                if self.new.contains(&label) {
+                    self.zones.entry(label).or_insert(root);
                 }
             }
         }

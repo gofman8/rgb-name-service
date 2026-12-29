@@ -1,5 +1,5 @@
 {
-  "confirmationDepth": 3,
+  "smallestDepth": 1,
   "smallestLabel": 1,
   "largestLabel": 63,
   "maximumTerm": { "first": 262800, "smallest": 52560, "largest": 525600 },

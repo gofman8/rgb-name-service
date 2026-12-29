@@ -128,7 +128,7 @@ impl Store {
 
     /// The logs of the database. RGB and the rules check every operation again.
     pub fn logs(&self, rule_set: Id, root: ContractId) -> Result<State, StoreError> {
-        let mut state = State::new(self.rules.roots.network, rule_set, root);
+        let mut state = State::new(self.rules.roots.network, rule_set, root, self.rules.roots.depth);
         let part = |bytes: Vec<u8>| file::load(&bytes, MAX_FILE).map_err(broken("a part of a log"));
         let mut query = self.db.prepare("SELECT file FROM logs")?;
         for log in query.query_map([], |row| row.get(0))? {

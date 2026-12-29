@@ -118,7 +118,7 @@ fn coin(tx: &Transaction, script: &ScriptBuf) -> (OutPoint, TxOut) {
 fn first_log(maker: &Maker) -> Transaction {
     let Maker { stack, rules: field, log, link, .. } = maker;
     let rules = Rules::read(&Vec::from_hex(field).expect("hexadecimal digits"), &RULE_SET).expect("a rules field");
-    let depth = u64::from(rules.depth);
+    let depth = u64::from(rules.smallest_depth);
     let good = stack.pay_all(&[(log, LOG_COIN), (link, LINK_COIN)]);
     let equal_coins = stack.pay_all(&[(log, LOG_COIN), (link, LOG_COIN)]);
     let small_link = stack.pay_all(&[(log, LOG_COIN + ONE_SAT), (link, LOG_COIN)]);
@@ -136,7 +136,7 @@ fn first_log(maker: &Maker) -> Transaction {
     let genesis = file::load(&bytes, file::MAX_FILE).expect("the file of a log").genesis;
     let made = Log::new(NETWORK, &RULE_SET, &genesis).expect("a log of this rule set");
     let id = made.id();
-    let mut files = LogFiles::new(NETWORK, RULE_SET, id);
+    let mut files = LogFiles::new(NETWORK, RULE_SET, id, 1);
     files.add_log(&genesis).expect("the first log");
     let names = at_newest_block(&stack.core(), now(), |chain| {
         read(NETWORK, id, &RULE_SET, files.copy(), None, &Known::default(), chain)

@@ -299,7 +299,7 @@ mod tests {
         for n in 0..3 {
             registrar.append(&[entry(&[sale("name", n, 1_050)])]);
         }
-        let nothing = LogFiles::new(NETWORK, RULE_SET, registrar.root());
+        let nothing = LogFiles::new(NETWORK, RULE_SET, registrar.root(), 1);
         let mut whole = nothing.clone();
         whole.add_part(&registrar.files().logs[0]).unwrap();
         let bytes = file::save(whole.file(registrar.root()).unwrap()).unwrap().len() as u64;
@@ -318,7 +318,7 @@ mod tests {
 
     fn files_of(registrar: &Registrar) -> LogFiles {
         let files = registrar.files();
-        let mut found = LogFiles::new(NETWORK, RULE_SET, files.root);
+        let mut found = LogFiles::new(NETWORK, RULE_SET, files.root, 1);
         for log in &files.logs {
             found.add_part(log).unwrap();
         }
@@ -378,7 +378,7 @@ mod tests {
     #[test]
     fn a_copy_of_another_root_does_not_count() {
         let registrar = Registrar::new(regtest_rules(2), START);
-        let nothing = LogFiles::new(NETWORK, RULE_SET, registrar.root());
+        let nothing = LogFiles::new(NETWORK, RULE_SET, registrar.root(), 1);
         let read = |copies: &[LogFiles]| best(copies, None, &Known::default(), &registrar.chain).map(|(at, _)| at);
         assert_eq!(read(&[nothing.clone(), files_of(&registrar)]), Ok(1));
         assert_eq!(read(&[nothing]), Err(ReadError::NoRoot));

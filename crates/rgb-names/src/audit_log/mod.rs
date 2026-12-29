@@ -13,7 +13,7 @@ pub mod writer;
 pub use address::{Leaf, LogKeys, SpendError};
 pub use entry::{EntryError, FirstCoin, Line, read_entry, write_entry};
 pub use log::{Append, Link, Log, LogError, Refused, Tx, has_append, is_whole};
-pub use rules::{Limits, Rules, RulesError};
+pub use rules::{Limits, Rules, RulesError, reader_depth};
 pub use state::{Held, OfferKey, State};
 
 /// 32 bytes in the order in which RGB computes them: a contract ID, a key or a hash.

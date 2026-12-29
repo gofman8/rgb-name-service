@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bitcoin::hex::FromHex;
+use rgb_names::audit_log::reader_depth;
 use rgb_names::clock::UnixTime;
 use rgb_names::input::{self, Input, Name};
 use rgb_names::root::ChainNet;
@@ -243,6 +244,8 @@ pub struct Full {
     domains: Domains,
     client: Client,
     logs: Option<PathBuf>,
+    /// The confirmation depth that the user wants.
+    depth: Option<u8>,
 }
 
 /// What all nameservers together have for a name. Nothing of it is checked but the root ID and the name.
@@ -254,12 +257,17 @@ struct Given {
 
 impl Full {
     pub fn new(resolver: Resolver, domains: Domains) -> Self {
-        Full { resolver, domains, client: Client::default().answers_in(ANSWER_LIMIT), logs: None }
+        Full { resolver, domains, client: Client::default().answers_in(ANSWER_LIMIT), logs: None, depth: None }
     }
 
     /// Uses this client for the questions to a nameserver.
     pub fn with_client(self, client: Client) -> Self {
         Full { client, ..self }
+    }
+
+    /// Takes this confirmation depth, or a larger one that the root asks for.
+    pub fn with_depth(self, depth: Option<u8>) -> Self {
+        Full { depth, ..self }
     }
 
     /// Keeps the logs of each root in this folder, so that a nameserver sends only what is new.
@@ -331,12 +339,13 @@ impl Full {
         let mut nameservers = self.nameservers(input)?;
         let source = open().map_err(|e| not_held(Says::Unknown, e.to_string(), Faults::default()))?;
         let (folder, known) = (self.logs.as_ref().map(|folder| folder.join(id_text(id))), Known::default());
+        let depth = reader_depth(network, self.depth);
         let own = match &folder {
             Some(folder) => {
                 fs::create_dir_all(folder).map_err(LogFilesError::from)?;
-                LogFiles::load(network, RULE_SET, id, folder)?
+                LogFiles::load(network, RULE_SET, id, depth, folder)?
             }
-            None => LogFiles::new(network, RULE_SET, id),
+            None => LogFiles::new(network, RULE_SET, id, depth),
         };
         let only = Some(name.as_bytes());
         let asked = self.client.newest_logs(&nameservers, own, source.as_ref(), only, &known, clock());

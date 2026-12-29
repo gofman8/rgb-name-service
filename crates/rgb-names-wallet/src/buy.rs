@@ -78,6 +78,18 @@ enum Stop {
     End(End),
 }
 
+impl From<Wait> for Stop {
+    fn from(wait: Wait) -> Self {
+        Stop::Wait(wait)
+    }
+}
+
+impl From<End> for Stop {
+    fn from(end: End) -> Self {
+        Stop::End(end)
+    }
+}
+
 /// What came of the refund that the registrar names.
 enum Back {
     /// The money is in the wallet, and the order has ended.
@@ -164,23 +176,23 @@ fn output_value(rate: FeeRate) -> u64 {
 /// What the log means for an order that is not paid.
 fn judge(order: &Order, fresh: &Fresh) -> Result<(), Stop> {
     if let Some(few) = &fresh.missing {
-        return Err(Stop::Wait(Wait::NoLog(few.to_string())));
+        return Err(Wait::NoLog(few.to_string()).into());
     }
     let (names, label) = (&fresh.names, order.name.as_bytes());
     let says = names.says(label);
     match says {
-        Says::Unknown | Says::NotProven => return Err(Stop::Wait(Wait::Log(says))),
+        Says::Unknown | Says::NotProven => return Err(Wait::Log(says).into()),
         Says::Free if !order.renewal => return Ok(()),
-        Says::Pending if !order.renewal => return Err(Stop::Wait(Wait::Log(says))),
-        _ if !order.renewal => return Err(Stop::End(End::Taken(says))),
+        Says::Pending if !order.renewal => return Err(Wait::Log(says).into()),
+        _ if !order.renewal => return Err(End::Taken(says).into()),
         // an old copy also says that a token has the name
-        _ if names.coin.is_none() => return Err(Stop::Wait(Wait::Log(Says::NotProven))),
+        _ if names.coin.is_none() => return Err(Wait::Log(Says::NotProven).into()),
         _ => {}
     }
     let held = names.later.names.get(label).filter(|held| !held.is_over(u64::from(names.tip) + 1));
     let token = held.and_then(|held| names.token(label, held).ok()).map(|id| id.to_byte_array());
     let is_same = token.is_some() && token == order.token.map(|token| token.id);
-    if is_same { Ok(()) } else { Err(Stop::End(End::NotRenewable(says))) }
+    if is_same { Ok(()) } else { Err(End::NotRenewable(says).into()) }
 }
 
 impl Wallet {
@@ -349,7 +361,7 @@ impl Wallet {
     /// The names by the newest log, if it lets the wallet pay.
     fn look(&mut self, order: &Order, now: u64) -> Result<Result<Arc<Names>, Stop>, WalletError> {
         let fresh = match self.fresh_names(now) {
-            Err(WalletError::Logs(why)) => return Ok(Err(Stop::Wait(Wait::NoLog(why)))),
+            Err(WalletError::Logs(why)) => return Ok(Err(Wait::NoLog(why).into())),
             fresh => fresh?,
         };
         Ok(judge(order, &fresh).map(|()| fresh.names))
@@ -435,16 +447,16 @@ impl Wallet {
     ) -> Result<Result<u64, Stop>, WalletError> {
         let question = Question { root: &self.settings.root_id, name, term };
         let amounts = match self.service()?.price(question, renewal) {
-            Err(why) => return Ok(Err(Stop::Wait(Wait::Registrar(why)))),
+            Err(why) => return Ok(Err(Wait::Registrar(why).into())),
             Ok(Err(why)) => return Ok(Err(refused(why))),
             Ok(Ok(amounts)) => amounts,
         };
         let currency = currency.to_string();
         let Some(price) = amounts.get(&currency) else {
-            return Ok(Err(Stop::End(End::NoCurrency(currency))));
+            return Ok(Err(End::NoCurrency(currency).into()));
         };
         let price = price.parse().ok().filter(|price| *price > 0);
-        Ok(price.ok_or(Stop::Wait(Wait::Registrar(NoAnswer::Form))))
+        Ok(price.ok_or(Wait::Registrar(NoAnswer::Form).into()))
     }
 
     /// Fails if the wallet has less than the price. The fee comes on top of it.
@@ -850,7 +862,7 @@ impl Wallet {
 
 /// What a refusal of the registrar means for an order without a payment.
 fn refused(why: Reason) -> Stop {
-    if why.is_for_now() { Stop::Wait(Wait::Later(why)) } else { Stop::End(End::Registrar(why)) }
+    if why.is_for_now() { Wait::Later(why).into() } else { End::Registrar(why).into() }
 }
 
 #[cfg(test)]
@@ -898,6 +910,7 @@ mod tests {
             service.set_nonblocking(true).expect("a socket");
             let nameservers = [(); 2].map(|_| TestNameserver::new(files_of(published), 100).address);
             let settings = Settings {
+                confirmation_depth: None,
                 root_id: registrar.root().to_byte_array(),
                 network: ChainNet::BitcoinRegtest,
                 electrum: "127.0.0.1:1".into(),

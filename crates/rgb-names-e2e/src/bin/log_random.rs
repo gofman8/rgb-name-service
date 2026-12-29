@@ -165,7 +165,7 @@ impl Game {
         player.last = Some(found);
         let logs = kept.copy().logs.keys().filter_map(|log| kept.file(*log).cloned()).collect();
         let others = kept.copy().others.clone();
-        let files = Files { network: NETWORK, rule_set: RULE_SET, root, logs, others };
+        let files = Files { network: NETWORK, rule_set: RULE_SET, root, logs, others, depth: 0 };
         let line = at_newest_block(&self.stack.core(), now(), |chain| {
             Ok::<_, rgb_names_chain::SourceError>(export(name, &files, &NAMES, chain))
         });

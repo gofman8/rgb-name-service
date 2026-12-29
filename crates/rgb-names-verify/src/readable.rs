@@ -107,7 +107,7 @@ fn holder_at(source: &dyn Source, chain: &ChainAt, logs: &Logs, proof: &Proof) -
     let in_token = |reason: Reason| Refusal::new(check::TOKEN, reason);
     let genesis = token_genesis(&root.to_byte_array(), network, &proof.name, &held.first);
     let genesis = genesis.map_err(|e| in_token(e.into()))?;
-    let depth = names.rules.depth.into();
+    let depth = names.depth.into();
     let output = token_output(source, chain, &genesis, held.first.first_coin, proof.consignment.as_deref(), depth);
     Ok(Holder {
         output: output.map_err(in_token)?,

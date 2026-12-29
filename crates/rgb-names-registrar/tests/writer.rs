@@ -228,7 +228,7 @@ fn add_nameserver(office: &Office, address: &str) {
 #[test]
 fn a_slow_nameserver_gets_each_append() {
     let office = Office::usual();
-    let third = Uploads::new(LogFiles::new(NETWORK, RULE_SET, office.root()));
+    let third = Uploads::new(LogFiles::new(NETWORK, RULE_SET, office.root(), 1));
     add_nameserver(&office, &slow(&third.address));
     let mut sales = TestSales::default();
     sales.sell("name", 2);

@@ -150,7 +150,7 @@ impl SoldName {
 
     /// The transactions of the last block get the confirmation depth.
     pub fn settle(&mut self) {
-        let height = self.registrar.chain.height() + u32::from(self.registrar.rules.depth) - 1;
+        let height = self.registrar.chain.height() + u32::from(self.registrar.rules.smallest_depth) - 1;
         self.registrar.chain.mine_to(height);
     }
 

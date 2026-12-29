@@ -48,7 +48,7 @@ impl TestNameserver {
 
     /// Starts one that answers a path as this function says. It has only the root ID.
     pub fn false_one(root: ContractId, give: impl Fn(&str) -> Answer + Send + Sync + 'static) -> Self {
-        let (files, requests) = (LogFiles::new(NETWORK, RULE_SET, root), Arc::new(Mutex::new(vec![])));
+        let (files, requests) = (LogFiles::new(NETWORK, RULE_SET, root, 1), Arc::new(Mutex::new(vec![])));
         let address = listen(move |_: &str, path: &str, _: &[u8]| give(path), requests.clone());
         TestNameserver { address, files: Arc::new(Mutex::new(files)), fixed: Arc::default(), requests }
     }

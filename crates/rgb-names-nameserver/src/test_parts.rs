@@ -47,7 +47,7 @@ pub const DAY: u64 = 24 * 60 * 60;
 pub const FIRST: u64 = 200;
 
 pub fn roots() -> Roots {
-    Roots { network: NETWORK, log: Some(ContractId::from([1; 32])), free: free_root_id(NETWORK) }
+    Roots { depth: 1, network: NETWORK, log: Some(ContractId::from([1; 32])), free: free_root_id(NETWORK) }
 }
 
 /// Without a pause between two texts of one signer.
@@ -90,6 +90,7 @@ impl Store {
 
 pub fn config() -> Config {
     Config {
+        confirmation_depth: None,
         network: "regtest".into(),
         domain: Some("names.example".into()),
         url: "https://nameserver.example".into(),

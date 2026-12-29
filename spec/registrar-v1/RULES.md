@@ -73,7 +73,7 @@ The state `rules` has exactly 91 bytes.
 | From | Bytes | Content | Refused |
 | --- | --- | --- | --- |
 | 0 | 32 | rule-set hash | any other hash |
-| 32 | 1 | confirmation depth | 0 |
+| 32 | 1 | smallest confirmation depth | 0 |
 | 33 | 1 | smallest length of a label | 0, or above the largest length |
 | 34 | 1 | largest length of a label | above 63 |
 | 35 | 4 | first maximum term | below the smallest or above the largest one |
@@ -83,6 +83,8 @@ The state `rules` has exactly 91 bytes.
 | 51 | 4 | smallest grace period | 0 |
 | 55 | 4 | largest grace period | above 52,560 |
 | 59 | 32 | first offer key | no valid x-only key of BIP 340 |
+
+**The confirmation depth** is a number that each reader chooses for itself. If it is below the smallest confirmation depth of the root, the reader takes the smallest one instead. No rule about the effect of a line (section 9) uses this number, so two readers with other numbers read the same log. The one with the larger number only sees a line later.
 
 `M` is the maximum term and `G` the grace period, both in blocks. In the beginning they have their first values. A settings line can change them (section 9).
 
@@ -126,6 +128,7 @@ An append has one or more entries. An entry has one byte for its kind, and behin
 | 2 | renewal | length of the label (1), label, token ID (32), end (4) |
 | 3 | key | offer key (32) |
 | 4 | settings | `M` (4), `G` (4), hash of the terms (32) |
+| 5 | zone | length of the label (1), label, contract ID of another root (32) |
 
 - **Form.** The form is only the kind and the sizes. An entry whose bytes do not end with the end of a line has another form.
 - **No effect of an entry.** An entry with an unknown kind, or with a line of another form, has no effect on the names, the settings and the offer key of this log, with all its lines. The other entries of its append count.
@@ -221,6 +224,8 @@ The new end is the end of the line or `r + M`, whichever is less, but never befo
 
 **Settings.** The line has no effect if its `M` is below the smallest or above the largest maximum term of the rules field, or if its `G` is below the smallest or above the largest grace period. Else both values count for the lines behind it, also in the same entry. A name that is sold already keeps its end and its last grace block.
 
+**Zone.** The line names the first log of the names below this name by its contract ID. It takes effect if an earlier line of the same append is a sale of this label that took effect, and if no other zone line did so since this sale. The zone belongs to the name until the next sale of the label takes effect. A renewal keeps it. It changes no answer of section 11, and this rule set says nothing about the names below.
+
 ## 10. The token of a sale
 
 The token of a name is a UDA contract of the schema `ffaae3ca67f719313ce3495be49a179b6685c04f1e5829379828ce7fe994ced1`. Its genesis is computed from the network, the root ID, the label and three values of the sale: first coin, time and random number. No other contract is the token of this sale, also not one with the same text or on the same first coin.
@@ -254,7 +259,7 @@ Else the reader takes the list without this one append. Then the longer list of 
 
 ### 11.2 Two lists
 
-- **The first list** holds the appends of the list with at least as many confirmations as the confirmation depth.
+- **The first list** holds the appends of the list with at least as many confirmations as the confirmation depth of the reader.
 - **The longer list** holds all appends of the list. Behind them come the waiting appends: the appends of the log that goes on, behind its last append in the chain, which satisfy points 1 and 2 of section 7.2 and do not stand in the chain. They continue the list without a gap, so they end before the first append of the file that fails point 1 or 2, also if this one stands in the chain. The longer list goes up to the last waiting append whose log coin exists and is unspent, where a transaction that waits for a block makes and spends coins too. If there is none, no waiting append counts. If one exists, the append that section 11.1 leaves out stands in the longer list, in front of the waiting ones.
 
 **The last log coin of the longer list** is the log coin of its last append, or of the genesis if the log that goes on has no append. It is **open** if it exists and nothing spends it, also no transaction that waits. If the list has ended (section 8.3), there is none.
@@ -309,7 +314,7 @@ The vector files stand in the manifest, so they cannot hold its hash. Their rule
 
 ## 14. Worked cases
 
-`M` is 262,800, `G` is 4,032 and the confirmation depth is 6. A height is the `r` of section 5.2. Token A is sold at 1,010,000 until 1,062,560, so its last grace block is 1,066,592.
+`M` is 262,800, `G` is 4,032 and the confirmation depth of the reader is 6. A height is the `r` of section 5.2. Token A is sold at 1,010,000 until 1,062,560, so its last grace block is 1,066,592.
 
 | Case | What the log holds | Result |
 | --- | --- | --- |
@@ -324,4 +329,6 @@ The vector files stand in the manifest, so they cannot hold its hash. Their rule
 | Unreadable append | At 1,020,000 a transaction that looks like an append and that nobody can read, at 1,020,100 a link that spends its output 1 | Only this transaction is dropped |
 | A link behind two appends | At 1,020,000 and 1,020,150 two appends, and a link that spends output 1 of the first one | Bitcoin cannot take this link, because the second append spent the output. In a copy it has no block and changes no answer |
 | Shorter grace period | At 1,020,000 a settings line with `G` 2,500 | A keeps its last grace block 1,066,592 |
+| Own depth | The same sale for readers with the confirmation depths 1, 6 and 12, and a root with the smallest confirmation depth 3 for a reader with 1 | Each reader sees A from its own number of confirmations on. The last one takes 3 |
+| Names below a name | At 1,020,000 zone lines for bob in front of its sale and behind it, and one for a name without a sale there | Only the first one behind the sale counts. A renewal keeps it, and the next sale of bob starts without one |
 | Old copy | A copy without the renewal of A | A resolves until 1,062,560 and not longer. If the sale of A is the last append of the copy, the answer is "not proven" as soon as the next append stands in the chain |

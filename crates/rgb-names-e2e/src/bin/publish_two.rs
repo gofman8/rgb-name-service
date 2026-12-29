@@ -295,7 +295,7 @@ fn wallet(test: &Test, name: &str, from: &NameserverProgram) -> (String, String)
 
 /// The answer of a nameserver without a proof, and with a record that somebody changed.
 fn proof_of(test: &Test, nameserver: &NameserverProgram, name: &str) -> (Result<String, String>, Option<u8>) {
-    let files = nameserver.logs(&LogFiles::new(NETWORK, RULE_SET, test.registrar.root()));
+    let files = nameserver.logs(&LogFiles::new(NETWORK, RULE_SET, test.registrar.root(), 1));
     let (_, served) = nameserver.get(&format!("/v1/names/{name}"));
     let mut proof = Proof::from_json(served.to_string().as_bytes()).expect("a proof");
     let logs = readable::Logs {
@@ -315,7 +315,7 @@ fn proof_of(test: &Test, nameserver: &NameserverProgram, name: &str) -> (Result<
 /// A client that knows the root ID and has an own node gets everything else from the nameserver.
 fn fetched(test: &Test) {
     let first = &test.nameservers[0];
-    let empty = LogFiles::new(NETWORK, RULE_SET, test.registrar.root());
+    let empty = LogFiles::new(NETWORK, RULE_SET, test.registrar.root(), 1);
     let of_wallet = wallet(test, ALICE, first);
     let found = (empty.file(empty.root()).is_none(), log_of(test, &first.logs(&empty), ALICE), of_wallet.0);
     let expected = (true, log_of(test, &test.registrar.files, ALICE), test.end.to_string());
@@ -351,7 +351,7 @@ fn served_by_the_mirror(test: &mut Test, mirror: &NameserverProgram) {
     test.nameservers[0].stop();
 
     test.registrar.prove(&test.stack);
-    let empty = LogFiles::new(NETWORK, RULE_SET, test.registrar.root());
+    let empty = LogFiles::new(NETWORK, RULE_SET, test.registrar.root(), 1);
     let of_wallet = wallet(test, ALICE, mirror);
     let found = (log_of(test, &mirror.logs(&empty), ALICE), of_wallet.0);
     let fact = format!("{} operations without the nameserver, and {ALICE} is held until {}", found.0.0.len(), found.1);

@@ -22,7 +22,8 @@ NULL_COIN = {"txid": "00" * 32, "vout": 0xFFFFFFFF}
 FIELD_PRIME = 2**256 - 2**32 - 977
 MOST_HEIGHTS, MOST_WAITING = 1000, 100  # section 11.4
 LINES = {b"\1": ("sale", ("label", "coin", "time", "random", "end")), b"\2": ("renewal", ("label", "token", "end")),
-         b"\3": ("key", ("key",)), b"\4": ("settings", ("term", "grace", "terms"))}  # section 6
+         b"\3": ("key", ("key",)), b"\4": ("settings", ("term", "grace", "terms")),
+         b"\5": ("zone", ("label", "root"))}  # section 6
 
 # inputs: (transaction ID, output number); lock: the lock time if it counts by section 5.2, else None
 Tx = namedtuple("Tx", "id size inputs scripts lock")
@@ -161,14 +162,14 @@ def read_rules(data, rule_set):
 
     refuse(len(data) != 91, "not 91 bytes")
     fields = Fields(data)
-    rules = {"ruleSet": fields.take(32).hex(), "depth": fields.number(1),
+    rules = {"ruleSet": fields.take(32).hex(), "smallestDepth": fields.number(1),
              "label": {"smallest": fields.number(1), "largest": fields.number(1)}}
     for name in ("term", "grace"):
         rules[name] = {which: fields.number(4) for which in ("first", "smallest", "largest")}
     key = fields.take(32)
     rules["offerKey"] = key.hex()
     refuse(rules["ruleSet"] != rule_set, "another rule-set hash")
-    refuse(rules["depth"] == 0, "confirmation depth 0")
+    refuse(rules["smallestDepth"] == 0, "smallest confirmation depth 0")
     refuse(rules["label"]["smallest"] == 0, "smallest length 0")
     refuse(rules["label"]["smallest"] > rules["label"]["largest"], "smallest length above the largest")
     refuse(rules["label"]["largest"] > 63, "largest length above 63")
@@ -184,7 +185,7 @@ def read_rules(data, rule_set):
 def write_rules(rules):
     numbers = [rules[name][which] for name in ("term", "grace") for which in ("first", "smallest", "largest")]
     return (bytes.fromhex(rules["ruleSet"])
-            + bytes([rules["depth"], rules["label"]["smallest"], rules["label"]["largest"]])
+            + bytes([rules["smallestDepth"], rules["label"]["smallest"], rules["label"]["largest"]])
             + b"".join(number.to_bytes(4, "little") for number in numbers) + bytes.fromhex(rules["offerKey"]))
 
 
@@ -204,7 +205,7 @@ def read_field(fields, name):
         return fields.number(8, signed=True)
     if name == "random":
         return str(fields.number(8))
-    return fields.take(32).hex() if name in ("token", "key", "terms") else fields.number(4)
+    return fields.take(32).hex() if name in ("token", "key", "terms", "root") else fields.number(4)
 
 
 def write_field(name, value):
@@ -214,7 +215,7 @@ def write_field(name, value):
         return bytes.fromhex(value["txid"])[::-1] + value["vout"].to_bytes(4, "little")
     if name in ("time", "random"):
         return int(value).to_bytes(8, "little", signed=name == "time")
-    return bytes.fromhex(value) if name in ("token", "key", "terms") else value.to_bytes(4, "little")
+    return bytes.fromhex(value) if name in ("token", "key", "terms", "root") else value.to_bytes(4, "little")
 
 
 def read_entry(data):
@@ -243,10 +244,11 @@ def write_entry(lines):
 
 
 class Names:
-    """The state of all labels behind the appends that were applied. A name is (token ID, end, last grace block)."""
+    """The state of all labels behind the appends that were applied. A name is (token ID, end, last grace block, zone)."""
 
     def __init__(self, rules, tokens):
         self.rules, self.tokens, self.names, self.height = rules, tokens, {}, 0
+        self.sold_here = set()  # the names that this append has sold
         self.term, self.grace, self.offer_key = rules["term"]["first"], rules["grace"]["first"], rules["offerKey"]
 
     def is_free(self, label, height):
@@ -255,6 +257,7 @@ class Names:
     def apply(self, append):
         if append.tx.lock is not None:  # section 5.2
             self.height = max(self.height, append.tx.lock + 1)
+        self.sold_here = set()
         for entry in append.entries:
             for line in read_entry(bytes.fromhex(entry)):
                 getattr(self, line["kind"])(line)
@@ -267,13 +270,18 @@ class Names:
             if sold not in self.tokens:
                 raise InputError("the copy has no token ID for the sale " + sold)
             end = min(line["end"], self.height + self.term)
-            self.names[label] = self.tokens[sold], end, end + self.grace
+            self.names[label] = self.tokens[sold], end, end + self.grace, None
+            self.sold_here.add(label)
 
     def renewal(self, line):
-        token, old_end, old_last = self.names.get(line["label"], (None, 0, 0))
+        token, old_end, old_last, zone = self.names.get(line["label"], (None, 0, 0, None))
         if line["token"] == token and line["end"] > self.height and old_last >= self.height:
             end = max(old_end, min(line["end"], self.height + self.term))
-            self.names[line["label"]] = token, end, max(old_last, end + self.grace)
+            self.names[line["label"]] = token, end, max(old_last, end + self.grace), zone
+
+    def zone(self, line):
+        if line["label"] in self.sold_here and self.names[line["label"]][3] is None:
+            self.names[line["label"]] = *self.names[line["label"]][:3], line["root"]
 
     def key(self, line):
         self.offer_key = line["key"]
@@ -297,6 +305,7 @@ class Copy:
         if root is None:
             raise ValueError("the copy does not hold the log of the root")
         self.rules = check_genesis(root, data)
+        self.depth = max(data["depth"], self.rules["smallestDepth"])  # section 3
         for log in data["logs"]:
             if log["id"] in seen:  # only the first file of a log counts
                 continue
@@ -314,7 +323,7 @@ class Copy:
         proofs += [(read_tx(other["tx"]), other["proof"]) for other in data["others"]]
         self.transactions = {tx.id: tx for tx, _ in proofs}
         self.standing = count_confirmations(self.transactions, [pair for pair in proofs if pair[1]], self.chain,
-                                           self.rules["depth"])
+                                           self.depth)
         self.spenders = {}
         for tx in self.transactions.values():
             for coin in set(tx.inputs):
@@ -438,7 +447,7 @@ def read(data, labels):
             coin = None
 
     # The first list is the front of the list, because an append never has more confirmations than one before it.
-    deep = len(list(takewhile(lambda item: item[1] >= copy.rules["depth"], listed)))
+    deep = len(list(takewhile(lambda item: item[1] >= copy.depth, listed)))
     names = Names(copy.rules, data["tokens"])
     for append, _ in listed[:deep]:
         names.apply(append)
@@ -456,7 +465,8 @@ def read(data, labels):
         if copy.chain["old"]:
             return "unknown"
         if first and first[1] >= newest:
-            return dict(zip(("token", "end", "last"), first))
+            held = dict(zip(("token", "end", "last", "zone"), first))
+            return held if held["zone"] else {name: held[name] for name in ("token", "end", "last")}
         if longer and longer[1] >= newest:
             return "pending"
         free = [name is None or name[2] < newest + 1 for name in (first, longer)]
@@ -494,7 +504,7 @@ def refused_rules(good):
     yield "not 91 bytes", good[:-1]
     yield "not 91 bytes", good + b"\0"
     yield "another rule-set hash", bytes([good[0] ^ 1]) + good[1:]
-    yield "confirmation depth 0", change(32, 0, 1)
+    yield "smallest confirmation depth 0", change(32, 0, 1)
     yield "smallest length 0", change(33, 0, 1)
     yield "smallest length above the largest", change(33, good[34] + 1, 1)
     yield "largest length above 63", change(34, 64, 1)

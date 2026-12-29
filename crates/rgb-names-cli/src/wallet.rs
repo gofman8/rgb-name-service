@@ -247,6 +247,10 @@ struct NewWallet {
     /// records only; repeat it for each nameserver. A payment to a registrar needs the logs from two nameservers
     #[arg(long = "nameserver", value_name = "URL|FOLDER")]
     nameservers: Vec<String>,
+    /// Confirmations that an entry of the log needs before it counts for you. Without it 6, and on regtest the smallest
+    /// number of the root
+    #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u8).range(1..))]
+    confirmations: Option<u8>,
 }
 
 impl NewWallet {
@@ -263,6 +267,7 @@ impl NewWallet {
             chains: self.chains.into_iter().collect(),
             rgb_proxy: self.rgb_proxy,
             nameservers: self.nameservers.iter().map(|text| nameservers::address(text)).collect::<Result<_, _>>()?,
+            confirmation_depth: self.confirmations,
         };
         Ok((self.folder, settings))
     }

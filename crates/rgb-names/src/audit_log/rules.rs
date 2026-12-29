@@ -1,5 +1,6 @@
 //! The rules field of a log: the bounds that its registrar cannot change.
 use bitcoin::XOnlyPublicKey;
+use rgbstd::ChainNet;
 
 use super::{Fields, Id};
 use crate::label::MAX_LABEL;
@@ -10,6 +11,12 @@ pub const LENGTH: usize = 91;
 pub const MAX_TERM: u32 = 525_600;
 /// The largest grace period that a root can have, in blocks: one year.
 pub const MAX_GRACE: u32 = 52_560;
+
+/// The confirmation depth of a reader: the one that its user wants, or else 6. On regtest it is the smallest one of the
+/// root then.
+pub fn reader_depth(network: ChainNet, wanted: Option<u8>) -> u8 {
+    wanted.unwrap_or(if network == ChainNet::BitcoinRegtest { 1 } else { 6 })
+}
 
 /// A number of blocks that a settings line can change between two bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,8 +36,8 @@ impl Limits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rules {
     pub rule_set: Id,
-    /// The confirmations that an append needs.
-    pub depth: u8,
+    /// The smallest confirmation depth that a reader can take.
+    pub smallest_depth: u8,
     pub smallest_label: u8,
     pub largest_label: u8,
     /// The maximum term.
@@ -48,7 +55,7 @@ pub enum RulesError {
     Length(usize),
     #[error("the rules field names another rule set")]
     RuleSet,
-    #[error("the confirmation depth is 0")]
+    #[error("the smallest confirmation depth is 0")]
     Depth,
     #[error("the smallest length of a label is 0")]
     SmallestLabel,
@@ -80,7 +87,7 @@ impl Rules {
     /// The bytes of the field. Only `read` checks the bounds.
     pub fn write(&self) -> Vec<u8> {
         let numbers = |limits: &Limits| [limits.first, limits.smallest, limits.largest].map(u32::to_le_bytes).concat();
-        let bytes = [self.depth, self.smallest_label, self.largest_label];
+        let bytes = [self.smallest_depth, self.smallest_label, self.largest_label];
         let key = self.offer_key.serialize();
         [&self.rule_set[..], &bytes, &numbers(&self.term), &numbers(&self.grace), &key].concat()
     }
@@ -93,7 +100,7 @@ impl Rules {
         }
         let mut fields = Fields(bytes);
         let found: Id = fields.take().ok_or(length)?;
-        let [depth, smallest_label, largest_label] = fields.take().ok_or(length)?;
+        let [smallest_depth, smallest_label, largest_label] = fields.take().ok_or(length)?;
         let mut limits = || {
             let [first, smallest, largest] = [fields.number()?, fields.number()?, fields.number()?];
             Some(Limits { first, smallest, largest })
@@ -103,7 +110,7 @@ impl Rules {
         if found != *rule_set {
             return Err(RulesError::RuleSet);
         }
-        if depth == 0 {
+        if smallest_depth == 0 {
             return Err(RulesError::Depth);
         }
         match (smallest_label, largest_label) {
@@ -135,6 +142,6 @@ impl Rules {
             _ => {}
         }
         let offer_key = XOnlyPublicKey::from_slice(&key).map_err(|_| RulesError::OfferKey)?;
-        Ok(Rules { rule_set: found, depth, smallest_label, largest_label, term, grace, offer_key })
+        Ok(Rules { rule_set: found, smallest_depth, smallest_label, largest_label, term, grace, offer_key })
     }
 }

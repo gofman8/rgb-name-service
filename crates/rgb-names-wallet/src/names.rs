@@ -37,7 +37,7 @@ pub(crate) fn open(folder: &Path, settings: &Settings) -> Result<LogFiles, Walle
     let folder = folder.join(LOGS);
     let file = |error: std::io::Error| WalletError::File { path: folder.clone(), error: error.to_string() };
     DirBuilder::new().recursive(true).mode(ONLY_OWNER).create(&folder).map_err(file)?;
-    let logs = LogFiles::load(settings.network, RULE_SET, settings.root_id.into(), &folder);
+    let logs = LogFiles::load(settings.network, RULE_SET, settings.root_id.into(), settings.depth(), &folder);
     logs.map_err(|e| WalletError::File { path: folder.clone(), error: e.to_string() })
 }
 
@@ -84,9 +84,9 @@ impl Wallet {
         Logs { network, root, rule_set, copy: self.logs.copy(), known: &self.known }
     }
 
-    /// The confirmation depth of the root.
+    /// The confirmation depth of the wallet.
     pub(crate) fn confirmations(&self) -> u64 {
-        self.logs.log(self.logs.root()).map_or(DEPTH, |log| log.rules().depth.into())
+        self.logs.log(self.logs.root()).map_or(DEPTH, |log| self.logs.copy().depth(log.rules()).into())
     }
 }
 

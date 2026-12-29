@@ -58,7 +58,7 @@ impl Reader for Follower {
         let logs = Logs { network: *network, root: *root, rule_set, copy, known: &self.known };
         let holder = readable::verify(&core, &logs, proof, self.clock.now())?.holder;
         let (output, first) = (holder.output, holder.held.first);
-        let depth = copy.logs.get(root).map_or(0, |log| u64::from(log.rules().depth));
+        let depth = copy.logs.get(root).map_or(0, |log| u64::from(copy.depth(log.rules())));
         // each transaction of a token that moved has the confirmation depth
         let made = match output.outpoint == first.first_coin {
             true => output.height,
@@ -135,7 +135,7 @@ fn look_at(
         Says::Held(_) if waiting.contains(&name.output) => {
             return gone("a transaction that waits for a block spends the output that holds the token");
         }
-        Says::Held(_) if u64::from(names.tip) + 1 < name.made + u64::from(names.rules.depth) => {
+        Says::Held(_) if u64::from(names.tip) + 1 < name.made + u64::from(names.depth) => {
             return gone("a transaction of the token has too few confirmations");
         }
         Says::Held(held) => Look::Held(held.end.into()),

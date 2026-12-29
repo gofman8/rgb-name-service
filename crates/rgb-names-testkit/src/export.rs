@@ -100,7 +100,7 @@ pub struct Taken {
 impl Taken {
     /// It gives the same copy as `Files::copy`. All files have to be for the root, network and rule set of `shared`.
     pub fn new(files: &Files, shared: &mut Shared) -> Self {
-        let mut copy = Copy { others: files.others.clone(), ..Default::default() };
+        let mut copy = Copy { others: files.others.clone(), depth: files.depth, ..Default::default() };
         let verdicts = files.logs.iter().map(|file| {
             let found = shared.logs.iter().position(|checked| checked.genesis == file.genesis);
             let at = found.unwrap_or_else(|| {
@@ -203,7 +203,11 @@ pub fn answers(names: &Names, labels: &[&str]) -> Value {
     let answer = |label: &str| match names.says(label.as_bytes()) {
         Says::Held(held) => {
             let token = names.token(label.as_bytes(), &held).expect("a held name has a token");
-            json!({ "token": hex(&token.to_byte_array()), "end": held.end, "last": held.last })
+            let mut answer = json!({ "token": hex(&token.to_byte_array()), "end": held.end, "last": held.last });
+            if let Some(zone) = names.now.zones.get(label.as_bytes()) {
+                answer["zone"] = json!(hex(zone));
+            }
+            answer
         }
         other => json!(other.to_string()),
     };
@@ -232,6 +236,7 @@ pub fn input(files: &Files, taken: &Taken, shared: &mut Shared, chain: &impl Cha
         "root": hex(&files.root.to_byte_array()),
         "network": network_name(files.network),
         "ruleSet": hex(&files.rule_set),
+        "depth": files.depth,
         "logs": logs,
         "others": others.collect::<Vec<_>>(),
         "tokens": tokens(files, &taken.copy, shared),

@@ -75,8 +75,8 @@ fn coins(tx: &Transaction) -> impl Iterator<Item = OutPoint> {
 }
 
 impl State {
-    pub fn new(network: ChainNet, rule_set: Id, root: ContractId) -> Self {
-        let files = LogFiles::new(network, rule_set, root);
+    pub fn new(network: ChainNet, rule_set: Id, root: ContractId, depth: u8) -> Self {
+        let files = LogFiles::new(network, rule_set, root, depth);
         State { files, versions: BTreeMap::new(), blocks: BTreeMap::new(), changes: Changes::default() }
     }
 
@@ -393,7 +393,7 @@ impl State {
     fn forget(&mut self, tip: u32) {
         for log in self.logs() {
             let Some(found) = self.files.log(log) else { continue };
-            let (chained, depth) = (self.in_chain(log), u32::from(found.rules().depth));
+            let (chained, depth) = (self.in_chain(log), u32::from(self.files.copy().depth(found.rules())));
             let versions = self.versions.iter().filter(|((of, _), _)| *of == log);
             let own = found.txs().iter().filter(|tx| !chained.contains(&tx.id())).map(|tx| (tx.id(), tx.tx()));
             let waiting: Vec<_> = own.chain(versions.map(|((_, id), version)| (*id, &version.tx))).collect();

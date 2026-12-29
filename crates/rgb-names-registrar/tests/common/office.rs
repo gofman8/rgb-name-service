@@ -95,7 +95,7 @@ impl Office {
         lab.logs = vec![OneLog::new(&lab.core, keys, &super::rules(DEPTH), values)];
         lab.core.mine();
         let root = lab.logs[0].id();
-        let nameserver = || Uploads::new(LogFiles::new(NETWORK, RULE_SET, root));
+        let nameserver = || Uploads::new(LogFiles::new(NETWORK, RULE_SET, root, 1));
         let folder = lab.path("registrar");
         fs::create_dir_all(&folder).unwrap();
         secret_file(&folder.join("login"), "user:word");

@@ -9,7 +9,7 @@ use bitcoin::hashes::{Hash, sha256};
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::{Amount, Network, OutPoint, Txid, XOnlyPublicKey};
 use clap::{Args, Parser, Subcommand};
-use rgb_names::audit_log::{Line, LogKeys, Rules, file};
+use rgb_names::audit_log::{Line, LogKeys, Rules, file, reader_depth};
 use rgb_names::clock::now;
 use rgb_names::root::{ChainNet, bitcoin_network, network};
 use rgb_names::spec::RULE_SET;
@@ -309,7 +309,7 @@ impl NewLog {
         let (keys, network) = (self.keys.read()?, self.keys.network);
         let node = bitcoin_network(network).ok_or("there is no such network")?;
         let node = core(&self.node, &self.node_login, node)?;
-        let coins = coins(&node, &keys, rules.depth, self.payment, now())?;
+        let coins = coins(&node, &keys, reader_depth(network, None).max(rules.smallest_depth), self.payment, now())?;
         let genesis = genesis(network, &rules, &keys, &coins)?;
         write_new(&self.out, &file::save(&file::assemble(&genesis, vec![])?)?)?;
         if let Some(folder) = &self.folder {

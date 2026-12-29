@@ -283,7 +283,7 @@ fn the_next_log_has_the_same_rules_and_is_new() {
     let expected = (found(1, 2, ["1", "2", "not proven", "not proven"]), ["2", "not proven"].map(str::to_owned));
     let changes: [fn(&mut Rules); 3] = [
         |rules| rules.grace = Limits { first: 9, ..rules.grace },
-        |rules| rules.depth = 3,
+        |rules| rules.smallest_depth = 3,
         |rules| rules.offer_key = rgb_names_testkit::public_key(9),
     ];
     let found_all = changes.map(|change| {

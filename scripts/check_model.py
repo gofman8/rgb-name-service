@@ -13,7 +13,7 @@ import cases  # noqa: E402
 SPEC = TOP / "spec" / "registrar-v1"
 WORKED = ["renewal-in-time", "renewal-in-grace", "sold-after-grace", "sold-one-block-earlier", "sold-twice",
           "end-too-far", "wrong-payment", "repair-by-a-link", "unreadable-append-dropped", "link-cannot-drop-two",
-          "shorter-grace-period", "old-copy"]
+          "shorter-grace-period", "old-copy", "own-depth", "names-below-a-name"]
 # the refused forms of a rules field that the program makes: length 2, hash 1, depth 1, label 3, term 4, grace 4, key 2
 REFUSED = 17
 
@@ -36,7 +36,7 @@ def main():
     # how much the files hold, counted without the program
     entries = json.loads((SPEC / "entries.json").read_text("utf-8"))
     kinds = {line["kind"] for item in entries["entries"] for line in item["lines"]}
-    assert kinds == {"sale", "renewal", "key", "settings"}, kinds
+    assert kinds == {"sale", "renewal", "key", "settings", "zone"}, kinds
     rules, count, no_effect = len(entries["rules"]), len(entries["entries"]), len(entries["noEffect"])
     expected = {"rules fields, bytes": rules, "rules fields, values": rules, "refused rules fields": REFUSED,
                 "entries, bytes": count, "entries, values": count, "entries without effect": no_effect}

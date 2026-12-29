@@ -765,7 +765,7 @@ They stand in `spec/regtest.json`. All times are in blocks. `spec/recommended.js
 
 | Setting | Meaning | Here |
 | --- | --- | --- |
-| `confirmationDepth` | A line of the log counts after so many blocks | 2 |
+| `smallestDepth` | A line of the log counts after so many blocks, or later if a reader asks for more | 2 |
 | `smallestLabel`, `largestLabel` | The length of a name in letters | 1, 63 |
 | `maximumTerm` | A name can be paid so many blocks ahead. `first` counts from the start. A line of the registrar can change it later, but not below `smallest` or above `largest` | 55, 11 to 110 |
 | `gracePeriod` | Blocks after the end in which only a renewal works. `first`, `smallest` and `largest` work the same way | 8, 4 to 26 |

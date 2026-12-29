@@ -106,6 +106,9 @@ pub struct SignerForm {
     pub key_file: PathBuf,
     /// The most satoshis for a virtual byte of the waiting appends.
     pub highest_fee_rate: u64,
+    /// The confirmation depth that this program takes. Without it: 6, and on regtest the smallest one of the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_depth: Option<u8>,
     /// The address on localhost, for example `127.0.0.1:8361`.
     pub listen: SocketAddr,
 }
@@ -119,6 +122,9 @@ pub struct OfflineForm {
     pub root: String,
     /// The file with the secret offline key, 64 hexadecimal digits.
     pub key_file: PathBuf,
+    /// The confirmation depth that this program takes. Without it: 6, and on regtest the smallest one of the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_depth: Option<u8>,
 }
 
 /// The settings of the registrar program.
@@ -145,6 +151,9 @@ pub struct LogForm {
     pub nameservers: Vec<String>,
     /// The satoshis for a virtual byte of the waiting appends.
     pub fee_rate: u64,
+    /// The confirmation depth that this program takes. Without it: 6, and on regtest the smallest one of the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_depth: Option<u8>,
     /// A folder on another disk that gets each record of the journal too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy: Option<PathBuf>,

@@ -22,7 +22,7 @@ impl From<Range> for Limits {
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Numbers {
-    confirmation_depth: u8,
+    smallest_depth: u8,
     smallest_label: u8,
     largest_label: u8,
     maximum_term: Range,
@@ -34,7 +34,7 @@ impl Numbers {
     pub fn rules(&self, offer_key: XOnlyPublicKey) -> Result<Rules, RulesError> {
         let rules = Rules {
             rule_set: RULE_SET,
-            depth: self.confirmation_depth,
+            smallest_depth: self.smallest_depth,
             smallest_label: self.smallest_label,
             largest_label: self.largest_label,
             term: self.maximum_term.into(),

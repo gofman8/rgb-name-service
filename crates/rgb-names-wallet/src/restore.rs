@@ -264,6 +264,7 @@ mod tests {
     impl Files {
         fn new(root: u8) -> Self {
             let settings = Settings {
+                confirmation_depth: None,
                 root_id: [root; 32],
                 network: ChainNet::BitcoinRegtest,
                 electrum: "127.0.0.1:1".into(),

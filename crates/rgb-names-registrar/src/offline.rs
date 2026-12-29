@@ -11,7 +11,7 @@ use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 use rgb_names::audit_log::file::{self, FileError, MAX_FILE};
 use rgb_names::audit_log::schema::{LINK, MOVE};
 use rgb_names::audit_log::writer::{WriteError, link, move_link};
-use rgb_names::audit_log::{Append, Line, Link, Log, LogKeys, read_entry};
+use rgb_names::audit_log::{Append, Line, Link, Log, LogKeys, read_entry, reader_depth};
 use rgb_names::spec::RULE_SET;
 use rgb_names_chain::SourceError;
 use rgb_names_resolver::logs::id_text;
@@ -326,7 +326,7 @@ impl Writer {
             spent: parts.spent,
             height: view.tip,
         };
-        let checked = check(&request, files.network(), files.root())?;
+        let checked = check(&request, files.network(), files.root(), files.copy().depth)?;
         Ok(Made { request, tx: witness.tx.compute_txid(), fee, missing, text: checked.text })
     }
 
@@ -335,7 +335,8 @@ impl Writer {
     pub fn finish(&mut self, request: &RequestForm, signatures: [&SignaturesForm; 2]) -> Result<Step, OfflineError> {
         let _held = hold(&self.folder)?;
         let (view, names) = self.look()?;
-        let checked = check(request, self.network.files.network(), self.network.files.root())?;
+        let checked =
+            check(request, self.network.files.network(), self.network.files.root(), self.network.files.copy().depth)?;
         let tx = &checked.witness.tx;
         if signatures.iter().any(|own| own.tx != tx.compute_txid()) {
             return Err(OfflineError::OtherSignatures);
@@ -358,7 +359,7 @@ impl Writer {
                 spent: request.spent.clone(),
                 origin: Some(Origin::Offline),
                 // a reorganization can put it below the block of the request
-                height: request.height.min(view.tip).saturating_sub(names.rules.depth.into()),
+                height: request.height.min(view.tip).saturating_sub(names.depth.into()),
                 behind: checked.last,
             };
             self.network.journal.add_built(&built).map_err(WriterError::from)?;
@@ -403,8 +404,9 @@ fn read_logs(
     request: &RequestForm,
     network: ChainNet,
     root: ContractId,
+    depth: u8,
 ) -> Result<(LogFiles, ContractId), OfflineError> {
-    let mut files = LogFiles::new(network, RULE_SET, root);
+    let mut files = LogFiles::new(network, RULE_SET, root, depth);
     let mut last = None;
     for text in &request.logs {
         let content = file::load(&decode(text)?, MAX_FILE)?;
@@ -422,8 +424,8 @@ fn read_logs(
 }
 
 /// Checks a request and says in words what it does. The program builds the transaction again itself.
-pub fn check(request: &RequestForm, network: ChainNet, root: ContractId) -> Result<Checked, OfflineError> {
-    let (mut files, id) = read_logs(request, network, root)?;
+pub fn check(request: &RequestForm, network: ChainNet, root: ContractId, depth: u8) -> Result<Checked, OfflineError> {
+    let (mut files, id) = read_logs(request, network, root, depth)?;
     let content = files.file(id).ok_or(OfflineError::Form)?;
     let (genesis, witness) =
         (content.genesis.clone(), content.bundles.last().ok_or(OfflineError::OtherOperation)?.clone());
@@ -630,6 +632,7 @@ pub fn words(append: &Append) -> String {
         Line::Renewal { label, end, .. } => format!("the renewal of {} until the block {end}", name(&label)),
         Line::Key(_) => "a new offer key".into(),
         Line::Settings { term, grace, .. } => format!("the maximum term {term} and the grace period {grace}"),
+        Line::Zone { label, .. } => format!("a log for the names below {}", name(&label)),
     };
     lines.map(line).collect::<Vec<_>>().join(", ")
 }
@@ -638,6 +641,7 @@ pub fn words(append: &Append) -> String {
 pub struct Offline {
     network: ChainNet,
     root: ContractId,
+    depth: u8,
     key: OwnKey,
 }
 
@@ -645,13 +649,15 @@ impl Offline {
     pub fn open(folder: &Path) -> Result<Self, OfflineError> {
         let form: OfflineForm = read(&folder.join(SETTINGS))?;
         let key = OwnKey::read(&read_secret(&folder.join(&form.key_file))?)?;
-        Ok(Offline { network: network_of(&form.network)?.0, root: root_of(&form.root)?, key })
+        let network = network_of(&form.network)?.0;
+        let depth = reader_depth(network, form.confirmation_depth);
+        Ok(Offline { network, root: root_of(&form.root)?, depth, key })
     }
 
     /// Checks the request and gives the text for the person. A next log with other offline keys needs a person who
     /// expects them.
     pub fn read(&self, request: &RequestForm, expects_new_offline_keys: bool) -> Result<Checked, OfflineError> {
-        let checked = check(request, self.network, self.root)?;
+        let checked = check(request, self.network, self.root, self.depth)?;
         if checked.has_new_offline_keys && !expects_new_offline_keys {
             return Err(OfflineError::OtherOfflineKeys);
         }

@@ -242,7 +242,7 @@ impl Doors {
 
     /// The log as this nameserver has it.
     pub fn published(&self, n: usize) -> LogFiles {
-        let empty = LogFiles::new(NETWORK, RULE_SET, self.root);
+        let empty = LogFiles::new(NETWORK, RULE_SET, self.root, 1);
         Client::new(PATIENCE).fetch_logs(&self.nameservers[n], &empty).expect("the nameserver gives the log")
     }
 

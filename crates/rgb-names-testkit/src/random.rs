@@ -261,7 +261,7 @@ impl<W: Write> Play<'_, W> {
         self.registrar.chain.remove(from);
         self.registrar.chain.forget();
         self.state = self.new_state();
-        let is_deep = height + 1 - from >= self.registrar.rules.depth.into();
+        let is_deep = height + 1 - from >= self.registrar.rules.smallest_depth.into();
         self.counts.add(if is_deep { "deep reorganization" } else { "reorganization" });
         if self.dice.one_in(2) {
             // new blocks take the same transactions
@@ -486,7 +486,7 @@ impl<W: Write> Play<'_, W> {
             8..11 => 2 + self.dice.below(3),
             _ => 5 + self.dice.below(12),
         };
-        let kind = self.dice.below(20);
+        let kind = self.dice.below(21);
         let mut line = |_| match kind {
             0..10 => {
                 let label = self.label();
@@ -501,6 +501,7 @@ impl<W: Write> Play<'_, W> {
                 self.renewal(&label, None)
             }
             16 | 17 => Line::Key(self.dice.bytes()),
+            20 => Line::Zone { label: self.label().into(), root: self.dice.bytes() },
             // both sides of each limit
             _ => Line::Settings {
                 term: self.dice.pick(&[10, 11, 12, 30, 55, 80, 109, 110, 111]),
@@ -520,7 +521,7 @@ impl<W: Write> Play<'_, W> {
                 self.counts.add("broken entry");
             }
             3 | 4 => {
-                entry[0] = self.dice.pick(&[0, 5, 9, 255]);
+                entry[0] = self.dice.pick(&[0, 6, 9, 255]);
                 self.counts.add("unknown kind");
             }
             5 => {
@@ -528,7 +529,7 @@ impl<W: Write> Play<'_, W> {
                 self.counts.add("entry without a line");
             }
             _ => {
-                let kinds = ["sale", "renewal", "key line", "settings line"];
+                let kinds = ["sale", "renewal", "key line", "settings line", "zone line"];
                 self.counts.add(kinds[usize::from(entry[0]) - 1]);
             }
         }
@@ -904,6 +905,7 @@ impl<W: Write> Play<'_, W> {
                 changes.extend(change(&mut self.dice, &mut copy, &self.old, &strange));
             }
             changes.iter().for_each(|change| self.counts.add(change));
+            copy.depth = self.dice.below(9) as u8;
             let (state, mut at) = match self.dice.below(10) {
                 0..3 => later.clone(),
                 3 | 4 if !self.past.is_empty() => self.dice.pick(&self.past),
@@ -927,10 +929,16 @@ impl<W: Write> Play<'_, W> {
             assert!(taken.copy.logs == files.copy().logs, "a genesis that is checked once gives another copy");
         }
         self.counts.add("copies");
+        if taken.copy.depth > self.registrar.rules.smallest_depth {
+            self.counts.add("reader with a larger depth");
+        }
         let height = chain.height();
         let name = format!("registrar {} copy {} state {state} height {height}: {what}", self.number, self.copies);
         for label in names.now.names.keys() {
             let Says::Held(held) = names.says(label) else { continue };
+            if names.now.zones.contains_key(label) {
+                self.counts.add("name with a zone");
+            }
             let label = String::from_utf8(label.clone()).expect("a good label");
             match self.holders.insert((state, label.clone()), held.first) {
                 Some(other) if other != held.first => self.two.push(format!("{name}: {label}")),

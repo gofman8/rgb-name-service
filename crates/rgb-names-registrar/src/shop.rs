@@ -226,7 +226,7 @@ fn no_effect(why: NoEffect) -> No {
         NoEffect::OtherToken => No::OtherToken,
         NoEffect::Cut(_) => No::TermMaximum,
         NoEffect::Over => No::TooLate,
-        NoEffect::NotLater | NoEffect::Key | NoEffect::Settings | NoEffect::Entry(_) => No::Line,
+        NoEffect::NotLater | NoEffect::Key | NoEffect::Settings | NoEffect::Zone | NoEffect::Entry(_) => No::Line,
     }
 }
 

@@ -158,7 +158,7 @@ fn each_bound_of_the_rules_field_has_its_own_refusal() {
     let cases = [
         ("field-of-90-bytes-refused", good[..90].to_vec(), "the rules field has 90 bytes and not 91"),
         ("field-of-92-bytes-refused", long, "the rules field has 92 bytes and not 91"),
-        ("depth-0-refused", at(32, &[0]), "the confirmation depth is 0"),
+        ("depth-0-refused", at(32, &[0]), "the smallest confirmation depth is 0"),
         ("label-length-0-refused", at(33, &[0]), "the smallest length of a label is 0"),
         ("label-length-64-refused", at(34, &[64]), "the largest length of a label is 64, above 63"),
         ("label-range-refused", at(33, &[9, 8]), "the smallest length of a label, 9, is above the largest one, 8"),
@@ -251,6 +251,7 @@ fn line(value: &Value) -> Line {
         "settings" => {
             Line::Settings { term: number(&value["term"]), grace: number(&value["grace"]), terms: id(&value["terms"]) }
         }
+        "zone" => Line::Zone { label: label(), root: id(&value["root"]) },
         other => panic!("the vectors have the kind {other}"),
     }
 }
@@ -281,7 +282,7 @@ fn entries_and_rules_fields_have_the_bytes_of_the_vectors() {
         .iter()
         .map(|value| Rules {
             rule_set: id(&value["ruleSet"]),
-            depth: number(&value["depth"]).try_into().unwrap(),
+            smallest_depth: number(&value["smallestDepth"]).try_into().unwrap(),
             smallest_label: number(&value["label"]["smallest"]).try_into().unwrap(),
             largest_label: number(&value["label"]["largest"]).try_into().unwrap(),
             term: limits(&value["term"]),
@@ -502,7 +503,7 @@ fn the_writer_refuses_what_a_log_cannot_take() {
     assert_eq!(writer::move_link(&log, &[], &to, value).unwrap_err(), WriteError::NoLinkRight);
     assert_eq!(writer::link(&log, log.id(), false, &[], &to, value).unwrap_err(), WriteError::NoLinkRight);
 
-    let bad = Rules { depth: 0, ..regtest_rules(2) };
+    let bad = Rules { smallest_depth: 0, ..regtest_rules(2) };
     let coin = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
     let refusal = writer::genesis(NETWORK, &bad, &to, coin, coin).unwrap_err();
     assert_eq!(refusal, WriteError::Log(LogError::Rules(RulesError::Depth)));

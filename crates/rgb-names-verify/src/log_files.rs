@@ -111,10 +111,11 @@ pub struct LogFiles {
 }
 
 impl LogFiles {
-    /// The logs of the root with this contract ID. There is no log yet, also not the first one.
-    pub fn new(network: ChainNet, rule_set: Id, root: ContractId) -> Self {
-        let (files, sizes, copy) = Default::default();
-        LogFiles { network, rule_set, root, files, sizes, copy }
+    /// The logs of the root with this contract ID. There is no log yet, also not the first one. `depth` is the
+    /// confirmation depth that the reader wants. The root can ask for a larger one.
+    pub fn new(network: ChainNet, rule_set: Id, root: ContractId, depth: u8) -> Self {
+        let (files, sizes) = Default::default();
+        LogFiles { network, rule_set, root, files, sizes, copy: Copy { depth, ..Default::default() } }
     }
 
     pub fn network(&self) -> ChainNet {
@@ -161,7 +162,7 @@ impl LogFiles {
     /// The first transactions of each log that have the confirmation depth and that no reorganization has moved, and no
     /// log that no link names. A program does not ask for them again.
     pub fn settled(&self, chain: &impl Chain) -> Result<Self, SourceError> {
-        let mut found = LogFiles::new(self.network, self.rule_set, self.root);
+        let mut found = LogFiles::new(self.network, self.rule_set, self.root, self.copy.depth);
         if let Some(root) = self.log(self.root) {
             let lengths = self.copy.settled(root, chain)?;
             found = self.clone();
@@ -282,8 +283,14 @@ impl LogFiles {
     }
 
     /// Reads a folder and checks every operation again. An empty folder gives no log.
-    pub fn load(network: ChainNet, rule_set: Id, root: ContractId, folder: &Path) -> Result<Self, LogFilesError> {
-        let mut found = LogFiles::new(network, rule_set, root);
+    pub fn load(
+        network: ChainNet,
+        rule_set: Id,
+        root: ContractId,
+        depth: u8,
+        folder: &Path,
+    ) -> Result<Self, LogFilesError> {
+        let mut found = LogFiles::new(network, rule_set, root, depth);
         for entry in fs::read_dir(folder)? {
             let path = entry?.path();
             if path.extension().is_some_and(|kind| kind == "rgb") {

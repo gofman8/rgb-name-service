@@ -371,7 +371,7 @@ pub(crate) mod tests {
 
     pub fn files_of(registrar: &Registrar) -> LogFiles {
         let files = registrar.files();
-        let mut found = LogFiles::new(NETWORK, registrar.rules.rule_set, files.root);
+        let mut found = LogFiles::new(NETWORK, registrar.rules.rule_set, files.root, 1);
         for log in &files.logs {
             found.add_part(log).unwrap();
         }

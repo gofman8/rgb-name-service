@@ -46,7 +46,7 @@ fn nameserver(name: &SoldName) -> TestNameserver {
 
 /// A nameserver that has only texts of free names.
 fn without_logs() -> TestNameserver {
-    TestNameserver::new(LogFiles::new(NETWORK, RULE_SET, registrar().root()), MAX_PART)
+    TestNameserver::new(LogFiles::new(NETWORK, RULE_SET, registrar().root(), 1), MAX_PART)
 }
 
 fn root_of(name: &SoldName) -> [u8; 32] {

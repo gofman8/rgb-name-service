@@ -8,6 +8,7 @@ use std::time::Duration;
 use axum::http::HeaderName;
 use bitcoin::hex::FromHex;
 use rgb_names::audit_log::file::{self, FileError};
+use rgb_names::audit_log::reader_depth;
 use rgb_names::root::{ChainNet, bitcoin_network, network};
 use rgb_names::spec::free_root_id;
 use rgb_names::uri::MAX_PUBLISHED_URI;
@@ -52,6 +53,9 @@ pub struct Config {
     /// The public log of a registrar and its readable names. Without it the nameserver has neither.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_root: Option<LogRoot>,
+    /// The confirmation depth that this program takes. Without it: 6, and on regtest the smallest one of the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_depth: Option<u8>,
     #[serde(default = "yes")]
     pub free_root: bool,
     /// The source of Bitcoin data for the log and its names, which need a Bitcoin Core node.
@@ -303,6 +307,8 @@ pub struct Roots {
     pub log: Option<ContractId>,
     /// The contract ID of the free root.
     pub free: Option<[u8; 32]>,
+    /// The confirmation depth for the readable names.
+    pub depth: u8,
 }
 
 impl Roots {
@@ -396,7 +402,8 @@ impl Config {
     pub fn roots(&self) -> Result<Roots, ConfigError> {
         let network = network(&self.network).ok_or_else(|| ConfigError::Network(self.network.clone()))?;
         let free = self.free_root.then(|| free_root_id(network).ok_or(ConfigError::NoFreeRoot));
-        Ok(Roots { network, log: self.log_id()?, free: free.transpose()? })
+        let depth = reader_depth(network, self.confirmation_depth);
+        Ok(Roots { network, log: self.log_id()?, free: free.transpose()?, depth })
     }
 
     pub(crate) fn log_id(&self) -> Result<Option<ContractId>, ConfigError> {

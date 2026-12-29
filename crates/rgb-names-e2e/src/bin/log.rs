@@ -374,7 +374,7 @@ fn missing_appends(s: &Scenario, root: &Root) {
 }
 
 fn copy_of(root: &Root, log: Transfer) -> Copy {
-    Files { network: NETWORK, rule_set: RULE_SET, root: root.id(), logs: vec![log], others: vec![] }.copy()
+    Files { network: NETWORK, rule_set: RULE_SET, root: root.id(), logs: vec![log], others: vec![], depth: 0 }.copy()
 }
 
 /// The transactions that a new connection to the Electrum server loads to read a log.

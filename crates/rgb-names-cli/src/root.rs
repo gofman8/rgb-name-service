@@ -114,7 +114,7 @@ impl Show {
             field("first log coin", coin(log.last(0).1)),
             field("link coin", coin(log.link_coin())),
             field("rule-set hash", rules.rule_set.as_hex()),
-            field("confirmation depth", format_args!("{} blocks", rules.depth)),
+            field("smallest confirmation depth", format_args!("{} blocks", rules.smallest_depth)),
             field("label length", format_args!("{} to {} bytes", rules.smallest_label, rules.largest_label)),
             field("maximum term", blocks(&rules.term)),
             field("grace period", blocks(&rules.grace)),

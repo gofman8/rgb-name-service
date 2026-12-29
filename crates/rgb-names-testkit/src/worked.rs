@@ -13,6 +13,8 @@ use crate::files::Files;
 use crate::registrar::{Form, Registrar, Takes};
 use crate::{entry, first_coin, recommended_rules, sale};
 
+/// The smallest confirmation depth of the root, and the one of the reader.
+const SMALLEST: u8 = 1;
 const DEPTH: u8 = 6;
 /// The name of the cases, and the numbers of its tokens A and B.
 const NAME: &str = "alice";
@@ -22,7 +24,7 @@ const B: u64 = 2;
 /// What the table says about a name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
-    Held { token: u64, end: u32, last: u64 },
+    Held { token: u64, end: u32, last: u64, zone: Option<u8> },
     Pending,
     Free,
     Ended,
@@ -31,7 +33,7 @@ pub enum Answer {
 use Answer::{Ended, Free, NotProven, Pending};
 
 const fn held(token: u64, end: u32, last: u64) -> Answer {
-    Answer::Held { token, end, last }
+    Answer::Held { token, end, last, zone: None }
 }
 
 /// Token A as its sale makes it.
@@ -57,7 +59,8 @@ impl Case {
         let answer = |name: &str| match names.says(name.as_bytes()) {
             Says::Held(found) => {
                 assert_eq!(found.first, first_coin(found.first.random_number));
-                held(found.first.random_number, found.end, found.last)
+                let zone = names.now.zones.get(name.as_bytes()).map(|id| id[0]);
+                Answer::Held { token: found.first.random_number, end: found.end, last: found.last, zone }
             }
             Says::Pending => Pending,
             Says::Free => Free,
@@ -70,10 +73,14 @@ impl Case {
 
     fn json(&self) -> String {
         let answer = |name: &str, answer: Answer| match answer {
-            Answer::Held { token, end, last } => {
+            Answer::Held { token, end, last, zone } => {
                 let token = token_genesis(&self.files.root.to_byte_array(), crate::NETWORK, name, &first_coin(token));
                 let token = token.expect("a good label").contract_id();
-                json!({ "token": hex(&token.to_byte_array()), "end": end, "last": last })
+                let mut answer = json!({ "token": hex(&token.to_byte_array()), "end": end, "last": last });
+                if let Some(zone) = zone {
+                    answer["zone"] = json!(hex(&[zone; 32]));
+                }
+                answer
             }
             Pending => json!("pending"),
             Free => json!("free"),
@@ -100,6 +107,8 @@ struct Row {
     case: &'static str,
     registrar: Registrar,
     copies: Vec<Case>,
+    /// The confirmation depth of the reader.
+    depth: u8,
 }
 
 impl Row {
@@ -109,9 +118,13 @@ impl Row {
     }
 
     fn with_sale_until(case: &'static str, end: u32) -> Self {
-        let mut registrar = Registrar::new(recommended_rules(DEPTH), 1_000_000);
+        Self::with_rules(case, SMALLEST, end)
+    }
+
+    fn with_rules(case: &'static str, smallest_depth: u8, end: u32) -> Self {
+        let mut registrar = Registrar::new(recommended_rules(smallest_depth), 1_000_000);
         registrar.append_at(1_010_000, &[sells(NAME, A, end)]);
-        Row { case, registrar, copies: vec![] }
+        Row { case, registrar, copies: vec![], depth: DEPTH }
     }
 
     /// The names of these files at this height, which the chain has reached or will reach with empty blocks.
@@ -120,7 +133,8 @@ impl Row {
         chain.mine_to(height);
         let name = format!("{} {special} {height}", self.case).replace("  ", " ");
         let links = self.registrar.logs.len() - 1;
-        self.copies.push(Case { name, files: files.clone(), chain, names: names.to_vec(), links });
+        let files = Files { depth: self.depth, ..files.clone() };
+        self.copies.push(Case { name, files, chain, names: names.to_vec(), links });
     }
 
     /// The answer for the name with everything that there is.
@@ -307,7 +321,7 @@ fn link_cannot_drop_two() -> Row {
     let answers = [(NAME, A_AS_SOLD), ("bob", held(3, 1_072_560, 1_076_592)), ("carol", held(4, 1_072_710, 1_076_742))];
     let good = row.registrar.files();
     let mut other = row.registrar.clone();
-    let next = other.new_log(&recommended_rules(DEPTH));
+    let next = other.new_log(&recommended_rules(SMALLEST));
     let form = Form { inputs: vec![first], ..Form::default() };
     let tx = other.write_link(next, Takes::Nothing, &form);
     assert!(other.refusal(&tx).is_some(), "the second append has spent the output");
@@ -353,7 +367,49 @@ fn old_copy() -> Row {
     row
 }
 
-/// Every copy of the twelve cases, in the order of the table.
+fn own_depth() -> Row {
+    let mut row = Row::new("own-depth");
+    for (depth, special) in [(1, "of-1"), (6, "of-6"), (12, "of-12")] {
+        row.depth = depth;
+        let files = row.registrar.files();
+        let deep = 1_010_000 + u32::from(depth) - 1;
+        if depth > 1 {
+            row.read(special, &files, deep - 1, &[(NAME, Pending)]);
+        }
+        row.read(special, &files, deep, &[(NAME, A_AS_SOLD)]);
+    }
+    // the root allows no smaller one than 3
+    row.registrar = Row::with_rules("", 3, 1_062_560).registrar;
+    row.depth = 1;
+    let of_root = row.registrar.files();
+    row.read("below-the-smallest", &of_root, 1_010_001, &[(NAME, Pending)]);
+    row.read("below-the-smallest", &of_root, 1_010_002, &[(NAME, A_AS_SOLD)]);
+    row
+}
+
+/// The entry that names the log with this made-up contract ID for the names below a name.
+fn zone(name: &str, root: u8) -> Line {
+    Line::Zone { label: name.into(), root: [root; 32] }
+}
+
+fn names_below_a_name() -> Row {
+    let mut row = Row::new("names-below-a-name");
+    let in_front = entry(&[zone("bob", 1)]);
+    let behind = entry(&[zone("bob", 2), zone("bob", 3), zone("carol", 4), zone(NAME, 5)]);
+    row.registrar.append_at(1_020_000, &[in_front, sells("bob", 3, 1_072_560), behind]);
+    let bob = Answer::Held { token: 3, end: 1_072_560, last: 1_076_592, zone: Some(2) };
+    row.all_at(1_020_005, &[(NAME, A_AS_SOLD), ("bob", bob), ("carol", Free)]);
+    // a renewal keeps the zone and gives none, and a line in a later append comes too late
+    let renewal = renews(&row.registrar, A, 1_115_120);
+    row.registrar.append_at(1_062_500, &[renewal, entry(&[zone(NAME, 6), zone("bob", 7)])]);
+    row.all_at(1_062_505, &[(NAME, A_RENEWED), ("bob", bob)]);
+    // the next sale of the name starts without one
+    row.registrar.append_at(1_076_593, &[sells("bob", 4, 1_129_153)]);
+    row.all_at(1_076_598, &[("bob", held(4, 1_129_153, 1_133_185))]);
+    row
+}
+
+/// Every copy of the fourteen cases, in the order of the table.
 pub fn cases() -> Vec<Case> {
     let rows = [
         renewal_in_time(),
@@ -368,6 +424,8 @@ pub fn cases() -> Vec<Case> {
         link_cannot_drop_two(),
         shorter_grace_period(),
         old_copy(),
+        own_depth(),
+        names_below_a_name(),
     ];
     rows.into_iter().flat_map(|row| row.copies).collect()
 }

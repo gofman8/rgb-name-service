@@ -126,7 +126,7 @@ pub struct View {
 
 /// A block at this height has the confirmation depth.
 pub fn is_deep(names: &Names, height: u32) -> bool {
-    names.tip.saturating_add(1) >= height.saturating_add(names.rules.depth.into())
+    names.tip.saturating_add(1) >= height.saturating_add(names.depth.into())
 }
 
 /// Where an operation stands.
@@ -159,8 +159,9 @@ pub struct Network {
 }
 
 impl Network {
-    pub fn new(journal: Journal, node: Core, network: ChainNet, root: ContractId) -> Self {
-        Network { journal, files: LogFiles::new(network, RULE_SET, root), node, network, root, known: Known::default() }
+    pub fn new(journal: Journal, node: Core, network: ChainNet, root: ContractId, depth: u8) -> Self {
+        let files = LogFiles::new(network, RULE_SET, root, depth);
+        Network { journal, files, node, network, root, known: Known::default() }
     }
 
     pub fn log(&self, id: ContractId) -> Result<&OwnLog, NetworkError> {
@@ -562,7 +563,7 @@ mod tests {
         core.remove(8);
         core.load_blocks("signet");
         let node = connect(&core.url, "user:word", bitcoin::Network::Signet).unwrap();
-        let mut network = Network::new(journal, node, ChainNet::BitcoinSignet, ContractId::from([1; 32]));
+        let mut network = Network::new(journal, node, ChainNet::BitcoinSignet, ContractId::from([1; 32]), 1);
         let found = network.look().unwrap_err();
         assert!(matches!(found, NetworkError::Source(SourceError::InitialDownload)), "{found}");
         assert_eq!(network.journal.places.get(&tx), Some(&place));

@@ -15,12 +15,14 @@ pub struct Files {
     pub logs: Vec<Transfer>,
     /// Transactions that no log shows.
     pub others: Vec<Tx>,
+    /// The confirmation depth of the reader. The number 0 takes the smallest one of the root.
+    pub depth: u8,
 }
 
 impl Files {
     /// The copy that the reader takes from the files. A log whose genesis is refused is left out.
     pub fn copy(&self) -> Copy {
-        let mut copy = Copy { others: self.others.clone(), ..Default::default() };
+        let mut copy = Copy { others: self.others.clone(), depth: self.depth, ..Default::default() };
         for file in &self.logs {
             let _ = copy.add(self.network, &self.rule_set, file);
         }

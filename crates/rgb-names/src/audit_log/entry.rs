@@ -13,6 +13,7 @@ const SALE: u8 = 1;
 const RENEWAL: u8 = 2;
 const KEY: u8 = 3;
 const SETTINGS: u8 = 4;
+const ZONE: u8 = 5;
 
 /// One line of an entry. Its form is right; `State::apply` decides if it has an effect.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +37,11 @@ pub enum Line {
         grace: u32,
         terms: Id,
     },
+    /// The contract ID of the first log of the names below this name.
+    Zone {
+        label: Vec<u8>,
+        root: Id,
+    },
 }
 
 /// Why lines form no entry.
@@ -58,13 +64,14 @@ impl Line {
             Line::Renewal { .. } => RENEWAL,
             Line::Key(_) => KEY,
             Line::Settings { .. } => SETTINGS,
+            Line::Zone { .. } => ZONE,
         }
     }
 
-    /// The label of a sale or a renewal.
+    /// The label of a line about a name.
     pub fn label(&self) -> Option<&[u8]> {
         match self {
-            Line::Sale { label, .. } | Line::Renewal { label, .. } => Some(label),
+            Line::Sale { label, .. } | Line::Renewal { label, .. } | Line::Zone { label, .. } => Some(label),
             Line::Key(_) | Line::Settings { .. } => None,
         }
     }
@@ -92,6 +99,7 @@ impl Line {
                 entry.extend(grace.to_le_bytes());
                 entry.extend(terms);
             }
+            Line::Zone { root, .. } => entry.extend(root),
         }
         Ok(())
     }
@@ -108,6 +116,7 @@ impl Line {
             RENEWAL => Line::Renewal { label: fields.text()?.to_vec(), token: fields.take()?, end: fields.number()? },
             KEY => Line::Key(fields.take()?),
             SETTINGS => Line::Settings { term: fields.number()?, grace: fields.number()?, terms: fields.take()? },
+            ZONE => Line::Zone { label: fields.text()?.to_vec(), root: fields.take()? },
             _ => return None,
         })
     }

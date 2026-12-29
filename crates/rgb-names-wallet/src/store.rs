@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use bitcoin::consensus::serde::{Hex, With};
 use bitcoin::{Amount, BlockHash, FeeRate, ScriptBuf, Transaction, TxIn, TxOut, Txid};
+use rgb_names::audit_log::reader_depth;
 use rgb_names::root::ChainNet;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -130,6 +131,16 @@ pub struct Settings {
     /// The nameservers of the records of this wallet, as [`crate::nameserver::open`] takes them. Those with the address
     /// of an interface also give the logs.
     pub nameservers: Vec<String>,
+    /// The confirmation depth that the user wants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_depth: Option<u8>,
+}
+
+impl Settings {
+    /// The confirmation depth for the logs. The root can ask for a larger one.
+    pub fn depth(&self) -> u8 {
+        reader_depth(self.network, self.confirmation_depth)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

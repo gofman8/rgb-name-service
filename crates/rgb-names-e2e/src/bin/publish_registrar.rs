@@ -139,6 +139,7 @@ impl Test {
         let signers = DAILY.map(|key| {
             let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, stack.port()));
             let form = SignerForm {
+                confirmation_depth: None,
                 network: "regtest".into(),
                 root: id_text(root),
                 node: node_form(&stack),
@@ -165,6 +166,7 @@ impl Test {
     /// The program of the registrar, started new with this fee rate.
     fn writer(&self, fee_rate: u64) -> Writer {
         let log = LogForm {
+            confirmation_depth: None,
             network: "regtest".into(),
             root: id_text(self.root),
             node: node_form(&self.stack),
@@ -206,7 +208,7 @@ impl Test {
 
     /// The logs as the first nameserver has them.
     fn files(&self) -> LogFiles {
-        self.nameservers[0].logs(&LogFiles::new(NETWORK, RULE_SET, self.root))
+        self.nameservers[0].logs(&LogFiles::new(NETWORK, RULE_SET, self.root, 1))
     }
 
     /// Mines blocks with everything that waits.
@@ -305,7 +307,12 @@ fn link(test: &mut Test) {
         let folder = test.folder.path().join(format!("offline-{key}"));
         write(
             &folder,
-            &OfflineForm { network: "regtest".into(), root: id_text(test.root), key_file: KEY.into() },
+            &OfflineForm {
+                confirmation_depth: None,
+                network: "regtest".into(),
+                root: id_text(test.root),
+                key_file: KEY.into(),
+            },
             Some(key),
         );
         let offline = Offline::open(&folder).expect("an offline program");

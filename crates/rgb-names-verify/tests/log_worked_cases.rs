@@ -6,7 +6,7 @@ use rgb_names_check::equal;
 use rgb_names_testkit::worked::{Answer, cases, file};
 
 /// The cases in the order of the table.
-const CASES: [&str; 12] = [
+const CASES: [&str; 14] = [
     "renewal-in-time",
     "renewal-in-grace",
     "sold-after-grace",
@@ -19,10 +19,13 @@ const CASES: [&str; 12] = [
     "link-cannot-drop-two",
     "shorter-grace-period",
     "old-copy",
+    "own-depth",
+    "names-below-a-name",
 ];
 
 fn word(answer: Answer) -> String {
     match answer {
+        Answer::Held { token, end, zone: Some(zone), .. } => format!("token {token} until {end} with zone {zone}"),
         Answer::Held { token, end, .. } => format!("token {token} until {end}"),
         Answer::Pending => "pending".into(),
         Answer::Free => "free".into(),

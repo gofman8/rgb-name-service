@@ -841,7 +841,7 @@ fn stands(names: &Names, line: &Line) -> bool {
         Line::Renewal { token, end, .. } => {
             held.end >= *end && names.token(label, held).is_ok_and(|own| own.to_byte_array() == *token)
         }
-        Line::Key(_) | Line::Settings { .. } => false,
+        Line::Key(_) | Line::Settings { .. } | Line::Zone { .. } => false,
     })
 }
 

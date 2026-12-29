@@ -17,7 +17,7 @@ const START: u32 = 1_000;
 /// The logs of a registrar as a program keeps them.
 fn files_of(registrar: &Registrar) -> LogFiles {
     let files = registrar.files();
-    let mut found = LogFiles::new(NETWORK, RULE_SET, files.root);
+    let mut found = LogFiles::new(NETWORK, RULE_SET, files.root, 1);
     for log in &files.logs {
         assert_eq!(found.add_part(log).unwrap(), log.bundles.len());
     }
@@ -55,7 +55,7 @@ fn a_client_gets_only_what_is_new() {
     let mut registrar = registrar_with(5);
     let nameserver = TestNameserver::new(files_of(&registrar), MAX_PART);
     let (client, id) = (Client::default(), registrar.root());
-    let nothing = LogFiles::new(NETWORK, RULE_SET, id);
+    let nothing = LogFiles::new(NETWORK, RULE_SET, id, 1);
     let first = client.fetch_logs(&address(&nameserver), &nothing).unwrap();
     assert_eq!(content(&first), content(&files_of(&registrar)));
     // the last append has one confirmation
@@ -86,7 +86,7 @@ fn a_long_log_comes_in_parts() {
     }
     let whole = files_of(&registrar);
     let nameserver = TestNameserver::new(whole.clone(), MAX_PART);
-    let nothing = LogFiles::new(NETWORK, RULE_SET, registrar.root());
+    let nothing = LogFiles::new(NETWORK, RULE_SET, registrar.root(), 1);
     let all = Client::default().fetch_logs(&address(&nameserver), &nothing).unwrap();
     assert_eq!(content(&all), content(&whole));
     assert_eq!(nameserver.requests().len(), 3, "the root and two parts");
@@ -113,7 +113,7 @@ fn a_moved_append_gets_its_new_proof() {
     let tx = registrar.append(&[entry(&[sale("alice", 5, START + 100)])]);
     let first = registrar.chain.place(&tx).unwrap();
     let nameserver = TestNameserver::new(files_of(&registrar), MAX_PART);
-    let nothing = LogFiles::new(NETWORK, RULE_SET, registrar.root());
+    let nothing = LogFiles::new(NETWORK, RULE_SET, registrar.root(), 1);
     let own = Client::default().fetch_logs(&address(&nameserver), &nothing).unwrap();
     // the newest block is replaced, and the same transaction comes one block later
     registrar.chain.remove(first);
@@ -151,7 +151,7 @@ fn heals(registrar: &mut Registrar, own: &LogFiles, names: &[&str]) {
         let settled = own.settled(&registrar.chain).unwrap();
         Client::default().fetch_logs(&address(&nameserver), &settled).unwrap()
     };
-    let (after, new) = (fetch(own), fetch(&LogFiles::new(NETWORK, RULE_SET, registrar.root())));
+    let (after, new) = (fetch(own), fetch(&LogFiles::new(NETWORK, RULE_SET, registrar.root(), 1)));
     for name in names {
         assert_ne!(says(&new, registrar, name), "not proven");
         assert_eq!(says(&after, registrar, name), says(&new, registrar, name), "{name}");
@@ -169,7 +169,7 @@ fn a_client_fills_a_gap_in_front_of_a_link() {
         registrar.append(&sold("alice", 1));
         registrar.append(&sold("bob", 2));
         registrar.chain.mine();
-        let mut own = LogFiles::new(NETWORK, RULE_SET, registrar.root());
+        let mut own = LogFiles::new(NETWORK, RULE_SET, registrar.root(), 1);
         assert_eq!(own.add_part(&only(&registrar, order)).unwrap(), order.len());
         registrar.link(Takes::Right);
         registrar.append(&sold("carol", 3));
@@ -183,7 +183,7 @@ fn a_client_fills_a_gap_in_front_of_a_link() {
         registrar.link(takes);
         registrar.append(&sold("carol", 3));
         registrar.chain.mine();
-        let mut own = LogFiles::new(NETWORK, RULE_SET, registrar.root());
+        let mut own = LogFiles::new(NETWORK, RULE_SET, registrar.root(), 1);
         assert_eq!(own.add_part(&only(&registrar, &[0, 2])).unwrap(), 2);
         own.add_part(&registrar.files().logs[1]).unwrap();
         heals(&mut registrar, &own, &["alice", "carol", "eve"]);
@@ -194,7 +194,7 @@ fn a_client_fills_a_gap_in_front_of_a_link() {
 fn false_signatures_do_not_fill_a_copy_for_good() {
     let mut registrar = registrar_with(17);
     registrar.chain.mine();
-    let mut own = LogFiles::new(NETWORK, RULE_SET, registrar.root());
+    let mut own = LogFiles::new(NETWORK, RULE_SET, registrar.root(), 1);
     own.add_log(&registrar.log().genesis).unwrap();
     let bundles = registrar.files().logs[0].bundles.to_vec();
     let mut left = file::MAX_FILE;
@@ -217,7 +217,7 @@ fn a_link_counts_behind_an_append_that_nobody_shows() {
     registrar.append(&[entry(&[sale("carol", 3, START + 100)])]);
     registrar.chain.mine();
     let files = registrar.files().change(0, |bundles| bundles[1] = hiding(&bundles[1], APPEND_RIGHT));
-    let mut own = LogFiles::new(NETWORK, RULE_SET, files.root);
+    let mut own = LogFiles::new(NETWORK, RULE_SET, files.root, 1);
     assert_eq!(own.add_part(&files.logs[0]).unwrap(), 2);
     own.add_part(&files.logs[1]).unwrap();
     own.add_other(Tx::new(files.logs[0].bundles[1].tx.clone(), registrar.chain.proof(&lost))).unwrap();
@@ -245,7 +245,7 @@ fn a_kept_log_takes_only_whole_operations() {
     registrar.chain.mine();
     let (good, root) = (files_of(&registrar), registrar.root());
     let whole = good.file(root).unwrap();
-    let mut own = LogFiles::new(NETWORK, RULE_SET, root);
+    let mut own = LogFiles::new(NETWORK, RULE_SET, root, 1);
     own.add_log(&whole.genesis).unwrap();
     own.add(root, &whole.bundles[0]).unwrap();
     let hidden = own.add(root, &hiding(&whole.bundles[1], APPEND_RIGHT));
@@ -256,7 +256,7 @@ fn a_kept_log_takes_only_whole_operations() {
 
     // a file ends at the first append that it repeats
     let repeated = registrar.files().change(0, |bundles| bundles.insert(1, bundles[0].clone()));
-    let mut own = LogFiles::new(NETWORK, RULE_SET, root);
+    let mut own = LogFiles::new(NETWORK, RULE_SET, root, 1);
     assert_eq!(own.add_part(&repeated.logs[0]).unwrap(), 1);
 }
 
@@ -265,7 +265,7 @@ fn a_kept_log_has_the_size_of_a_file() {
     let mut registrar = Registrar::new(regtest_rules(2), START);
     registrar.signs = false;
     let (root, folder) = (registrar.root(), TempDir::new().unwrap());
-    let mut own = LogFiles::new(NETWORK, RULE_SET, root);
+    let mut own = LogFiles::new(NETWORK, RULE_SET, root, 1);
     own.add_log(&registrar.log().genesis).unwrap();
     registrar.append(&vec![vec![9; 65_000]; 20]);
     own.add(root, registrar.log().bundles.last().unwrap()).unwrap();
@@ -276,7 +276,7 @@ fn a_kept_log_has_the_size_of_a_file() {
     }
     assert!(matches!(full, Some(LogFilesError::Full)), "{full:?}");
     own.save(folder.path()).unwrap();
-    let loaded = LogFiles::load(NETWORK, RULE_SET, root, folder.path()).unwrap();
+    let loaded = LogFiles::load(NETWORK, RULE_SET, root, 1, folder.path()).unwrap();
     assert_eq!(content(&loaded), content(&own));
     let size = file::save(own.file(root).unwrap()).unwrap().len();
     assert!(size > file::MAX_FILE * 9 / 10, "{size}");
@@ -322,7 +322,7 @@ fn a_nameserver_starts_a_log_once_from_the_beginning() {
         path if path.contains("after") => problem(404, "no-place"),
         _ => (200, part.clone()),
     });
-    let nothing = LogFiles::new(NETWORK, RULE_SET, files.root());
+    let nothing = LogFiles::new(NETWORK, RULE_SET, files.root(), 1);
     for (own, requests) in [(&nothing, 3), (&files, 4)] {
         let refused = Client::default().fetch_logs(&address(&nameserver), own);
         assert!(matches!(refused, Err(FetchError::Part)), "{refused:?}");
@@ -340,7 +340,7 @@ fn a_log_that_is_named_twice_comes_once() {
     let nameserver = TestNameserver::false_one(files.root(), move |path| {
         (200, if path == "/v1/root" { answer.to_string().into_bytes() } else { part.clone() })
     });
-    let nothing = LogFiles::new(NETWORK, RULE_SET, files.root());
+    let nothing = LogFiles::new(NETWORK, RULE_SET, files.root(), 1);
     let found = Client::default().fetch_logs(&address(&nameserver), &nothing).unwrap();
     assert_eq!(content(&found), content(&files));
     assert_eq!(nameserver.requests().len(), 2);
@@ -350,7 +350,7 @@ fn a_log_that_is_named_twice_comes_once() {
 fn the_logs_of_another_root_are_refused() {
     let registrar = registrar_with(1);
     let nameserver = TestNameserver::new(files_of(&registrar), MAX_PART);
-    let other = LogFiles::new(NETWORK, RULE_SET, ContractId::from([7; 32]));
+    let other = LogFiles::new(NETWORK, RULE_SET, ContractId::from([7; 32]), 1);
     let refused = Client::default().fetch_logs(&address(&nameserver), &other);
     assert!(matches!(refused, Err(FetchError::OtherRoot)));
 }
@@ -380,7 +380,7 @@ fn a_folder_keeps_the_logs() {
     registrar.link(Takes::Nothing);
     let files = files_of(&registrar);
     let folder = TempDir::new().unwrap();
-    let load = || LogFiles::load(NETWORK, RULE_SET, registrar.root(), folder.path());
+    let load = || LogFiles::load(NETWORK, RULE_SET, registrar.root(), 1, folder.path());
     assert!(load().unwrap().chain().is_empty());
     files.save(folder.path()).unwrap();
     let loaded = load().unwrap();

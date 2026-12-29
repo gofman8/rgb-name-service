@@ -11,7 +11,7 @@ use bitcoin::{Amount, OutPoint, Txid};
 use rgb_names::audit_log::file::FileError;
 use rgb_names::audit_log::schema::{APPEND, LINK};
 use rgb_names::audit_log::writer::{WriteError, append};
-use rgb_names::audit_log::{Id, Line, read_entry, write_entry};
+use rgb_names::audit_log::{Id, Line, read_entry, reader_depth, write_entry};
 use rgb_names_chain::SourceError;
 use rgb_names_resolver::logs::id_text;
 use rgb_names_verify::log_files::{LogFilesError, replace};
@@ -152,7 +152,7 @@ impl Writer {
         Ok(Writer {
             folder: folder.into(),
             nameservers: Nameservers::new(addresses.nameservers.clone()),
-            network: Network::new(journal, node, network, root),
+            network: Network::new(journal, node, network, root, reader_depth(network, form.confirmation_depth)),
             form,
             addresses,
             board: Board::default(),

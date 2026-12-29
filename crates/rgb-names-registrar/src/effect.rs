@@ -1,5 +1,5 @@
 //! Says if a line would do exactly what it says. The signers, the writer and the service ask the same function.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bitcoin::hashes::Hash;
 use bitcoin::{Txid, XOnlyPublicKey};
@@ -31,6 +31,8 @@ pub enum NoEffect {
     Key,
     #[error("the settings are outside of the bounds of the root")]
     Settings,
+    #[error("this program writes no zone line")]
+    Zone,
     #[error("the line fits into no entry: {0}")]
     Entry(#[from] EntryError),
 }
@@ -41,6 +43,8 @@ fn state_of(names: &Names, label: Option<&[u8]>) -> State {
     let held = label.and_then(|label| Some((label.to_vec(), *later.names.get(label)?)));
     State {
         names: held.into_iter().collect::<HashMap<_, _>>(),
+        zones: HashMap::new(),
+        new: HashSet::new(),
         keys: vec![],
         term: later.term,
         grace: later.grace,
@@ -87,6 +91,7 @@ pub fn check(names: &Names, line: &Line, lock: u32) -> Result<(), NoEffect> {
             let allowed = names.rules.term.allow(*term) && names.rules.grace.allow(*grace);
             if allowed { Ok(()) } else { Err(NoEffect::Settings) }
         }
+        Line::Zone { .. } => Err(NoEffect::Zone),
     }
 }
 

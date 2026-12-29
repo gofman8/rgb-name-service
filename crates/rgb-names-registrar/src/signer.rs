@@ -8,7 +8,7 @@ use bitcoin::secp256k1::schnorr::Signature;
 use bitcoin::{Amount, OutPoint, Transaction, TxOut};
 use rgb_names::audit_log::file::{self, FileError, MAX_FILE};
 use rgb_names::audit_log::writer::{Step, WriteError, write};
-use rgb_names::audit_log::{Log, LogKeys, Tx, read_entry};
+use rgb_names::audit_log::{Log, LogKeys, Tx, read_entry, reader_depth};
 use rgb_names::clock::now;
 use rgb_names::spec::RULE_SET;
 use rgb_names_chain::{Chain, ChainAt, Core, SourceError, at_newest_block};
@@ -135,6 +135,7 @@ pub struct Signer {
     keys: LogKeys,
     key: OwnKey,
     highest_rate: u64,
+    depth: u8,
     node: Core,
     known: Known,
     record: Records,
@@ -180,6 +181,7 @@ impl Signer {
             keys,
             key,
             highest_rate: form.highest_fee_rate,
+            depth: reader_depth(network, form.confirmation_depth),
             node: form.node.connect(folder, bitcoin)?,
             known: Known::default(),
             record,
@@ -215,7 +217,7 @@ impl Signer {
 
     /// Check 1: RGB accepts every operation, and the newest one is an append that counts.
     fn read(&self, request: &Request) -> Result<Asked, Refusal> {
-        let mut files = LogFiles::new(self.network, RULE_SET, self.root);
+        let mut files = LogFiles::new(self.network, RULE_SET, self.root, self.depth);
         let mut last = None;
         for (n, bytes) in (1..).zip(&request.logs) {
             let file = file::load(bytes, MAX_FILE)?;

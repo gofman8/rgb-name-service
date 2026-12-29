@@ -220,7 +220,7 @@ impl Nameserver {
         config.zone()?;
         config.login()?;
         if let (Some(root), Some(first)) = (roots.log, config.first_log()?) {
-            State::new(roots.network, RULE_SET, root).add_log(&first).map_err(ConfigError::from)?;
+            State::new(roots.network, RULE_SET, root, roots.depth).add_log(&first).map_err(ConfigError::from)?;
         }
         // a new file would belong to the user who asks
         match config.database.exists() {

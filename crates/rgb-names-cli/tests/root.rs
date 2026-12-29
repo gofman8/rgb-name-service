@@ -78,7 +78,7 @@ fn the_program_prints_every_field_of_a_root_from_its_file() {
         format!("first log coin: {}", coin(1, 4)),
         format!("link coin: {}", coin(2, 5)),
         format!("rule-set hash: {}", RULE_SET.as_hex()),
-        "confirmation depth: 9 blocks".into(),
+        "smallest confirmation depth: 9 blocks".into(),
         "label length: 3 to 20 bytes".into(),
         "maximum term: 30 blocks at first, 20 to 40 later".into(),
         "grace period: 6 blocks at first, 5 to 7 later".into(),
