@@ -30,7 +30,7 @@ UNKNOWN_KEYS = {
     ("rgb-names-registrar", "offline", "--folder", ".", "--request", "request.json"): ('{"?":0}',),
     ("rgb-names-registrar", "look", "--folder", "."): (
         '{"?":0}', '{"log":{"?":0}}', '{"log":{"node":{"?":0}}}', '{"sales":{"?":0}}', '{"sales":{"assets":[{"?":0}]}}',
-        '{"sales":{"assets":[{"chain":{"?":0}}]}}', '{"sales":{"wallet":{"?":0}}}'),
+        '{"sales":{"assets":[{"chain":{"?":0}}]}}', '{"sales":{"wallet":{"?":0}}}', '{"sales":{"exchange":{"?":0}}}'),
 }
 # stands in for a program: it asks the real one for the help behind the arguments, which it gives only if it knows them
 STAND_IN = """#!/bin/sh

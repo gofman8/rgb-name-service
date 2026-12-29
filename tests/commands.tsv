@@ -51,6 +51,9 @@ registrar_gone	15	scripts/e2e.sh registrar_gone dns
 stolen_key	15	scripts/e2e.sh stolen_key
 both_stopped	15	scripts/e2e.sh both_stopped
 bfa_payment	15	scripts/e2e.sh bfa_payment
+exchange	15	scripts/e2e.sh exchange
+priced_name	25	scripts/e2e.sh priced_name
+promised_renewal	15	scripts/e2e.sh promised_renewal
 guide	15	python3 -I scripts/check_guide.py
 faults	60	python3 -I scripts/check_faults.py
 ci	60	python3 -I scripts/check_ci.py

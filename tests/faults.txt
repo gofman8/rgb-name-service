@@ -155,8 +155,8 @@ area: offer
 case: REQ-67 other-refund-refused
 check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact offer::tests::an_offer_has_to_equal_the_order
 file: crates/rgb-names-wallet/src/offer.rs
--        (offer.refund == wanted.refund, OfferFault::Refund),
-+        (!offer.refund.is_empty(), OfferFault::Refund),
+-        (offer.refund.as_deref() == wanted.refund, OfferFault::Refund),
++        (offer.refund.is_some() == wanted.refund.is_some(), OfferFault::Refund),
 
 # A thief with two daily keys can outbid every link.
 [refill-above-the-link-coin]
@@ -236,7 +236,87 @@ area: purchase by the wallet
 case: REQ-101 no-payment-when-unknown
 check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact buy::tests::a_source_with_an_old_block_stops_an_order_and_a_payment
 file: crates/rgb-names-wallet/src/buy.rs
--        Says::Unknown | Says::NotProven => return Err(Stop::Wait(Wait::Log(says))),
--        Says::Free if !order.renewal => return Ok(()),
-+        Says::NotProven => return Err(Stop::Wait(Wait::Log(says))),
-+        Says::Free | Says::Unknown if !order.renewal => return Ok(()),
+-        Says::Unknown | Says::NotProven => return Err(Wait::Log(says).into()),
+-        // the entry of an exchange comes before its payment, and the registrar can hold an unsold name
+-        _ if order.way == Way::Exchange => return Ok(()),
+-        Says::Free if order.way == Way::PayFirst => return Ok(()),
++        Says::NotProven => return Err(Wait::Log(says).into()),
++        _ if order.way == Way::Exchange => return Ok(()),
++        Says::Free | Says::Unknown if order.way == Way::PayFirst => return Ok(()),
+
+# A payer with a small number of its own takes a sale that the root does not count yet.
+[smaller-depth-than-the-root]
+area: reader of the log
+case: REQ-28 own-depth
+check: cargo test --locked -p rgb-names-verify --test log_worked_cases -- --nocapture --exact the_reader_gives_the_results_of_the_table
+file: crates/rgb-names-verify/src/logs.rs
+-        self.depth.max(rules.smallest_depth)
++        self.depth.max(rules.smallest_depth.min(1))
+
+# The registrar gives the names below a sold name away a second time.
+[zone-long-after-the-sale]
+area: reader of the log
+case: REQ-28 names-below-a-name
+check: cargo test --locked -p rgb-names-verify --test log_worked_cases -- --nocapture --exact the_reader_gives_the_results_of_the_table
+file: crates/rgb-names/src/audit_log/state.rs
+-                if self.new.contains(&label) {
++                if self.names.contains_key(&label) {
+
+# A buyer gets a name for less than its price.
+[exchange-for-less-money]
+area: exchange
+case: REQ-133 one-satoshi-less-refused
+check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact wrong_payments_of_an_exchange
+file: crates/rgb-names-registrar/src/exchange.rs
+-        let amount = if deal.asset().is_some() { 0 } else { offer.amount };
++        let amount = if deal.asset().is_some() { 0 } else { offer.amount - 1 };
+
+# The registrar gives a token away whose name does not stand in the log.
+[token-without-its-line]
+area: exchange
+case: REQ-133 payment-before-the-line-refused
+check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact a_name_for_bitcoin
+file: crates/rgb-names-registrar/src/exchange.rs
+-        if status.append(&deal.id).and_then(|begun| begun.block).is_none() {
+-            return Err(No::NotWritten.into());
+-        }
+-        if !stands(names, &deal.line) {
++        if status.append(&deal.id).is_some_and(|begun| begun.block.is_some()) && !stands(names, &deal.line) {
+
+# A buyer whose money has just arrived never gets the name.
+[young-units-are-refused-for-ever]
+area: registrar program
+case: REQ-77 same-payment-taken-later
+check: cargo test --locked -p rgb-names-registrar --test sales_history -- --nocapture --exact units_that_moved_a_short_time_ago_are_good_later
+file: crates/rgb-names-registrar/src/seller.rs
+-            Answer::No(why) if *why == No::YoungHistory.to_string() && !goes_back => {}
++            Answer::No(why) if why.is_empty() && !goes_back => {}
+
+# The registrar raises a price that it has promised.
+[price-above-the-promise]
+area: promise to renew
+case: REQ-134 old-price-behind-a-higher-one
+check: cargo test --locked -p rgb-names-registrar --lib -- --nocapture --exact shop::tests::a_promise_to_renew
+file: crates/rgb-names-registrar/src/shop.rs
+-            *amount = promised.min(*amount);
++            *amount = promised.max(*amount);
+
+# The wallet pays for a name that the registrar can still take back.
+[payment-before-the-name-is-final]
+area: purchase by the wallet
+case: REQ-135 entry-that-is-not-final-waits
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact buy::tests::an_exchange_waits_for_its_final_entry
+file: crates/rgb-names-wallet/src/exchange.rs
+-            Entry::Final => {}
+-            Entry::Works | Entry::Waiting => return wait(news, Wait::Written { until: offer.pay_until }),
++            Entry::Final | Entry::Works => {}
++            Entry::Waiting => return wait(news, Wait::Written { until: offer.pay_until }),
+
+# The seller of a name signs for less than the own file says.
+[seller-takes-a-lower-price]
+area: exchange
+case: RUN-17 lower-price-refused
+check: scripts/e2e.sh priced_name
+file: crates/rgb-names-wallet/src/market.rs
+-        if found.units == amount { Ok(()) } else { Err(SaleFault::Amount.into()) }
++        if found.units > 0 { Ok(()) } else { Err(SaleFault::Amount.into()) }

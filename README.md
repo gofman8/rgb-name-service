@@ -2,25 +2,25 @@
 
 2026-12-29
 
-RGB Name Service maps a name such as `alice@names.example` to an RGB reusable invoice. The name is an RGB UDA with a paid term. A registrar sells and renews names for an RGB asset or for bitcoin, and writes each sale and each renewal into a public log, which is an RGB contract. The log is the registry: whoever has the ID of the log can check who holds a name and until when, without the registrar. A nameserver checks the log and the UDA and serves the invoice over DNS (BIP 353).
+RGB Name Service maps a name such as `alice@names.example` to an RGB reusable invoice. The name is an RGB UDA with a paid term. A registrar sells and renews names for an RGB asset or for bitcoin, and writes each sale and each renewal into a public log. The log is an RGB contract: its lines stand in a file that everybody can copy, and Bitcoin holds a fingerprint of each addition. The log is the registry: whoever has its ID can check who holds a name and until when, without the registrar. A nameserver checks the log and the UDA and serves the invoice over DNS (BIP 353).
 
 ## How it works
 
 ![A registrar writes each sale into a public log; DNS serves the record](figures/architecture.svg)
 
-1. **Root.** The genesis of the log. It fixes the rules for ever: the confirmation depth, the form of a name, the limits of the term and the first key for offers. A payer needs only its contract ID to check a name.
+1. **Root.** The genesis of the log. It fixes the rules for ever: the form of a name, the limits of the term, the smallest number of confirmations and the first key for offers. A payer needs only its contract ID to check a name.
 2. **Log.** The right to add a line sits on one Bitcoin output. Each append spends it and puts it on the next one, so there is one log, and nobody can change, reorder or remove a line in the middle.
-3. **Sale.** The buyer's wallet makes the name token. The registrar signs an offer, the wallet pays on-chain, and the registrar writes the line. The first sale of a free name wins.
-4. **Term.** Anyone can pay the registrar for a renewal. After the term and a grace period the name is free again, and the registrar can sell it.
+3. **Sale.** The registrar signs an offer and writes the name into the log for a token that it still holds. Then one Bitcoin transaction moves the token to the buyer and the money to the registrar, so nobody can pay and get nothing. The first sale of a free name wins.
+4. **Term.** Anyone can pay the registrar for a renewal, and the offer of a sale can promise its price. After the term and a grace period the name is free again, and the registrar can sell it.
 5. **Publication.** The owner signs a `bitcoin:` URI that holds the invoice. A nameserver checks the log and the UDA, then serves the URI under its domain (BIP 353).
-6. **Without the registrar.** If the registrar stops, each name still resolves, gets payments and can move to another wallet until its paid term ends.
+6. **Without the registrar.** An owner sells a name to somebody else in the same way, with one transaction for the name and the money. If the registrar stops, each name still resolves, gets payments and can change hands until its paid term ends.
 
 ## Roles, compared with normal DNS
 
 | Normal DNS | Here | Difference |
 | --- | --- | --- |
 | **Registrar** sells domains | **Registrar** sells and renews names | It can refuse, but it cannot take back or shorten a name whose sale is final |
-| **Registry** keeps the list of all domains | **Public log** on Bitcoin | No company can change it, and everyone can check it |
+| **Registry** keeps the list of all domains | **Public log**, an RGB contract | No company can change it, and everyone can check it |
 | **Nameserver** answers what a domain points to | **Nameserver** answers what a name points to, and shows the proofs | Anyone can run one, and a wallet can check each answer |
 | **Registrant** has an account at the registrar | **Owner** holds the name as a token in a wallet | The owner can sell or move it without the registrar |
 | **DNS editor** changes the records | **Owner's wallet** signs the record | The registrar cannot change it |
@@ -34,12 +34,13 @@ In `alice@names.example` the registrar of this system sells `alice`. The domain 
 - **Invoice.** [rgb-lib](https://github.com/RGB-Tools/rgb-lib) `witness_receive` with a `quota` above 1; an [RGB proxy](https://github.com/RGB-Tools/rgb-proxy-server) with default settings allows 30 days and 100 transfers.
 - **Name token.** A standard UDA. The output that holds it signs the record (BIP 322) or delegates to a record key.
 - **Log.** An append has about 214 vB and needs 2 of 3 daily keys. Offline keys can link to a next log, for a repair.
+- **Confirmations.** Each reader chooses how many it wants. The programs take 6 unless told otherwise.
 
 ## Security assumptions and limitations
 
 Ownership rests on Bitcoin, on RGB validation and on the same rules in every verifier.
 
-- **Registrar.** It can refuse a sale or a renewal, and it sets the prices. The buyer pays first; the signed offer proves a broken promise, but does not bring the money back. The registrar cannot take back or shorten a name whose line is final.
+- **Registrar.** It can refuse a sale or a renewal, and it sets the prices. A renewal is paid first: the signed offer proves a broken promise, but does not bring the money back. The registrar cannot take back or shorten a name whose line is final.
 - **Keys.** A thief with two daily keys can end the log for ever. Paid terms still last until their end.
 - **Privacy.** Every name in the log, its first output and its end are public for ever.
 - **DNS.** A wallet that reads only BIP 353 trusts the nameserver's DNS zone for the whole answer, and most wallets will. The name changes with the domain.
@@ -52,7 +53,7 @@ Ownership rests on Bitcoin, on RGB validation and on the same rules in every ver
 | Aspect | ENS (ENSv2) | RGB Name Service |
 | --- | --- | --- |
 | Privacy | Every name and record is public | Every name is public; records stay off-chain until published |
-| Uniqueness | Ethereum consensus | First sale in one log on Bitcoin |
+| Uniqueness | Ethereum consensus | First sale in one log, in the order that Bitcoin gives |
 | Registration | [Permissionless, from $8 a year](https://ens.domains/blog/post/ensv2-eth-pricing-grace-period) | From a registrar, which sets the price and can refuse |
 | Resolution | Ethereum RPC call | DNS lookup with DNSSEC |
 
@@ -76,6 +77,6 @@ The software of the design above: the rules, the programs of the registrar, the 
 - `vendor/`: the released crates rgb-lib 0.3.0-beta.9 (MIT) and dnssec-prover 0.6.11 (MIT or Apache-2.0), each with one added patch. `patches/` holds these patches.
 - `tests/`: the acceptance list, the commands that check it and the regtest services. `scripts/`: the programs that run them, and the demo. `python3 -I scripts/accept.py --here` runs every check in the checkout, and `.github/` lets GitHub Actions run them after each push.
 
-`scripts/demo.sh` runs a registrar, two nameservers and three wallets on a test chain of its own. It sells two names, pays one of them, also without the registrar, and explains each step. It needs Docker, Rust, Python 3, `openssl` and `xxd`.
+`scripts/demo.sh` runs a registrar, two nameservers and three wallets on a test chain of its own. It sells two names, pays one of them, moves it to another owner without the registrar, and explains each step. It needs Docker, Rust, Python 3, `openssl` and `xxd`.
 
 The software runs on Bitcoin regtest only. It has no external audit.

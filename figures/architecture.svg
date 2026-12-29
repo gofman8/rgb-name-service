@@ -45,7 +45,7 @@
 <text x="220" y="92" fill="#5f5f5a">relays the encrypted</text>
 <text x="220" y="108" fill="#5f5f5a">consignment</text>
 <rect x="24" y="300" width="712" height="40" rx="8" fill="#f0efea" stroke="#b9b8ae" stroke-width="1.25"/>
-<text x="380" y="325" fill="#1f1f1f" font-size="13" text-anchor="middle">Bitcoin: each sale and renewal is a line in the public log; the name token sits on a UTXO</text>
+<text x="380" y="325" fill="#1f1f1f" font-size="13" text-anchor="middle">Bitcoin: keeps the log in order, and moves a name and its price in one transaction</text>
 <text x="196" y="168" fill="#5f5f5a" text-anchor="middle">offer, payment</text>
 <text x="380" y="168" fill="#5f5f5a" text-anchor="middle">token and record</text>
 <text x="564" y="168" fill="#5f5f5a" text-anchor="middle">TXT record</text>

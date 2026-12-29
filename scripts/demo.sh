@@ -283,7 +283,7 @@ step 'The registrar writes down the terms and the prices: 11 blocks cost 20 test
   'cp login test-dollar.rgb registrar
 mkdir registrar/wallet copy
 openssl rand -hex 16 >registrar/password
-echo "We sell a name to the first one who pays for it. A wrong payment goes back." >registrar/terms.txt
+echo "We sell a name to the first one who orders it. A wrong payment goes back." >registrar/terms.txt
 cat >registrar/settings.json <<END
 {
   "log": {
@@ -308,6 +308,8 @@ cat >registrar/settings.json <<END
     "payBlocks": 6,
     "appendBlocks": 12,
     "lowestFeeRate": 1,
+    "exchange": { "openOrders": 10, "openOrdersPerClient": 3, "payBlocks": 12, "largestTerm": 55 },
+    "promiseRenewals": true,
     "wallet": { "folder": "wallet", "seedFile": "seed", "electrum": "$ELECTRUM" },
     "copyPasswordFile": "password"
   }
@@ -396,24 +398,29 @@ rgb-names wallet assets --wallet carla' 'settled 100'
 
 step 'Anna asks for the price of the name "bakery" for 33 blocks, in test dollars.' \
   'rgb-names wallet price bakery --term 33 --currency "$ASSET" --wallet anna' 'price: 60 '
-step 'Anna buys the name and pays not more than this price.' \
+step 'Anna orders the name for not more than this price, and pays nothing yet.' \
   'rgb-names wallet buy bakery --term 33 --currency "$ASSET" --at-most 60 --fee-rate 5 --wallet anna' \
-  'the registrar accepted the payment'
-step 'Ben asks for the price of the name "flowers" in bitcoin.' \
-  'rgb-names wallet price flowers --term 33 --currency bitcoin --wallet ben' 'price: 30000 sat'
-step 'Ben buys the name and pays with bitcoin.' \
-  'rgb-names wallet buy flowers --term 33 --currency bitcoin --at-most 30000 --fee-rate 5 --wallet ben' \
-  'the registrar accepted the payment'
-step 'The registrar waits until three blocks have confirmed the payments.' 'mine 3'
+  'the registrar has time up to block'
 lines() {
   later "$1" 'grep -c "is in the network" registrar/output' "$2"
 }
-lines 'Then it writes a line into the log for each sale. With the terms that makes three lines.' 3
-step 'A line counts when two blocks have confirmed it.' 'mine 2'
-later 'The name "bakery" belongs to Anna now. It is final: the registrar cannot take it back.' \
+lines 'The registrar writes the line for "bakery" first. An empty entry behind it makes it final.' 3
+step 'A line counts when two blocks have confirmed it. It is final when the next entry has them too.' 'mine 2'
+later 'Now one transaction moves the name to Anna and 60 test dollars to the registrar. Anna signs first, the registrar last.' \
+  'rgb-names wallet advance --wallet anna' 'the registrar accepted the payment'
+step 'Two blocks confirm the transaction.' 'mine 2'
+later 'The name "bakery" belongs to Anna. The registrar cannot take it back.' \
   'rgb-names wallet advance --wallet anna
 rgb-names wallet names --wallet anna' 'final, token'
-later 'The name "flowers" works for Ben. The newest sale becomes final as soon as the next line stands in the log.' \
+step 'Ben asks for the price of the name "flowers" in bitcoin, for a payment that comes first.' \
+  'rgb-names wallet price flowers --term 33 --currency bitcoin --pay-first --wallet ben' 'price: 30000 sat'
+step 'Ben buys the name and pays at once. Until the line stands in the log, Ben has only the signed promise.' \
+  'rgb-names wallet buy flowers --term 33 --currency bitcoin --at-most 30000 --fee-rate 5 --pay-first --wallet ben' \
+  'the registrar accepted the payment'
+step 'The registrar waits until three blocks have confirmed the payment.' 'mine 3'
+lines 'Then it writes the line for "flowers", the fourth entry of the log.' 4
+step 'The line needs its two blocks.' 'mine 2'
+later 'The name "flowers" works for Ben. The newest sale becomes final as soon as the next entry stands in the log.' \
   'rgb-names wallet advance --wallet ben
 rgb-names wallet names --wallet ben' 'working, final with the next append'
 end="$(sed -n 's/^flowers: until height \([0-9]*\),.*/\1/p' result)"
@@ -441,13 +448,15 @@ rgb-names wallet assets --wallet anna' "settled $1"
 arrive 50 90
 
 title '5. Ben renews a name'
-step 'Ben asks for the price of 11 more blocks of "flowers".' \
+step 'The registrar has promised Ben the same time once more for the same price. The wallet keeps this signed promise.' \
+  'rgb-names wallet status --wallet ben' 'the registrar promised 33 more blocks for at most 30000 sat'
+step 'Ben needs only 11 more blocks and asks for their price.' \
   'rgb-names wallet price flowers --term 11 --currency bitcoin --renewal --wallet ben' 'price: 10000 sat'
 step 'Ben pays for them.' \
   'rgb-names wallet renew flowers --term 11 --currency bitcoin --at-most 10000 --fee-rate 5 --wallet ben' \
   'the registrar accepted the payment'
 step 'The payment needs its three blocks.' 'mine 3'
-lines 'The renewal is the fourth line of the log.' 4
+lines 'The renewal is the fifth entry of the log.' 5
 step 'The line needs its two blocks.' 'mine 2'
 later 'The name now ends 11 blocks later.' \
   'rgb-names wallet advance --wallet ben
@@ -462,17 +471,17 @@ step 'Carla pays the bakery again. Nobody needs the registrar for this.' \
   --server "$DNS" --anchor "$DNS_ROOT"' 'the payment is on its way'
 arrive 60 80
 balance="$(sed -n 's/.*settled \([0-9]*\),.*/\1/p' result)"
-step 'Ben takes over the bakery. The wallet of Ben writes an invoice that takes only this name.' \
-  'INVOICE="$(rgb-names wallet name invoice bakery --fee-rate 2 --wallet ben)"
-echo "$INVOICE"' 'rgb:'
-step 'Anna sends the name to this invoice.' \
-  'rgb-names wallet name sell bakery "$INVOICE" --fee-rate 2 --wallet anna' 'fee: '
-later 'The wallet of Ben accepts the name.' 'rgb-names wallet advance --wallet ben' 'bakery: the incoming transfer'
-later 'Then the wallet of Anna sends it to the Bitcoin network.' 'rgb-names wallet advance --wallet anna' \
-  'bakery: the outgoing transfer'
+step 'Anna sells the bakery to Ben for 20000 satoshis. The wallet of Anna writes a file with the name and the price.' \
+  'rgb-names wallet name offer bakery --price 20000 --currency bitcoin --out bakery-offer.json --wallet anna' \
+  'bakery-offer.json'
+step 'Ben gets the file. The wallet of Ben checks the name in the log, and signs the payment into a second file.' \
+  'rgb-names wallet name buy bakery-offer.json --at-most 20000 --fee-rate 5 --out bakery-payment.json --wallet ben' \
+  'bakery-payment.json'
+step 'Anna gets this file and signs last. One transaction moves the name and the money, or nothing moves.' \
+  'rgb-names wallet name sign bakery-payment.json --wallet anna' 'fee'
 step 'Two blocks confirm it.' 'mine 2'
 later 'The name "bakery" belongs to Ben now.' \
-  'rgb-names wallet name accept bakery --wallet ben
+  'rgb-names wallet advance --wallet ben
 rgb-names wallet names --wallet ben' 'bakery: until height'
 step 'Ben publishes the name with an invoice of the own wallet. From now on the payments go to Ben.' \
   'rgb-names wallet record publish bakery --wallet ben' 'bakery: published the record'

@@ -18,7 +18,8 @@ import cases  # noqa: E402
 LEAST = 25
 AREAS = ["check 1", "check 2", "check 3", "check 4", "check 5", "check 6",
          "reader of the log", "sale", "renewal", "link", "token", "offer", "registrar program", "signer program",
-         "offline program", "record parser", "nameserver", "resolver", "purchase by the wallet"]
+         "offline program", "record parser", "nameserver", "resolver", "purchase by the wallet", "exchange",
+         "promise to renew"]
 KEYS = {"area", "case", "check", "file"}
 LINE = re.compile(rb"^CASE ([A-Z]+-\d+ [a-z0-9-]+) (ok|FAIL)\b ?(.*)", re.M)
 

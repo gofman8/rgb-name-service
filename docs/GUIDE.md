@@ -195,7 +195,7 @@ Then write the terms, the prices and all other settings. [The settings of the sh
 cp login test-dollar.rgb registrar
 mkdir registrar/wallet copy
 openssl rand -hex 16 >registrar/password
-echo "We sell a name to the first one who pays for it. A wrong payment goes back." >registrar/terms.txt
+echo "We sell a name to the first one who orders it. A wrong payment goes back." >registrar/terms.txt
 cat >registrar/settings.json <<END
 {
   "log": {
@@ -220,12 +220,19 @@ cat >registrar/settings.json <<END
     "payBlocks": 6,
     "appendBlocks": 12,
     "lowestFeeRate": 1,
+    "exchange": { "openOrders": 10, "openOrdersPerClient": 3, "payBlocks": 12, "largestTerm": 55 },
+    "promiseRenewals": true,
     "wallet": { "folder": "wallet", "seedFile": "seed", "electrum": "$ELECTRUM" },
     "copyPasswordFile": "password"
   }
 }
 END
 ```
+
+Two lines are a choice of the shop:
+
+- `exchange` lets a buyer pay in the same transaction that hands over the name. For such an order the shop writes the name into the log before the money comes, and this costs the shop a fee. So the line also limits the open orders and their time. Without it every buyer pays first.
+- `promiseRenewals` puts a promise into each offer: the next renewal for the same time costs no more than this one.
 
 The wallet needs a little bitcoin. It pays the fees when money goes back to a buyer.
 
@@ -390,25 +397,13 @@ First ask for the price. This orders nothing and pays nothing.
 rgb-names wallet price bakery --term 33 --currency "$ASSET" --wallet anna
 ```
 
-Then buy with this price as the limit: `--at-most` is the most that the wallet pays, in units of the asset or in satoshis. The network fee comes on top. If the shop asks for more, the wallet pays nothing.
+Then order the name with this price as the limit: `--at-most` is the most that the wallet pays, in units of the asset or in satoshis. The network fee comes on top. If the shop asks for more, the wallet pays nothing.
 
 ```sh
 rgb-names wallet buy bakery --term 33 --currency "$ASSET" --at-most 60 --fee-rate 5 --wallet anna
 ```
 
-```sh
-rgb-names wallet price flowers --term 33 --currency bitcoin --wallet ben
-```
-
-```sh
-rgb-names wallet buy flowers --term 33 --currency bitcoin --at-most 30000 --fee-rate 5 --wallet ben
-```
-
-In this moment the shop has promised the name with a signature, and has taken the payment. Then come three blocks for the payment, the line in the log, and two blocks for the line:
-
-```sh
-mine 3
-```
+Nothing is paid yet. First the shop writes the name into the log, with a token that it still holds itself. An empty entry behind it makes this line final:
 
 ```sh
 grep -c "is in the network" registrar/output
@@ -418,18 +413,50 @@ grep -c "is in the network" registrar/output
 mine 2
 ```
 
+Now Anna's wallet sees the final line. It builds one transaction that moves the name to Anna and the money to the shop, and signs it. The shop signs last and sends it. So Anna cannot pay and get nothing.
+
+```sh
+rgb-names wallet advance --wallet anna
+```
+
+After two more blocks, with `mine 2` again, the name belongs to Anna:
+
 ```sh
 rgb-names wallet advance --wallet anna
 rgb-names wallet names --wallet anna
 ```
+
+- **working**: the name is yours and can be paid.
+- **final**: the registrar cannot take the sale back any more. This comes with the next entry in the log, whatever it is about.
+
+On this test chain two blocks are enough. On a real chain a wallet waits for 6 confirmations before it believes a line, or for your own number in `--confirmations` of `wallet create`.
+
+### Pay first
+
+Ben takes the other way with `--pay-first`: the wallet pays at once, and the shop writes the line afterwards. A shop can sell in this way only, or for a longer time than in the other one. Until the line stands in the log, Ben has only the signed promise of the shop. In return the 12 words alone bring this name back later.
+
+```sh
+rgb-names wallet price flowers --term 33 --currency bitcoin --pay-first --wallet ben
+```
+
+```sh
+rgb-names wallet buy flowers --term 33 --currency bitcoin --at-most 30000 --fee-rate 5 --pay-first --wallet ben
+```
+
+In this moment the shop has promised the name with a signature, and has taken the payment. It waits for three blocks:
+
+```sh
+mine 3
+```
+
+Then the shop writes the line into the log, and the line needs its two blocks. So wait until its output shows a new entry, and use `mine 2` again:
 
 ```sh
 rgb-names wallet advance --wallet ben
 rgb-names wallet names --wallet ben
 ```
 
-- **working**: the name is yours and can be paid.
-- **final**: the registrar cannot take the sale back any more. This comes with the next line in the log, whatever it is about.
+A wallet never changes from one way to the other on its own.
 
 ## Publish the name
 
@@ -470,11 +497,7 @@ rgb-names pay bakery@names.example --asset "$ASSET" --amount 10 --fee-rate 2 --w
 
 **Start this command only once for each payment.** Each start pays again.
 
-Then both wallets have to work: the one of Anna accepts the payment, and the one of Carla sends it. After one block Anna has the money.
-
-```sh
-rgb-names wallet advance --wallet anna
-```
+Then both wallets have to work. First Anna's wallet accepts the payment, with the same `wallet advance` as before. Then the one of Carla sends it, and after one block Anna has the money:
 
 ```sh
 rgb-names wallet advance --wallet carla
@@ -500,7 +523,15 @@ Take the root from the registrar, and not from the DNS or from a nameserver. On 
 
 ## Renew a name
 
-Every name ends at a block. `wallet names` shows it. The wallet does not renew by itself. A renewal has a price like a purchase, so ask for it and give it as the limit again.
+Every name ends at a block. `wallet names` shows it. The wallet does not renew by itself.
+
+With the sale, this shop has promised the next renewal: the same time once more, for no more than the same price. The wallet keeps the signed promise and shows it:
+
+```sh
+rgb-names wallet status --wallet ben
+```
+
+A renewal is paid first, and it has a price like a purchase. Ask for it and give it as the limit again. Ben needs less time than the promise is about:
 
 ```sh
 rgb-names wallet price flowers --term 11 --currency bitcoin --renewal --wallet ben
@@ -511,6 +542,8 @@ rgb-names wallet renew flowers --term 11 --currency bitcoin --at-most 10000 --fe
 ```
 
 The new blocks come behind the old end, so an early renewal loses nothing. After three blocks for the payment and two for the line in the log, `wallet names` shows the new end. Anybody can renew a name for somebody else, with the ID of its token in `--token`.
+
+If the shop asks for more than it has promised, or does not renew at all, the wallet says `the registrar broke its promise`. Nobody can force the shop, but everybody can [check the promise](#prove-a-payment).
 
 ## The registrar can disappear
 
@@ -524,34 +557,45 @@ Carla can still pay the bakery with the same commands as above.
 
 ## Pass a name on
 
-A name belongs to its token, which is an RGB asset that exists once, a UDA. Who gets the token gets the name. The buyer makes an invoice that takes only this token:
+A name belongs to its token, which is an RGB asset that exists once, a UDA. Who gets the token gets the name. Nobody needs the registrar for this.
+
+Anna sells the bakery to Ben. Anna's wallet writes the name and the price into a file:
 
 ```sh
-INVOICE="$(rgb-names wallet name invoice bakery --fee-rate 2 --wallet ben)"
-echo "$INVOICE"
+rgb-names wallet name offer bakery --price 20000 --currency bitcoin --out bakery-offer.json --wallet anna
 ```
 
-The wallet prints until when the name is paid. Agree on the price with each other: the program moves the name and not the money for it.
+This file goes to Ben, for example by mail. Ben's wallet checks the name in the log, says until when it is paid, and signs the payment into a second file:
 
 ```sh
-rgb-names wallet name sell bakery "$INVOICE" --fee-rate 2 --wallet anna
+rgb-names wallet name buy bakery-offer.json --at-most 20000 --fee-rate 5 --out bakery-payment.json --wallet ben
 ```
 
-Again both wallets have to work, first the one that gets the name:
+Nothing has moved yet. The second file goes back to Anna. Anna's wallet checks the price, signs last and sends one transaction that moves the name and the money:
 
 ```sh
-rgb-names wallet advance --wallet ben
+rgb-names wallet name sign bakery-payment.json --wallet anna
 ```
 
-After two blocks the new holder takes the name, and publishes an own invoice. The invoice of the old holder counts no more.
-
-```sh
-rgb-names wallet name accept bakery --wallet ben
-rgb-names wallet names --wallet ben
-```
+After two blocks and `wallet advance` the name belongs to Ben. The invoice of Anna counts no more, so Ben publishes an own one:
 
 ```sh
 rgb-names wallet record publish bakery --wallet ben
+```
+
+- **The two files are safe to send.** Without the signature of Anna's wallet nothing moves, and it signs only for the price of its own file.
+- **Anna can let the time pass.** `--blocks` of `wallet name offer` says how many blocks the sale is open, and 144 are normal. After them Ben's wallet uses the money for something else.
+- **Take a good `--fee-rate`.** Nobody can raise the fee of this transaction later.
+- `it has no block yet` means that Ben's money is still on its way. Anna signs the same file after the next block.
+
+A name can also go to somebody without a price. The new holder makes an invoice that takes only this token, and the old one sends the token there. Both wallets have to work, first the one that gets the name:
+
+```bash
+INVOICE="$(rgb-names wallet name invoice garden --fee-rate 2 --wallet ben)"
+rgb-names wallet name sell garden "$INVOICE" --fee-rate 2 --wallet anna
+rgb-names wallet advance --wallet ben
+rgb-names wallet advance --wallet anna
+rgb-names wallet name accept garden --wallet ben
 ```
 
 ## If something goes wrong
@@ -662,8 +706,10 @@ rgb-names-registrar refill --folder registrar --coin "$TRANSACTION:0"
 
 ### A payment goes wrong
 
-- **The wallet pays only an answer of the shop that it has checked.** If the shop refuses the payment, the wallet says `refused` with a word, and the money is free again. `young-history` means that your units have moved a short time ago: wait for some blocks and buy again. `late` means that the time to pay is over. `taken` means that the name has another buyer.
-- **A payment that comes too late goes back by itself.** The shop sends it to the wallet that paid. From bitcoin it takes the fee of this transaction off. The wallet then says how much the shop paid back, and how much of the payment is missing.
+- **The wallet pays only an answer of the shop that it has checked.** If the shop refuses the order or the payment, the wallet says `refuses` or `refused` with a word, and the money is free. `late` means that the time to pay is over. `taken` means that the name has another buyer. `open-orders` means that too many names wait for their payment, so try again later. `in-stock` with a number means that the shop sells this name only for so many blocks or more. `exchange` means that the shop sells only with `--pay-first`.
+- **Money that has just arrived** has to rest for some blocks before a shop takes it. The wallet says `the units of the payment moved a short time ago`, keeps the payment, and hands it in again.
+- **In an exchange no money can get lost,** because it moves only together with the name. If the shop never signs, the money is free again after the last block for the payment.
+- **A payment that comes first, and too late, goes back by itself.** The shop sends it to the wallet that paid. From bitcoin it takes the fee of this transaction off. The wallet then says how much the shop paid back, and how much of the payment is missing.
 - **Money without an order stays where it is.** Never send money by hand to an address of the shop. Always use `wallet buy` or `wallet renew`.
 - **An order that is not paid** ends with `give-up`. A payment of `wallet send` without a block comes back with `take-back`:
 
@@ -696,7 +742,7 @@ openssl rand -hex 16 >ben-password
 rgb-names wallet backup --out ben.backup --password-file ben-password --wallet ben
 ```
 
-- The words alone bring back the bitcoin and each name that this wallet has bought from the registrar and never moved. They do not bring back test dollars, or a name from another person.
+- The words alone bring back the bitcoin, and each name that this wallet has bought with `--pay-first` and never moved. They do not bring back test dollars, or a name that has moved to this wallet: from an exchange with the shop or from another person.
 - The file does not hold the words. You need both, and the password.
 - **Only the newest file is good.** The wallet says `an asset moved, so make a new backup file` each time when the old one is out of date.
 
@@ -719,7 +765,7 @@ rgb-names wallet accept-loss --wallet ben
 
 ## Prove a payment
 
-Anna can prove to everybody what the registrar has promised and what Anna has paid. This also works after the registrar has disappeared.
+Anna can prove to everybody what the registrar has promised and what Anna has paid. This matters for a payment that came first, and for a promise to renew. It also works after the registrar has disappeared.
 
 ```sh
 rgb-names wallet payment proof bakery --out payment.json --wallet anna
@@ -732,7 +778,7 @@ rgb-names wallet payment check payment.json --network regtest --root-id "$ROOT_I
   --core "$NODE" --core-login login --nameserver "http://$NAMESERVER_1" --nameserver "http://$NAMESERVER_2"
 ```
 
-The last line says if the registrar has kept the promise: the entry `stands in the log`, `waits`, or is `missing`.
+The line `entry` says if the registrar has kept the promise: the entry `stands in the log`, `waits`, or is `missing`. The line `renewal` shows a promise to renew, and from which block on it counts. With `--registrar` and the address of the shop the program also asks the shop for this renewal, and says if the shop keeps its promise.
 
 ## When a name ends
 
@@ -749,11 +795,7 @@ END="$(sed -n "s/^end of the name: block \([0-9]*\);.*/\1/p" answer)"
 mine "$((END + 1 - $(bitcoin-cli getblockcount)))"
 ```
 
-After this block nobody can pay the name any more, and the program refuses with `the term of the name has ended`. The grace period starts. In this time only a renewal can save the name. After it everybody can buy the name.
-
-```sh
-rgb-names wallet status --wallet ben
-```
+After this block nobody can pay the name any more, and the program refuses with `the term of the name has ended`. The grace period starts, and `wallet status` shows it. In this time only a renewal can save the name. After it everybody can buy the name.
 
 ## All settings
 
@@ -782,9 +824,10 @@ They stand in `spec/regtest.json`. All times are in blocks. `spec/recommended.js
 | `keys` | The public keys of the present log: three as `daily` and three as `offline`, in the order of `new-log` |
 | `keyFile` | The file with the secret key of this signer, 64 digits |
 | `highestFeeRate` | The signer refuses a line that would pay more satoshis for each virtual byte |
+| `confirmationDepth` | A line counts for this program after so many blocks. Without it 6, and on a test chain the smallest number of the rules. All other programs of this guide have the same setting |
 | `listen` | The address of this program, only on its own computer |
 
-The folder of an offline key has only `network`, `root` and `keyFile`.
+The folder of an offline key has only `network`, `root` and `keyFile`, and `confirmationDepth` if you want.
 
 ### The settings of the shop
 
@@ -796,6 +839,7 @@ The folder of an offline key has only `network`, `root` and `keyFile`.
 | `signers` | The addresses of the two signers |
 | `nameservers` | The addresses of at least two nameservers |
 | `feeRate` | A line pays so many satoshis for each virtual byte. With 2, a line costs about 430 satoshis |
+| `confirmationDepth` | As for a signer |
 | `copy` | A folder on another disk, which gets a copy of everything important. You can leave it out |
 
 `sales` is for the sale:
@@ -815,6 +859,8 @@ The folder of an offline key has only `network`, `root` and `keyFile`.
 | `payBlocks` | A buyer has so many blocks to pay |
 | `appendBlocks` | The shop has so many blocks to write the line. After them the money goes back. It must be more than `confirmations` and one, and at most 144 |
 | `lowestFeeRate` | The shop refuses a payment with fewer satoshis for each virtual byte |
+| `exchange` | The shop hands over the name and takes the money in one transaction. Without it every buyer pays first. `openOrders` names can wait for their payment, and `openOrdersPerClient` of them for one address of a client. A buyer has `payBlocks` blocks after the last block for the line. `largestTerm` is the longest time of such a sale in blocks |
+| `promiseRenewals` | With `true` each offer promises the next renewal for the same time and no higher price. The shop keeps such a promise also after a change of its prices |
 | `wallet` | The wallet of the shop: its `folder`, its 12 words in `seedFile`, and the Electrum server in `electrum` |
 | `copyPasswordFile` | The password for the wallet in the copy. It stands here only together with `copy` |
 
@@ -833,6 +879,7 @@ The folder of an offline key has only `network`, `root` and `keyFile`.
 | `dns` | The DNS server of the domain as `server`, and `keyFile` with its key as `hmac-sha256:NAME:SECRET` | no DNS |
 | `mirrorOf` | Copy the nameserver with this `url`, and ask it every `pollSeconds` | no copy, 60 |
 | `pollSeconds` | Seconds between two looks for a new block | 10 |
+| `confirmationDepth` | A line of the log counts after so many blocks | 6, and on a test chain the smallest number of the rules |
 | `compareSeconds` | Seconds between two comparisons of the DNS with the database | 3600 |
 | `unknownSeconds` | Without a Bitcoin node the names leave the DNS after so many seconds | 86400 |
 | `lists` | Show the list of all names to everybody. A mirror needs it | `false` |
@@ -881,5 +928,6 @@ An address in the next table is one IPv4 address, or one IPv6 network.
 | `--rgb-proxy` | The mailbox for assets. Without it the wallet cannot send or get one |
 | `--nameserver` | A nameserver. Repeat it for each one. A purchase needs two |
 | `--chain` | A server of another chain, for an asset that is locked there |
+| `--confirmations` | A line of the log counts for this wallet after so many blocks. Without it 6, and on a test chain the smallest number of the rules. `rgb-names resolve`, `rgb-names pay` and `rgb-names wallet payment check` take it too |
 | `--seed` | A file with 12 words. Without it `wallet create` makes new ones |
 | `--backup`, `--password-file` | Only for `wallet restore`: the backup file and the file with its password |
