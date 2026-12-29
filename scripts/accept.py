@@ -24,8 +24,8 @@ import sys
 import time
 from pathlib import Path
 
-BRANCH = "operator-log"
-# The branch starts at this commit, which has a list already: the days count from the first later commit of the list.
+BRANCH = "main"
+# The list of this design comes behind this commit, which has a list already: the days count from the first later commit of the list.
 BASE = "dde52236556d01ec43061576ef9374f4ea5b837a"
 LIST = "tests/acceptance.tsv"
 COMMANDS = "tests/commands.tsv"
