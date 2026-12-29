@@ -15,7 +15,7 @@ There are also free names. A free name is a public key, a long word that nobody 
 
 The demo starts everything else: two Bitcoin nodes, an Electrum server, which shows a wallet its coins, an RGB proxy, which is a mailbox between two wallets, and a DNS server.
 
-There are two programs. `rgb-names` is for people with names, for payers and for publishers. `rgb-names-operator` is for the operator. Each command explains its arguments with `--help`.
+There are two programs. `rgb-names` is for people with names, for payers and for publishers. `rgb-names-operator` is for the operator. In the words of DNS, the operator is the registrar, who sells names, and a publisher is a nameserver, which answers for them. Each command explains its arguments with `--help`.
 
 ### Your own Bitcoin node
 
