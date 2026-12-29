@@ -236,7 +236,7 @@ mod tests {
             record_keys: vec![7],
             texts: vec!["a text".into()],
             invoices: vec![invoice.clone()],
-            kept_by: ["a publisher".to_owned()].into(),
+            kept_by: ["a nameserver".to_owned()].into(),
             looked: NOW,
             ..Record::default()
         };
@@ -269,10 +269,10 @@ mod tests {
                 electrum: "127.0.0.1:1".into(),
                 trust_electrum: true,
                 core: None,
-                operator: None,
+                registrar: None,
                 chains: [].into(),
                 rgb_proxy: None,
-                publishers: vec![],
+                nameservers: vec![],
             };
             Files { folder: tempfile::tempdir().expect("a folder"), settings }
         }

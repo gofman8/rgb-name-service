@@ -11,7 +11,7 @@ use rgb_names::audit_log::{Limits, Line, Rules};
 use rgb_names::token::token_genesis;
 use rgb_names_check::{equal, holds};
 use rgb_names_testkit::{
-    Files, Form, NETWORK, Operator, Takes, TestKeys, entry, first_coin, hash, regtest_rules, renewal, sale, word,
+    Files, Form, NETWORK, Registrar, Takes, TestKeys, entry, first_coin, hash, regtest_rules, renewal, sale, word,
 };
 use rgbstd::Operation;
 use rgbstd::containers::SpvProof;
@@ -24,25 +24,25 @@ fn sells(name: &str, token: u64) -> [Vec<u8>; 1] {
     [entry(&[sale(name, token, END)])]
 }
 
-/// An operator that sold `alice` with token 1 and then `bob` with token 2, both with the confirmation depth.
-fn operator_with(depth: u8) -> Operator {
-    let mut operator = Operator::new(regtest_rules(depth), START - 1);
-    operator.append(&sells("alice", 1));
-    operator.append(&sells("bob", 2));
-    operator.chain.mine_to(START + u32::from(depth));
-    operator
+/// A registrar that sold `alice` with token 1 and then `bob` with token 2, both with the confirmation depth.
+fn registrar_with(depth: u8) -> Registrar {
+    let mut registrar = Registrar::new(regtest_rules(depth), START - 1);
+    registrar.append(&sells("alice", 1));
+    registrar.append(&sells("bob", 2));
+    registrar.chain.mine_to(START + u32::from(depth));
+    registrar
 }
 
-fn operator() -> Operator {
-    operator_with(2)
+fn registrar() -> Registrar {
+    registrar_with(2)
 }
 
 /// The number of links that count, the number of appends that count, and the answers for the four names.
 type Found = (usize, usize, [String; 4]);
 
-fn look(operator: &Operator) -> Found {
-    let names = operator.names();
-    (names.links, names.all, operator.answers(NAMES))
+fn look(registrar: &Registrar) -> Found {
+    let names = registrar.names();
+    (names.links, names.all, registrar.answers(NAMES))
 }
 
 fn found(links: usize, all: usize, answers: [&str; 4]) -> Found {
@@ -50,34 +50,34 @@ fn found(links: usize, all: usize, answers: [&str; 4]) -> Found {
 }
 
 /// The last log sells `carol` with token 3 in a block with a second one behind it, and then the answers.
-fn sell_carol(operator: &mut Operator) -> Found {
-    operator.append(&sells("carol", 3));
-    operator.chain.mine();
-    look(operator)
+fn sell_carol(registrar: &mut Registrar) -> Found {
+    registrar.append(&sells("carol", 3));
+    registrar.chain.mine();
+    look(registrar)
 }
 
 /// A transaction that spends the last log coin and looks like an append. The file does not show its operation.
-fn unreadable(operator: &mut Operator) {
-    let tx = operator.write(&sells("dave", 4), &Form::default());
-    operator.mine(&tx);
-    operator.lose();
-    operator.others.push(tx);
+fn unreadable(registrar: &mut Registrar) {
+    let tx = registrar.write(&sells("dave", 4), &Form::default());
+    registrar.mine(&tx);
+    registrar.lose();
+    registrar.others.push(tx);
 }
 
 /// A payment that spends the last log coin and is no append.
-fn wrong_payment(operator: &mut Operator) {
-    let coin = operator.log().log_coin;
-    let tx = operator.pay(&[coin], &ScriptBuf::new());
-    operator.mine(&tx);
+fn wrong_payment(registrar: &mut Registrar) {
+    let coin = registrar.log().log_coin;
+    let tx = registrar.pay(&[coin], &ScriptBuf::new());
+    registrar.mine(&tx);
 }
 
 #[test]
 fn a_link_with_the_append_right_drops_nothing() {
-    let mut kept = operator();
+    let mut kept = registrar();
     kept.link(Takes::Right);
     let fact = "2 appends in front of the link and 1 behind it count";
     equal("REQ-36", "last-append-stays", sell_carol(&mut kept), found(1, 3, ["1", "2", "3", "free"]), fact);
-    let mut empty = Operator::new(regtest_rules(2), START - 1);
+    let mut empty = Registrar::new(regtest_rules(2), START - 1);
     empty.link(Takes::Right);
     let fact = "the first log has no append, and 1 append behind the link counts";
     let expected = found(1, 1, ["free", "free", "3", "free"]);
@@ -87,27 +87,27 @@ fn a_link_with_the_append_right_drops_nothing() {
 #[test]
 fn a_link_without_the_append_right_drops_one_append() {
     // the third append sells dave, and the link spends its output 1
-    let dropped = |third: &dyn Fn(&mut Operator)| {
-        let mut operator = operator();
-        third(&mut operator);
-        operator.chain.mine();
-        let before = look(&operator);
-        operator.link(Takes::Coin);
-        (before, sell_carol(&mut operator))
+    let dropped = |third: &dyn Fn(&mut Registrar)| {
+        let mut registrar = registrar();
+        third(&mut registrar);
+        registrar.chain.mine();
+        let before = look(&registrar);
+        registrar.link(Takes::Coin);
+        (before, sell_carol(&mut registrar))
     };
     let after = found(1, 3, ["1", "2", "3", "free"]);
     let waits = found(0, 2, ["1", "2", "not proven", "not proven"]);
-    let no_entry = dropped(&|operator| {
-        let tx = operator.write(&[], &Form::default());
-        operator.mine(&tx);
-        operator.others.push(tx);
+    let no_entry = dropped(&|registrar| {
+        let tx = registrar.write(&[], &Form::default());
+        registrar.mine(&tx);
+        registrar.others.push(tx);
     });
     let fact = "RGB refuses the third append: carol is not proven before the link and sold behind it";
     equal("REQ-37", "unreadable-append-dropped", no_entry, (waits.clone(), after.clone()), fact);
     let fact = "the same with a transaction whose operation no file shows";
     equal("REQ-37", "append-that-nobody-shows-dropped", dropped(&unreadable), (waits, after.clone()), fact);
-    let good = dropped(&|operator| {
-        operator.append(&sells("dave", 4));
+    let good = dropped(&|registrar| {
+        registrar.append(&sells("dave", 4));
     });
     let fact = "dave is held before the link and free behind it";
     let expected = (found(0, 3, ["1", "2", "free", "4"]), after);
@@ -119,7 +119,7 @@ fn a_link_without_the_append_right_drops_one_append() {
 
 #[test]
 fn a_link_repairs_a_log_behind_a_wrong_payment() {
-    let mut behind = operator();
+    let mut behind = registrar();
     wrong_payment(&mut behind);
     let before = look(&behind);
     behind.link(Takes::Nothing);
@@ -132,7 +132,7 @@ fn a_link_repairs_a_log_behind_a_wrong_payment() {
     let whole = found(1, 3, ["1", "2", "3", "free"]);
     let fact = "the link has a later block than the payment";
     equal("REQ-38", "link-behind-the-payment", sell_carol(&mut behind), whole.clone(), fact);
-    let mut before = operator();
+    let mut before = registrar();
     let coin = before.log().log_coin;
     before.link(Takes::Nothing);
     let alone = sell_carol(&mut before);
@@ -145,9 +145,9 @@ fn a_link_repairs_a_log_behind_a_wrong_payment() {
 
     // the first log has no append, so a link that only spends its coin fits no case
     let empty = [Takes::Right, Takes::Coin].map(|takes| {
-        let mut operator = Operator::new(regtest_rules(2), START - 1);
-        operator.link(takes);
-        sell_carol(&mut operator)
+        let mut registrar = Registrar::new(regtest_rules(2), START - 1);
+        registrar.link(takes);
+        sell_carol(&mut registrar)
     });
     let expected = [found(1, 1, ["free", "free", "3", "free"]), found(0, 0, ["not proven"; 4])];
     let fact = "a link that spends the first log coin counts with the append right, and without it nothing counts";
@@ -157,19 +157,19 @@ fn a_link_repairs_a_log_behind_a_wrong_payment() {
 #[test]
 fn a_link_that_fits_no_case_changes_nothing() {
     let pays = |own_address: bool| {
-        let mut operator = operator();
-        unreadable(&mut operator);
-        let next = operator.new_log(&{ operator.rules });
-        let to = own_address.then(|| operator.log().address());
-        let tx = operator.write_link(next, Takes::Coin, &Form { to, ..Form::default() });
-        operator.mine(&tx);
-        sell_carol(&mut operator)
+        let mut registrar = registrar();
+        unreadable(&mut registrar);
+        let next = registrar.new_log(&{ registrar.rules });
+        let to = own_address.then(|| registrar.log().address());
+        let tx = registrar.write_link(next, Takes::Coin, &Form { to, ..Form::default() });
+        registrar.mine(&tx);
+        sell_carol(&mut registrar)
     };
     let expected = [found(1, 3, ["1", "2", "3", "free"]), found(0, 2, ["1", "2", "not proven", "not proven"])];
     let fact = "the same link counts if its output 1 pays another address, and not with the log address";
     equal("REQ-39", "link-that-pays-the-log-address-changes-nothing", [pays(false), pays(true)], expected, fact);
 
-    let mut beside = operator();
+    let mut beside = registrar();
     let before = look(&beside);
     beside.link(Takes::Nothing);
     let after = sell_carol(&mut beside);
@@ -188,34 +188,34 @@ fn every_transaction_of_a_link_stands_in_the_chain() {
     const DEPTH: u8 = 6;
     // the next log sells carol. `tx` is the transaction that is missing or young
     let linked = |takes: Takes, moves: bool, pays: bool, missing: &str| {
-        let mut operator = operator_with(DEPTH);
+        let mut registrar = registrar_with(DEPTH);
         let mut late = vec![];
-        let mut finish = |operator: &mut Operator, name: &str, tx: &bitcoin::Transaction| {
+        let mut finish = |registrar: &mut Registrar, name: &str, tx: &bitcoin::Transaction| {
             if name == missing {
                 late.push(tx.clone());
             } else {
-                operator.mine(tx);
+                registrar.mine(tx);
             }
         };
-        let coin = operator.log().log_coin;
+        let coin = registrar.log().log_coin;
         if pays {
-            let tx = operator.pay(&[coin], &ScriptBuf::new());
-            finish(&mut operator, "payment", &tx);
+            let tx = registrar.pay(&[coin], &ScriptBuf::new());
+            finish(&mut registrar, "payment", &tx);
         }
         if moves {
-            let to = operator.link_coin();
-            let tx = operator.write_move(Some(to), &Form::default());
-            finish(&mut operator, "move", &tx);
+            let to = registrar.link_coin();
+            let tx = registrar.write_move(Some(to), &Form::default());
+            finish(&mut registrar, "move", &tx);
         }
-        let next = operator.new_log(&{ operator.rules });
-        let tx = operator.write_link(next, takes, &Form::default());
-        finish(&mut operator, "link", &tx);
-        operator.append(&sells("carol", 3));
-        operator.append(&[entry(&[Line::Key([5; 32])])]);
-        operator.chain.mine_to(START + 25);
-        (operator, late)
+        let next = registrar.new_log(&{ registrar.rules });
+        let tx = registrar.write_link(next, takes, &Form::default());
+        finish(&mut registrar, "link", &tx);
+        registrar.append(&sells("carol", 3));
+        registrar.append(&[entry(&[Line::Key([5; 32])])]);
+        registrar.chain.mine_to(START + 25);
+        (registrar, late)
     };
-    let short = |operator: &Operator| (operator.names().links, operator.answers(["carol"])[0].clone());
+    let short = |registrar: &Registrar| (registrar.names().links, registrar.answers(["carol"])[0].clone());
     let (all, _) = linked(Takes::Nothing, true, true, "");
     let fact = "a link behind a move and a wrong payment, and carol is sold behind it";
     equal("REQ-40", "confirmed-link-counts", short(&all), (1, "3".into()), fact);
@@ -237,14 +237,14 @@ fn every_transaction_of_a_link_stands_in_the_chain() {
         ("appends-behind-a-young-link-wait", Takes::Right, true, "move"),
         ("appends-behind-a-young-payment-wait", Takes::Nothing, false, "payment"),
     ] {
-        let (mut operator, late) = linked(takes, moves, missing == "payment", missing);
-        operator.mine(&late[0]);
+        let (mut registrar, late) = linked(takes, moves, missing == "payment", missing);
+        registrar.mine(&late[0]);
         let says: Vec<_> = (1..=DEPTH)
             .map(|confirmations| {
                 if confirmations > 1 {
-                    operator.chain.mine();
+                    registrar.chain.mine();
                 }
-                short(&operator).1
+                short(&registrar).1
             })
             .collect();
         let expected = [vec!["pending"; 5], vec!["3"]].concat().into_iter().map(str::to_owned).collect();
@@ -255,29 +255,29 @@ fn every_transaction_of_a_link_stands_in_the_chain() {
 
 #[test]
 fn the_next_log_has_the_same_rules_and_is_new() {
-    let to = |change: &dyn Fn(&mut Operator) -> Rules| {
-        let mut operator = operator();
-        let rules = change(&mut operator);
-        let next = operator.new_log(&rules);
-        let tx = operator.write_link(next, Takes::Right, &Form::default());
-        operator.mine(&tx);
-        operator
+    let to = |change: &dyn Fn(&mut Registrar) -> Rules| {
+        let mut registrar = registrar();
+        let rules = change(&mut registrar);
+        let next = registrar.new_log(&rules);
+        let tx = registrar.write_link(next, Takes::Right, &Form::default());
+        registrar.mine(&tx);
+        registrar
     };
     let whole = found(1, 3, ["1", "2", "3", "free"]);
-    let mut same = to(&|operator| operator.rules);
+    let mut same = to(&|registrar| registrar.rules);
     equal("REQ-41", "same-rules-ok", sell_carol(&mut same), whole.clone(), "91 equal bytes in both rules fields");
-    let mut other = to(&|operator| {
-        operator.keys = TestKeys::new([11, 12, 13], [14, 15, 16]);
-        operator.rules
+    let mut other = to(&|registrar| {
+        registrar.keys = TestKeys::new([11, 12, 13], [14, 15, 16]);
+        registrar.rules
     });
     assert_ne!(other.logs[0].address(), other.logs[1].address());
     equal("REQ-41", "other-log-address-ok", sell_carol(&mut other), whole, "six other keys in the next log");
 
     // the answers behind the link, at the end of the terms and one block later
-    let ends = |mut operator: Operator| {
-        let now = sell_carol(&mut operator);
-        let later = [END, END + 1].map(|height| word(operator.says_at(height, "bob")));
-        assert_eq!((operator.names().log, operator.names().coin), (None, None));
+    let ends = |mut registrar: Registrar| {
+        let now = sell_carol(&mut registrar);
+        let later = [END, END + 1].map(|height| word(registrar.says_at(height, "bob")));
+        assert_eq!((registrar.names().log, registrar.names().coin), (None, None));
         (now, later)
     };
     let expected = (found(1, 2, ["1", "2", "not proven", "not proven"]), ["2", "not proven"].map(str::to_owned));
@@ -287,8 +287,8 @@ fn the_next_log_has_the_same_rules_and_is_new() {
         |rules| rules.offer_key = rgb_names_testkit::public_key(9),
     ];
     let found_all = changes.map(|change| {
-        ends(to(&|operator| {
-            let mut rules = operator.rules;
+        ends(to(&|registrar| {
+            let mut rules = registrar.rules;
             change(&mut rules);
             rules
         }))
@@ -296,13 +296,13 @@ fn the_next_log_has_the_same_rules_and_is_new() {
     let fact = "with another grace period, depth or offer key: bob is held until 1040, and carol is not proven";
     equal("REQ-41", "other-rules-end-the-list", found_all, [(); 3].map(|()| expected.clone()), fact);
 
-    let mut own = operator();
+    let mut own = registrar();
     let itself = own.log().clone();
     let tx = own.write_link(itself, Takes::Right, &Form::default());
     own.mine(&tx);
     own.logs.pop();
     own.chain.mine();
-    let mut circle = to(&|operator| operator.rules);
+    let mut circle = to(&|registrar| registrar.rules);
     let first = circle.logs[0].clone();
     let tx = circle.write_link(first, Takes::Right, &Form::default());
     circle.mine(&tx);
@@ -316,57 +316,57 @@ fn the_next_log_has_the_same_rules_and_is_new() {
 
 #[test]
 fn everything_goes_on_behind_a_link() {
-    let mut operator = operator();
-    let root = operator.root();
+    let mut registrar = registrar();
+    let root = registrar.root();
     let settings = entry(&[Line::Settings { term: 20, grace: 5, terms: [9; 32] }]);
-    operator.append_at(START + 10, &[settings, entry(&[Line::Key([5; 32])])]);
-    operator.link(Takes::Right);
-    let next = operator.log().id();
-    let held = |operator: &Operator, name: &str| operator.names().later.names[name.as_bytes()];
+    registrar.append_at(START + 10, &[settings, entry(&[Line::Key([5; 32])])]);
+    registrar.link(Takes::Right);
+    let next = registrar.log().id();
+    let held = |registrar: &Registrar, name: &str| registrar.names().later.names[name.as_bytes()];
     // the lock time of the first append of the next log lies before the height of the last append
     let lock = Some(LockTime::from_height(START + 2).unwrap());
     let lines = [sale("carol", 3, u32::MAX), sale("bob", 9, END)];
-    let tx = operator.write(&[entry(&lines)], &Form { lock, ..Form::default() });
-    operator.mine(&tx);
-    let carol = held(&operator, "carol");
+    let tx = registrar.write(&[entry(&lines)], &Form { lock, ..Form::default() });
+    registrar.mine(&tx);
+    let carol = held(&registrar, "carol");
     let fact = "the lock time 1002 behind an append with the height 1010";
-    equal("REQ-42", "heights-go-on", operator.names().later.height, START + 10, fact);
+    equal("REQ-42", "heights-go-on", registrar.names().later.height, START + 10, fact);
     let fact = "20 blocks of term and 5 blocks of grace from a line of the first log";
     equal("REQ-42", "settings-go-on", (carol.end, carol.last), (START + 30, u64::from(START + 35)), fact);
-    let bob = held(&operator, "bob");
+    let bob = held(&registrar, "bob");
     let fact = "a second sale of bob in the next log has no effect";
     equal("REQ-42", "terms-go-on", (bob.first, bob.end), (first_coin(2), END), fact);
-    equal("REQ-42", "offer-key-goes-on", operator.names().key, [5; 32], "the key line stands in the first log");
-    operator.append_at(START + 25, &[entry(&[renewal(root, "alice", 1, END + 5)])]);
-    let alice = held(&operator, "alice");
+    equal("REQ-42", "offer-key-goes-on", registrar.names().key, [5; 32], "the key line stands in the first log");
+    registrar.append_at(START + 25, &[entry(&[renewal(root, "alice", 1, END + 5)])]);
+    let alice = held(&registrar, "alice");
     let fact = "a renewal in the next log with the ID of the token from the first log";
     equal("REQ-42", "renewal-with-the-same-token", (alice.first, alice.end), (first_coin(1), END + 5), fact);
     let token_of = |id: rgbstd::ContractId| {
         token_genesis(&id.to_byte_array(), NETWORK, "carol", &first_coin(3)).unwrap().contract_id()
     };
-    let token = operator.names().token(b"carol", &carol).unwrap();
+    let token = registrar.names().token(b"carol", &carol).unwrap();
     let is_first = token == token_of(root) && token != token_of(next);
     holds("REQ-42", "token-names-the-first-root", is_first, format!("{token} has the root ID of the first log"));
 }
 
 #[test]
 fn a_move_changes_no_answer() {
-    let mut operator = operator();
-    let before = look(&operator);
+    let mut registrar = registrar();
+    let before = look(&registrar);
     let moves = [false, true].map(|outside| {
-        let to = outside.then(|| operator.link_coin());
-        let tx = operator.write_move(to, &Form::default());
-        operator.mine(&tx);
-        look(&operator)
+        let to = outside.then(|| registrar.link_coin());
+        let tx = registrar.write_move(to, &Form::default());
+        registrar.mine(&tx);
+        look(&registrar)
     });
     let fact = "a move to the own output 1 and one to a coin of another transaction";
     equal("REQ-43", "move-changes-no-answer", moves, [before.clone(), before], fact);
     let linked = found(1, 3, ["1", "2", "3", "free"]);
-    let mut after = operator.clone();
+    let mut after = registrar.clone();
     after.link(Takes::Right);
     equal("REQ-43", "link-after-a-move", sell_carol(&mut after), linked.clone(), "a link from the new link coin");
 
-    let mut both = operator.clone();
+    let mut both = registrar.clone();
     let (log, to, next) = (both.log().clone(), both.link_coin(), both.new_log(&{ both.rules }));
     let steps = [Step::Move(Some(to)), Step::Link { next: next.id(), takes_append_right: true }];
     let address = next.keys.public().link_address();
@@ -376,7 +376,7 @@ fn a_move_changes_no_answer() {
     let fact = "2 operations in 1 transaction";
     equal("REQ-43", "move-and-link-in-one-transaction", sell_carol(&mut both), linked, fact);
 
-    let mut beside = operator.clone();
+    let mut beside = registrar.clone();
     let (log, to, entries) = (beside.log().clone(), beside.link_coin(), sells("dave", 4));
     let form = Form { lock: Some(beside.lock()), ..Form::default() };
     let steps = [Step::Move(Some(to)), Step::Append(&entries)];
@@ -388,7 +388,7 @@ fn a_move_changes_no_answer() {
     equal("REQ-43", "move-in-the-transaction-of-an-append", sell_carol(&mut beside), expected, fact);
 
     // behind the move a link drops the sale of bob, and the next log sells bob to somebody else
-    let mut resold = operator;
+    let mut resold = registrar;
     resold.link(Takes::Coin);
     resold.append(&sells("bob", 6));
     resold.chain.mine();
@@ -402,15 +402,15 @@ fn a_move_changes_no_answer() {
 
 #[test]
 fn a_link_drops_no_two_transactions() {
-    let linked = |second: Option<fn(&mut Operator)>, takes: Takes| {
-        let mut operator = operator();
-        unreadable(&mut operator);
+    let linked = |second: Option<fn(&mut Registrar)>, takes: Takes| {
+        let mut registrar = registrar();
+        unreadable(&mut registrar);
         if let Some(second) = second {
-            second(&mut operator);
+            second(&mut registrar);
         }
-        operator.link(takes);
-        let now = sell_carol(&mut operator);
-        (now, [END, END + 1].map(|height| word(operator.says_at(height, "bob"))))
+        registrar.link(takes);
+        let now = sell_carol(&mut registrar);
+        (now, [END, END + 1].map(|height| word(registrar.says_at(height, "bob"))))
     };
     let (one, _) = linked(None, Takes::Coin);
     assert_eq!(one, found(1, 3, ["1", "2", "3", "free"]));
@@ -430,36 +430,36 @@ fn a_link_drops_no_two_transactions() {
 
 #[test]
 fn a_log_goes_on_without_its_link_coin() {
-    let mut operator = operator();
-    let coin = operator.log().link_coin;
-    let tx = operator.pay(&[coin], &ScriptBuf::new());
-    operator.mine(&tx);
+    let mut registrar = registrar();
+    let coin = registrar.log().link_coin;
+    let tx = registrar.pay(&[coin], &ScriptBuf::new());
+    registrar.mine(&tx);
     let fact = "an append behind the payment that spent the link coin sells carol";
-    equal("REQ-45", "log-goes-on", sell_carol(&mut operator), found(0, 3, ["1", "2", "3", "free"]), fact);
+    equal("REQ-45", "log-goes-on", sell_carol(&mut registrar), found(0, 3, ["1", "2", "3", "free"]), fact);
 }
 
 #[test]
 fn every_transaction_has_a_good_block_proof() {
     /// In front of the transaction the block has a coinbase transaction and so many others: it is the fifth of 5.
     const UNKNOWN: usize = 3;
-    let mut operator = operator();
-    let coin = operator.log().log_coin;
-    let payment = operator.pay(&[coin], &ScriptBuf::new());
-    operator.mine_behind(UNKNOWN, &payment);
-    let to = operator.link_coin();
-    let moved = operator.write_move(Some(to), &Form::default());
-    operator.mine_behind(UNKNOWN, &moved);
-    let next = operator.new_log(&{ operator.rules });
-    let link = operator.write_link(next, Takes::Nothing, &Form::default());
-    operator.mine_behind(UNKNOWN, &link);
-    let last = operator.write(&sells("dave", 4), &Form::default());
-    operator.mine_behind(UNKNOWN, &last);
-    operator.chain.mine();
-    let whole = operator.files();
+    let mut registrar = registrar();
+    let coin = registrar.log().log_coin;
+    let payment = registrar.pay(&[coin], &ScriptBuf::new());
+    registrar.mine_behind(UNKNOWN, &payment);
+    let to = registrar.link_coin();
+    let moved = registrar.write_move(Some(to), &Form::default());
+    registrar.mine_behind(UNKNOWN, &moved);
+    let next = registrar.new_log(&{ registrar.rules });
+    let link = registrar.write_link(next, Takes::Nothing, &Form::default());
+    registrar.mine_behind(UNKNOWN, &link);
+    let last = registrar.write(&sells("dave", 4), &Form::default());
+    registrar.mine_behind(UNKNOWN, &last);
+    registrar.chain.mine();
+    let whole = registrar.files();
     let ids = [&payment, &moved, &link, &last].map(|tx| tx.compute_txid());
-    let proofs = ids.map(|id| operator.chain.proof(&id).unwrap());
+    let proofs = ids.map(|id| registrar.chain.proof(&id).unwrap());
     let is_fifth = proofs.iter().all(|proof| (proof.pos, proof.merkle.len()) == (4, 3));
-    let good = whole.answers(["dave"], &operator.chain)[0].clone();
+    let good = whole.answers(["dave"], &registrar.chain)[0].clone();
     let fact = "dave is sold behind a wrong payment, a move and a link, each the last of 5 transactions of its block";
     equal("REQ-49", "good-proofs-ok", (is_fifth, good), (true, "4".into()), fact);
 
@@ -467,7 +467,7 @@ fn every_transaction_has_a_good_block_proof() {
     let forged = |change: &dyn Fn(&SpvProof) -> SpvProof| {
         [0, 1, 2, 3].map(|n| {
             let files = whole.clone().with_proof(ids[n], Some(change(&proofs[n])));
-            files.answers(["dave"], &operator.chain)[0].clone()
+            files.answers(["dave"], &registrar.chain)[0].clone()
         })
     };
     let refused = ["not proven", "not proven", "not proven", "pending"].map(str::to_owned);
@@ -496,8 +496,8 @@ fn every_transaction_has_a_good_block_proof() {
     let fact = "4 transactions, each with 3 places of repeated nodes and with the positions 0, 3, 12 and 4294967295";
     equal("REQ-49", "forged-position-refused", answers, positions.map(|_| refused.clone()), fact);
 
-    assert_eq!(whole.answers(["dave", "carol"], &operator.chain), ["4", "free"]);
-    let without = |id: Txid| whole.clone().without_proof(id).answers(["dave", "carol"], &operator.chain);
+    assert_eq!(whole.answers(["dave", "carol"], &registrar.chain), ["4", "free"]);
+    let without = |id: Txid| whole.clone().without_proof(id).answers(["dave", "carol"], &registrar.chain);
     let link_alone = [ids[0], ids[1], ids[2]].map(without);
     let fact = "dave and carol without the proof of the wrong payment, of the move or of the link";
     let expected = [["not proven"; 2]; 3].map(|answers| answers.map(str::to_owned));

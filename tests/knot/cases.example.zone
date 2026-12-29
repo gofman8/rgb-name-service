@@ -1,4 +1,4 @@
-; Records that a publisher never writes. The invoice expires in the year 2100.
+; Records that a nameserver never writes. The invoice expires in the year 2100.
 $ORIGIN cases.example.
 $TTL 60
 @ SOA ns.example. hostmaster.example. 1 60 60 3600 60
@@ -13,7 +13,7 @@ mixed.user._bitcoin-payment 300 TXT "bitcoin:?lno=mixed&rgb=rgb%3A~%2F~%2F~%2Fbc
 mixed.user._bitcoin-payment 300 TXT "v=other"
 text-only.user._bitcoin-payment 300 TXT "v=other"
 address.user._bitcoin-payment 300 TXT "bitcoin:bcrt1qexample?rgb=x"
-; another name of a record: in this zone, in the zone of a publisher, and of a whole domain
+; another name of a record: in this zone, in the zone of a nameserver, and of a whole domain
 near.user._bitcoin-payment 300 CNAME mixed.user._bitcoin-payment
 far.user._bitcoin-payment 300 CNAME alice.user._bitcoin-payment.names.example.
 loop.user._bitcoin-payment 300 CNAME loop.user._bitcoin-payment

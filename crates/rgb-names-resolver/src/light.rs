@@ -1,4 +1,4 @@
-//! The light mode: the zone of the publisher and the DNSSEC chain from a root key are trusted for the whole answer.
+//! The light mode: the zone of the nameserver and the DNSSEC chain from a root key are trusted for the whole answer.
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::time::Duration;

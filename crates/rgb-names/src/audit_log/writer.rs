@@ -247,8 +247,8 @@ pub fn append(
 
 /// The link to the next log. Input 0 is the link coin. A link with the append right keeps the last append, and `coins`
 /// then holds the last log coin. Else `coins` holds output 1 of the append that the link drops, or nothing behind a
-/// wrong payment. `to` is an address of the operator. The log address of this log is refused, so it cannot be the one of
-/// a next log with the same keys.
+/// wrong payment. `to` is an address of the registrar. The log address of this log is refused, so it cannot be the one
+/// of a next log with the same keys.
 pub fn link(
     log: &Log,
     next: ContractId,

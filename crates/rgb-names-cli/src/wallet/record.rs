@@ -29,7 +29,7 @@ struct Of {
     folder: Folder,
     /// The name without a domain, or a free name of this wallet
     name: String,
-    /// Sign also if a publisher has a number far above the last one of this wallet
+    /// Sign also if a nameserver has a number far above the last one of this wallet
     #[arg(long)]
     accept_jump: bool,
 }
@@ -83,9 +83,9 @@ pub fn status(wallet: &Wallet) -> Outcome {
             None => "no record".into(),
         };
         line(format_args!("{name}: {state}"))?;
-        for (what, publishers) in [("kept by", kept_by), ("not yet at", missing)] {
-            if signed.is_some() && !publishers.is_empty() {
-                line(format_args!("{name}: {what} {}", publishers.join(", ")))?;
+        for (what, nameservers) in [("kept by", kept_by), ("not yet at", missing)] {
+            if signed.is_some() && !nameservers.is_empty() {
+                line(format_args!("{name}: {what} {}", nameservers.join(", ")))?;
             }
         }
         if let Some(end) = end {

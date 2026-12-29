@@ -1,4 +1,4 @@
-//! Reads the interface of a publisher or a mirror, and sends proofs and texts to a publisher. The answers come from a
+//! Reads the interface of a nameserver or a mirror, and sends proofs and texts to a nameserver. The answers come from a
 //! stranger, so their size and time have limits.
 use std::error::Error;
 use std::fmt;
@@ -32,23 +32,23 @@ const MAX_REASON: usize = 300;
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HttpError {
     #[error(
-        "the address of a publisher starts with https://, or with http:// on this computer, and it has no user, no \
+        "the address of a nameserver starts with https://, or with http:// on this computer, and it has no user, no \
          question mark and no slash at the end"
     )]
     Address,
-    #[error("no connection to the publisher: {0}")]
+    #[error("no connection to the nameserver: {0}")]
     Connection(String),
-    #[error("the publisher does not give a complete answer in time")]
+    #[error("the nameserver does not give a complete answer in time")]
     TimeLimit,
-    #[error("the answer of the publisher has more than {0} bytes")]
+    #[error("the answer of the nameserver has more than {0} bytes")]
     TooLong(u64),
     /// `word` is the name of the error in the interface. `wait` is the number of seconds until a new try has a sense.
-    #[error("the publisher answers with the status {status}{}", word.as_ref().map(|w| format!(" ({w})")).unwrap_or_default())]
+    #[error("the nameserver answers with the status {status}{}", word.as_ref().map(|w| format!(" ({w})")).unwrap_or_default())]
     Status { status: u16, word: Option<String>, wait: Option<u64> },
-    /// The publisher has checked an upload and refuses it. `check` is the number of the failed check.
+    /// The nameserver has checked an upload and refuses it. `check` is the number of the failed check.
     #[error("{}{reason}", check.map(|check| format!("check {check}: ")).unwrap_or_default())]
     Refused { check: Option<u8>, reason: String },
-    #[error("the publisher gives no readable document about its roots")]
+    #[error("the nameserver gives no readable document about its roots")]
     Document,
 }
 
@@ -128,7 +128,7 @@ pub enum Found {
     New(Vec<u8>),
 }
 
-/// What a publisher says about itself in its document.
+/// What a nameserver says about itself in its document.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Document {
@@ -188,7 +188,7 @@ fn in_time<T: Send + 'static>(
     }
 }
 
-/// Asks publishers and mirrors.
+/// Asks nameservers and mirrors.
 #[derive(Clone, Debug)]
 pub struct Client {
     agent: Agent,
@@ -214,7 +214,7 @@ impl Client {
         Client { agent: agent().build(), uploads, limit, upload_limit: limit }
     }
 
-    /// Ends each question after another time than an upload, which a publisher answers only after its checks.
+    /// Ends each question after another time than an upload, which a nameserver answers only after its checks.
     pub fn answers_in(self, limit: Duration) -> Self {
         Client { limit, ..self }
     }
@@ -238,12 +238,12 @@ impl Client {
         serde_json::from_slice(&json).map_err(|_| HttpError::Document)
     }
 
-    /// Sends the JSON form of the proof of a name. Ok means that the publisher keeps every text of it.
+    /// Sends the JSON form of the proof of a name. Ok means that the nameserver keeps every text of it.
     pub fn add_proof(&self, address: &Address, name: &str, proof: &str) -> Result<(), HttpError> {
         self.send("POST", &format!("{address}/v1/names/{name}"), proof)
     }
 
-    /// Sends texts for a name whose token the publisher has, or for an alias. Ok means that it keeps every text.
+    /// Sends texts for a name whose token the nameserver has, or for an alias. Ok means that it keeps every text.
     pub fn add_texts(&self, address: &Address, name: &str, texts: &[String]) -> Result<(), HttpError> {
         let texts = serde_json::json!({ "texts": texts }).to_string();
         self.send("PUT", &format!("{address}/v1/names/{name}/record"), &texts)
@@ -318,7 +318,7 @@ fn read(from: impl Read, limit: u64) -> Result<Vec<u8>, HttpError> {
     if count as u64 > limit { Err(HttpError::TooLong(limit)) } else { Ok(body) }
 }
 
-/// What the interface of a publisher says about an error.
+/// What the interface of a nameserver says about an error.
 #[derive(Default, Deserialize)]
 struct Problem {
     error: String,
@@ -366,11 +366,11 @@ mod tests {
     use crate::test_server::{TestServer, answer};
 
     #[test]
-    fn the_address_of_a_publisher() {
+    fn the_address_of_a_nameserver() {
         let read = |text: &str| text.parse::<Address>().map(|address| (address.to_string(), address.is_local()));
         for (text, is_local) in [
-            ("https://publisher.example", false),
-            ("https://publisher.example:8443/names", false),
+            ("https://nameserver.example", false),
+            ("https://nameserver.example:8443/names", false),
             ("http://127.0.0.1:8353", true),
             ("http://localhost:8353", true),
             ("http://[::1]:8353", true),
@@ -379,18 +379,18 @@ mod tests {
         ] {
             assert_eq!(read(text), Ok((text.into(), is_local)));
         }
-        assert_eq!(read("https://PUBLISHER.example"), Ok(("https://publisher.example".into(), false)));
+        assert_eq!(read("https://NAMESERVER.example"), Ok(("https://nameserver.example".into(), false)));
         for text in [
             "",
-            "publisher.example",
-            "http://publisher.example",
+            "nameserver.example",
+            "http://nameserver.example",
             "http://127.0.0.1.example",
-            "http://localhost@publisher.example",
-            "https://user@publisher.example",
-            "https://publisher.example/",
-            "https://publisher.example?a=b",
-            "https://publisher.example#a",
-            "ftp://publisher.example",
+            "http://localhost@nameserver.example",
+            "https://user@nameserver.example",
+            "https://nameserver.example/",
+            "https://nameserver.example?a=b",
+            "https://nameserver.example#a",
+            "ftp://nameserver.example",
             "file:///etc/passwd",
         ] {
             assert_eq!(read(text), Err(HttpError::Address), "{text}");
@@ -421,7 +421,7 @@ mod tests {
         let problem = br#"{"error":"too-many-requests","reason":"x"}"#;
         let many = status(429, Some("too-many-requests"), Some(7));
         assert_eq!(get(answer(429, "retry-after: 7\r\n", problem)), Err(many.clone()));
-        assert_eq!(many.to_string(), "the publisher answers with the status 429 (too-many-requests)");
+        assert_eq!(many.to_string(), "the nameserver answers with the status 429 (too-many-requests)");
         assert_eq!(get(answer(500, "", b"{\"error\":\"\x1b[2J\"}")), Err(status(500, None, None)));
 
         let silent = TestServer::new(|_| {
@@ -512,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn the_document_of_a_publisher() {
+    fn the_document_of_a_nameserver() {
         let read = |json: String| {
             let server = TestServer::new(move |_| answer(200, "", json.as_bytes()));
             Client::default().document(&server.address())

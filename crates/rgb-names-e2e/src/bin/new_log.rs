@@ -1,4 +1,4 @@
-//! What the operator program and our token code make, against Bitcoin Core and the released rgb-lib: the addresses of
+//! What the registrar program and our token code make, against Bitcoin Core and the released rgb-lib: the addresses of
 //! six keys, a log from one payment to them, the keys that spend its coins, and the token of a sale.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -25,7 +25,7 @@ use rgb_names_check::{equal, refused};
 use rgb_names_e2e::servers::script;
 use rgb_names_e2e::stack::{Node, PASSWORD, USER, now, secret_file};
 use rgb_names_e2e::{Stack, program};
-use rgb_names_testkit::operator::key_pair;
+use rgb_names_testkit::registrar::key_pair;
 use rgb_names_testkit::{NETWORK, OFFER_KEY, TestKeys, public_key};
 use rgb_names_verify::log_files::LogFiles;
 use rgb_names_verify::logs::{Known, Says, read};
@@ -49,7 +49,7 @@ const OTHER_SCRIPT: &str = "Witness program hash mismatch";
 /// The labels of the tokens: the longest one, the shortest one and each kind of character.
 const LABELS: [&str; 3] = ["a23456789-b23456789-c23456789-d23456789-e23456789-f23456789-g23", "a", "-9-z"];
 
-/// The addresses that the operator program prints for the six keys, and the commands with these keys.
+/// The addresses that the registrar program prints for the six keys, and the commands with these keys.
 struct Maker<'a> {
     stack: &'a Stack,
     folder: TempDir,
@@ -65,8 +65,8 @@ fn key_words() -> Vec<String> {
     [vec![network], of("--daily", DAILY).to_vec(), of("--offline", OFFLINE).to_vec()].concat().concat()
 }
 
-fn operator(arguments: &[String]) -> Result<String, String> {
-    program::operator(&arguments.iter().map(String::as_str).collect::<Vec<_>>())
+fn registrar(arguments: &[String]) -> Result<String, String> {
+    program::registrar(&arguments.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 /// The address that Bitcoin Core derives from a descriptor.
@@ -77,7 +77,7 @@ fn derived(stack: &Stack, descriptor: &str) -> String {
 
 impl<'a> Maker<'a> {
     fn new(stack: &'a Stack) -> Self {
-        let printed = operator(&[vec!["addresses".to_owned()], key_words()].concat()).expect("the addresses");
+        let printed = registrar(&[vec!["addresses".to_owned()], key_words()].concat()).expect("the addresses");
         let printed = ["log address", "link address"].map(|name| program::field(&printed, name).expect("an address"));
         let two_of = |keys: [u8; 3]| format!("multi_a(2,{})", keys.map(|key| public_key(key).to_string()).join(","));
         let (daily, offline) = (two_of(DAILY), two_of(OFFLINE));
@@ -89,7 +89,7 @@ impl<'a> Maker<'a> {
 
         let numbers = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/regtest.json");
         let key = public_key(OFFER_KEY).to_string();
-        let rules = program::operator(&["rules", "--numbers", numbers, "--offer-key", &key]).expect("a rules field");
+        let rules = program::registrar(&["rules", "--numbers", numbers, "--offer-key", &key]).expect("a rules field");
         let folder = tempfile::tempdir().expect("a folder");
         secret_file(folder.path().join("login"), &format!("{USER}:{PASSWORD}"));
         let [log, link] = printed.map(script);
@@ -102,7 +102,7 @@ impl<'a> Maker<'a> {
         let (out, payment) = (path(name), payment.compute_txid().to_string());
         let command = ["new-log", "--rules", &self.rules, "--payment", &payment, "--node", node.core_url()];
         let files = ["--node-login", &path("login"), "--out", &out].map(str::to_owned).to_vec();
-        let answer = operator(&[command.map(str::to_owned).to_vec(), files, key_words()].concat());
+        let answer = registrar(&[command.map(str::to_owned).to_vec(), files, key_words()].concat());
         assert_eq!(answer.is_ok(), Path::new(&out).exists(), "a refused log leaves no file");
         answer.map(|text| (text, fs::read(out).expect("the file of the log")))
     }

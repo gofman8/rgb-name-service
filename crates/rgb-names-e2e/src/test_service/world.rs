@@ -1,5 +1,5 @@
-//! The chain, the servers and the operator of a scenario, and the wallets of the real program `rgb-names`. The scripted
-//! operator sells the names, an operator with test keys writes the log, and two publishers have it.
+//! The chain, the servers and the registrar of a scenario, and the wallets of the real program `rgb-names`. The
+//! scripted registrar sells the names, a registrar with test keys writes the log, and two nameservers have it.
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -13,8 +13,8 @@ use rgb_names::offer::Offer;
 use rgb_names::spec::RULE_SET;
 use rgb_names::token::sold_token_id;
 use rgb_names_chain::at_newest_block;
-use rgb_names_testkit::publisher::problem;
-use rgb_names_testkit::{NETWORK, TestPublisher, entry, regtest_rules};
+use rgb_names_testkit::nameserver::problem;
+use rgb_names_testkit::{NETWORK, TestNameserver, entry, regtest_rules};
 use rgb_names_verify::logs::{Known, Names, read};
 use rgb_names_verify::readable::{Logs, Verified, verify};
 use rgb_names_verify::{Proof, Refusal};
@@ -29,12 +29,12 @@ use super::{Asked, ORDER, PAYMENT, TestService, Word, currency_of};
 use crate::asset_wallet::endpoint;
 use crate::servers::script;
 use crate::stack::{PASSWORD, USER, now, secret_file, wait};
-use crate::test_operator::test_keys;
-use crate::{AssetWallet, Proxy, Reply, Servers, Stack, TestOperator, program};
+use crate::test_registrar::test_keys;
+use crate::{AssetWallet, Proxy, Reply, Servers, Stack, TestRegistrar, program};
 
 pub const DEPTH: u8 = 2;
 pub const BITCOIN: &str = "bitcoin";
-/// The prices of the operator.
+/// The prices of the registrar.
 pub const SATS: u64 = 10_000;
 pub const UNITS: u64 = 20;
 /// The units of a wallet at the start.
@@ -44,7 +44,7 @@ pub const TERM: u32 = 11;
 const COINS: [u64; 4] = [60_000; 4];
 /// The estimate of the node in sat/vB.
 pub const ESTIMATE: u64 = 4;
-/// The operations of one answer of a publisher.
+/// The operations of one answer of a nameserver.
 const PART: usize = 1_000;
 /// The limit of an order that names no other one. It is above each price of the scenarios.
 const AT_MOST: &str = "1000000";
@@ -57,18 +57,18 @@ pub struct World {
     pub stack: Stack,
     pub servers: Servers,
     pub folder: TempDir,
-    pub operator: TestOperator,
-    pub publishers: [TestPublisher; 2],
+    pub registrar: TestRegistrar,
+    pub nameservers: [TestNameserver; 2],
     pub service: TestService,
     /// Between the wallets and their node.
     pub node: Proxy,
-    /// The wallet that takes the payments of the operator.
+    /// The wallet that takes the payments of the registrar.
     pub till: Rgb,
     /// The receive of its last invoice.
     receive: i32,
     pub issuer: AssetWallet,
     pub asset: String,
-    /// The asset in the messages of the operator.
+    /// The asset in the messages of the registrar.
     pub units: String,
 }
 
@@ -78,7 +78,7 @@ impl World {
         let stack = Stack::from_env();
         let folder = tempfile::tempdir().expect("a folder");
         let rules = Rules { rule_set: RULE_SET, ..regtest_rules(DEPTH) };
-        let operator = TestOperator::new(&stack, rules, test_keys(0));
+        let registrar = TestRegistrar::new(&stack, rules, test_keys(0));
         let node = Proxy::core(stack.port(), stack.core_url().trim_start_matches("http://"));
         let servers = Servers { core: Some(node.address()), ..Servers::of(&stack) };
         let issuer = AssetWallet::new(&stack, &servers);
@@ -95,13 +95,13 @@ impl World {
         let service = TestService::new(stack.core());
         let units = currency_of(&asset);
         service.change(|script| script.prices = [(BITCOIN.into(), SATS), (units.clone(), UNITS)].into());
-        let publishers = [(); 2].map(|_| TestPublisher::new(operator.files.clone(), PART));
+        let nameservers = [(); 2].map(|_| TestNameserver::new(registrar.files.clone(), PART));
         let world = World {
             stack,
             servers,
             folder,
-            operator,
-            publishers,
+            registrar,
+            nameservers,
             service,
             node,
             till,
@@ -134,11 +134,11 @@ impl World {
         self.stack.wait_same_tip();
     }
 
-    /// Gives both publishers the whole log with its block proofs.
+    /// Gives both nameservers the whole log with its block proofs.
     pub fn publish(&mut self) {
-        self.operator.prove(&self.stack);
-        for publisher in &self.publishers {
-            *publisher.files() = self.operator.files.clone();
+        self.registrar.prove(&self.stack);
+        for nameserver in &self.nameservers {
+            *nameserver.files() = self.registrar.files.clone();
         }
     }
 
@@ -153,29 +153,29 @@ impl World {
         self.blocks(blocks.into());
     }
 
-    /// Sends an append with these lines. No publisher has it yet.
+    /// Sends an append with these lines. No nameserver has it yet.
     pub fn send(&mut self, lines: &[Line]) -> Transaction {
-        let tx = self.operator.append(&[entry(lines)], self.newest());
+        let tx = self.registrar.append(&[entry(lines)], self.newest());
         self.stack.send(&tx);
         tx
     }
 
-    /// Sends an append with these lines and gives it to the publishers.
+    /// Sends an append with these lines and gives it to the nameservers.
     pub fn write(&mut self, lines: &[Line]) -> Transaction {
         let tx = self.send(lines);
         self.publish();
         tx
     }
 
-    /// The last transaction of the log as the operator shows it.
+    /// The last transaction of the log as the registrar shows it.
     pub fn last_part(&self) -> Vec<u8> {
-        let log = self.operator.files.file(self.operator.log().id()).expect("a log");
-        let before = self.operator.log().txs().iter().rev().nth(1).map(Tx::id);
+        let log = self.registrar.files.file(self.registrar.log().id()).expect("a log");
+        let before = self.registrar.log().txs().iter().rev().nth(1).map(Tx::id);
         let part: Transfer = file::part(log, before, 1).expect("the last transaction");
         file::save(&part).expect("a short file")
     }
 
-    /// The operator answers the next offer in this way, with a new address and a new invoice.
+    /// The registrar answers the next offer in this way, with a new address and a new invoice.
     pub fn next_offer(&mut self, word: Word) {
         let address = self.till.address().expect("an address");
         let mut price = 0;
@@ -199,12 +199,12 @@ impl World {
         }
     }
 
-    /// The newest order that the operator has seen.
+    /// The newest order that the registrar has seen.
     pub fn last_order(&self) -> Asked {
         self.service.asked(ORDER).pop().expect("an order")
     }
 
-    /// The operator writes the line of the last offer, and the wallet sees it with the confirmation depth. Gives what
+    /// The registrar writes the line of the last offer, and the wallet sees it with the confirmation depth. Gives what
     /// the wallet printed.
     pub fn enter(&mut self, buyer: &Buyer) -> String {
         self.write(&[self.line()]);
@@ -221,7 +221,7 @@ impl World {
         self.last_order().first().first_coin
     }
 
-    /// An order for more blocks of a name, for which the operator has an offer. Gives what the wallet printed.
+    /// An order for more blocks of a name, for which the registrar has an offer. Gives what the wallet printed.
     pub fn renew(&mut self, buyer: &Buyer, name: &str, currency: &str, more: &[&str]) -> String {
         self.next_offer(Word::Yes);
         let end = self.names().later.names[name.as_bytes()].end;
@@ -231,7 +231,7 @@ impl World {
 
     /// The names of the whole log at the newest block.
     pub fn names(&self) -> Names {
-        let (files, known) = (&self.operator.files, Known::default());
+        let (files, known) = (&self.registrar.files, Known::default());
         let (root, rule_set, copy) = (files.root(), files.rule_set(), files.copy());
         let names = at_newest_block(&self.stack.core(), now(), |chain| {
             read(NETWORK, root, rule_set, copy, None, &known, chain)
@@ -239,16 +239,16 @@ impl World {
         names.expect("the answer of the log")
     }
 
-    /// Publishes the record of a name in a folder, and gives the file with its proof. The other publishers have no
+    /// Publishes the record of a name in a folder, and gives the file with its proof. The other nameservers have no
     /// record.
     pub fn publish_record(&self, of: &Buyer, name: &str) -> PathBuf {
-        for publisher in &self.publishers {
-            publisher.set(&format!("/v1/names/{name}"), problem(404, "no-name"));
+        for nameserver in &self.nameservers {
+            nameserver.set(&format!("/v1/names/{name}"), problem(404, "no-name"));
         }
         let folder = of.folder.with_extension("records");
         if !folder.exists() {
             fs::create_dir(&folder).expect("a folder");
-            of.ok(&["publishers", "add", folder.to_str().expect("a path in UTF-8")]);
+            of.ok(&["nameservers", "add", folder.to_str().expect("a path in UTF-8")]);
         }
         let output = of.ok(&["record", "publish", name]);
         assert!(output.contains(&format!("{name}: published the record ")), "{output}");
@@ -257,7 +257,7 @@ impl World {
 
     /// What a payer gets for the proof of a name.
     pub fn verify(&self, proof: &Proof) -> Result<Verified, Refusal> {
-        let (files, known) = (&self.operator.files, Known::default());
+        let (files, known) = (&self.registrar.files, Known::default());
         let (rule_set, copy) = (files.rule_set(), files.copy());
         let logs = Logs { network: NETWORK, root: files.root(), rule_set, copy, known: &known };
         verify(&self.stack.core(), &logs, proof, now())
@@ -307,7 +307,7 @@ impl World {
     }
 
     pub fn root(&self) -> [u8; 32] {
-        self.operator.root().to_byte_array()
+        self.registrar.root().to_byte_array()
     }
 
     /// The asset ID of the token of an order.
@@ -331,7 +331,7 @@ impl World {
         (again, printed)
     }
 
-    /// The arguments for a restore. One publisher is enough for it.
+    /// The arguments for a restore. One nameserver is enough for it.
     pub fn restore_order(&self, from: &Buyer, backup: Option<&str>) -> Vec<String> {
         let seed = from.folder.join("seed").to_str().expect("a path in UTF-8").to_owned();
         let mut order = vec!["restore".into(), "--seed".into(), seed];
@@ -366,17 +366,17 @@ impl World {
     pub fn settings(&self) -> Vec<String> {
         let login = self.path("login");
         fs::write(&login, format!("{USER}:{PASSWORD}")).expect("a file");
-        let [first, second] = self.publishers.each_ref().map(|publisher| publisher.address.clone());
+        let [first, second] = self.nameservers.each_ref().map(|nameserver| nameserver.address.clone());
         let settings = [
             ("--network", "regtest".into()),
             ("--root-id", currency_of(&asset_id(&self.root()))),
             ("--electrum", self.servers.electrum.clone()),
             ("--core", format!("http://{}", self.node.address())),
             ("--core-login", login),
-            ("--operator", self.service.address.clone()),
+            ("--registrar", self.service.address.clone()),
             ("--rgb-proxy", endpoint(&self.servers)),
-            ("--publisher", first),
-            ("--publisher", second),
+            ("--nameserver", first),
+            ("--nameserver", second),
         ];
         settings.into_iter().flat_map(|(name, value)| [name.to_owned(), value]).collect()
     }
@@ -394,12 +394,12 @@ impl World {
         self.issuer.refresh();
     }
 
-    /// The operator takes the units of a payment that is in the chain, and pays them back. Gives the refund.
+    /// The registrar takes the units of a payment that is in the chain, and pays them back. Gives the refund.
     pub fn pay_units_back(&mut self, asked: &Asked) -> (Txid, Option<Vec<u8>>) {
         let offer = self.service.offer();
         let receive = self.receive;
         self.till.take_transfer(&asked.consignment(), receive).expect("a good transfer file");
-        wait("the operator has the units", || {
+        wait("the registrar has the units", || {
             self.till.follow().expect("a refresh");
             self.till.status(receive).expect("a receive") == Some(TransferStatus::Settled)
         });

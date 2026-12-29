@@ -60,18 +60,18 @@ Verifier rules, the full tables, open decisions and sources: [Details](DETAILS.m
 
 ## In this repository
 
-The software of the design above: the rules, the programs of the registrar, the owners, the payers and the nameservers, and a demo. The programs, the rules and the guide use other words for two roles: `operator` is the registrar, and `publisher` is the nameserver.
+The software of the design above: the rules, the programs of the registrar, the owners, the payers and the nameservers, and a demo.
 
 - `README.md`: the concept note. It prints on two pages; `pdf/` holds the A4 and Letter prints.
 - [`DETAILS.md`](DETAILS.md): the rules, the tables, the comparisons, the open decisions and the sources behind the concept note.
 - [`figures/architecture.svg`](figures/architecture.svg): the diagram of the concept note.
-- `docs/`: [`GUIDE.md`](docs/GUIDE.md) shows how to run each program and what to do if something goes wrong. [`OPERATOR-LOG.md`](docs/OPERATOR-LOG.md) describes the design in full: the parts, a sale, the keys and what happens on a bad day.
-- `spec/`: the exact rules. [`operator-v1/RULES.md`](spec/operator-v1/RULES.md) has those of the names from a registrar, and [`free-v1/RULES.md`](spec/free-v1/RULES.md) those of free names and of all records, each with test vectors beside it. [`messages.md`](spec/messages.md) has the messages between the programs. `regtest.json` has the numbers of a log for tests, and `recommended.json` those for a real one.
+- `docs/`: [`GUIDE.md`](docs/GUIDE.md) shows how to run each program and what to do if something goes wrong. [`REGISTRAR-LOG.md`](docs/REGISTRAR-LOG.md) describes the design in full: the parts, a sale, the keys and what happens on a bad day.
+- `spec/`: the exact rules. [`registrar-v1/RULES.md`](spec/registrar-v1/RULES.md) has those of the names from a registrar, and [`free-v1/RULES.md`](spec/free-v1/RULES.md) those of free names and of all records, each with test vectors beside it. [`messages.md`](spec/messages.md) has the messages between the programs. `regtest.json` has the numbers of a log for tests, and `recommended.json` those for a real one.
 - `model/`: a second reader of the public log in Python. It follows the same rules without the code of the Rust programs, and its answers must be the same.
 - `crates/`: the Rust workspace.
-  - `rgb-names-cli` is the program `rgb-names` for owners of names, payers and nameservers, and `rgb-names-operator` is the program of a registrar.
+  - `rgb-names-cli` is the program `rgb-names` for owners of names, payers and nameservers, and `rgb-names-registrar` is the program of a registrar.
   - `rgb-names` holds the rules without network access, `rgb-names-chain` reads Bitcoin, and `rgb-names-verify` finds the state of a name and runs its six checks.
-  - `rgb-names-wallet` buys, renews and passes on names, holds their tokens with rgb-lib and signs their records. `rgb-names-resolver` finds and checks the record of a name for a payer. `rgb-names-publisher` keeps logs and records and serves them over DNS and HTTP, also as a mirror.
+  - `rgb-names-wallet` buys, renews and passes on names, holds their tokens with rgb-lib and signs their records. `rgb-names-resolver` finds and checks the record of a name for a payer. `rgb-names-nameserver` keeps logs and records and serves them over DNS and HTTP, also as a mirror.
   - `rgb-names-testkit` has a made-up chain for the tests, `rgb-names-e2e` the regtest scenarios, and `rgb-names-check` prints the lines of the acceptance cases.
 - `vendor/`: the released crates rgb-lib 0.3.0-beta.9 (MIT) and dnssec-prover 0.6.11 (MIT or Apache-2.0), each with one added patch. `patches/` holds these patches.
 - `tests/`: the acceptance list, the commands that check it and the regtest services. `scripts/`: the programs that run them, and the demo. `python3 -I scripts/accept.py --here` runs every check in the checkout, and `.github/` lets GitHub Actions run them after each push.

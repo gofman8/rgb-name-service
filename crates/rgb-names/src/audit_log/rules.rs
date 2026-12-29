@@ -1,4 +1,4 @@
-//! The rules field of a log: the bounds that its operator cannot change.
+//! The rules field of a log: the bounds that its registrar cannot change.
 use bitcoin::XOnlyPublicKey;
 
 use super::{Fields, Id};

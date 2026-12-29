@@ -168,7 +168,7 @@ fn the_messages_of_a_sale_and_of_a_renewal() {
             assert!(payment["consignment"].is_string());
         }
     }
-    // the record that a publisher gives is one of the first holder of this token
+    // the record that a nameserver gives is one of the first holder of this token
     let name = &examples(&golden, "GET /v1/names/{name}")[0]["answers"][0]["body"];
     let record = Signed::parse(name["texts"][0].as_str().unwrap()).unwrap();
     let first = &orders[0]["question"]["first"];

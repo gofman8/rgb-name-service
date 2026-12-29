@@ -1,4 +1,4 @@
-//! The purchase of names from an operator on regtest, with the real program `rgb-names` and its files.
+//! The purchase of names from a registrar on regtest, with the real program `rgb-names` and its files.
 use std::process::Child;
 
 use bitcoin::hashes::Hash;
@@ -12,7 +12,7 @@ use rgb_names_check::{equal, holds, refused};
 use rgb_names_e2e::asset_wallet::{endpoint, recipient};
 use rgb_names_e2e::servers::script;
 use rgb_names_e2e::stack::{now, wait};
-use rgb_names_e2e::test_operator::test_keys;
+use rgb_names_e2e::test_registrar::test_keys;
 use rgb_names_e2e::test_service::world::{
     BITCOIN, BROKEN, Buyer, DEPTH, ESTIMATE, SATS, STOCK, TERM, UNITS, World, faults,
 };
@@ -33,17 +33,17 @@ type Fault = Box<dyn Fn(&mut Offer) + Send>;
 
 /// A free name, its price, its entry and the next append.
 fn good_purchase(w: &mut World, alice: &Buyer) {
-    // the first publisher has an older log, which is longer with appends that no node has
-    let mut liar = w.operator.clone();
+    // the first nameserver has an older log, which is longer with appends that no node has
+    let mut liar = w.registrar.clone();
     w.write(&[sale("taken", 1, w.newest() + 40)]);
     w.blocks(2);
     for n in 0..3 {
         liar.append(&[entry(&[sale("alice", 70 + n, w.newest() + 40)])], w.newest());
     }
     liar.prove(&w.stack);
-    *w.publishers[0].files() = liar.files.clone();
+    *w.nameservers[0].files() = liar.files.clone();
     let count = |files: &LogFiles| files.log(files.root()).expect("a log").txs().len();
-    let counts = [count(&liar.files), count(&w.operator.files)];
+    let counts = [count(&liar.files), count(&w.registrar.files)];
 
     w.next_offer(Word::Yes);
     w.estimate(None);
@@ -71,7 +71,7 @@ fn good_purchase(w: &mut World, alice: &Buyer) {
     equal("REQ-101", "free-name-paid", paid, SATS, format!("{paid} sat to {}", offer.pay_to));
     let is_longer = counts[0] > counts[1];
     let fact = format!("{} appends of a false log against {} of the chain, and {paid} sat paid", counts[0], counts[1]);
-    let case = "longer-false-log-of-one-publisher-does-not-count";
+    let case = "longer-false-log-of-one-nameserver-does-not-count";
     holds("REQ-101", case, is_longer && paid == SATS, fact);
     // the same copy decides about a name whose sale only the true log has
     let taken = alice.buy("taken", BITCOIN, &[]).expect_err("a name with a token");
@@ -143,13 +143,13 @@ fn other_answers(w: &mut World, bob: &Buyer) {
         refused("REQ-101", case, refusal, &format!("the log says {says} for this name"));
     };
     passes(w);
-    // one publisher is too few
+    // one nameserver is too few
     let few = Buyer { folder: w.path("few").into(), electrum: bob.electrum.clone() };
     let mut settings = w.settings();
     settings.truncate(settings.len() - 2);
     few.ok(&[vec!["create".into()], settings].concat());
-    let refusal = few.buy("bella", BITCOIN, &[]).expect_err("one publisher");
-    assert!(refusal.contains("from 2 publishers, and 1 gave it"), "{refusal}");
+    let refusal = few.buy("bella", BITCOIN, &[]).expect_err("one nameserver");
+    assert!(refusal.contains("from 2 nameservers, and 1 gave it"), "{refusal}");
 
     let end = w.newest() + 6;
     w.send(&[sale("bella", 3, end)]);
@@ -166,7 +166,7 @@ fn other_answers(w: &mut World, bob: &Buyer) {
     w.blocks_until(end + grace + 1);
     passes(w);
 
-    // the operator holds its answer until the log has another sale of the name
+    // the registrar holds its answer until the log has another sale of the name
     w.next_offer(Word::Yes);
     w.service.change(|script| script.held = Some(ORDER));
     let program = bob.start(&Buyer::order("buy", "bruno", BITCOIN, &[]));
@@ -176,7 +176,7 @@ fn other_answers(w: &mut World, bob: &Buyer) {
     w.service.go_on();
     let output = program.wait_with_output().expect("the program ends");
     let output = String::from_utf8(output.stdout).expect("text");
-    assert!(output.contains("the operator offers the name"), "{output}");
+    assert!(output.contains("the registrar offers the name"), "{output}");
     let is_good = output.contains("the log says held for this name, so the wallet pays nothing");
     let is_unpaid = w.service.asked(PAYMENT).is_empty() && w.received(&w.service.offer()) == 0;
     let fact = output.lines().last().unwrap_or_default();
@@ -206,7 +206,7 @@ fn refused_payments(w: &mut World, carol: &Buyer) {
         keys
     };
     let at = |words: &str| output.find(words).unwrap_or_else(|| panic!("{words}: {output}"));
-    let is_first = at(&format!("made the token {token}")) < at("the operator offers the name");
+    let is_first = at(&format!("made the token {token}")) < at("the registrar offers the name");
     let is_whole = keys(&order.body["first"]) == ["random", "time", "txid", "vout"]
         && keys(&order.body) == ["currency", "first", "name", "refund", "root", "term"];
     let fact = format!("the order has only the first coin, the time and the random number of {token}");
@@ -219,7 +219,7 @@ fn refused_payments(w: &mut World, carol: &Buyer) {
     holds("REQ-103", "fee-that-the-user-sets", is_good, format!("{rate:.2} sat/vB with the rate {SET_RATE}"));
 
     let is_nowhere = || [&*w.stack, w.stack.second()].iter().all(|node| !node.mempool().contains(&txid));
-    assert!(output.contains(&format!("the operator refused the payment {txid}: low-fee")), "{output}");
+    assert!(output.contains(&format!("the registrar refused the payment {txid}: low-fee")), "{output}");
     assert!(is_nowhere() && !payment.is_sent);
     let after = carol.units(&w.asset);
     // one transfer of all units spends the coins of the refused payment
@@ -328,7 +328,7 @@ fn false_offers(w: &mut World, dora: &Buyer) {
         refused("REQ-67", case, order(fault), says);
         assert_eq!(dora.units(&asset), before);
         let good = order(Box::new(|_| {}));
-        assert!(good.as_ref().is_ok_and(|output| output.contains("the operator accepted the payment ")), "{good:?}");
+        assert!(good.as_ref().is_ok_and(|output| output.contains("the registrar accepted the payment ")), "{good:?}");
         w.blocks(DEPTH.into());
         dora.advance();
     }
@@ -346,8 +346,8 @@ fn wrong_entries(w: &mut World, bob: &Buyer) {
     let Line::Sale { end, .. } = lines[0] else { panic!("a sale") };
     let Line::Sale { label, first, end: later } = lines.remove(1) else { panic!("a sale") };
     let lines = [sale("bernd", 5, end), Line::Sale { label, first, end: later - 1 }];
-    // first only the operator shows the append
-    let tx = w.operator.append(&[entry(&lines)], w.newest());
+    // first only the registrar shows the append
+    let tx = w.registrar.append(&[entry(&lines)], w.newest());
     let part = w.last_part();
     w.service.change(|script| script.append = Some((tx.compute_txid(), part)));
     let output = bob.advance();
@@ -378,7 +378,7 @@ fn missing_entry(w: &mut World, erin: &Buyer) {
     let before = of_name(&erin.advance());
     w.blocks(1);
     let after = of_name(&erin.advance());
-    let is_good = before.contains("the operator has time up to block")
+    let is_good = before.contains("the registrar has time up to block")
         && !before.contains(BROKEN)
         && after.contains(&format!("{BROKEN}: up to block {} neither the entry nor a refund", offer.append_until));
     let fact = format!("at block {}: {before}; at the next one: {after}", offer.append_until);
@@ -402,7 +402,7 @@ fn missing_entry(w: &mut World, erin: &Buyer) {
     let again = erin.buy("bodo", BITCOIN, &[]).expect_err("a paid order");
     assert!(again.contains("the wallet has paid the order"), "{again}");
 
-    // the operator takes the fee of the refund from the amount
+    // the registrar takes the fee of the refund from the amount
     let (before, back) = (erin.satoshis(), SATS - 400);
     let refund = w.stack.pay(&to, Amount::from_sat(back)).compute_txid();
     let waits = format!("the refund {refund} does not have the confirmation depth yet");
@@ -413,7 +413,7 @@ fn missing_entry(w: &mut World, erin: &Buyer) {
     assert!(output.contains(&waits), "{output}");
     w.blocks(1);
     let output = of_name(&erin.advance());
-    let says = format!("the operator paid {back} sat back with {refund}, and 400 sat of the payment are missing");
+    let says = format!("the registrar paid {back} sat back with {refund}, and 400 sat of the payment are missing");
     assert!(output.contains(&says) && !output.contains(BROKEN), "{output}");
     assert_eq!(erin.satoshis(), before + back);
     let proof = w.path("payment.json");
@@ -422,7 +422,7 @@ fn missing_entry(w: &mut World, erin: &Buyer) {
     erin.buy("bodo", BITCOIN, &[]).expect("a new order");
 }
 
-/// The operator writes the entry and names a refund that does not exist.
+/// The registrar writes the entry and names a refund that does not exist.
 fn false_refund(w: &mut World, bob: &Buyer) {
     w.next_offer(Word::Yes);
     bob.buy("bert", BITCOIN, &[]).expect("a purchase");
@@ -441,9 +441,9 @@ fn dropped_entry(w: &mut World, bob: &Buyer) {
     w.blocks(1);
     let output = bob.advance();
     assert!(output.contains(&format!("the append {append} has the entry")), "{output}");
-    let (next, coin) = (w.operator.next_log(&w.stack, test_keys(1)), w.operator.log_coin());
+    let (next, coin) = (w.registrar.next_log(&w.stack, test_keys(1)), w.registrar.log_coin());
     w.publish();
-    let link = w.operator.link(next, false, &[coin]);
+    let link = w.registrar.link(next, false, &[coin]);
     w.stack.send(&link);
     w.blocks(1);
     let output = bob.advance();
@@ -485,7 +485,7 @@ fn sent_anyway(w: &mut World, dora: &Buyer) {
     assert!(output.contains(&format!("the refund {refund_id} does not have the confirmation depth")), "{output}");
     w.blocks(DEPTH.into());
     let output = dora.advance();
-    assert!(output.contains(&format!("the operator paid the money back with {refund_id}")), "{output}");
+    assert!(output.contains(&format!("the registrar paid the money back with {refund_id}")), "{output}");
     assert_eq!(dora.units(&w.asset).0, STOCK);
 }
 
@@ -515,7 +515,7 @@ fn no_answer(w: &mut World, dora: &Buyer) {
     holds("REQ-104", "no-answer-frees-the-units-after-the-last-payment-block", is_good, fact);
 }
 
-/// The program is killed while the operator has a question and gives no answer yet.
+/// The program is killed while the registrar has a question and gives no answer yet.
 fn killed(w: &mut World, dora: &Buyer) {
     let mut facts = vec![];
     for (name, currency) in [("dirk", BITCOIN.to_owned()), ("dana", w.units.clone())] {
@@ -537,7 +537,7 @@ fn killed(w: &mut World, dora: &Buyer) {
         let again = dora.buy(name, &currency, &[]).expect_err("a paid order");
         assert!(again.contains("the wallet has paid the order"), "{again}");
         let output = dora.advance();
-        assert!(output.contains("the operator accepted the payment"), "{output}");
+        assert!(output.contains("the registrar accepted the payment"), "{output}");
         let offer = w.service.offer();
         let digest = json!(offer.digest().to_lower_hex_string());
         let mut asked = w.service.asked(PAYMENT);
@@ -623,7 +623,7 @@ fn proof_of_used(w: &World, dora: &Buyer) {
     let file = w.folder.path().join("proof");
     dora.ok(&["name", "proof", "alice", "--out", file.to_str().expect("a path in UTF-8")]);
     let proof = std::fs::read(&file).expect("a file");
-    rgb_names_e2e::test_names::check_proof_of_used(&w.stack, &w.operator.files, &proof);
+    rgb_names_e2e::test_names::check_proof_of_used(&w.stack, &w.registrar.files, &proof);
 }
 
 fn main() {

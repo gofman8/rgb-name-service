@@ -9,8 +9,8 @@ use clap::Args;
 use rgb_names::clock::{UnixTime, now};
 use rgb_names::input::Name;
 use rgb_names::root::{ChainNet, network_name};
-use rgb_names_publisher::config::SourceConfig;
-use rgb_names_publisher::open_source;
+use rgb_names_nameserver::config::SourceConfig;
+use rgb_names_nameserver::open_source;
 use rgb_names_resolver::http::Address;
 use rgb_names_resolver::{Anchor, Answer, Checked, Domains, Entry, Full, FullAnswer, ResolveError, Resolver, light};
 use rgb_names_wallet::Settings;
@@ -58,15 +58,15 @@ pub struct Query {
 #[derive(Args)]
 #[group(id = "full_mode", multiple = true)]
 struct Root {
-    /// Also check who holds the name, with the root ID of the domain and the publishers in this local JSON file
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["root_id", "publishers"])]
+    /// Also check who holds the name, with the root ID of the domain and the nameservers in this local JSON file
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["root_id", "nameservers"])]
     full: Option<PathBuf>,
     /// Also check who holds the name, under the root with this ID
     #[arg(long, value_name = "HEX", value_parser = hex32)]
     root_id: Option<[u8; 32]>,
-    /// Publisher or mirror that gives the logs and the proof; repeat it for each one. Without it the domain names one
-    #[arg(long = "publisher", value_name = "URL", id = "publishers")]
-    publishers: Vec<Address>,
+    /// Nameserver or mirror that gives the logs and the proof; repeat it for each one. Without it the domain names one
+    #[arg(long = "nameserver", value_name = "URL", id = "nameservers")]
+    nameservers: Vec<Address>,
     /// The root comes from the settings of the wallet.
     #[arg(skip)]
     of_wallet: bool,
@@ -79,18 +79,18 @@ impl Root {
             Root { of_wallet: true, .. } => {
                 "full, with the root of the wallet; --root-id names another root, and --light asks only the DNS"
             }
-            Root { full: None, root_id: None, publishers, .. } if publishers.is_empty() => "light",
+            Root { full: None, root_id: None, nameservers, .. } if nameservers.is_empty() => "light",
             _ => "full",
         }
     }
 
     /// None: the user chose the light mode.
     fn domains(self) -> Result<Option<Domains>, Box<dyn Error>> {
-        let Root { full, root_id: root, publishers, .. } = self;
+        let Root { full, root_id: root, nameservers, .. } = self;
         Ok(match full {
             Some(file) => Some(Domains::read(&file)?),
-            None if root.is_none() && publishers.is_empty() => None,
-            None => Some(Domains::One(Entry { root, publishers })),
+            None if root.is_none() && nameservers.is_empty() => None,
+            None => Some(Domains::One(Entry { root, nameservers })),
         })
     }
 }
@@ -143,17 +143,18 @@ impl Query {
         light::read(&self.name, self.confirmed).map(|_| ())
     }
 
-    /// Takes from the wallet what the user leaves out: the root and its publishers for a readable name, and the source.
-    /// The folder keeps the logs of this root. A free name has no root of an operator, so it stays in the light mode.
+    /// Takes from the wallet what the user leaves out: the root and its nameservers for a readable name, and the
+    /// source. The folder keeps the logs of this root. A free name has no root of a registrar, so it stays in the light
+    /// mode.
     pub fn with_wallet(mut self, settings: &Settings, logs: PathBuf) -> Self {
         let is_readable =
             matches!(light::read(&self.name, self.confirmed), Ok(input) if matches!(input.name, Name::Label(_)));
         if is_readable && self.root.full.is_none() && self.root.root_id.is_none() {
             (self.root.root_id, self.root.of_wallet) = (Some(settings.root_id), true);
             self.logs.get_or_insert(logs);
-            if self.root.publishers.is_empty() {
-                // a publisher that is a folder takes records and gives no log
-                self.root.publishers = settings.publishers.iter().filter_map(|text| text.parse().ok()).collect();
+            if self.root.nameservers.is_empty() {
+                // a nameserver that is a folder takes records and gives no log
+                self.root.nameservers = settings.nameservers.iter().filter_map(|text| text.parse().ok()).collect();
             }
         }
         if self.source.core.is_none() && self.source.electrum.is_none() {
@@ -211,7 +212,7 @@ fn print(out: &mut impl Write, answer: &Answer, show_proof: bool) -> io::Result<
 fn print_light(out: &mut impl Write, answer: &Answer) -> io::Result<()> {
     let domain = &answer.input.domain;
     writeln!(out, "checked: the signatures of the DNS from its root key down to this record")?;
-    writeln!(out, "trust: the operator of {domain}, who can put any invoice here; nothing shows who holds the name")?;
+    writeln!(out, "trust: the owner of {domain}, who can put any invoice here; nothing shows who holds the name")?;
     let end = match answer.input.name {
         Name::Alias(_) => "none",
         Name::Label(_) => "not checked, only the full mode shows it",
@@ -243,12 +244,12 @@ fn print_full(out: &mut impl Write, FullAnswer { answer: _, root, checked, fault
             let source = server.map_or("only your own node".into(), |server| {
                 format!("the server {server}, which can hide a spend or a new block")
             });
-            let operator = if holder.is_final {
+            let registrar = if holder.is_final {
                 ""
             } else {
-                "; and the operator of the root, who can still take back the newest sale or renewal of the name"
+                "; and the registrar of the root, who can still take back the newest sale or renewal of the name"
             };
-            writeln!(out, "trust: {source}{operator}")?;
+            writeln!(out, "trust: {source}{registrar}")?;
             let (end, newest) = (holder.held.end, holder.newest.height);
             writeln!(out, "end of the name: block {end}; the newest block is {newest}")?;
         }
@@ -262,5 +263,5 @@ fn print_full(out: &mut impl Write, FullAnswer { answer: _, root, checked, fault
             writeln!(out, "end of the name: none")?;
         }
     }
-    faults.0.iter().try_for_each(|(address, why)| writeln!(out, "publisher without a good answer: {address}: {why}"))
+    faults.0.iter().try_for_each(|(address, why)| writeln!(out, "nameserver without a good answer: {address}: {why}"))
 }

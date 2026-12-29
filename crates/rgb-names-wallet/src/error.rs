@@ -14,8 +14,8 @@ use rgb_names_resolver::http::plain;
 use rgb_names_verify::Refusal;
 use rgb_names_verify::logs::Says;
 
-use crate::names::PUBLISHERS;
-use crate::publisher::PublisherError;
+use crate::names::NAMESERVERS;
+use crate::nameserver::NameserverError;
 use crate::transactions::BuildError;
 use crate::wallet::MAX_ESTIMATE;
 
@@ -62,17 +62,17 @@ pub enum WalletError {
     NoFeeRate,
     #[error("no log of the root is there that the wallet can read: {0}")]
     Logs(String),
-    #[error("the settings of the wallet have no publisher with the address of an interface, so no log is there")]
+    #[error("the settings of the wallet have no nameserver with the address of an interface, so no log is there")]
     NoLogs,
-    #[error("a payment for a name needs the log from {PUBLISHERS} publishers, and {answers} gave it{silent}")]
+    #[error("a payment for a name needs the log from {NAMESERVERS} nameservers, and {answers} gave it{silent}")]
     FewLogs { answers: usize, silent: String },
-    #[error("the settings of the wallet have no operator, whose program sells names")]
-    NoOperator,
+    #[error("the settings of the wallet have no registrar, whose program sells names")]
+    NoRegistrar,
     #[error(
-        "the address of an operator starts with https://, or with http:// on this computer, and it has no slash at the \
+        "the address of a registrar starts with https://, or with http:// on this computer, and it has no slash at the \
          end: {0}"
     )]
-    OperatorAddress(String),
+    RegistrarAddress(String),
     /// Why the wallet makes no order now.
     #[error("{0}")]
     NotNow(String),
@@ -84,7 +84,7 @@ pub enum WalletError {
     OrderRuns(u32),
     #[error("the wallet has no order for this name that is not paid yet")]
     NoOrder,
-    #[error("the wallet has no payment for this name that the operator accepted")]
+    #[error("the wallet has no payment for this name that the registrar accepted")]
     NotPaid,
     #[error("the Electrum server shows no block with the payment {0} yet")]
     NoBlock(Txid),
@@ -173,21 +173,21 @@ pub enum WalletError {
     OtherAlias(u32),
     #[error("the index of a name key must be below {0}")]
     AliasIndex(u32),
-    #[error("the settings of the wallet have no publisher")]
-    NoPublisher,
-    #[error("{address} is no publisher: {why}")]
-    PublisherAddress { address: String, why: String },
-    #[error("the publisher {address}: {why}")]
-    Publisher { address: String, why: PublisherError },
-    #[error("the publisher {0} serves another root, so it never keeps a record of this wallet")]
-    PublisherRoot(String),
-    #[error("the settings of the wallet have the publisher {0} already")]
-    KnownPublisher(String),
-    #[error("the settings of the wallet do not have the publisher {0}")]
-    NotPublisher(String),
+    #[error("the settings of the wallet have no nameserver")]
+    NoNameserver,
+    #[error("{address} is no nameserver: {why}")]
+    NameserverAddress { address: String, why: String },
+    #[error("the nameserver {address}: {why}")]
+    Nameserver { address: String, why: NameserverError },
+    #[error("the nameserver {0} serves another root, so it never keeps a record of this wallet")]
+    NameserverRoot(String),
+    #[error("the settings of the wallet have the nameserver {0} already")]
+    KnownNameserver(String),
+    #[error("the settings of the wallet do not have the nameserver {0}")]
+    NotNameserver(String),
     #[error("a published invoice is valid for {least} to {most} seconds")]
     InvoiceLife { least: u64, most: u64 },
-    #[error("the URI with the invoice has more than the {MAX_PUBLISHED_URI} bytes that a publisher takes")]
+    #[error("the URI with the invoice has more than the {MAX_PUBLISHED_URI} bytes that a nameserver takes")]
     LongUri,
     #[error("the invoice does not fit into a record: {0}")]
     Uri(#[from] UriError),

@@ -1,0 +1,32 @@
+[package]
+name = "rgb-names-registrar"
+description = "The program rgb-names-registrar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+amplify.workspace = true
+axum.workspace = true
+bitcoin.workspace = true
+clap.workspace = true
+rgb-lib.workspace = true
+rgb-names.workspace = true
+rgb-names-chain.workspace = true
+rgb-names-nameserver.workspace = true
+rgb-names-resolver.workspace = true
+rgb-names-verify.workspace = true
+rgb-names-wallet.workspace = true
+rgb-ops.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+rgb-invoicing.workspace = true
+rgb-names-check.workspace = true
+rgb-names-testkit.workspace = true

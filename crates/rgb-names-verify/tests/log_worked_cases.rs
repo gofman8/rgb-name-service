@@ -62,7 +62,7 @@ fn the_reader_gives_the_results_of_the_table() {
 
 #[test]
 fn the_file_of_the_worked_cases_is_the_one_that_the_test_kit_writes() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/operator-v1/worked-cases.json");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/registrar-v1/worked-cases.json");
     let (found, made) = (std::fs::read_to_string(path).unwrap(), file());
     let differs = found.lines().zip(made.lines()).position(|(found, made)| found != made);
     assert_eq!((differs, found.len()), (None, made.len()), "line of the first difference, and the bytes");

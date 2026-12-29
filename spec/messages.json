@@ -362,7 +362,7 @@
           "status": 404,
           "body": {
             "error": "no-log",
-            "reason": "the publisher does not have this log"
+            "reason": "the nameserver does not have this log"
           }
         }
       ]
@@ -429,7 +429,7 @@
               {
                 "digest": "30e22ae8e46d56dc5955a5e2ca6f9c527fab81e2ebbc72a0f9cc5e919d0f1c18",
                 "kept": false,
-                "reason": "the publisher has a text of this signer that counts more"
+                "reason": "the nameserver has a text of this signer that counts more"
               }
             ],
             "name": {
@@ -447,7 +447,7 @@
               "sent": true
             },
             "error": "not-kept",
-            "reason": "the publisher does not keep every text"
+            "reason": "the nameserver does not keep every text"
           }
         },
         {

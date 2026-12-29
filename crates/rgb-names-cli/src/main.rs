@@ -4,8 +4,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod nameserver;
 mod pay;
-mod publisher;
 mod resolve;
 mod root;
 mod token;
@@ -34,7 +34,7 @@ enum Group {
     Wallet(wallet::Command),
     /// Check the proofs of names and serve them, with their records in a DNS zone or as a mirror without one
     #[command(subcommand)]
-    Publisher(publisher::Command),
+    Nameserver(nameserver::Command),
     /// Find the payment instruction of a name in the DNS and check its DNSSEC proof
     Resolve(resolve::Resolve),
     /// Find the payment instruction of a name, check it as `resolve` does, and pay it from a wallet
@@ -46,7 +46,7 @@ fn main() -> ExitCode {
         Group::Root(command) => command.run(),
         Group::Token(command) => command.run(),
         Group::Wallet(command) => command.run(),
-        Group::Publisher(command) => command.run(),
+        Group::Nameserver(command) => command.run(),
         Group::Resolve(command) => command.run(),
         Group::Pay(command) => command.run(),
     };

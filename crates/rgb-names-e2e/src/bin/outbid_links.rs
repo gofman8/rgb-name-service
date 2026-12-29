@@ -1,5 +1,5 @@
 //! A thief with two daily keys lets transactions wait on the last log coin. Two offline keys end the log with a link that
-//! pays the fee of the operator program, and Bitcoin Core decides which transaction stays.
+//! pays the fee of the registrar program, and Bitcoin Core decides which transaction stays.
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 use rgb_names::audit_log::Leaf;
@@ -10,7 +10,7 @@ use rgb_names_e2e::test_office::{DEPTH, FEE, LOG_COINS, NEXT_COINS, TestOffice, 
 use rgb_names_testkit::sale;
 use serde_json::{Value, json};
 
-/// The smallest link coin that the operator program allows holds as much as the log coin.
+/// The smallest link coin that the registrar program allows holds as much as the log coin.
 const EQUAL_COINS: [Amount; 2] = [Amount::from_sat(1_000_000); 2];
 /// Bitcoin Core does not relay an output at a Taproot address below this value.
 const DUST: Amount = Amount::from_sat(330);
@@ -26,7 +26,7 @@ fn main() {
     two_waiting_appends(&stack);
     behind_a_confirmed_append(&stack);
     the_whole_log_coin(&stack);
-    behind_appends_of_the_operator(&stack);
+    behind_appends_of_the_registrar(&stack);
     full_clusters(&stack);
     two_confirmed_appends(&stack);
 }
@@ -114,8 +114,8 @@ fn the_whole_log_coin(stack: &Stack) {
     assert_eq!(stack.confirmations(&link.tx), 1);
 }
 
-/// The thief burns the log coin behind appends of the operator that wait with a low fee. The link keeps them.
-fn behind_appends_of_the_operator(stack: &Stack) {
+/// The thief burns the log coin behind appends of the registrar that wait with a low fee. The link keeps them.
+fn behind_appends_of_the_registrar(stack: &Stack) {
     let mut office = TestOffice::new(stack, EQUAL_COINS);
     office.next_log(1, NEXT_COINS);
     let end = stack.height() as u32 + TERM;
@@ -166,8 +166,8 @@ fn full_clusters(stack: &Stack) {
     println!("the link {} with {} sat takes the place of {count} transactions", link.tx, link.fee);
 }
 
-/// Two transactions that look like appends have a block, so the link of the operator can keep neither the list nor drop
-/// both.
+/// Two transactions that look like appends have a block, so the link of the registrar can keep neither the list nor
+/// drop both.
 fn two_confirmed_appends(stack: &Stack) {
     let office = TestOffice::new(stack, LOG_COINS);
     office.next_log(1, NEXT_COINS);

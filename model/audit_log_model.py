@@ -1,4 +1,4 @@
-"""Reads a public log of names by the rules of ../spec/operator-v1/RULES.md.
+"""Reads a public log of names by the rules of ../spec/registrar-v1/RULES.md.
 
 RGB is the work of another program: it gives the decoded operations of a copy as JSON, with the verdict of the
 RGB library on each transaction. Everything else is computed here. Section numbers are those of RULES.md.
@@ -16,7 +16,7 @@ from hashlib import sha256
 from itertools import takewhile
 from pathlib import Path
 
-SPEC = Path(__file__).resolve().parent.parent / "spec" / "operator-v1"
+SPEC = Path(__file__).resolve().parent.parent / "spec" / "registrar-v1"
 FORMAT = "rgb-names/1"
 NULL_COIN = {"txid": "00" * 32, "vout": 0xFFFFFFFF}
 FIELD_PRIME = 2**256 - 2**32 - 977

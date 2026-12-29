@@ -1,5 +1,5 @@
 //! The purchase of a used name with the real program. The buyer reads the log, asks for exactly the token of the name
-//! and refuses every other one. A real publisher then gives the name with the record of the buyer.
+//! and refuses every other one. A real nameserver then gives the name with the record of the buyer.
 use std::process::Command;
 
 use rgb_lib::Assignment::NonFungible;
@@ -72,7 +72,7 @@ fn main() {
     let mut proof = seller.proof(NAME);
     let last = last_record(w, &seller);
     proof.texts.push(last.encode());
-    zone.send(&proof).expect("the publisher takes the record of the seller");
+    zone.send(&proof).expect("the nameserver takes the record of the seller");
     zone.wait_uri(NAME, uri(&last));
     let before = zone.ask("resolve", NAME, &["--network", "regtest"]).expect("the record of the seller");
     assert_eq!(field(&before, "URI"), Some(uri(&last)));
@@ -126,13 +126,13 @@ fn main() {
     let kept = zone.proof(NAME).texts;
     let is_first = printed.contains(&format!("{NAME}: published the record 1, ")) && record.statement().seq == 1;
     let is_kept = kept.contains(&record.encode()) && !kept.contains(&last.encode());
-    let fact = format!("the publisher has the record 1 of the buyer after the record {MAX_NUMBER} of the seller");
+    let fact = format!("the nameserver has the record 1 of the buyer after the record {MAX_NUMBER} of the seller");
     holds("REQ-131", "buyer-record-with-sequence-1-ok", is_first && is_kept, fact);
 
     let light = zone.ask("resolve", NAME, &["--network", "regtest"]).expect("the record of the buyer");
-    let (root, publisher) = (rgb_names_resolver::logs::id_text(w.operator.root()), zone.publisher.to_string());
+    let (root, nameserver) = (rgb_names_resolver::logs::id_text(w.registrar.root()), zone.nameserver.to_string());
     let (node, login) = (w.stack.core_url(), w.path("login"));
-    let mode = ["--root-id", &root, "--publisher", &publisher, "--core", node, "--core-login", &login];
+    let mode = ["--root-id", &root, "--nameserver", &nameserver, "--core", node, "--core-login", &login];
     let full = zone.ask("resolve", NAME, &[&["--network", "regtest"], &mode[..]].concat());
     let full = full.expect("the record of the buyer");
     let output = buyer.rgb().token_output(&token).expect("the outputs").expect("the token");

@@ -13,14 +13,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// The time for one answer. The operator checks the history of an asset before it answers a payment.
+/// The time for one answer. The registrar checks the history of an asset before it answers a payment.
 const ANSWER: Duration = Duration::from_secs(60);
 /// The most bytes of an answer about a price or an offer.
 const MAX_TEXT: u64 = 64 << 10;
 /// The most bytes of an answer about a payment, which can hold a part of a log and a transfer file.
 const MAX_FILES: u64 = 16 << 20;
 
-/// Why the operator gave no clear answer. It says nothing about the order.
+/// Why the registrar gave no clear answer. It says nothing about the order.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NoAnswer {
     #[error("{0}")]
@@ -32,10 +32,10 @@ pub enum NoAnswer {
 impl From<HttpError> for NoAnswer {
     fn from(e: HttpError) -> Self {
         NoAnswer::Http(match e {
-            HttpError::Status { status, .. } => format!("the operator program answers with the status {status}"),
-            HttpError::Connection(why) => format!("no connection to the operator program: {why}"),
-            HttpError::TimeLimit => "the operator program does not answer in time".into(),
-            HttpError::TooLong(most) => format!("the answer of the operator program has more than {most} bytes"),
+            HttpError::Status { status, .. } => format!("the registrar program answers with the status {status}"),
+            HttpError::Connection(why) => format!("no connection to the registrar program: {why}"),
+            HttpError::TimeLimit => "the registrar program does not answer in time".into(),
+            HttpError::TooLong(most) => format!("the answer of the registrar program has more than {most} bytes"),
             other => other.to_string(),
         })
     }
@@ -88,7 +88,7 @@ pub enum Token<'a> {
     Named(&'a [u8; 32]),
 }
 
-/// What the operator says about a payment.
+/// What the registrar says about a payment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Said {
     /// The refusal, or None for a yes.
@@ -97,7 +97,7 @@ pub struct Said {
     pub refund: Option<Refund>,
 }
 
-/// The append with the line of the offer, as the operator shows it.
+/// The append with the line of the offer, as the registrar shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Written {
     pub txid: Txid,
@@ -153,7 +153,7 @@ struct RefundForm {
     consignment: Option<String>,
 }
 
-/// The program of one operator.
+/// The program of one registrar.
 pub struct Service {
     address: Address,
     client: Client,
@@ -168,7 +168,7 @@ impl Service {
         Ok(self.client.post(&self.address, path, &question.to_string(), limit)?)
     }
 
-    /// The price of a name in each currency of the operator.
+    /// The price of a name in each currency of the registrar.
     pub fn price(
         &self,
         question: Question,

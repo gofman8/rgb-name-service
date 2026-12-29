@@ -1,5 +1,5 @@
 //! A reorganization removes the append of a sale, and no mempool has it any more. The wallet, the verifier and the DNS
-//! follow. Then the operator sends the append again, and the name comes back.
+//! follow. Then the registrar sends the append again, and the name comes back.
 use rgb_names_check::{equal, holds};
 use rgb_names_e2e::TestShop;
 use rgb_names_e2e::name_zone::{record_of, uri};
@@ -24,7 +24,7 @@ fn verified(shop: &TestShop, proof: &Proof) -> Result<u32, (u8, Says)> {
 fn main() {
     let mut shop = TestShop::new(|_| {});
     let (zone, payer) = shop.zone();
-    let wallet = shop.wallet("wallet", &["--publisher", &zone.address().to_string()]);
+    let wallet = shop.wallet("wallet", &["--nameserver", &zone.address().to_string()]);
     shop.mine(1);
     shop.pay(&wallet, "buy", NAME, BITCOIN);
     shop.mine(CONFIRMATIONS);
@@ -44,7 +44,7 @@ fn main() {
 
     let height = shop.stack.height() + 1 - u64::from(DEPTH);
     let newest = shop.stack.replace_blocks(height, &[]);
-    // the operator sees the append in the mempool before the nodes forget it
+    // the registrar sees the append in the mempool before the nodes forget it
     shop.settle();
     shop.stack.forget();
     zone.follow(&shop.stack);

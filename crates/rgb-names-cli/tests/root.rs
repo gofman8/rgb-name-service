@@ -68,7 +68,7 @@ fn the_program_prints_every_field_of_a_root_from_its_file() {
         format!("{}:{vout}", bytes.as_hex())
     };
     let expected = [
-        "root: names of an operator".into(),
+        "root: names of a registrar".into(),
         format!("contract ID: {}", id_of(&genesis)),
         "network: regtest".into(),
         "name: names".into(),

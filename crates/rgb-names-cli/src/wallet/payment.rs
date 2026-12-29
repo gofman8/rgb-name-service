@@ -7,8 +7,8 @@ use clap::{Args, Subcommand};
 use rgb_names::offer::Currency;
 use rgb_names::root::ChainNet;
 use rgb_names::spec::RULE_SET;
-use rgb_names_publisher::config::SourceConfig;
-use rgb_names_publisher::open_source;
+use rgb_names_nameserver::config::SourceConfig;
+use rgb_names_nameserver::open_source;
 use rgb_names_resolver::http::{Address, Client};
 use rgb_names_verify::log_files::LogFiles;
 use rgb_names_verify::logs::Known;
@@ -63,18 +63,18 @@ impl ProofFile {
 pub struct Check {
     /// The JSON file with the proof
     file: PathBuf,
-    /// Contract ID of the root, which is the first log of the operator
+    /// Contract ID of the root, which is the first log of the registrar
     #[arg(long, value_name = "HEX", value_parser = hex32)]
     root_id: [u8; 32],
     /// Network of the root
     #[arg(long, value_name = "NAME", value_parser = network)]
     network: ChainNet,
     /// Folder with the files of the log
-    #[arg(long, value_name = "FOLDER", required_unless_present = "publishers")]
+    #[arg(long, value_name = "FOLDER", required_unless_present = "nameservers")]
     logs: Option<PathBuf>,
-    /// Publisher that gives the log; repeat it for each one
-    #[arg(long = "publisher", value_name = "URL", id = "publishers")]
-    publishers: Vec<Address>,
+    /// Nameserver that gives the log; repeat it for each one
+    #[arg(long = "nameserver", value_name = "URL", id = "nameservers")]
+    nameservers: Vec<Address>,
     /// Electrum server
     #[arg(long, value_name = "HOST:PORT")]
     electrum: String,
@@ -105,7 +105,7 @@ impl Check {
             None => LogFiles::new(self.network, RULE_SET, self.root_id.into()),
         };
         let (client, known) = (Client::default(), Known::default());
-        let asked = client.newest_logs(&self.publishers, logs, &*source, None, &known, now()?)?;
+        let asked = client.newest_logs(&self.nameservers, logs, &*source, None, &known, now()?)?;
         let transfers = TransferCheck {
             network: self.network.try_into().map_err(|_| "the network is not supported")?,
             electrum: self.electrum,
@@ -120,7 +120,7 @@ impl Check {
 fn print(proved: &Proved) -> Outcome {
     let Proved { offer, key, key_until, txid, height, confirmations, promise } = proved;
     line(format_args!(
-        "promise: the operator gives the name {} to the token {} up to height {}, for {}",
+        "promise: the registrar gives the name {} to the token {} up to height {}, for {}",
         offer.label,
         asset_id(&offer.token),
         offer.end,
@@ -144,9 +144,9 @@ fn print(proved: &Proved) -> Outcome {
             "entry: stands in the log with the append {txid}, which is later than the last append block {until}"
         )),
         Promise::Waiting => line("entry: waits for the confirmation depth"),
-        Promise::Open => line(format_args!("entry: not in the log, and the operator has time up to block {until}")),
+        Promise::Open => line(format_args!("entry: not in the log, and the registrar has time up to block {until}")),
         Promise::Missing => line(format_args!(
-            "entry: missing after the last append block {until}. This does not show if the operator paid the money \
+            "entry: missing after the last append block {until}. This does not show if the registrar paid the money \
              back, or if the first coin of the token was spent"
         )),
         Promise::NotProven => line(format_args!(

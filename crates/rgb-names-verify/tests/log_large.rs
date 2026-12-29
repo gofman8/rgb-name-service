@@ -6,7 +6,7 @@ use amplify::ByteArray;
 use rgb_names::audit_log::{Line, Log};
 use rgb_names::token::token_genesis;
 use rgb_names_check::equal;
-use rgb_names_testkit::{Dice, NETWORK, Operator, RULE_SET, Takes, entry, first_coin, recommended_rules, sale};
+use rgb_names_testkit::{Dice, NETWORK, RULE_SET, Registrar, Takes, entry, first_coin, recommended_rules, sale};
 use rgb_names_verify::logs::{Known, Names, Says};
 use rgbstd::Operation;
 
@@ -43,7 +43,7 @@ impl Sold {
     }
 
     /// The next line, for an append with this height.
-    fn line(&mut self, dice: &mut Dice, operator: &Operator, number: u64, height: u32) -> Line {
+    fn line(&mut self, dice: &mut Dice, registrar: &Registrar, number: u64, height: u32) -> Line {
         let most = height + TERM;
         let (over, running) = (self.pick(dice, height, true), self.pick(dice, height, false));
         let (what, name, end, line) = match (dice.below(20), over, running) {
@@ -54,7 +54,7 @@ impl Sold {
             (3..11, _, Some(name)) => {
                 let (token, old, _) = self.tokens[&name];
                 let end = old.max(height) + 1 + dice.below(most - old.max(height));
-                let root = operator.root().to_byte_array();
+                let root = registrar.root().to_byte_array();
                 let genesis = token_genesis(&root, NETWORK, &name, &first_coin(token)).unwrap();
                 let id = genesis.contract_id().to_byte_array();
                 ("renewal", name.clone(), end, Line::Renewal { label: name.into(), token: id, end })
@@ -87,20 +87,20 @@ fn ten_thousand_appends_give_the_right_names() {
     let numbers: String = rules.write()[32..59].iter().map(|byte| format!("{byte:02x}")).collect();
     assert_eq!(numbers, NUMBERS);
     let start = Instant::now();
-    let (mut operator, mut dice, mut sold) = (Operator::new(rules, 900_000), Dice(48), Sold::default());
+    let (mut registrar, mut dice, mut sold) = (Registrar::new(rules, 900_000), Dice(48), Sold::default());
     // the chain checks no signature
-    operator.signs = false;
+    registrar.signs = false;
     for number in 0..APPENDS {
         if number == BEFORE_THE_LINK {
-            operator.link(Takes::Right);
+            registrar.link(Takes::Right);
         }
-        let height = operator.chain.height() + 1 + dice.below(STEP);
-        let line = sold.line(&mut dice, &operator, number.into(), height);
-        operator.append_at(height, &[entry(&[line])]);
+        let height = registrar.chain.height() + 1 + dice.below(STEP);
+        let line = sold.line(&mut dice, &registrar, number.into(), height);
+        registrar.append_at(height, &[entry(&[line])]);
     }
-    let last = operator.chain.height();
-    operator.chain.mine_to(last + u32::from(DEPTH) - 1);
-    let (files, height) = (operator.files(), operator.chain.height());
+    let last = registrar.chain.height();
+    registrar.chain.mine_to(last + u32::from(DEPTH) - 1);
+    let (files, height) = (registrar.files(), registrar.chain.height());
     assert!(files.logs.iter().all(|log| log.bundles.iter().all(|witness| witness.spv_proof.is_some())));
     let written = start.elapsed();
 
@@ -108,7 +108,7 @@ fn ten_thousand_appends_give_the_right_names() {
     let copy = files.copy();
     let checked = start.elapsed();
     let (start, known) = (Instant::now(), Known::default());
-    let names = files.read_copy(&copy, None, &known, &operator.chain).unwrap();
+    let names = files.read_copy(&copy, None, &known, &registrar.chain).unwrap();
     let read = start.elapsed();
     let found = names.now.names.iter().map(|(name, held)| {
         assert_eq!(held.first, first_coin(held.first.random_number));
@@ -155,7 +155,7 @@ fn ten_thousand_appends_give_the_right_names() {
     let start = Instant::now();
     let one = |name: &String| {
         let known = Known::default();
-        files.read_copy(&copy, Some(name), &known, &operator.chain).unwrap().says(name.as_bytes())
+        files.read_copy(&copy, Some(name), &known, &registrar.chain).unwrap().says(name.as_bytes())
     };
     let found: Vec<_> = alone.iter().map(one).collect();
     let time = start.elapsed() / alone.len() as u32;
@@ -175,7 +175,7 @@ fn ten_thousand_appends_give_the_right_names() {
     let whole = other.logs.insert(log.id(), log).expect("the log of the whole read");
     assert!(whole == other.logs[&whole.id()], "the log is not the same");
     let start = Instant::now();
-    let again = files.read_copy(&other, None, &known, &operator.chain).unwrap();
+    let again = files.read_copy(&other, None, &known, &registrar.chain).unwrap();
     let read = start.elapsed();
     let fact = format!(
         "append {} added in {added:.1?} to a log with {} appends, and all {} names read in {read:.1?}",

@@ -9,7 +9,7 @@ use crate::rgb::check::{SaleInvoice, asset_id};
 /// The last append block of an offer is at most so many blocks away.
 pub const MAX_WAIT: u32 = 144;
 
-/// What the wallet asked the operator for.
+/// What the wallet asked the registrar for.
 #[derive(Clone, Copy, Debug)]
 pub struct Wanted<'a> {
     pub root: [u8; 32],
@@ -21,7 +21,7 @@ pub struct Wanted<'a> {
     /// The order is for a name that the token has already.
     pub renewal: bool,
     pub currency: Currency,
-    /// The price that the operator told.
+    /// The price that the registrar told.
     pub price: u64,
     /// The address or the invoice of the wallet for a refund.
     pub refund: &'a str,
@@ -177,8 +177,8 @@ mod tests {
     use rgb_names::offer::Offer;
     use rgb_names::token::sold_token_id;
     use rgb_names_check::{equal, refused};
-    use rgb_names_testkit::operator::key_pair;
-    use rgb_names_testkit::{NETWORK, OFFER_KEY, Operator, entry, first_coin, regtest_rules, sale};
+    use rgb_names_testkit::registrar::key_pair;
+    use rgb_names_testkit::{NETWORK, OFFER_KEY, Registrar, entry, first_coin, regtest_rules, sale};
     use rgbinvoice::{Beneficiary, InvoiceState, RgbInvoice, RgbTransport, XChainNet};
     use rgbstd::GraphSeal;
     use serde_json::Value;
@@ -215,10 +215,10 @@ mod tests {
 
     impl Trade {
         fn new() -> Self {
-            let mut operator = Operator::new(regtest_rules(2), START);
-            operator.append(&[entry(&[sale("alice", 1, START + 30)])]);
-            operator.append(&[entry(&[Line::Key(rgb_names_testkit::public_key(NEW_KEY).serialize())])]);
-            let (names, newest) = (operator.names(), operator.chain.height());
+            let mut registrar = Registrar::new(regtest_rules(2), START);
+            registrar.append(&[entry(&[sale("alice", 1, START + 30)])]);
+            registrar.append(&[entry(&[Line::Key(rgb_names_testkit::public_key(NEW_KEY).serialize())])]);
+            let (names, newest) = (registrar.names(), registrar.chain.height());
             let root = names.root.to_byte_array();
             let offer = Offer {
                 root,

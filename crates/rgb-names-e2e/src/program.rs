@@ -1,4 +1,4 @@
-//! The programs `rgb-names` and `rgb-names-operator` beside the running scenario.
+//! The programs `rgb-names` and `rgb-names-registrar` beside the running scenario.
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,9 +13,9 @@ pub fn run(arguments: &[&str]) -> Result<String, String> {
     answer(&path(), arguments)
 }
 
-/// Runs `rgb-names-operator` in the same way.
-pub fn operator(arguments: &[&str]) -> Result<String, String> {
-    answer(&path().with_file_name("rgb-names-operator"), arguments)
+/// Runs `rgb-names-registrar` in the same way.
+pub fn registrar(arguments: &[&str]) -> Result<String, String> {
+    answer(&path().with_file_name("rgb-names-registrar"), arguments)
 }
 
 fn answer(program: &Path, arguments: &[&str]) -> Result<String, String> {

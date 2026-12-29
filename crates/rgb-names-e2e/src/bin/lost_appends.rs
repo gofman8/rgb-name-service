@@ -31,7 +31,7 @@ fn main() {
     late_renewals(&mut shop, &mut buyer);
 }
 
-/// The operator accepts a payment in bitcoin for each name.
+/// The registrar accepts a payment in bitcoin for each name.
 fn sell(shop: &TestShop, buyer: &mut TestBuyer, names: &[&str]) -> Vec<Paying> {
     let coin = old_coin(&shop.stack);
     names.iter().map(|name| sell_to(shop, buyer, name, &coin)).collect()
@@ -67,7 +67,7 @@ fn sums((fees, sizes): &(Vec<u64>, Vec<u64>), rate: u64) -> (u64, u64) {
     (fees.iter().sum(), rate * sizes.iter().sum::<u64>())
 }
 
-/// The operator starts again with this fee rate for its appends.
+/// The registrar starts again with this fee rate for its appends.
 fn set_rate(shop: &mut TestShop, rate: u64) {
     shop.restart(|shop| shop.change(|settings| settings["log"]["feeRate"] = rate.into()));
 }
@@ -90,7 +90,7 @@ fn higher_fees(shop: &mut TestShop, buyer: &mut TestBuyer) -> Vec<&'static str> 
     assert_eq!(low, sizes.iter().map(|size| size * FEE_RATE).collect::<Vec<_>>());
     let before = shop.stack.transaction(&old[2]);
 
-    // the node of the operator takes no transaction for a while
+    // the node of the registrar takes no transaction for a while
     let rate = 5;
     shop.service = None;
     shop.change(|settings| settings["log"]["feeRate"] = rate.into());
@@ -100,7 +100,7 @@ fn higher_fees(shop: &mut TestShop, buyer: &mut TestBuyer) -> Vec<&'static str> 
     });
     shop.start();
     let mut shown = [None; 2];
-    wait("both publishers have another version", || {
+    wait("both nameservers have another version", || {
         shown = [0, 1].map(|n| shop.published_ids(n).last().copied().filter(|id| *id != old[2]));
         shown.iter().all(Option::is_some)
     });
@@ -114,7 +114,7 @@ fn higher_fees(shop: &mut TestShop, buyer: &mut TestBuyer) -> Vec<&'static str> 
     wait("the node has the version", || shown[0].is_some_and(|new| shop.stack.mempool().contains(&new)));
     shop.settle();
     let new = shown[0].expect("a version");
-    let text = format!("two publishers and the buyer have {new} while {} waits", old[2]);
+    let text = format!("two nameservers and the buyer have {new} while {} waits", old[2]);
     let found = (shown, answered, waiting);
     equal("REQ-85", "higher-fee-version-shown-first", found, ([Some(new); 2], Some(new), old.clone()), text);
 
@@ -160,7 +160,7 @@ fn higher_fees(shop: &mut TestShop, buyer: &mut TestBuyer) -> Vec<&'static str> 
     shop.settle();
     let highest = shop.waiting();
     let (sum, needed) = sums(&fees(shop, &highest), HIGHEST_RATE);
-    let text = format!("at {} sat/vB the operator says: {said}; at {HIGHEST_RATE} sat/vB it sends", HIGHEST_RATE + 1);
+    let text = format!("at {} sat/vB the registrar says: {said}; at {HIGHEST_RATE} sat/vB it sends", HIGHEST_RATE + 1);
     let found = (after_refusal, highest[3] != line[3], sum);
     equal("REQ-85", "rate-above-the-limit-refused", found, (line.clone(), true, needed), text);
     let text = format!("{:?} stand as before the last two changes of the rate", &highest[..3]);

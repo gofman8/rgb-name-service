@@ -19,7 +19,7 @@ pub struct Pay {
     #[command(flatten)]
     query: Query,
     /// Check only the signatures of the DNS, and not who holds the name. Without it a readable name is checked with the
-    /// root, the publishers and the source of the wallet, if no argument names others
+    /// root, the nameservers and the source of the wallet, if no argument names others
     #[arg(long, conflicts_with = "full_mode")]
     light: bool,
     #[command(flatten)]

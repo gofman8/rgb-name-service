@@ -3,10 +3,10 @@ use std::env;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use rgb_names::uri;
-use rgb_names_publisher::dns::{Key, Zone};
+use rgb_names_nameserver::dns::{Key, Zone};
 use rgb_names_resolver::Anchor;
 
-/// The zones of two publishers, each with the TSIG key of `tests/knot/test-keys.conf`.
+/// The zones of two nameservers, each with the TSIG key of `tests/knot/test-keys.conf`.
 pub const DOMAINS: [(&str, &str); 2] = [
     ("names.example", "hmac-sha256:names:bmFtZXMuZXhhbXBsZSB0ZXN0IGtleSwgMzIgYnl0ZXM="),
     ("other.example", "hmac-sha256:other:b3RoZXIuZXhhbXBsZSB0ZXN0IGtleSwgMzIgYnl0ZXM="),
@@ -29,7 +29,7 @@ impl TestDns {
         TestDns { server: (Ipv4Addr::LOCALHOST, port).into(), anchor }
     }
 
-    /// The zone of a publisher with its key.
+    /// The zone of a nameserver with its key.
     pub fn zone(&self, domain: &str) -> Zone {
         Zone::new(self.server, domain, &key(domain)).expect("a domain")
     }
@@ -41,7 +41,7 @@ pub fn key(domain: &str) -> Key {
 
 /// The text of the TSIG key of a zone.
 pub fn tsig(domain: &str) -> &'static str {
-    DOMAINS.iter().find(|(name, _)| *name == domain).expect("the domain of a publisher").1
+    DOMAINS.iter().find(|(name, _)| *name == domain).expect("the domain of a nameserver").1
 }
 
 /// An invoice for regtest that leaves asset and amount open, with the name of a proxy server of this length.

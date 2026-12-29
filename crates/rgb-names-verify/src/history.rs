@@ -227,7 +227,7 @@ mod tests {
     use rgb_lib::AssetSchema;
     use rgb_lib::no_wallet::ValidationWarning;
     use rgb_names_check::{equal, refused};
-    use rgb_names_testkit::{NETWORK, Operator, Owner, SoldName, regtest_rules};
+    use rgb_names_testkit::{NETWORK, Owner, Registrar, SoldName, regtest_rules};
     use rgbstd::containers::FileContent;
 
     use super::*;
@@ -237,7 +237,7 @@ mod tests {
 
     /// A name whose token moved once, with the confirmation depth.
     fn moved() -> SoldName {
-        let mut name = SoldName::new(Operator::new(regtest_rules(DEPTH), 999), "alice", Owner::new(21), 1_050);
+        let mut name = SoldName::new(Registrar::new(regtest_rules(DEPTH), 999), "alice", Owner::new(21), 1_050);
         name.move_to(Owner::new(22));
         name
     }
@@ -253,7 +253,7 @@ mod tests {
             expected_asset_id: None,
             inspect: None,
         };
-        let height = name.operator.chain.place(&name.token.coin.txid).unwrap();
+        let height = name.registrar.chain.place(&name.token.coin.txid).unwrap();
         let validate = |safe_height| {
             let find = |_: &Txid| Ok((name.token.bundles[0].tx.clone(), height.into()));
             let (network, depth, fault) = (NETWORK, DEPTH.into(), RefCell::default());
@@ -272,7 +272,7 @@ mod tests {
     #[test]
     fn the_limit_is_the_largest_file_of_rgb() {
         let name = moved();
-        let mut history = name.token.history(&name.operator.chain);
+        let mut history = name.token.history(&name.registrar.chain);
         let mut fill = |bytes: usize| {
             let mut bundles = history.bundles.to_unconfined();
             bundles[0].tx.output[1].script_pubkey = ScriptBuf::from_bytes(vec![0; bytes]);

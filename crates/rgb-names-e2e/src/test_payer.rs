@@ -9,7 +9,7 @@ use rgb_names_testkit::NETWORK;
 use rgbstd::ContractId;
 
 use crate::stack::{PASSWORD, USER, core_at, now};
-use crate::{DnsProxy, PublisherProgram, Stack, TestDns, program};
+use crate::{DnsProxy, NameserverProgram, Stack, TestDns, program};
 
 pub struct TestPayer {
     dns: DnsProxy,
@@ -33,9 +33,9 @@ impl TestPayer {
         Resolver::new(self.dns.address())
     }
 
-    /// Checks a name of the zone of one publisher with the logs and the proof that another one, or the same, gives.
-    pub fn full(&self, name: &str, zone: &PublisherProgram, from: &PublisherProgram) -> Result<FullAnswer, String> {
-        let entry = Entry { root: Some(self.root.to_byte_array()), publishers: vec![from.address()] };
+    /// Checks a name of the zone of one nameserver with the logs and the proof that another one, or the same, gives.
+    pub fn full(&self, name: &str, zone: &NameserverProgram, from: &NameserverProgram) -> Result<FullAnswer, String> {
+        let entry = Entry { root: Some(self.root.to_byte_array()), nameservers: vec![from.address()] };
         let full = Full::new(self.resolver.clone(), Domains::One(entry));
         let open = || -> Result<Box<dyn Source>, SourceError> {
             Ok(Box::new(core_at(&self.node, Network::Regtest, Limits::default())))
@@ -45,7 +45,7 @@ impl TestPayer {
     }
 
     /// The same with the program `rgb-names`.
-    pub fn program(&self, name: &str, zone: &PublisherProgram, from: &PublisherProgram) -> Result<String, String> {
+    pub fn program(&self, name: &str, zone: &NameserverProgram, from: &NameserverProgram) -> Result<String, String> {
         let folder = tempfile::tempdir().expect("a folder");
         let login = folder.path().join("login");
         fs::write(&login, format!("{USER}:{PASSWORD}")).expect("a file");
@@ -53,7 +53,7 @@ impl TestPayer {
         let words = ["resolve", &name, "--network", "regtest", "--server", &server, "--anchor", &self.anchor];
         let (root, from, login) =
             (id_text(self.root), from.address().to_string(), login.to_str().expect("a path in UTF-8"));
-        let full = ["--root-id", &root, "--publisher", &from, "--core", &self.node, "--core-login", login];
+        let full = ["--root-id", &root, "--nameserver", &from, "--core", &self.node, "--core-login", login];
         program::run(&[&words[..], &full].concat())
     }
 }

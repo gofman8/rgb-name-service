@@ -22,11 +22,11 @@ use crate::Outcome;
 use crate::root::{hex32, network};
 
 mod name;
+mod nameservers;
 mod payment;
-mod publishers;
 mod record;
 
-/// How long a command waits for another program that has the wallet open, such as `run` with a slow publisher.
+/// How long a command waits for another program that has the wallet open, such as `run` with a slow nameserver.
 const IN_USE: Duration = Duration::from_secs(3 * 60);
 const POLL: Duration = Duration::from_millis(100);
 const MINUTE: Duration = Duration::from_secs(60);
@@ -49,13 +49,13 @@ pub enum Command {
     Send(Send),
     /// Take a payment of bitcoin back that has no confirmation: its bitcoin goes to the wallet with a higher fee
     TakeBack(TakeBack),
-    /// Print the price of a name at the operator. It orders nothing and pays nothing
+    /// Print the price of a name at the registrar. It orders nothing and pays nothing
     Price(Price),
-    /// Buy a free name from the operator; the steps that wait for an answer or a block follow with `advance` or `run`
+    /// Buy a free name from the registrar; the steps that wait for an answer or a block follow with `advance` or `run`
     Buy(Buy),
     /// End an order for a name that is not paid yet
     GiveUp(GiveUp),
-    /// Pay the operator for more blocks of a name, also of the name of another wallet
+    /// Pay the registrar for more blocks of a name, also of the name of another wallet
     Renew(Renew),
     /// The proof of a payment for a third person
     #[command(subcommand)]
@@ -68,9 +68,9 @@ pub enum Command {
     /// The published record of a name
     #[command(subcommand)]
     Record(record::Command),
-    /// The publishers that keep the records of the wallet
+    /// The nameservers that keep the records of the wallet
     #[command(subcommand)]
-    Publishers(publishers::Command),
+    Nameservers(nameservers::Command),
     /// Print the names that this wallet holds, with the height at which each term ends
     Names(Folder),
     /// Print the state of each name, order and record of the wallet and its open work
@@ -106,7 +106,7 @@ impl Command {
             Command::Name(command) => command.run(),
             Command::Alias(alias) => line(alias.folder.open()?.alias(alias.index)?),
             Command::Record(command) => command.run(),
-            Command::Publishers(command) => command.run(),
+            Command::Nameservers(command) => command.run(),
             Command::Names(folder) => names(&folder),
             Command::Status(folder) => status(&mut folder.open()?),
             Command::Assets(folder) => assets(&folder),
@@ -216,7 +216,7 @@ fn chain(text: &str) -> Result<(u64, String), String> {
 struct NewWallet {
     #[command(flatten)]
     folder: Folder,
-    /// Contract ID of the root, which is the first log of the operator
+    /// Contract ID of the root, which is the first log of the registrar
     #[arg(long, value_name = "HEX", value_parser = hex32)]
     root_id: [u8; 32],
     /// Network of the root
@@ -234,19 +234,19 @@ struct NewWallet {
     /// File with user:password for Bitcoin Core, such as its cookie file
     #[arg(long, value_name = "FILE", requires = "core")]
     core_login: Option<PathBuf>,
-    /// Address of the program of the operator, which sells names
+    /// Address of the program of the registrar, which sells names
     #[arg(long, value_name = "URL")]
-    operator: Option<String>,
+    registrar: Option<String>,
     /// Server of another chain on which an asset is locked, as CHAIN=URL; repeat it for each chain
     #[arg(long = "chain", value_name = "CHAIN=URL", value_parser = chain)]
     chains: Vec<(u64, String)>,
     /// RGB proxy that passes transfers on
     #[arg(long, value_name = "URL")]
     rgb_proxy: Option<String>,
-    /// Publisher for the logs and for the records of the wallet: the address of its interface, or a folder for the
-    /// records only; repeat it for each publisher. A payment to an operator needs the logs from two publishers
-    #[arg(long = "publisher", value_name = "URL|FOLDER")]
-    publishers: Vec<String>,
+    /// Nameserver for the logs and for the records of the wallet: the address of its interface, or a folder for the
+    /// records only; repeat it for each nameserver. A payment to a registrar needs the logs from two nameservers
+    #[arg(long = "nameserver", value_name = "URL|FOLDER")]
+    nameservers: Vec<String>,
 }
 
 impl NewWallet {
@@ -259,10 +259,10 @@ impl NewWallet {
             electrum: self.electrum,
             trust_electrum: self.trust_electrum,
             core: core.transpose()?,
-            operator: self.operator,
+            registrar: self.registrar,
             chains: self.chains.into_iter().collect(),
             rgb_proxy: self.rgb_proxy,
-            publishers: self.publishers.iter().map(|text| publishers::address(text)).collect::<Result<_, _>>()?,
+            nameservers: self.nameservers.iter().map(|text| nameservers::address(text)).collect::<Result<_, _>>()?,
         };
         Ok((self.folder, settings))
     }
@@ -293,7 +293,8 @@ pub struct Restore {
     /// File with the mnemonic of the wallet, which only its owner can read
     #[arg(long, value_name = "FILE")]
     seed: PathBuf,
-    /// The newest backup file; without it only names come back that the wallet bought from the operator and never moved
+    /// The newest backup file; without it only names come back that the wallet bought from the registrar and never
+    /// moved
     #[arg(long, value_name = "FILE", requires = "password")]
     backup: Option<PathBuf>,
     /// File with the password of the backup file in its first line, which only its owner can read

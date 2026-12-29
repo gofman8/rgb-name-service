@@ -1,4 +1,4 @@
-//! A publisher that takes the operations of an operator as its node would: a new version of an append in the place of
+//! A nameserver that takes the operations of a registrar as its node would: a new version of an append in the place of
 //! the old one, and a next log as soon as a link names it.
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;

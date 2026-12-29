@@ -110,7 +110,7 @@ pub(crate) fn write_seed(path: &Path, mnemonic: &str) -> Result<(), WalletError>
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
-    /// The contract ID of the first log of the operator.
+    /// The contract ID of the first log of the registrar.
     #[serde(with = "hex_id")]
     pub root_id: [u8; 32],
     #[serde(with = "network_name")]
@@ -122,14 +122,14 @@ pub struct Settings {
     /// The own node that shows the state of names. Without it the Electrum server shows them.
     pub core: Option<CoreLogin>,
     /// The address of the program that sells names.
-    pub operator: Option<String>,
+    pub registrar: Option<String>,
     /// The server of each other chain on which an asset is locked, by its chain ID.
     pub chains: BTreeMap<u64, String>,
     /// `rpc://host:port/json-rpc` of the proxy that passes transfers on.
     pub rgb_proxy: Option<String>,
-    /// The publishers of the records of this wallet, as [`crate::publisher::open`] takes them. Those with the address
+    /// The nameservers of the records of this wallet, as [`crate::nameserver::open`] takes them. Those with the address
     /// of an interface also give the logs.
-    pub publishers: Vec<String>,
+    pub nameservers: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,7 +189,7 @@ pub struct State {
     pub restore: Option<Restore>,
     /// The published records by label or alias.
     pub records: BTreeMap<String, Record>,
-    /// The slow publishers, and until when the wallet asks each of them nothing, in Unix seconds.
+    /// The slow nameservers, and until when the wallet asks each of them nothing, in Unix seconds.
     pub resting: BTreeMap<String, u64>,
 }
 
@@ -282,16 +282,16 @@ pub struct Record {
     pub texts: Vec<String>,
     /// The published invoices that can still get a payment. The last one is in the present record.
     pub invoices: Vec<Invoice>,
-    /// The publishers that keep the present texts.
+    /// The nameservers that keep the present texts.
     pub kept_by: BTreeSet<String>,
-    /// The publishers that never keep the record, because they serve another root, by the last time that each one was
+    /// The nameservers that never keep the record, because they serve another root, by the last time that each one was
     /// asked in Unix seconds.
     pub other_root: BTreeMap<String, u64>,
-    /// The last look at the publishers in Unix seconds.
+    /// The last look at the nameservers in Unix seconds.
     pub looked: u64,
     /// The chain tip at which this wallet was the holder.
     pub held_at: Option<BlockHash>,
-    /// The publishers that gave no answer at the last look, by the first look without one in Unix seconds.
+    /// The nameservers that gave no answer at the last look, by the first look without one in Unix seconds.
     pub silent: BTreeMap<String, u64>,
     /// Why the wallet does not keep the record published any more.
     pub end: Option<String>,

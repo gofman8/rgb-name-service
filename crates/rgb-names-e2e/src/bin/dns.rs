@@ -1,4 +1,4 @@
-//! The zones of two publishers in Knot DNS, and the resolver that trusts only the root key of the test.
+//! The zones of two nameservers in Knot DNS, and the resolver that trusts only the root key of the test.
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -22,7 +22,7 @@ use rgb_names_e2e::dns_proxy::{ask, exchange};
 use rgb_names_e2e::stack::now;
 use rgb_names_e2e::test_dns::{DOMAINS, invoice_uri, key};
 use rgb_names_e2e::{DnsProxy, DnsReply, Stack, TestDns, program};
-use rgb_names_publisher::dns::{Change, DnsError, MAX_TTL, MIN_TTL, Refusal, Served, Zone, stay};
+use rgb_names_nameserver::dns::{Change, DnsError, MAX_TTL, MIN_TTL, Refusal, Served, Zone, stay};
 use rgb_names_resolver::{Anchor, Answer, ProofError, ResolveError, Resolver, proof};
 use serde_json::Value;
 
@@ -247,7 +247,7 @@ fn secure_answers(test: &Test, alice: &str, other: &str) {
         ("alice@other.example", other),
         // one more text record that is no payment instruction
         ("mixed@cases.example", marked("mixed")),
-        // CNAME to the same zone, and to the zone of another publisher
+        // CNAME to the same zone, and to the zone of another nameserver
         ("near@cases.example", marked("mixed")),
         ("far@cases.example", alice),
         // DNAME
@@ -626,7 +626,7 @@ fn records_that_are_no_instruction(test: &Test) {
     ] {
         assert_eq!(test.both(name), refusal(why), "{name}");
     }
-    // the publisher has removed the record of bob
+    // the nameserver has removed the record of bob
     for name in ["bob@names.example", "nobody@names.example", "alice@nowhere.example", "wild@cases.example"] {
         assert_eq!(test.both(name), refusal(ResolveError::NoRecord), "{name}");
     }

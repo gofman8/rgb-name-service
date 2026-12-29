@@ -17,7 +17,7 @@ pub enum Command {
     Accept(Accept),
     /// Send the token of an own name to the invoice of its buyer; the transaction follows with `advance` or `run`
     Sell(Sell),
-    /// Write the proof that this wallet holds a name, with its signed texts, for a publisher or a verifier
+    /// Write the proof that this wallet holds a name, with its signed texts, for a nameserver or a verifier
     Proof(ProofFile),
 }
 

@@ -1,5 +1,5 @@
-//! The orders of the wallet at the operator: the purchase of a name and its renewal. Each step looks at the disk and at
-//! rgb-lib first, so a wallet that was stopped at any place goes on and never pays an offer twice.
+//! The orders of the wallet at the registrar: the purchase of a name and its renewal. Each step looks at the disk and
+//! at rgb-lib first, so a wallet that was stopped at any place goes on and never pays an offer twice.
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder};
@@ -78,7 +78,7 @@ enum Stop {
     End(End),
 }
 
-/// What came of the refund that the operator names.
+/// What came of the refund that the registrar names.
 enum Back {
     /// The money is in the wallet, and the order has ended.
     Here,
@@ -96,13 +96,13 @@ impl From<Stop> for WalletError {
     }
 }
 
-/// The program of the operator in the settings.
+/// The program of the registrar in the settings.
 pub(crate) fn service(settings: &Settings) -> Result<Option<Service>, WalletError> {
     let service = |text: &String| match text.parse() {
         Ok(address) => Ok(Service::new(address)),
-        Err(_) => Err(WalletError::OperatorAddress(text.clone())),
+        Err(_) => Err(WalletError::RegistrarAddress(text.clone())),
     };
-    settings.operator.as_ref().map(service).transpose()
+    settings.registrar.as_ref().map(service).transpose()
 }
 
 fn path(folder: &Path, number: u32, name: &str, kind: &str) -> PathBuf {
@@ -304,7 +304,7 @@ impl Wallet {
     }
 
     fn service(&self) -> Result<&Service, WalletError> {
-        self.service.as_ref().ok_or(WalletError::NoOperator)
+        self.service.as_ref().ok_or(WalletError::NoRegistrar)
     }
 
     /// Takes each order as far as it can go now.
@@ -387,7 +387,7 @@ impl Wallet {
         let first = token.first.map(Into::into);
         let named = first.as_ref().map_or(service::Token::Named(&token.id), service::Token::New);
         let signed = match self.service()?.order(asked, order.currency, &question.refund, named) {
-            Err(why) => return wait(news, Wait::Operator(why)),
+            Err(why) => return wait(news, Wait::Registrar(why)),
             Ok(Err(why)) => return self.stop(number, refused(why), news),
             Ok(Ok(signed)) => signed,
         };
@@ -421,7 +421,7 @@ impl Wallet {
         }
     }
 
-    /// The price of a name at the operator, or of more blocks for it. The wallet makes no order and pays nothing.
+    /// The price of a name at the registrar, or of more blocks for it. The wallet makes no order and pays nothing.
     pub fn price(&self, name: &str, term: u32, currency: &Currency, renewal: bool) -> Result<u64, WalletError> {
         Ok(self.ask_price(name, term, currency, renewal)??)
     }
@@ -435,7 +435,7 @@ impl Wallet {
     ) -> Result<Result<u64, Stop>, WalletError> {
         let question = Question { root: &self.settings.root_id, name, term };
         let amounts = match self.service()?.price(question, renewal) {
-            Err(why) => return Ok(Err(Stop::Wait(Wait::Operator(why)))),
+            Err(why) => return Ok(Err(Stop::Wait(Wait::Registrar(why)))),
             Ok(Err(why)) => return Ok(Err(refused(why))),
             Ok(Ok(amounts)) => amounts,
         };
@@ -444,7 +444,7 @@ impl Wallet {
             return Ok(Err(Stop::End(End::NoCurrency(currency))));
         };
         let price = price.parse().ok().filter(|price| *price > 0);
-        Ok(price.ok_or(Stop::Wait(Wait::Operator(NoAnswer::Form))))
+        Ok(price.ok_or(Stop::Wait(Wait::Registrar(NoAnswer::Form))))
     }
 
     /// Fails if the wallet has less than the price. The fee comes on top of it.
@@ -622,7 +622,7 @@ impl Wallet {
         self.change_order(number, Order::forget_offer)
     }
 
-    /// Asks the operator about the payment of an order. The first question hands it in.
+    /// Asks the registrar about the payment of an order. The first question hands it in.
     fn ask_about(&self, number: u32, order: &Order) -> Result<Result<Said, NoAnswer>, WalletError> {
         let (Some(Offered(signed)), Some(payment)) = (&order.offer, &order.payment) else {
             return Err(WalletError::Psbt);
@@ -634,7 +634,7 @@ impl Wallet {
         Ok(self.service()?.pay(&signed.offer().digest(), &payment.transaction, file.as_deref()))
     }
 
-    /// Gives the payment to the operator and writes the answer to the disk.
+    /// Gives the payment to the registrar and writes the answer to the disk.
     fn hand_in(&mut self, number: u32, order: &Order, now: u64, news: &mut Vec<News>) -> Result<bool, WalletError> {
         let (Some(Offered(signed)), Some(Payment { txid, .. })) = (&order.offer, &order.payment) else {
             return Err(WalletError::Psbt);
@@ -667,7 +667,7 @@ impl Wallet {
                 self.rgb.follow()?;
             }
             PaidFrom::Bitcoin(psbt) => {
-                // a block can have the payment of the operator while the wallet still holds its coins
+                // a block can have the payment of the registrar while the wallet still holds its coins
                 if self.rgb.open_bitcoin()?.contains(&payment.txid) || self.rgb.height_of(payment.txid)?.is_none() {
                     self.rgb.end_bitcoin(psbt)?;
                 }
@@ -725,7 +725,7 @@ impl Wallet {
         let (offer, until) = (signed.offer(), signed.offer().append_until);
         let is_late = names.tip > until;
         match said {
-            Err(why) => news.push(News::Waits(Wait::Operator(why))),
+            Err(why) => news.push(News::Waits(Wait::Registrar(why))),
             Ok(Said { append: Some(written), .. }) => match line_of(&self.logs, &written, offer) {
                 Some(LineOf::Right) if !is_late => {
                     self.change_order(number, |order| order.append = Some(written.txid))?;
@@ -753,7 +753,7 @@ impl Wallet {
         Ok(())
     }
 
-    /// Takes the money that the operator paid back.
+    /// Takes the money that the registrar paid back.
     fn take_refund(
         &mut self,
         number: u32,
@@ -774,7 +774,7 @@ impl Wallet {
                 self.rgb.follow()?;
                 self.rgb.received(receive)?
             }
-            (Some(_), None) => return Ok(Back::Waits(Wait::Operator(NoAnswer::Form))),
+            (Some(_), None) => return Ok(Back::Waits(Wait::Registrar(NoAnswer::Form))),
             (None, _) => {
                 let address: Address<NetworkUnchecked> = question.refund.parse().map_err(|_| WalletError::Address)?;
                 let last = (self.tip(now)?.height + 1).saturating_sub(self.confirmations());
@@ -830,7 +830,7 @@ impl Wallet {
             PaidFrom::Bitcoin(_) => self.rgb.sync_bitcoin()?,
         }
         match self.ask_about(number, order)? {
-            // the operator accepted the payment, and its answer did not arrive
+            // the registrar accepted the payment, and its answer did not arrive
             Ok(Said { no: None, .. }) => {
                 self.change_order(number, |order| (order.answer, order.sent_anyway) = (Some(Answer::Yes), None))?;
                 news.push(News::Did(Deed::Accepted(txid)));
@@ -848,9 +848,9 @@ impl Wallet {
     }
 }
 
-/// What a refusal of the operator means for an order without a payment.
+/// What a refusal of the registrar means for an order without a payment.
 fn refused(why: Reason) -> Stop {
-    if why.is_for_now() { Stop::Wait(Wait::Later(why)) } else { Stop::End(End::Operator(why)) }
+    if why.is_for_now() { Stop::Wait(Wait::Later(why)) } else { Stop::End(End::Registrar(why)) }
 }
 
 #[cfg(test)]
@@ -862,9 +862,10 @@ mod tests {
     use rgb_names::spec::RULE_SET;
     use rgb_names_chain::Limits;
     use rgb_names_check::{holds, refused};
-    use rgb_names_testkit::operator::key_pair;
+    use rgb_names_testkit::registrar::key_pair;
     use rgb_names_testkit::{
-        Form, NETWORK, OFFER_KEY, Operator, TestPublisher, TestSource, entry as write, first_coin, regtest_rules, sale,
+        Form, NETWORK, OFFER_KEY, Registrar, TestNameserver, TestSource, entry as write, first_coin, regtest_rules,
+        sale,
     };
 
     use super::*;
@@ -876,41 +877,41 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
     const ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
-    /// A wallet on a made-up chain whose two publishers have the log.
+    /// A wallet on a made-up chain whose two nameservers have the log.
     struct Case {
         wallet: Wallet,
         source: Arc<TestSource>,
-        /// The program of the operator. It gives no answer.
+        /// The program of the registrar. It gives no answer.
         service: TcpListener,
         _folder: tempfile::TempDir,
     }
 
     impl Case {
-        fn new(operator: &Operator) -> Self {
-            Self::with_logs(operator, operator)
+        fn new(registrar: &Registrar) -> Self {
+            Self::with_logs(registrar, registrar)
         }
 
-        /// The chain is the one of the first operator, and the publishers have the log of the second one.
-        fn with_logs(operator: &Operator, published: &Operator) -> Self {
+        /// The chain is the one of the first registrar, and the nameservers have the log of the second one.
+        fn with_logs(registrar: &Registrar, published: &Registrar) -> Self {
             let folder = tempfile::tempdir().expect("a folder");
             let service = TcpListener::bind("127.0.0.1:0").expect("a port");
             service.set_nonblocking(true).expect("a socket");
-            let publishers = [(); 2].map(|_| TestPublisher::new(files_of(published), 100).address);
+            let nameservers = [(); 2].map(|_| TestNameserver::new(files_of(published), 100).address);
             let settings = Settings {
-                root_id: operator.root().to_byte_array(),
+                root_id: registrar.root().to_byte_array(),
                 network: ChainNet::BitcoinRegtest,
                 electrum: "127.0.0.1:1".into(),
                 trust_electrum: true,
                 core: None,
-                operator: Some(format!("http://{}", service.local_addr().expect("an address"))),
+                registrar: Some(format!("http://{}", service.local_addr().expect("an address"))),
                 chains: [].into(),
                 rgb_proxy: None,
-                publishers: publishers.into(),
+                nameservers: nameservers.into(),
             };
             let path = folder.path().join("wallet");
             Wallet::create(&path, &settings, None).expect("a wallet");
             let mut wallet = Wallet::open(&path, Limits::default()).expect("a wallet");
-            let source = Arc::new(TestSource::new(&operator.chain));
+            let source = Arc::new(TestSource::new(&registrar.chain));
             wallet.source = Some(source.clone());
             Case { wallet, source, service, _folder: folder }
         }
@@ -957,13 +958,13 @@ mod tests {
         }
     }
 
-    fn operator() -> Operator {
-        Operator::new(Rules { rule_set: RULE_SET, ..regtest_rules(2) }, START)
+    fn registrar() -> Registrar {
+        Registrar::new(Rules { rule_set: RULE_SET, ..regtest_rules(2) }, START)
     }
 
     #[test]
     fn a_source_with_an_old_block_stops_an_order_and_a_payment() {
-        let mut case = Case::new(&operator());
+        let mut case = Case::new(&registrar());
         case.source.chain.lock().unwrap().is_old = true;
         let refusal = WalletError::NotNow("the log says unknown for this name".into());
         let ordered = case.order("alice", Kind::Sale);
@@ -979,17 +980,17 @@ mod tests {
     #[test]
     fn the_log_is_read_again_right_before_a_payment() {
         let sold = |end| {
-            let mut operator = operator();
-            operator.append(&[write(&[sale("alice", 2, end)])]);
-            operator
+            let mut registrar = registrar();
+            registrar.append(&[write(&[sale("alice", 2, end)])]);
+            registrar
         };
-        let stops = |operator: &Operator| Case::new(operator).pay(false).unwrap();
-        let mut waits = operator();
+        let stops = |registrar: &Registrar| Case::new(registrar).pay(false).unwrap();
+        let mut waits = registrar();
         let tx = waits.write(&[write(&[sale("alice", 2, END)])], &Form::default());
         waits.send(&tx);
         assert_eq!(stops(&waits), [News::Waits(Wait::Log(Says::Pending))]);
         let mut held = sold(END);
-        assert_eq!(Case::with_logs(&held, &operator()).pay(false), Ok(vec![News::Waits(Wait::Log(Says::NotProven))]));
+        assert_eq!(Case::with_logs(&held, &registrar()).pay(false), Ok(vec![News::Waits(Wait::Log(Says::NotProven))]));
         held.chain.mine();
         assert!(matches!(stops(&held)[..], [News::Ended(End::Taken(Says::Held(_)))]));
         let mut ended = sold(START + 3);
@@ -999,12 +1000,12 @@ mod tests {
 
     #[test]
     fn only_a_name_with_this_token_is_renewed() {
-        let mut operator = operator();
-        operator.append(&[write(&[sale("alice", 1, END)])]);
-        operator.chain.mine();
-        let root = operator.root().to_byte_array();
+        let mut registrar = registrar();
+        registrar.append(&[write(&[sale("alice", 1, END)])]);
+        registrar.chain.mine();
+        let root = registrar.root().to_byte_array();
         let id = sold_token_id(&root, NETWORK, "alice", &first_coin(1)).unwrap();
-        let mut case = Case::new(&operator);
+        let mut case = Case::new(&registrar);
         for (name, token) in [("alice", [1; 32]), ("bob", id)] {
             let ordered = case.order(name, Kind::Renewal { token: Some(token) });
             assert!(matches!(ordered, Err(WalletError::NotNow(_))), "{ordered:?}");
@@ -1014,23 +1015,23 @@ mod tests {
         // the grace period counts too, and the last block of it does not
         let last = case.wallet.names(NOW).unwrap().later.names[&b"alice"[..]].last;
         for (height, is_good) in [(last - 1, true), (last, false)] {
-            operator.chain.mine_to(height as u32);
-            let ordered = Case::new(&operator).order("alice", Kind::Renewal { token: Some(id) });
+            registrar.chain.mine_to(height as u32);
+            let ordered = Case::new(&registrar).order("alice", Kind::Renewal { token: Some(id) });
             assert_eq!(ordered.is_ok(), is_good, "{ordered:?}");
         }
     }
 
     #[test]
     fn a_source_with_an_old_block_stops_a_renewal() {
-        let mut operator = operator();
-        operator.append(&[write(&[sale("alice", 1, END)])]);
-        operator.chain.mine();
-        let id = sold_token_id(&operator.root().to_byte_array(), NETWORK, "alice", &first_coin(1)).unwrap();
+        let mut registrar = registrar();
+        registrar.append(&[write(&[sale("alice", 1, END)])]);
+        registrar.chain.mine();
+        let id = sold_token_id(&registrar.root().to_byte_array(), NETWORK, "alice", &first_coin(1)).unwrap();
         let renewal = Kind::Renewal { token: Some(id) };
-        let mut case = Case::new(&operator);
+        let mut case = Case::new(&registrar);
         assert_eq!(case.order("alice", renewal), Ok(1));
 
-        let mut case = Case::new(&operator);
+        let mut case = Case::new(&registrar);
         case.source.chain.lock().unwrap().is_old = true;
         let refusal = WalletError::NotNow("the log says unknown for this name".into());
         let ordered = case.order("alice", renewal);
@@ -1042,7 +1043,7 @@ mod tests {
 
     #[test]
     fn nobody_orders_a_free_name() {
-        let mut case = Case::new(&operator());
+        let mut case = Case::new(&registrar());
         let alias = case.wallet.alias(0).unwrap();
         let reason = "the label has the form of an alias";
         let renewed = case.order(&alias, Kind::Renewal { token: Some([1; 32]) }).unwrap_err();
@@ -1050,7 +1051,7 @@ mod tests {
         let ordered = case.order(&alias, Kind::Sale);
         assert!(case.wallet.orders.is_empty() && case.is_silent());
         refused("REQ-128", "alias-offer-refused", ordered, reason);
-        // the next step for a name of the same length is the question to the operator
+        // the next step for a name of the same length is the question to the registrar
         assert_eq!(case.order(&alias.replacen("k1", "k2", 1), Kind::Sale), Ok(1));
         assert_eq!(case.wallet.orders[&1].next(), Some(Step::Ask));
     }

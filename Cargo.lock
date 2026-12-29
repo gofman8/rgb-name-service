@@ -3483,7 +3483,7 @@ dependencies = [
  "rgb-names",
  "rgb-names-chain",
  "rgb-names-check",
- "rgb-names-publisher",
+ "rgb-names-nameserver",
  "rgb-names-resolver",
  "rgb-names-testkit",
  "rgb-names-verify",
@@ -3506,8 +3506,8 @@ dependencies = [
  "rgb-names",
  "rgb-names-chain",
  "rgb-names-check",
- "rgb-names-operator",
- "rgb-names-publisher",
+ "rgb-names-nameserver",
+ "rgb-names-registrar",
  "rgb-names-resolver",
  "rgb-names-testkit",
  "rgb-names-verify",
@@ -3521,34 +3521,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rgb-names-operator"
-version = "0.1.0"
-dependencies = [
- "amplify",
- "axum",
- "bitcoin",
- "clap",
- "rgb-invoicing",
- "rgb-lib 0.3.0-beta.9",
- "rgb-names",
- "rgb-names-chain",
- "rgb-names-check",
- "rgb-names-publisher",
- "rgb-names-resolver",
- "rgb-names-testkit",
- "rgb-names-verify",
- "rgb-names-wallet",
- "rgb-ops",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.22",
- "tokio",
- "ureq",
-]
-
-[[package]]
-name = "rgb-names-publisher"
+name = "rgb-names-nameserver"
 version = "0.1.0"
 dependencies = [
  "amplify",
@@ -3562,6 +3535,33 @@ dependencies = [
  "rgb-names-verify",
  "rgb-ops",
  "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.22",
+ "tokio",
+ "ureq",
+]
+
+[[package]]
+name = "rgb-names-registrar"
+version = "0.1.0"
+dependencies = [
+ "amplify",
+ "axum",
+ "bitcoin",
+ "clap",
+ "rgb-invoicing",
+ "rgb-lib 0.3.0-beta.9",
+ "rgb-names",
+ "rgb-names-chain",
+ "rgb-names-check",
+ "rgb-names-nameserver",
+ "rgb-names-resolver",
+ "rgb-names-testkit",
+ "rgb-names-verify",
+ "rgb-names-wallet",
+ "rgb-ops",
  "serde",
  "serde_json",
  "tempfile",

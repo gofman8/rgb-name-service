@@ -16,8 +16,8 @@ const NAME: &str = "vera";
 
 /// The six checks at the newest block of the node.
 fn verify(w: &World, proof: &Proof) -> Result<Verified, Refusal> {
-    let (copy, known) = (w.operator.files.copy(), Known::default());
-    let logs = Logs { network: NETWORK, root: w.operator.root(), rule_set: &RULE_SET, copy, known: &known };
+    let (copy, known) = (w.registrar.files.copy(), Known::default());
+    let logs = Logs { network: NETWORK, root: w.registrar.root(), rule_set: &RULE_SET, copy, known: &known };
     readable::verify(&w.stack.core(), &logs, proof, now())
 }
 

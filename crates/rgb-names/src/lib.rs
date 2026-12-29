@@ -1,4 +1,4 @@
-//! The log of an operator, the free root, the name token, records, offers and signatures of the RGB Name Service; no
+//! The log of a registrar, the free root, the name token, records, offers and signatures of the RGB Name Service; no
 //! network.
 pub mod alias;
 pub mod audit_log;

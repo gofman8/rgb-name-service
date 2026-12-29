@@ -15,9 +15,9 @@ use rgb_names_verify::logs::{Known, Names, Says};
 use crate::buy;
 use crate::error::WalletError;
 use crate::names;
+use crate::nameserver::{self, Nameserver};
 use crate::order::Order;
 use crate::payments::placeholder;
-use crate::publisher::{self, Publisher};
 use crate::record::Asked;
 use crate::report::{Deed, Move, News, Report, Wait};
 use crate::rgb::{self, Moving, Rgb, SPARE_VALUE};
@@ -43,7 +43,7 @@ pub struct Wallet {
     pub(crate) keys: NameKeys,
     pub(crate) rgb: Rgb,
     pub(crate) source: Option<Arc<dyn Source>>,
-    pub(crate) publishers: Vec<Box<dyn Publisher>>,
+    pub(crate) nameservers: Vec<Box<dyn Nameserver>>,
     pub(crate) asked: Asked,
     pub(crate) service: Option<Service>,
     pub(crate) state: State,
@@ -122,7 +122,7 @@ impl Wallet {
             keys: NameKeys::from_mnemonic(&mnemonic, bitcoin::Network::from(network))?,
             rgb,
             source: None,
-            publishers: publisher::open_all(&settings.publishers)?,
+            nameservers: nameserver::open_all(&settings.nameservers)?,
             asked: Asked::default(),
             service: buy::service(&settings)?,
             state: store::read_json(&folder.join(STATE))?,
@@ -257,11 +257,11 @@ impl Wallet {
         }
         self.asked = Asked::default();
         let mut names: Vec<String> = self.state.records.keys().cloned().collect();
-        // an order of the user does not wait for slow publishers of other names
+        // an order of the user does not wait for slow nameservers of other names
         names.sort_by_key(|name| self.state.records.get(name).is_none_or(|record| record.order.is_none()));
         for name in &names {
             add(Some(name), self.advance_record(name, now))?;
-            self.rest_publishers(now)?;
+            self.rest_nameservers(now)?;
         }
         add(None, self.advance_outputs())?;
         Ok(reports)
@@ -394,7 +394,7 @@ impl Wallet {
 
 /// Checks every address of the settings and gives the network of rgb-lib.
 pub(crate) fn check_settings(settings: &Settings) -> Result<BitcoinNetwork, WalletError> {
-    publisher::open_all(&settings.publishers)?;
+    nameserver::open_all(&settings.nameservers)?;
     buy::service(settings)?;
     BitcoinNetwork::try_from(settings.network).map_err(|_| WalletError::Network)
 }

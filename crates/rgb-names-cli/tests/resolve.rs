@@ -1,4 +1,4 @@
-//! The commands `rgb-names resolve` and `rgb-names pay` with a signed DNS zone, a publisher and a node of the test.
+//! The commands `rgb-names resolve` and `rgb-names pay` with a signed DNS zone, a nameserver and a node of the test.
 use std::fs;
 use std::process::Command;
 
@@ -16,7 +16,7 @@ use rgb_names_resolver::ResolveError;
 use rgb_names_testkit::free_name::marked_uri;
 use rgb_names_testkit::server::{Answer, node, unknown_transaction};
 use rgb_names_testkit::{
-    FreeName, Operator, Owner, SoldName, Takes, TestChain, TestPublisher, TestSource, TestZone, regtest_rules,
+    FreeName, Owner, Registrar, SoldName, Takes, TestChain, TestNameserver, TestSource, TestZone, regtest_rules,
 };
 use rgb_names_verify::Proof;
 use serde_json::{Value, json};
@@ -138,15 +138,15 @@ fn a_name_that_is_nearly_an_alias() {
 #[test]
 fn the_output_says_what_was_checked_and_whom_it_trusts() {
     let rules = Rules { rule_set: RULE_SET, ..regtest_rules(2) };
-    let mut name = SoldName::new(Operator::new(rules, 1_000), "alice", Owner::new(21), 1_050);
+    let mut name = SoldName::new(Registrar::new(rules, 1_000), "alice", Owner::new(21), 1_050);
     let (uri, expires) = (marked_uri("a", None), now() + HOUR);
     let mut statement = name.statement(1, Body::Record { uri: uri.clone() });
     statement.expires = expires;
     let texts = vec![name.owner.sign(statement).encode()];
-    let publisher = TestPublisher::new(name.operator.log_files(), MAX_PART);
-    publisher.set_proof(&Proof { texts, ..name.proof() });
+    let nameserver = TestNameserver::new(name.registrar.log_files(), MAX_PART);
+    nameserver.set_proof(&Proof { texts, ..name.proof() });
     let free = FreeName::new(7);
-    publisher.set_proof(&free.proof(&[free.record(1, expires, &uri)]));
+    nameserver.set_proof(&free.proof(&[free.record(1, expires, &uri)]));
     let (zone, at) = (TestZone::new(now()), format!("{}@names.example", free.alias));
     ["alice@names.example", &at].iter().for_each(|name| zone.set(name, &uri));
 
@@ -161,74 +161,74 @@ fn the_output_says_what_was_checked_and_whom_it_trusts() {
     let expected = [
         &uri,
         &format!("{dns} from its root key down to this record"),
-        "the operator of names.example, who can put any invoice here; nothing shows who holds the name",
+        "the owner of names.example, who can put any invoice here; nothing shows who holds the name",
         "not checked, only the full mode shows it",
     ];
     assert_eq!((says(&light), &*mode(&light)), (expected.map(str::to_owned), "light"));
-    assert!(publisher.requests().is_empty());
+    assert!(nameserver.requests().is_empty());
 
-    let root = name.operator.root().to_byte_array().map(|byte| format!("{byte:02x}")).concat();
+    let root = name.registrar.root().to_byte_array().map(|byte| format!("{byte:02x}")).concat();
     let file = folder.path().join("domains.json").to_str().unwrap().to_owned();
-    let entry = json!({ "root": root, "publishers": [publisher.address] });
+    let entry = json!({ "root": root, "nameservers": [nameserver.address] });
     fs::write(&file, json!({ "domains": { "names.example": entry } }).to_string()).unwrap();
     let full = |name: &SoldName, more: &[&str]| {
-        let node = node_with(&name.operator.chain);
+        let node = node_with(&name.registrar.chain);
         resolve(&zone, "alice@names.example", &[&["--core", &node, "--core-login", &login], more].concat())
     };
-    let by_arguments = ["--root-id", &root, "--publisher", &publisher.address];
+    let by_arguments = ["--root-id", &root, "--nameserver", &nameserver.address];
     let whole = format!(
         "{dns}, the log of the root, the token of the name and the record; the holder of the name signed \
          this invoice"
     );
-    let young = "only your own node; and the operator of the root, who can still take back the newest sale or renewal \
+    let young = "only your own node; and the registrar of the root, who can still take back the newest sale or renewal \
                  of the name";
     for more in [&["--full", &file][..], &by_arguments] {
-        let height = name.operator.chain.height();
+        let height = name.registrar.chain.height();
         let end = format!("block 1050; the newest block is {height}");
         let output = full(&name, more).unwrap();
         assert_eq!((says(&output), &*mode(&output)), ([&uri, &whole, young, &end].map(str::to_owned), "full"));
     }
-    // behind a link of the operator nobody can take the sale back
-    name.operator.link(Takes::Right);
+    // behind a link of the registrar nobody can take the sale back
+    name.registrar.link(Takes::Right);
     name.settle();
-    *publisher.files() = name.operator.log_files();
+    *nameserver.files() = name.registrar.log_files();
     assert_eq!(field(&full(&name, &by_arguments).unwrap(), "trust"), "only your own node");
 
     let silent = "http://127.0.0.1:1";
     let logs = folder.path().join("logs");
-    let more = ["--publisher", silent, "--logs", logs.to_str().unwrap()];
+    let more = ["--nameserver", silent, "--logs", logs.to_str().unwrap()];
     let output = full(&name, &[&by_arguments[..], &more].concat()).unwrap();
     assert!(logs.join(&root).join(format!("{root}.rgb")).is_file());
-    assert!(field(&output, "publisher without a good answer").starts_with(silent), "{output}");
+    assert!(field(&output, "nameserver without a good answer").starts_with(silent), "{output}");
 
-    let output = resolve(&zone, &at, &["--publisher", &publisher.address]).unwrap();
+    let output = resolve(&zone, &at, &["--nameserver", &nameserver.address]).unwrap();
     let by_key = format!("{dns} and the record; the key in the alias signed this invoice");
     assert_eq!(says(&output), [&uri, &by_key, "nobody else", "none"]);
 
     // another root, no source, and a source without the full mode
-    let error = full(&name, &["--root-id", &"ab".repeat(32), "--publisher", &publisher.address]).unwrap_err();
+    let error = full(&name, &["--root-id", &"ab".repeat(32), "--nameserver", &nameserver.address]).unwrap_err();
     assert!(error.contains("the domain names.example serves another root than abab"), "{error}");
     let error = resolve(&zone, "alice@names.example", &by_arguments).unwrap_err();
     assert_eq!(error, "error: a readable name needs a source of Bitcoin data\n");
     assert!(full(&name, &[]).unwrap_err().contains("required"));
 }
 
-/// The holder of a sold name publishes a payment instruction, as a publisher gives it.
-fn publisher_of(name: &SoldName, uri: &str) -> TestPublisher {
+/// The holder of a sold name publishes a payment instruction, as a nameserver gives it.
+fn nameserver_of(name: &SoldName, uri: &str) -> TestNameserver {
     let mut statement = name.statement(1, Body::Record { uri: uri.into() });
     statement.expires = now() + HOUR;
-    let publisher = TestPublisher::new(name.operator.log_files(), MAX_PART);
-    publisher.set_proof(&Proof { texts: vec![name.owner.sign(statement).encode()], ..name.proof() });
-    publisher
+    let nameserver = TestNameserver::new(name.registrar.log_files(), MAX_PART);
+    nameserver.set_proof(&Proof { texts: vec![name.owner.sign(statement).encode()], ..name.proof() });
+    nameserver
 }
 
 #[test]
 fn the_full_mode_against_a_false_zone_a_false_root_and_an_old_log() {
-    let sold = |operator, owner| SoldName::new(operator, "alice", Owner::new(owner), 1_050);
+    let sold = |registrar, owner| SoldName::new(registrar, "alice", Owner::new(owner), 1_050);
     let rules = |depth| Rules { rule_set: RULE_SET, ..regtest_rules(depth) };
-    let mut name = sold(Operator::new(rules(2), 1_000), 21);
+    let mut name = sold(Registrar::new(rules(2), 1_000), 21);
     let [first, wrong, next] = ["first", "wrong", "next"].map(|text| marked_uri(text, None));
-    let (zone, old) = (TestZone::new(now()), publisher_of(&name, &first));
+    let (zone, old) = (TestZone::new(now()), nameserver_of(&name, &first));
     let set = |uri: &str| {
         ["names.example", "other.example"].iter().for_each(|domain| {
             zone.set(&format!("alice@{domain}"), uri);
@@ -238,85 +238,85 @@ fn the_full_mode_against_a_false_zone_a_false_root_and_an_old_log() {
     let folder = tempfile::tempdir().unwrap();
     let path = |name: &str| folder.path().join(name).to_str().unwrap().to_owned();
     fs::write(path("login"), "user:password").unwrap();
-    let root = name.operator.root().to_byte_array().to_lower_hex_string();
+    let root = name.registrar.root().to_byte_array().to_lower_hex_string();
     let ask = |chain: &TestChain, at: &str, more: &[&str]| {
         let (node, login) = (node_with(chain), path("login"));
         resolve(&zone, at, &[&["--core", &node, "--core-login", &login], more].concat())
     };
-    let by_root = |chain: &TestChain, root: &str, from: &TestPublisher| {
-        ask(chain, "alice@names.example", &["--root-id", root, "--publisher", &from.address])
+    let by_root = |chain: &TestChain, root: &str, from: &TestNameserver| {
+        ask(chain, "alice@names.example", &["--root-id", root, "--nameserver", &from.address])
     };
     let answer = |output: &str| ["URI", "holder", "root"].map(|name| field(output, name).to_owned());
     let holder = |name: &SoldName| format!("utxo:{}", name.token.coin);
 
-    let output = by_root(&name.operator.chain, &root, &old).unwrap();
+    let output = by_root(&name.registrar.chain, &root, &old).unwrap();
     let expected = [first.clone(), holder(&name), root.clone()];
     equal("REQ-126", "full-check-ok", answer(&output), expected.clone(), field(&output, "holder"));
     set(&wrong);
-    let detected = by_root(&name.operator.chain, &root, &old);
+    let detected = by_root(&name.registrar.chain, &root, &old);
     refused("REQ-126", "wrong-dns-record-detected", detected, &format!("gives {first}; pay to neither"));
     set(&first);
 
     // the file names the root of one domain, and nothing says which root the other one serves
-    let entry = json!({ "root": root, "publishers": [old.address] });
+    let entry = json!({ "root": root, "nameservers": [old.address] });
     fs::write(path("domains.json"), json!({ "domains": { "names.example": entry } }).to_string()).unwrap();
-    let by_file = |at| ask(&name.operator.chain, at, &["--full", &path("domains.json")]);
+    let by_file = |at| ask(&name.registrar.chain, at, &["--full", &path("domains.json")]);
     let output = by_file("alice@names.example").unwrap();
     let error = by_file("alice@other.example").unwrap_err();
     assert!(error.contains("other.example"), "{error}");
     let fact = format!("root {}, and for another domain: {}", field(&output, "root"), error.trim_end());
     equal("REQ-126", "root-from-local-file", answer(&output), expected.clone(), fact);
 
-    // the domain serves the root of another operator, who sold the name too
-    let other = sold(Operator::new(rules(3), 1_000), 31);
-    let served = publisher_of(&other, &first);
-    let other_root = other.operator.root().to_byte_array().to_lower_hex_string();
-    let output = by_root(&other.operator.chain, &other_root, &served).unwrap();
+    // the domain serves the root of another registrar, who sold the name too
+    let other = sold(Registrar::new(rules(3), 1_000), 31);
+    let served = nameserver_of(&other, &first);
+    let other_root = other.registrar.root().to_byte_array().to_lower_hex_string();
+    let output = by_root(&other.registrar.chain, &other_root, &served).unwrap();
     assert_eq!(answer(&output), [first.clone(), holder(&other), other_root]);
-    let refusal = by_root(&other.operator.chain, &root, &served);
+    let refusal = by_root(&other.registrar.chain, &root, &served);
     let reason = format!("the domain names.example serves another root than {root}, which the user names");
     refused("REQ-126", "other-root-of-domain-refused", refusal, &reason);
 
-    // the holder sells the name on, and one publisher does not say so
+    // the holder sells the name on, and one nameserver does not say so
     name.move_to(Owner::new(22));
     name.settle();
-    let new = publisher_of(&name, &next);
-    let of_old = by_root(&name.operator.chain, &root, &old).unwrap_err();
+    let new = nameserver_of(&name, &next);
+    let of_old = by_root(&name.registrar.chain, &root, &old).unwrap_err();
     set(&next);
-    let output = by_root(&name.operator.chain, &root, &new).unwrap();
+    let output = by_root(&name.registrar.chain, &root, &new).unwrap();
     let fact = format!("the old log gives: {}; the new one {}", of_old.trim_end(), field(&output, "holder"));
     let found = (of_old.contains("not proven"), answer(&output));
-    equal("REQ-126", "old-log-of-a-publisher-names-no-other-holder", found, (true, [next, holder(&name), root]), fact);
+    equal("REQ-126", "old-log-of-a-nameserver-names-no-other-holder", found, (true, [next, holder(&name), root]), fact);
 }
 
 #[test]
 fn a_payer_takes_the_root_and_the_source_from_the_wallet() {
     let rules = Rules { rule_set: RULE_SET, ..regtest_rules(2) };
-    let name = SoldName::new(Operator::new(rules, 1_000), "alice", Owner::new(21), 1_050);
+    let name = SoldName::new(Registrar::new(rules, 1_000), "alice", Owner::new(21), 1_050);
     let (uri, expires) = (marked_uri("a", None), now() + HOUR);
     let mut statement = name.statement(1, Body::Record { uri: uri.clone() });
     statement.expires = expires;
     let texts = vec![name.owner.sign(statement).encode()];
-    let publisher = TestPublisher::new(name.operator.log_files(), MAX_PART);
-    publisher.set_proof(&Proof { texts, ..name.proof() });
+    let nameserver = TestNameserver::new(name.registrar.log_files(), MAX_PART);
+    nameserver.set_proof(&Proof { texts, ..name.proof() });
     let (zone, free) = (TestZone::new(now()), FreeName::new(7));
     let free = format!("{}@names.example", free.alias);
     ["alice@names.example", "bob@names.example", &free].iter().for_each(|name| zone.set(name, &uri));
 
     let folder = tempfile::tempdir().unwrap();
     let path = |name: &str| folder.path().join(name).to_str().unwrap().to_owned();
-    let (login, wallet, node) = (path("login"), path("wallet"), node_with(&name.operator.chain));
+    let (login, wallet, node) = (path("login"), path("wallet"), node_with(&name.registrar.chain));
     fs::write(&login, "user:password").unwrap();
     let hex = |id: [u8; 32]| id.map(|byte| format!("{byte:02x}")).concat();
-    let (root, other) = (hex(name.operator.root().to_byte_array()), hex([0xab; 32]));
+    let (root, other) = (hex(name.registrar.root().to_byte_array()), hex([0xab; 32]));
     let servers = ["--electrum", "127.0.0.1:1", "--core", &node, "--core-login", &login];
-    let settings = ["--network", "regtest", "--root-id", &root, "--publisher", &publisher.address];
+    let settings = ["--network", "regtest", "--root-id", &root, "--nameserver", &nameserver.address];
     run(&[&["wallet", "create", "--wallet", &wallet], &settings[..], &servers].concat()).unwrap();
     let pay = |name: &str, more: &[&str]| {
         let server = zone.address.to_string();
         let first = ["pay", name, "--server", &server, "--anchor", &zone.anchor, "--wallet", &wallet];
         let (output, error) = outputs(&[&first[..], &["--asset", "a", "--amount", "1"], more].concat());
-        (output, error.unwrap(), publisher.requests().len())
+        (output, error.unwrap(), nameserver.requests().len())
     };
 
     // the wallet knows no asset, so each payment ends behind the check
@@ -327,7 +327,7 @@ fn a_payer_takes_the_root_and_the_source_from_the_wallet() {
     assert!(output.contains("asset: a") && requests > 0);
     let kept = folder.path().join("wallet/logs-of-payments").join(&root).join(format!("{root}.rgb"));
     assert!(kept.is_file());
-    // nobody bought this name from the operator, and the DNS alone does not show it
+    // nobody bought this name from the registrar, and the DNS alone does not show it
     let (output, error, _) = pay("bob@names.example", &[]);
     assert!(output.starts_with("mode: full, ") && output.lines().count() == 1, "{output}");
     assert!(error.contains("is \"free\": nobody holds the name"), "{error}");
@@ -337,7 +337,7 @@ fn a_payer_takes_the_root_and_the_source_from_the_wallet() {
         assert!(output.contains("asset: a"));
     }
     // an argument of the user counts more than the wallet
-    let (output, error, _) = pay("alice@names.example", &["--root-id", &other, "--publisher", &publisher.address]);
+    let (output, error, _) = pay("alice@names.example", &["--root-id", &other, "--nameserver", &nameserver.address]);
     assert_eq!(output, "mode: full\n");
     assert!(error.contains("serves another root than abab"), "{error}");
     let error = pay("alice@names.example", &["--light", "--root-id", &root]).1;

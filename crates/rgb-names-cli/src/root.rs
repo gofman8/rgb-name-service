@@ -19,7 +19,7 @@ use crate::Outcome;
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Check the file of a root and print every field of it: the log of an operator, or the free root
+    /// Check the file of a root and print every field of it: the log of a registrar, or the free root
     Show(Show),
 }
 
@@ -91,7 +91,7 @@ impl Show {
         Ok(())
     }
 
-    /// The fields of the root that the first log of an operator holds.
+    /// The fields of the root that the first log of a registrar holds.
     fn log(&self, genesis: &Genesis) -> Result<Fields, Box<dyn Error>> {
         let network = self.expected.network.unwrap_or(genesis.chain_net);
         let log = Log::new(network, &RULE_SET, genesis)?;
@@ -104,7 +104,7 @@ impl Show {
         };
         let coin = |coin: Option<OutPoint>| coin.map_or("hidden".into(), |coin| coin.to_string());
         Ok(vec![
-            field("root", "names of an operator"),
+            field("root", "names of a registrar"),
             field("contract ID", found.as_hex()),
             network_field(network),
             field("name", log.name()),

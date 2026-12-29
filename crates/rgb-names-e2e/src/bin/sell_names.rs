@@ -1,4 +1,4 @@
-//! Sales in an asset and in bitcoin, with the real program of the operator, two signers and two publishers.
+//! Sales in an asset and in bitcoin, with the real program of the registrar, two signers and two nameservers.
 use std::sync::{Arc, Mutex};
 
 use bitcoin::consensus::encode::deserialize_hex;
@@ -13,7 +13,7 @@ use rgb_names::token::Sale;
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_e2e::stack::{now, reaches, wait};
 use rgb_names_e2e::test_buyer::first_of;
-use rgb_names_e2e::test_operator::{paid, test_keys};
+use rgb_names_e2e::test_registrar::{paid, test_keys};
 use rgb_names_e2e::test_shop::{
     APPEND_BLOCKS, CONFIRMATIONS, DEPTH, FEE_RATE, PAY_BLOCKS, SATOSHIS, UNIT, UNITS, asset_text,
 };
@@ -26,11 +26,11 @@ const LONGEST: u32 = 5 * UNIT;
 /// A fee rate that no log coin of the scenario can pay.
 const RATE_ABOVE_THE_COIN: u64 = 10_000;
 
-/// What stood where when the node of the operator got an append.
+/// What stood where when the node of the registrar got an append.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Sent {
     tx: Txid,
-    /// Each publisher has the append.
+    /// Each nameserver has the append.
     published: [bool; 2],
     /// The append in the answer for the buyer.
     answered: Option<String>,
@@ -148,7 +148,7 @@ fn public_script() -> ScriptBuf {
     ScriptBuf::new_p2tr_tweaked(TweakedPublicKey::dangerous_assume_tweaked(public_key(99)))
 }
 
-/// Notes at each append that the node of the operator gets who has it already.
+/// Notes at each append that the node of the registrar gets who has it already.
 fn watch(shop: &TestShop, question: &Value) -> Arc<Mutex<Vec<Sent>>> {
     let (doors, question, address) = (shop.doors.clone(), question.clone(), test_keys(0).public().log_address());
     let seen = Arc::<Mutex<Vec<Sent>>>::default();
@@ -174,7 +174,7 @@ fn log_coin(shop: &TestShop) -> OutPoint {
     shop.log().append_coin().expect("a log coin")
 }
 
-/// The operator alone sends the payment and the append. Gives the newest block when it wrote.
+/// The registrar alone sends the payment and the append. Gives the newest block when it wrote.
 fn sale_in_an_asset(shop: &mut TestShop, buyer: &mut TestBuyer, order: &Value) -> u32 {
     let offer = shop.offer(order).expect("an offer");
     let paying = buyer.pay(&offer);
@@ -186,23 +186,23 @@ fn sale_in_an_asset(shop: &mut TestShop, buyer: &mut TestBuyer, order: &Value) -
     let height = shop.stack.height() as u32;
     let appends = sent.lock().unwrap().clone();
     let [append] = &appends[..] else { panic!("one append and not {appends:?}") };
-    let text = format!("both publishers had {} when the node got it", append.tx);
-    equal("REQ-69", "two-publishers-before-bitcoin", append.published, [true, true], text);
+    let text = format!("both nameservers had {} when the node got it", append.tx);
+    equal("REQ-69", "two-nameservers-before-bitcoin", append.published, [true, true], text);
     let answered = append.answered.clone();
     let text = format!("the answer about the payment named {} when the node got it", append.tx);
     equal("REQ-69", "buyer-before-bitcoin", answered, Some(append.tx.to_string()), text);
     shop.node.honest();
     holds(
         "REQ-82",
-        "sent-by-the-operator-alone",
+        "sent-by-the-registrar-alone",
         is_sent && shop.stack.confirmations(&paying.txid()) == u64::from(CONFIRMATIONS),
         format!("the payment {} is in the network, and the append {} follows", paying.txid(), append.tx),
     );
     height
 }
 
-/// The operator and the wallet send the payment. One publisher is silent when the append could go. Gives the newest
-/// block when the operator wrote.
+/// The registrar and the wallet send the payment. One nameserver is silent when the append could go. Gives the newest
+/// block when the registrar wrote.
 fn sale_in_bitcoin(shop: &mut TestShop, buyer: &mut TestBuyer) -> u32 {
     let order = buyer.order("bob", 2 * UNIT, false);
     let offer = shop.offer(&order).expect("an offer");
@@ -212,7 +212,7 @@ fn sale_in_bitcoin(shop: &mut TestShop, buyer: &mut TestBuyer) -> u32 {
     let again = shop.stack.try_rpc("sendrawtransaction", json!([paying.question()["transaction"]]));
     assert_eq!(shop.hand_in(&paying), Ok(json!({ "yes": true })));
     shop.mine(CONFIRMATIONS - 1);
-    shop.running_publishers[1] = None;
+    shop.running_nameservers[1] = None;
     let coin = log_coin(shop);
     shop.mine(1);
     let height = shop.stack.height() as u32;
@@ -220,11 +220,11 @@ fn sale_in_bitcoin(shop: &mut TestShop, buyer: &mut TestBuyer) -> u32 {
     let is_unspent = shop.stack.is_unspent(&coin);
     holds(
         "REQ-69",
-        "one-publisher-is-not-enough",
+        "one-nameserver-is-not-enough",
         is_unspent && is_waiting,
-        format!("with one publisher the log coin {coin} stays unspent"),
+        format!("with one nameserver the log coin {coin} stays unspent"),
     );
-    shop.start_publisher(1);
+    shop.start_nameserver(1);
     wait("the append of the second sale", || !shop.stack.is_unspent(&coin));
     shop.settle();
     let sales = shop.sales_of("bob").len();
@@ -243,7 +243,7 @@ fn output_count(shop: &TestShop, tx: &Transaction) -> usize {
     there + shop.stack.mempool().iter().filter(|other| **other == id).count()
 }
 
-/// One signer is silent when the append could go. Gives the newest block when the operator wrote.
+/// One signer is silent when the append could go. Gives the newest block when the registrar wrote.
 fn silent_signer(shop: &mut TestShop, buyer: &mut TestBuyer) -> u32 {
     let order = buyer.order("carol", UNIT, true);
     let offer = shop.offer(&order).expect("an offer");
@@ -263,7 +263,7 @@ fn silent_signer(shop: &mut TestShop, buyer: &mut TestBuyer) -> u32 {
         format!("with one signer the append {begun:?} has no signature, and the log coin {coin} stays unspent"),
     );
     shop.start_signer(1);
-    assert!(reaches(|| !shop.stack.is_unspent(&coin)), "the operator goes on");
+    assert!(reaches(|| !shop.stack.is_unspent(&coin)), "the registrar goes on");
     shop.settle();
     let next = shop.log().appends().last().map(|append| append.tx);
     let text = format!("the append {} goes on", begun[0].0);
@@ -272,7 +272,7 @@ fn silent_signer(shop: &mut TestShop, buyer: &mut TestBuyer) -> u32 {
 }
 
 /// The holder pays for a longer term, and behind the append the same order gets the next term. Gives the newest block
-/// when the operator wrote.
+/// when the registrar wrote.
 fn renewal(shop: &TestShop, buyer: &mut TestBuyer) -> u32 {
     shop.mine(DEPTH);
     let token = hex(&shop.deals("carol")[0].offer().token);
@@ -295,7 +295,7 @@ fn renewal(shop: &TestShop, buyer: &mut TestBuyer) -> u32 {
     height
 }
 
-/// The form of all appends in the log: the kind of each line, its name and the newest block when the operator wrote.
+/// The form of all appends in the log: the kind of each line, its name and the newest block when the registrar wrote.
 fn appends(shop: &TestShop, written: &[(&str, &str, u32)]) {
     let (files, log) = (shop.published(0), shop.log());
     let keys = test_keys(0).public();
@@ -348,7 +348,7 @@ fn log_start(shop: &TestShop) -> OutPoint {
     shop.stack.transaction(&first).input[0].previous_output
 }
 
-/// The answers about names that somebody has, and those of an operator whose log coin is too small.
+/// The answers about names that somebody has, and those of a registrar whose log coin is too small.
 fn held_names(shop: &mut TestShop, buyer: &mut TestBuyer) {
     refused("REQ-65", "taken-name-refused", shop.price("alice", UNIT, false), "taken");
     // the end of the longest term is some blocks nearer now
@@ -363,14 +363,14 @@ fn held_names(shop: &mut TestShop, buyer: &mut TestBuyer) {
     let usual = shop.settings["log"]["feeRate"].clone();
     shop.restart(|shop| shop.change(|settings| settings["log"]["feeRate"] = RATE_ABOVE_THE_COIN.into()));
     let mut answer = Err(String::new());
-    wait("the operator reads its log", || {
+    wait("the registrar reads its log", || {
         answer = shop.price("dave", UNIT, false);
         answer != Err("503".into())
     });
     let offer = |shop: &TestShop| shop.offer(&order).map(|signed| signed.offer().label.clone());
     let at_the_high_rate = (answer, offer(shop));
     shop.restart(|shop| shop.change(|settings| settings["log"]["feeRate"] = usual.clone()));
-    wait("the operator reads its log", || shop.price("dave", UNIT, false).is_ok());
+    wait("the registrar reads its log", || shop.price("dave", UNIT, false).is_ok());
     let found = (at_the_high_rate, offer(shop));
     let text = format!("the price and the offer at {RATE_ABOVE_THE_COIN} sat/vB, and the offer at {usual}: {found:?}");
     let no = || "log-coin".to_owned();

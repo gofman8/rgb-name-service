@@ -1,5 +1,5 @@
-//! The complete sale with the real programs: the wallet `rgb-names`, the operator, two signers and two publishers. One
-//! name is sold for units of an asset and one for bitcoin.
+//! The complete sale with the real programs: the wallet `rgb-names`, the registrar, two signers and two nameservers.
+//! One name is sold for units of an asset and one for bitcoin.
 use std::sync::{Arc, Mutex};
 
 use bitcoin::{Script, Txid};
@@ -24,7 +24,7 @@ fn main() {
     let first = sale(&shop, &wallet, "alice", &asset, UNITS);
     let units = wallet.units(&shop.asset).0;
     let text = format!("{first}; the wallet has {units} units of {STOCK}");
-    let is_paid = shop.operator_units() == UNITS;
+    let is_paid = shop.registrar_units() == UNITS;
     holds("RUN-05", "sold-for-a-test-asset", units == STOCK - UNITS && is_paid, text);
     let second = sale(&shop, &wallet, "bob", BITCOIN, SATOSHIS);
     let deals = shop.deals("bob");
@@ -72,13 +72,13 @@ fn sale(shop: &TestShop, wallet: &Buyer, name: &str, currency: &str, amount: u64
     let output = trade(wallet, "buy", name, currency);
     shop.node.honest();
     let token = said(&output, "made the token ").split_once(' ').expect("an ID").0;
-    let offer = said(&output, "the operator offers the name ");
+    let offer = said(&output, "the registrar offers the name ");
     assert!(offer.contains(&format!(" for {amount} {unit}")), "{offer}");
-    let yes = said(&output, "the operator accepted the payment ");
+    let yes = said(&output, "the registrar accepted the payment ");
     let payment: Txid = yes.parse().expect("an ID");
     let before = answer.lock().expect("the answer").take().expect("a question to the node");
     let found = (&before[0]["txid"], &before[0]["allowed"]);
-    let fact = format!("the node of the operator does not have {payment} when the operator checks it");
+    let fact = format!("the node of the registrar does not have {payment} when the registrar checks it");
     equal("REQ-71", "nothing-sent-before-the-yes", found, (&json!(yes), &json!(true)), fact);
     let is_sent = shop.stack.mempool().contains(&payment);
     holds("REQ-71", "payment-sent-after-the-yes", is_sent, format!("{payment} waits in the mempool behind the yes"));
@@ -144,7 +144,7 @@ fn refund(shop: &TestShop, wallet: &Buyer, currency: &str) {
     assert_eq!((after, shop.sales_of("carol").len()), (before, 0));
 }
 
-/// The node of the operator is cut off when the operator sends the payment to it.
+/// The node of the registrar is cut off when the registrar sends the payment to it.
 fn wallet_alone(shop: &mut TestShop, wallet: &Buyer) {
     shop.use_node(1);
     shop.settle();
@@ -156,10 +156,10 @@ fn wallet_alone(shop: &mut TestShop, wallet: &Buyer) {
     shop.mine(1);
     shop.stack.leave_second();
     let there = shop.pay(wallet, "buy", "dora", BITCOIN).compute_txid();
-    let operator = shop.stack.second().mempool();
+    let registrar = shop.stack.second().mempool();
     shop.stack.join_second();
     shop.mine(CONFIRMATIONS + 1);
-    let found = (operator.contains(&there), shop.sales_of("dora").len());
-    let text = format!("{there} is in the network while the node of the operator has no connection");
+    let found = (registrar.contains(&there), shop.sales_of("dora").len());
+    let text = format!("{there} is in the network while the node of the registrar has no connection");
     equal("REQ-82", "sent-by-the-wallet-alone", found, (true, 1), text);
 }

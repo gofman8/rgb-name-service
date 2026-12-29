@@ -1,4 +1,4 @@
-//! What the checks of several crates share: a made-up chain, an operator on it with test keys, false forms of an
+//! What the checks of several crates share: a made-up chain, a registrar on it with test keys, false forms of an
 //! append, the export of a copy for a reader in another language, and servers that answer as a check wants. It ends the
 //! check at the first surprise.
 pub mod bitcoin_core;
@@ -9,10 +9,10 @@ pub mod export;
 pub mod files;
 pub mod forge;
 pub mod free_name;
+pub mod nameserver;
 pub mod node;
-pub mod operator;
-pub mod publisher;
 pub mod random;
+pub mod registrar;
 pub mod server;
 pub mod source;
 pub mod stranger;
@@ -27,8 +27,8 @@ pub use export::export;
 pub use files::Files;
 pub use forge::Forger;
 pub use free_name::FreeName;
-pub use operator::{Form, Next, Operator, OwnLog, Takes, TestKeys};
-pub use publisher::TestPublisher;
+pub use nameserver::TestNameserver;
+pub use registrar::{Form, Next, OwnLog, Registrar, Takes, TestKeys};
 pub use source::{Asked, TestSource};
 pub use token::{Owner, SoldName, Token};
 
@@ -48,7 +48,7 @@ pub const OFFER_KEY: u8 = 7;
 
 /// The public key of the secret key that repeats this byte.
 pub fn public_key(byte: u8) -> XOnlyPublicKey {
-    operator::key_pair(byte).x_only_public_key().0
+    registrar::key_pair(byte).x_only_public_key().0
 }
 
 /// The rules field with the numbers of a regtest root and this confirmation depth.

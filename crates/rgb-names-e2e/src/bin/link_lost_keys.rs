@@ -1,5 +1,6 @@
-//! The operator cannot sign any more: its daily keys are lost, or its two signers have recorded different appends for one
-//! log coin. Two offline keys end the log with a link, and the operator goes on in the next log with new daily keys.
+//! The registrar cannot sign any more: its daily keys are lost, or its two signers have recorded different appends for
+//! one log coin. Two offline keys end the log with a link, and the registrar goes on in the next log with new daily
+//! keys.
 use bitcoin::OutPoint;
 use rgb_names_check::{equal, holds};
 use rgb_names_e2e::Stack;
@@ -19,7 +20,7 @@ fn main() {
     two_different_records(&stack);
 }
 
-/// An operator with a sold name and a key line in the chain, and with a next log.
+/// A registrar with a sold name and a key line in the chain, and with a next log.
 fn office(stack: &Stack) -> (TestOffice<'_>, ContractId) {
     let mut office = TestOffice::new(stack, LOG_COINS);
     let next = office.next_log(1, NEXT_COINS);
@@ -64,7 +65,7 @@ fn lost_daily_keys(stack: &Stack) {
     equal("REQ-97", "link-after-lost-daily-keys", found, expected, text);
 }
 
-/// The folder of the operator comes back from an old copy, so each signer signs another append on the last log coin.
+/// The folder of the registrar comes back from an old copy, so each signer signs another append on the last log coin.
 fn two_different_records(stack: &Stack) {
     let (mut office, next) = office(stack);
     let before = office.held("alice");

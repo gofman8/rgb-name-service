@@ -18,17 +18,17 @@ TOP = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOP / "scripts"))
 import cases  # noqa: E402
 
-PROGRAMS = ("rgb-names", "rgb-names-operator")
+PROGRAMS = ("rgb-names", "rgb-names-registrar")
 # a point of the curve that nobody has the secret key of
 KEY = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0"
 # places in the settings of each program, each with a key that does not exist
 UNKNOWN_KEYS = {
-    ("rgb-names", "publisher", "check", "--config", "settings.json"): (
+    ("rgb-names", "nameserver", "check", "--config", "settings.json"): (
         '{"?":0}', '{"logRoot":{"?":0}}', '{"source":{"?":0}}', '{"source":{"core":{"?":0}}}',
         '{"source":{"electrum":{"?":0}}}', '{"dns":{"?":0}}', '{"mirrorOf":{"?":0}}', '{"limits":{"?":0}}'),
-    ("rgb-names-operator", "signer", "--folder", "."): ('{"?":0}', '{"node":{"?":0}}', '{"keys":{"?":0}}'),
-    ("rgb-names-operator", "offline", "--folder", ".", "--request", "request.json"): ('{"?":0}',),
-    ("rgb-names-operator", "look", "--folder", "."): (
+    ("rgb-names-registrar", "signer", "--folder", "."): ('{"?":0}', '{"node":{"?":0}}', '{"keys":{"?":0}}'),
+    ("rgb-names-registrar", "offline", "--folder", ".", "--request", "request.json"): ('{"?":0}',),
+    ("rgb-names-registrar", "look", "--folder", "."): (
         '{"?":0}', '{"log":{"?":0}}', '{"log":{"node":{"?":0}}}', '{"sales":{"?":0}}', '{"sales":{"assets":[{"?":0}]}}',
         '{"sales":{"assets":[{"chain":{"?":0}}]}}', '{"sales":{"wallet":{"?":0}}}'),
 }
@@ -93,7 +93,7 @@ def run_demo():
 def built():
     """The paths of the programs. The demo has built them with the same options."""
     command = ["cargo", "build", "--locked", "--quiet", "--message-format=json", "-p", "rgb-names-cli",
-               "-p", "rgb-names-operator", "-p", "rgb-names-e2e"]
+               "-p", "rgb-names-registrar", "-p", "rgb-names-e2e"]
     command += [part for name in (*PROGRAMS, "regtest") for part in ("--bin", name)]
     parts = subprocess.run(command, cwd=TOP, stdout=subprocess.PIPE, check=True, universal_newlines=True).stdout
     paths = [part["executable"] for part in map(json.loads, parts.splitlines()) if part.get("executable")]
@@ -160,7 +160,7 @@ def check_guide(commands):
         known.update(helps(programs[name], [name]))
     spans = set(re.findall(r"`([^`\n]+)`", re.sub(r"(?ms)^```.*?^```$", "", guide)))
     named = [re.sub(r"^wallet ", "rgb-names wallet ", span) for span in sorted(spans)
-             if re.match(r"(rgb-names|rgb-names-operator|wallet) ", span)]
+             if re.match(r"(rgb-names|rgb-names-registrar|wallet) ", span)]
     others = count_known(programs, [text for kind, text in blocks if kind == "bash"] + named)
     every_option = options("\n".join(known.values()) + (TOP / "scripts/demo.sh").read_text("utf-8"))
     wrong = sorted(options("\n".join(spans)) - every_option)

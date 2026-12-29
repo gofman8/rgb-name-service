@@ -579,7 +579,7 @@ fn a_changed_byte_is_refused() {
 /// An offer for the name `alice` of the root, signed with this key.
 fn offer(root: [u8; 32], key: &Keypair) -> SignedOffer {
     let (label, currency) = ("alice".to_owned(), Currency::Bitcoin);
-    let (pay_to, refund) = ("bcrt1qoperator".to_owned(), "bcrt1qbuyer".to_owned());
+    let (pay_to, refund) = ("bcrt1qregistrar".to_owned(), "bcrt1qbuyer".to_owned());
     let (end, amount, pay_until, append_until) = (256, 20_000, 206, 212);
     let offer = Offer { root, label, token: [3; 32], end, currency, amount, pay_to, refund, pay_until, append_until };
     offer.sign(key).unwrap()
@@ -661,7 +661,7 @@ fn a_text_of_one_kind_is_no_other_kind() {
 
 // The numbers of the wallet
 
-/// A wallet with its data folder, and the texts that a publisher stores.
+/// A wallet with its data folder, and the texts that a nameserver stores.
 struct Wallet {
     party: Party,
     own: Vec<Signed>,
@@ -833,7 +833,7 @@ fn a_new_delegation_comes_first_without_a_usable_one() {
 fn no_number_of_texts_takes_the_answer_away() {
     let party = free();
     let (old_key, new_key) = (keys().record(1).unwrap(), keys().record(2).unwrap());
-    // a publisher keeps the last record under each earlier delegation
+    // a nameserver keeps the last record under each earlier delegation
     let mut own: Vec<Signed> = (1..=400)
         .flat_map(|seq| {
             let delegation = party.delegation(seq, LATER, &old_key);
@@ -854,7 +854,7 @@ fn no_number_of_texts_takes_the_answer_away() {
         }
         texts.push(format!("no text {number}"));
     }
-    // three publishers give the same texts
+    // three nameservers give the same texts
     let texts = [&texts[..], &texts[..], &texts[..]].concat();
     assert_eq!(party.context.select(&texts, NOW).unwrap().record, record);
     let published = parse_all(&texts);

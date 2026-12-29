@@ -17,8 +17,8 @@ import cases  # noqa: E402
 
 LEAST = 25
 AREAS = ["check 1", "check 2", "check 3", "check 4", "check 5", "check 6",
-         "reader of the log", "sale", "renewal", "link", "token", "offer", "operator program", "signer program",
-         "offline program", "record parser", "publisher", "resolver", "purchase by the wallet"]
+         "reader of the log", "sale", "renewal", "link", "token", "offer", "registrar program", "signer program",
+         "offline program", "record parser", "nameserver", "resolver", "purchase by the wallet"]
 KEYS = {"area", "case", "check", "file"}
 LINE = re.compile(rb"^CASE ([A-Z]+-\d+ [a-z0-9-]+) (ok|FAIL)\b ?(.*)", re.M)
 
@@ -61,7 +61,7 @@ def build_of(check):
     words = check.split()
     if words[0] == "scripts/e2e.sh":
         build = "cargo build --locked -p"
-        programs = [("cli", "rgb-names"), ("operator", "rgb-names-operator"), ("e2e", words[1])]
+        programs = [("cli", "rgb-names"), ("registrar", "rgb-names-registrar"), ("e2e", words[1])]
         return " && ".join(f"{build} rgb-names-{crate} --bin {name}" for crate, name in programs)
     assert words[:2] == ["cargo", "test"] and "--" in words, f"no known build: {check}"
     return " ".join(words[:words.index("--")] + ["--no-run"])

@@ -17,7 +17,7 @@ publish_log	15	scripts/e2e.sh publish_log
 publish_name	15	scripts/e2e.sh publish_name dns
 publish_ends	15	scripts/e2e.sh publish_ends dns
 publish_two	15	scripts/e2e.sh publish_two dns
-publish_operator	15	scripts/e2e.sh publish_operator
+publish_registrar	15	scripts/e2e.sh publish_registrar
 purchase	25	scripts/e2e.sh purchase
 token_coin	15	scripts/e2e.sh token_coin
 renewal	15	scripts/e2e.sh renewal
@@ -43,11 +43,11 @@ outbid_links	15	scripts/e2e.sh outbid_links
 link_lost_keys	15	scripts/e2e.sh link_lost_keys
 link_after_thief	15	scripts/e2e.sh link_after_thief
 stolen_links	15	scripts/e2e.sh stolen_links
-kill_operator	15	scripts/e2e.sh kill_operator
+kill_registrar	15	scripts/e2e.sh kill_registrar
 whole_sale	15	scripts/e2e.sh whole_sale
 life_cycle	15	scripts/e2e.sh life_cycle
 removed_append	15	scripts/e2e.sh removed_append dns
-operator_gone	15	scripts/e2e.sh operator_gone dns
+registrar_gone	15	scripts/e2e.sh registrar_gone dns
 stolen_key	15	scripts/e2e.sh stolen_key
 both_stopped	15	scripts/e2e.sh both_stopped
 bfa_payment	15	scripts/e2e.sh bfa_payment

@@ -32,7 +32,7 @@ pub const MAX_FILE: u64 = 16 << 20;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaymentProof {
-    /// The signed text of the operator.
+    /// The signed text of the registrar.
     pub offer: String,
     pub payment: Paid,
 }
@@ -286,8 +286,8 @@ mod tests {
     use bitcoin::hex::DisplayHex;
     use rgb_names::audit_log::Line;
     use rgb_names::token::sold_token_id;
-    use rgb_names_testkit::operator::Takes;
-    use rgb_names_testkit::{NETWORK, Operator, TestSource, entry, first_coin, regtest_rules, sale};
+    use rgb_names_testkit::registrar::Takes;
+    use rgb_names_testkit::{NETWORK, Registrar, TestSource, entry, first_coin, regtest_rules, sale};
 
     use super::*;
 
@@ -296,14 +296,14 @@ mod tests {
     const END: u32 = START + 20;
     const NOW: u64 = 1_800_000_000;
 
-    fn operator() -> Operator {
-        Operator::new(regtest_rules(2), START)
+    fn registrar() -> Registrar {
+        Registrar::new(regtest_rules(2), START)
     }
 
     /// What a copy of the log shows at a height of the chain about an offer for alice.
-    fn look(operator: &mut Operator, copy: &LogFiles, height: u32) -> Promise {
-        operator.chain.mine_to(height);
-        let root = operator.root().to_byte_array();
+    fn look(registrar: &mut Registrar, copy: &LogFiles, height: u32) -> Promise {
+        registrar.chain.mine_to(height);
+        let root = registrar.root().to_byte_array();
         let offer = Offer {
             root,
             label: "alice".into(),
@@ -316,48 +316,48 @@ mod tests {
             pay_until: START + 6,
             append_until: UNTIL,
         };
-        let source = TestSource::new(&operator.chain);
+        let source = TestSource::new(&registrar.chain);
         at_newest_block(&source, NOW, |chain| promise(&offer, copy, &names(copy, chain)?, chain)).unwrap()
     }
 
-    fn look_now(operator: &mut Operator, height: u32) -> Promise {
-        operator.chain.mine_to(height);
-        let copy = operator.log_files();
-        look(operator, &copy, height)
+    fn look_now(registrar: &mut Registrar, height: u32) -> Promise {
+        registrar.chain.mine_to(height);
+        let copy = registrar.log_files();
+        look(registrar, &copy, height)
     }
 
     #[test]
     fn an_entry_in_time_counts_also_after_the_name_has_another_token() {
-        let mut operator = operator();
-        let append = operator.append_at(UNTIL, &[entry(&[sale("alice", 1, END)])]);
-        assert_eq!(look_now(&mut operator, UNTIL), Promise::Waiting);
-        assert_eq!(look_now(&mut operator, UNTIL + 1), Promise::Kept(append));
-        let last = operator.names().later.names[&b"alice"[..]].last as u32;
-        operator.append_at(last, &[entry(&[sale("alice", 2, last + 20)])]);
-        assert_eq!(look_now(&mut operator, last + 1), Promise::Kept(append));
+        let mut registrar = registrar();
+        let append = registrar.append_at(UNTIL, &[entry(&[sale("alice", 1, END)])]);
+        assert_eq!(look_now(&mut registrar, UNTIL), Promise::Waiting);
+        assert_eq!(look_now(&mut registrar, UNTIL + 1), Promise::Kept(append));
+        let last = registrar.names().later.names[&b"alice"[..]].last as u32;
+        registrar.append_at(last, &[entry(&[sale("alice", 2, last + 20)])]);
+        assert_eq!(look_now(&mut registrar, last + 1), Promise::Kept(append));
     }
 
     #[test]
     fn an_entry_that_is_late_or_wrong_does_not_keep_the_promise() {
-        let mut late = operator();
+        let mut late = registrar();
         let append = late.append_at(UNTIL + 1, &[entry(&[sale("alice", 1, END)])]);
         assert_eq!(look_now(&mut late, UNTIL + 2), Promise::Late(append));
         for line in [sale("alice", 2, END), sale("alice", 1, END - 1), Line::Key([1; 32])] {
-            let mut operator = operator();
-            operator.append(&[entry(&[line])]);
-            assert_eq!(look_now(&mut operator, UNTIL), Promise::Open);
-            assert_eq!(look_now(&mut operator, UNTIL + 1), Promise::Missing);
+            let mut registrar = registrar();
+            registrar.append(&[entry(&[line])]);
+            assert_eq!(look_now(&mut registrar, UNTIL), Promise::Open);
+            assert_eq!(look_now(&mut registrar, UNTIL + 1), Promise::Missing);
         }
     }
 
     #[test]
     fn a_link_can_drop_the_entry() {
         let after = |takes| {
-            let mut operator = operator();
-            let append = operator.append(&[entry(&[sale("alice", 1, END)])]);
-            operator.link(takes);
-            operator.append_at(UNTIL + 1, &[entry(&[sale("bob", 2, END + 20)])]);
-            (look_now(&mut operator, UNTIL + 2), append)
+            let mut registrar = registrar();
+            let append = registrar.append(&[entry(&[sale("alice", 1, END)])]);
+            registrar.link(takes);
+            registrar.append_at(UNTIL + 1, &[entry(&[sale("bob", 2, END + 20)])]);
+            (look_now(&mut registrar, UNTIL + 2), append)
         };
         let (kept, append) = after(Takes::Right);
         assert_eq!(kept, Promise::Kept(append));
@@ -366,16 +366,16 @@ mod tests {
 
     #[test]
     fn only_a_log_that_goes_on_or_is_the_newest_one_shows_a_missing_entry() {
-        let mut operator = operator();
-        let copy = operator.log_files();
-        operator.append_at(UNTIL, &[entry(&[sale("bob", 2, END)])]);
-        assert_eq!(look(&mut operator, &copy, UNTIL + 1), Promise::NotProven);
-        assert_eq!(look_now(&mut operator, UNTIL + 1), Promise::Missing);
-        operator.append(&[entry(&[sale("carol", 3, END)])]);
-        assert_eq!(look_now(&mut operator, UNTIL + 3), Promise::Missing);
-        let copy = operator.log_files();
-        operator.append(&[entry(&[sale("dora", 4, END)])]);
-        assert_eq!(look(&mut operator, &copy, UNTIL + 4), Promise::Missing);
+        let mut registrar = registrar();
+        let copy = registrar.log_files();
+        registrar.append_at(UNTIL, &[entry(&[sale("bob", 2, END)])]);
+        assert_eq!(look(&mut registrar, &copy, UNTIL + 1), Promise::NotProven);
+        assert_eq!(look_now(&mut registrar, UNTIL + 1), Promise::Missing);
+        registrar.append(&[entry(&[sale("carol", 3, END)])]);
+        assert_eq!(look_now(&mut registrar, UNTIL + 3), Promise::Missing);
+        let copy = registrar.log_files();
+        registrar.append(&[entry(&[sale("dora", 4, END)])]);
+        assert_eq!(look(&mut registrar, &copy, UNTIL + 4), Promise::Missing);
     }
 
     #[test]

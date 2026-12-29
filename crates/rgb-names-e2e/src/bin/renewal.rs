@@ -1,5 +1,5 @@
 //! Renewals on regtest with the real program `rgb-names`: everybody can pay one, a wallet refuses a bad offer, and a
-//! name whose renewal the operator refuses ends.
+//! name whose renewal the registrar refuses ends.
 use std::fs;
 
 use rgb_lib::Assignment;
@@ -56,7 +56,7 @@ fn renewals_of_another_wallet(w: &mut World, alice: &Buyer, bob: &Buyer, carol: 
     assert_eq!((end, is_final), (ends[0], false));
     let (units, currency) = (bob.units(&w.asset).0, w.units.clone());
     let output = w.renew(bob, "alice", &currency, &["--token", &token]);
-    assert!(output.contains("the operator accepted the payment"), "{output}");
+    assert!(output.contains("the registrar accepted the payment"), "{output}");
     let output = w.enter(bob);
     ends.push(end_of(w, "alice"));
     assert!(output.contains(&format!("alice: waits: the name works until height {}", ends[1])), "{output}");
@@ -103,7 +103,7 @@ fn renewal_in_the_grace_period(w: &mut World, alice: &Buyer, bob: &Buyer, carol:
     assert!(refusal.contains("ended"), "{refusal}");
     w.service.change(|script| script.append_for = script.pay_for + 1);
     let output = w.renew(bob, "gina", BITCOIN, &["--token", &token]);
-    assert!(output.contains("the operator accepted the payment"), "{output}");
+    assert!(output.contains("the registrar accepted the payment"), "{output}");
     w.enter(bob);
     let found = w.verify(&proof).map(|verified| verified.holder.held.end);
     let fact = format!("at height {}: {refusal}; after the renewal {found:?}", end + 1);
@@ -192,7 +192,7 @@ fn id_of(hex: &str) -> [u8; 32] {
     bitcoin::hex::FromHex::from_hex(hex).expect("an ID")
 }
 
-/// The publishers have a log to which the operator has added something.
+/// The nameservers have a log to which the registrar has added something.
 fn old_logs(w: &mut World, alice: &Buyer, bob: &Buyer) {
     w.sell(alice, "karl", BITCOIN);
     let token = w.token(&w.last_order());
@@ -202,7 +202,7 @@ fn old_logs(w: &mut World, alice: &Buyer, bob: &Buyer) {
         assert!(w.service.asked(ORDER).is_empty());
         output
     };
-    // the sale stands in the last append that the publishers show
+    // the sale stands in the last append that the nameservers show
     w.send(&[sale("lena", 10, w.newest() + 40)]);
     w.mine(1);
     let says = "the log says not proven for this name";
@@ -218,7 +218,7 @@ fn old_logs(w: &mut World, alice: &Buyer, bob: &Buyer) {
     w.enter(bob);
 }
 
-/// Another payer renews a name up to the same end, and the operator pays the units of this wallet back.
+/// Another payer renews a name up to the same end, and the registrar pays the units of this wallet back.
 fn refund_of_a_renewal(w: &mut World, alice: &Buyer, bob: &Buyer) {
     w.sell(alice, "nele", BITCOIN);
     let token = w.token(&w.last_order());
@@ -232,11 +232,11 @@ fn refund_of_a_renewal(w: &mut World, alice: &Buyer, bob: &Buyer) {
     bob.advance();
     w.blocks(DEPTH.into());
     let output = bob.advance();
-    assert!(output.contains("nele: the operator paid the money back with "), "{output}");
+    assert!(output.contains("nele: the registrar paid the money back with "), "{output}");
     assert_eq!(bob.units(&w.asset).0, units);
 }
 
-/// The operator refuses each renewal of a name, and sells it when it is free again.
+/// The registrar refuses each renewal of a name, and sells it when it is free again.
 fn refused_renewal(w: &mut World, alice: &Buyer, bob: &Buyer, carol: &Buyer) {
     w.sell(alice, "mona", BITCOIN);
     let (invoice, ..) = ask_invoice(carol, "mona").expect("an invoice");
@@ -249,7 +249,7 @@ fn refused_renewal(w: &mut World, alice: &Buyer, bob: &Buyer, carol: &Buyer) {
         let output = alice.ok(&Buyer::order("renew", "mona", BITCOIN, &[]));
         w.service.change(|script| script.refusal = None);
         assert!(w.service.asked(ORDER).is_empty());
-        let mut ended = output.lines().filter(|line| line.contains("ended: the operator refuses the order: "));
+        let mut ended = output.lines().filter(|line| line.contains("ended: the registrar refuses the order: "));
         ended.next().unwrap_or_else(|| panic!("{output}")).to_owned()
     };
     w.next_offer(Word::Yes);

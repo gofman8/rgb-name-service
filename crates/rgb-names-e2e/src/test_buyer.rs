@@ -216,7 +216,7 @@ impl TestBuyer {
         instead
     }
 
-    /// The operator has accepted the payment.
+    /// The registrar has accepted the payment.
     pub fn accepted(&mut self, paying: &Paying) {
         let offer = paying.offer.offer();
         if offer.currency != Currency::Bitcoin {

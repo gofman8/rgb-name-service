@@ -1,4 +1,4 @@
-//! The offer of an operator: its text, its only parser and its signature, as `spec/messages.md` describes them.
+//! The offer of a registrar: its text, its only parser and its signature, as `spec/messages.md` describes them.
 use crate::hash::{self, TAG_OFFER};
 use crate::label;
 use crate::text::{self, SignatureError, TextError, field, hex32, number};
@@ -61,7 +61,7 @@ pub struct Offer {
     pub label: String,
     /// The contract ID of the name token.
     pub token: [u8; 32],
-    /// The end of the line that the operator writes into the log.
+    /// The end of the line that the registrar writes into the log.
     pub end: u32,
     pub currency: Currency,
     /// Satoshis, or units of the asset.
@@ -157,7 +157,7 @@ impl SignedOffer {
         &self.signature
     }
 
-    /// The form that an operator sends.
+    /// The form that a registrar sends.
     pub fn write(&self) -> String {
         format!("{}\nsig:{}", self.offer.write(), self.signature)
     }

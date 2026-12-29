@@ -1,4 +1,4 @@
-//! An order for a name to the operator program: what stands in its file, the next step, and what the log shows of it.
+//! An order for a name to the registrar program: what stands in its file, the next step, and what the log shows of it.
 use std::fmt;
 
 use bitcoin::consensus::serde::{Hex, With};
@@ -39,7 +39,7 @@ pub struct Order {
     pub append: Option<Txid>,
     /// The height of the block with the payment, although the answer was no yes.
     pub sent_anyway: Option<u32>,
-    /// The transaction that the operator names as its refund.
+    /// The transaction that the registrar names as its refund.
     pub refund: Option<Txid>,
     /// How the order ended.
     pub end: Option<String>,
@@ -81,11 +81,11 @@ impl From<First> for Sale {
     }
 }
 
-/// What the wallet asked the operator for beside the name.
+/// What the wallet asked the registrar for beside the name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Asked {
-    /// The price that the operator told.
+    /// The price that the registrar told.
     pub price: u64,
     /// The address or the invoice of the wallet for a refund.
     pub refund: String,
@@ -133,7 +133,7 @@ pub enum PaidFrom {
     Bitcoin(String),
 }
 
-/// What the operator program said to the payment.
+/// What the registrar program said to the payment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Answer {
@@ -223,13 +223,13 @@ impl fmt::Display for Order {
         };
         match &self.answer {
             None => write!(f, "the payment {txid} has no answer yet")?,
-            Some(Answer::Yes) => write!(f, "the operator accepted the payment {txid}")?,
-            Some(Answer::No(why)) => write!(f, "the operator refused the payment {txid}: {why}")?,
+            Some(Answer::Yes) => write!(f, "the registrar accepted the payment {txid}")?,
+            Some(Answer::No(why)) => write!(f, "the registrar refused the payment {txid}: {why}")?,
             Some(Answer::Silence) => write!(f, "the payment {txid} got no answer in time")?,
         }
         self.sent_anyway.iter().try_for_each(|height| write!(f, ", and somebody sent it: it is in block {height}"))?;
         self.append.iter().try_for_each(|txid| write!(f, ", and the append {txid} has its entry"))?;
-        self.refund.iter().try_for_each(|txid| write!(f, ", and the operator names the refund {txid}"))
+        self.refund.iter().try_for_each(|txid| write!(f, ", and the registrar names the refund {txid}"))
     }
 }
 
@@ -287,7 +287,7 @@ pub fn entry(names: &Names, files: &LogFiles, offer: &Offer, term: u32, seen: Op
     seen.filter(is_dropped).map_or(Entry::Missing, Entry::Dropped)
 }
 
-/// What the append of the operator says about the name of an offer.
+/// What the append of the registrar says about the name of an offer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineOf {
     Right,
@@ -297,7 +297,7 @@ pub enum LineOf {
     None,
 }
 
-/// Compares the append that the operator shows with its offer. None: the part does not follow the logs of the wallet,
+/// Compares the append that the registrar shows with its offer. None: the part does not follow the logs of the wallet,
 /// or it does not have this append.
 pub fn line_of(files: &LogFiles, written: &Written, offer: &Offer) -> Option<LineOf> {
     let part = file::load(&written.file, file::MAX_FILE).ok()?;
@@ -357,9 +357,9 @@ pub(crate) mod tests {
     use bitcoin::absolute::LockTime;
     use bitcoin::hashes::Hash;
     use bitcoin::{TxIn, transaction};
-    use rgb_names_testkit::operator::key_pair;
+    use rgb_names_testkit::registrar::key_pair;
     use rgb_names_testkit::{
-        Form, NETWORK, OFFER_KEY, Operator, Takes, entry as write, first_coin, regtest_rules, renewal, sale,
+        Form, NETWORK, OFFER_KEY, Registrar, Takes, entry as write, first_coin, regtest_rules, renewal, sale,
     };
 
     use super::*;
@@ -369,17 +369,17 @@ pub(crate) mod tests {
     const TERM: u32 = 11;
     const END: u32 = START + 1 + TERM;
 
-    pub fn files_of(operator: &Operator) -> LogFiles {
-        let files = operator.files();
-        let mut found = LogFiles::new(NETWORK, operator.rules.rule_set, files.root);
+    pub fn files_of(registrar: &Registrar) -> LogFiles {
+        let files = registrar.files();
+        let mut found = LogFiles::new(NETWORK, registrar.rules.rule_set, files.root);
         for log in &files.logs {
             found.add_part(log).unwrap();
         }
         found
     }
 
-    fn offer(operator: &Operator, end: u32) -> Offer {
-        let root = operator.root().to_byte_array();
+    fn offer(registrar: &Registrar, end: u32) -> Offer {
+        let root = registrar.root().to_byte_array();
         Offer {
             root,
             label: "alice".into(),
@@ -395,31 +395,31 @@ pub(crate) mod tests {
     }
 
     /// What the log shows of an offer with this end.
-    fn seen(operator: &Operator, end: u32, seen: Option<Txid>) -> Entry {
-        entry(&operator.names(), &files_of(operator), &offer(operator, end), TERM, seen)
+    fn seen(registrar: &Registrar, end: u32, seen: Option<Txid>) -> Entry {
+        entry(&registrar.names(), &files_of(registrar), &offer(registrar, end), TERM, seen)
     }
 
     #[test]
     fn an_entry_waits_and_works_and_is_final() {
-        let mut operator = Operator::new(regtest_rules(2), START);
-        assert_eq!(seen(&operator, END, None), Entry::Missing);
-        let txid = operator.append(&[write(&[sale("alice", 1, END)])]);
-        assert_eq!(seen(&operator, END, None), Entry::Waiting);
-        assert_eq!(append_of(&files_of(&operator), &offer(&operator, END)), Some(txid));
-        operator.chain.mine();
-        assert_eq!(seen(&operator, END, None), Entry::Works);
-        operator.append(&[write(&[sale("bob", 2, END)])]);
-        assert_eq!(seen(&operator, END, None), Entry::Works);
-        operator.chain.mine();
-        assert_eq!(seen(&operator, END, None), Entry::Final);
+        let mut registrar = Registrar::new(regtest_rules(2), START);
+        assert_eq!(seen(&registrar, END, None), Entry::Missing);
+        let txid = registrar.append(&[write(&[sale("alice", 1, END)])]);
+        assert_eq!(seen(&registrar, END, None), Entry::Waiting);
+        assert_eq!(append_of(&files_of(&registrar), &offer(&registrar, END)), Some(txid));
+        registrar.chain.mine();
+        assert_eq!(seen(&registrar, END, None), Entry::Works);
+        registrar.append(&[write(&[sale("bob", 2, END)])]);
+        assert_eq!(seen(&registrar, END, None), Entry::Works);
+        registrar.chain.mine();
+        assert_eq!(seen(&registrar, END, None), Entry::Final);
     }
 
     #[test]
     fn a_wrong_entry_is_none_that_the_offer_promises() {
         let of = |line| {
-            let mut operator = Operator::new(regtest_rules(2), START);
-            operator.append(&[write(&[line])]);
-            seen(&operator, END, None)
+            let mut registrar = Registrar::new(regtest_rules(2), START);
+            registrar.append(&[write(&[line])]);
+            seen(&registrar, END, None)
         };
         assert_eq!(of(sale("alice", 1, END + 1)), Entry::Waiting);
         assert_eq!(of(sale("alice", 1, END - 1)), Entry::EarlierEnd(END - 1));
@@ -429,54 +429,54 @@ pub(crate) mod tests {
 
     #[test]
     fn the_end_before_a_renewal_is_no_wrong_entry() {
-        let mut operator = Operator::new(regtest_rules(2), START);
-        operator.append(&[write(&[sale("alice", 1, END)])]);
-        assert_eq!(seen(&operator, END + TERM, None), Entry::Missing);
-        let mut short = operator.clone();
-        let root = operator.root();
+        let mut registrar = Registrar::new(regtest_rules(2), START);
+        registrar.append(&[write(&[sale("alice", 1, END)])]);
+        assert_eq!(seen(&registrar, END + TERM, None), Entry::Missing);
+        let mut short = registrar.clone();
+        let root = registrar.root();
         short.append(&[write(&[renewal(root, "alice", 1, END + TERM - 1)])]);
         assert_eq!(seen(&short, END + TERM, None), Entry::EarlierEnd(END + TERM - 1));
-        operator.append(&[write(&[renewal(root, "alice", 1, END + TERM)])]);
-        assert_eq!(seen(&operator, END + TERM, None), Entry::Waiting);
+        registrar.append(&[write(&[renewal(root, "alice", 1, END + TERM)])]);
+        assert_eq!(seen(&registrar, END + TERM, None), Entry::Waiting);
     }
 
     #[test]
     fn a_link_that_drops_the_append_is_seen() {
-        let mut operator = Operator::new(regtest_rules(2), START);
-        let txid = operator.append(&[write(&[sale("alice", 1, END)])]);
-        let mut keeps = operator.clone();
+        let mut registrar = Registrar::new(regtest_rules(2), START);
+        let txid = registrar.append(&[write(&[sale("alice", 1, END)])]);
+        let mut keeps = registrar.clone();
         keeps.link(Takes::Right);
         assert_eq!(seen(&keeps, END, Some(txid)), Entry::Works);
-        operator.link(Takes::Coin);
-        assert_eq!(seen(&operator, END, Some(txid)), Entry::Dropped(txid));
-        assert_eq!(seen(&operator, END, None), Entry::Missing);
+        registrar.link(Takes::Coin);
+        assert_eq!(seen(&registrar, END, Some(txid)), Entry::Dropped(txid));
+        assert_eq!(seen(&registrar, END, None), Entry::Missing);
     }
 
     #[test]
-    fn the_append_that_the_operator_shows_is_compared() {
+    fn the_append_that_the_registrar_shows_is_compared() {
         let line = |line: Line| {
-            let mut operator = Operator::new(regtest_rules(2), START);
-            let own = files_of(&operator);
-            let tx = operator.write(&[write(&[line])], &Form::default());
-            let part = file::save(&operator.files().logs[0]).unwrap();
+            let mut registrar = Registrar::new(regtest_rules(2), START);
+            let own = files_of(&registrar);
+            let tx = registrar.write(&[write(&[line])], &Form::default());
+            let part = file::save(&registrar.files().logs[0]).unwrap();
             let written = Written { txid: tx.compute_txid(), file: part };
             let other = Written { txid: Txid::from_byte_array([1; 32]), ..written.clone() };
-            assert_eq!(line_of(&own, &other, &offer(&operator, END)), None);
-            line_of(&own, &written, &offer(&operator, END)).unwrap()
+            assert_eq!(line_of(&own, &other, &offer(&registrar, END)), None);
+            line_of(&own, &written, &offer(&registrar, END)).unwrap()
         };
         assert_eq!(line(sale("alice", 1, END)), LineOf::Right);
         assert_eq!(line(sale("alice", 1, END - 1)), LineOf::EarlierEnd(END - 1));
         assert!(matches!(line(sale("alice", 2, END)), LineOf::OtherToken(_)));
         assert_eq!(line(sale("bob", 1, END)), LineOf::None);
-        let operator = Operator::new(regtest_rules(2), START);
+        let registrar = Registrar::new(regtest_rules(2), START);
         let damaged = Written { txid: Txid::from_byte_array([1; 32]), file: vec![0; 40] };
-        assert_eq!(line_of(&files_of(&operator), &damaged, &offer(&operator, END)), None);
+        assert_eq!(line_of(&files_of(&registrar), &damaged, &offer(&registrar, END)), None);
     }
 
     #[test]
     fn the_next_step_follows_from_the_file() {
-        let operator = Operator::new(regtest_rules(2), START);
-        let signed = offer(&operator, END).sign(&key_pair(OFFER_KEY)).unwrap();
+        let registrar = Registrar::new(regtest_rules(2), START);
+        let signed = offer(&registrar, END).sign(&key_pair(OFFER_KEY)).unwrap();
         let (version, lock_time) = (transaction::Version::TWO, LockTime::ZERO);
         let transaction = Transaction { version, lock_time, input: vec![TxIn::default()], output: vec![] };
         let paid_from = PaidFrom::Bitcoin("a PSBT".into());

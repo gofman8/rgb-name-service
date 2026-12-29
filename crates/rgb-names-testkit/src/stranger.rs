@@ -1,4 +1,4 @@
-//! What a stranger does to the files of an operator before a reader gets them: one random change at a time.
+//! What a stranger does to the files of a registrar before a reader gets them: one random change at a time.
 use std::num::NonZeroU32;
 
 use amplify::confinement::Confined;

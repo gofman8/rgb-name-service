@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""RUN-01, REQ-10 and REQ-28: the Python reader of an operator's log agrees with the vectors of spec/operator-v1."""
+"""RUN-01, REQ-10 and REQ-28: the Python reader of a registrar's log agrees with the vectors of spec/registrar-v1."""
 import json
 import re
 import subprocess
@@ -10,7 +10,7 @@ TOP = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOP / "scripts"))
 import cases  # noqa: E402
 
-SPEC = TOP / "spec" / "operator-v1"
+SPEC = TOP / "spec" / "registrar-v1"
 WORKED = ["renewal-in-time", "renewal-in-grace", "sold-after-grace", "sold-one-block-earlier", "sold-twice",
           "end-too-far", "wrong-payment", "repair-by-a-link", "unreadable-append-dropped", "link-cannot-drop-two",
           "shorter-grace-period", "old-copy"]

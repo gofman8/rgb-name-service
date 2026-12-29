@@ -1,4 +1,4 @@
-//! The worked cases of the rules for names of an operator: the logs of their table, and its results typed by hand.
+//! The worked cases of the rules for names of a registrar: the logs of their table, and its results typed by hand.
 use amplify::ByteArray;
 use bitcoin::ScriptBuf;
 use rgb_names::audit_log::Line;
@@ -10,7 +10,7 @@ use serde_json::{Map, json};
 use crate::chain::TestChain;
 use crate::export::{Shared, Taken, hex, input, line};
 use crate::files::Files;
-use crate::operator::{Form, Operator, Takes};
+use crate::registrar::{Form, Registrar, Takes};
 use crate::{entry, first_coin, recommended_rules, sale};
 
 const DEPTH: u8 = 6;
@@ -89,7 +89,7 @@ impl Case {
     }
 }
 
-/// The text of `spec/operator-v1/worked-cases.json`.
+/// The text of `spec/registrar-v1/worked-cases.json`.
 pub fn file() -> String {
     let lines: Vec<_> = cases().iter().map(Case::json).collect();
     format!("{{\"cases\": [\n{}\n]}}\n", lines.join(",\n"))
@@ -98,28 +98,28 @@ pub fn file() -> String {
 /// The copies of one case of the table.
 struct Row {
     case: &'static str,
-    operator: Operator,
+    registrar: Registrar,
     copies: Vec<Case>,
 }
 
 impl Row {
-    /// An operator that sold the name to token A at 1,010,000 until 1,062,560.
+    /// A registrar that sold the name to token A at 1,010,000 until 1,062,560.
     fn new(case: &'static str) -> Self {
         Self::with_sale_until(case, 1_062_560)
     }
 
     fn with_sale_until(case: &'static str, end: u32) -> Self {
-        let mut operator = Operator::new(recommended_rules(DEPTH), 1_000_000);
-        operator.append_at(1_010_000, &[sells(NAME, A, end)]);
-        Row { case, operator, copies: vec![] }
+        let mut registrar = Registrar::new(recommended_rules(DEPTH), 1_000_000);
+        registrar.append_at(1_010_000, &[sells(NAME, A, end)]);
+        Row { case, registrar, copies: vec![] }
     }
 
     /// The names of these files at this height, which the chain has reached or will reach with empty blocks.
     fn read(&mut self, special: &str, files: &Files, height: u32, names: &[(&'static str, Answer)]) {
-        let mut chain = self.operator.chain.clone();
+        let mut chain = self.registrar.chain.clone();
         chain.mine_to(height);
         let name = format!("{} {special} {height}", self.case).replace("  ", " ");
-        let links = self.operator.logs.len() - 1;
+        let links = self.registrar.logs.len() - 1;
         self.copies.push(Case { name, files: files.clone(), chain, names: names.to_vec(), links });
     }
 
@@ -129,26 +129,26 @@ impl Row {
     }
 
     fn all_at(&mut self, height: u32, names: &[(&'static str, Answer)]) {
-        let files = self.operator.files();
+        let files = self.registrar.files();
         self.read("", &files, height, names);
     }
 
     fn renew_at(&mut self, height: u32) {
-        let renewal = renews(&self.operator, A, 1_115_120);
-        self.operator.append_at(height, &[renewal]);
+        let renewal = renews(&self.registrar, A, 1_115_120);
+        self.registrar.append_at(height, &[renewal]);
     }
 
     /// Another transaction than an append spends the last log coin.
     fn pay_at(&mut self, height: u32) {
-        let coin = self.operator.log().log_coin;
-        let tx = self.operator.pay(&[coin], &ScriptBuf::new());
-        self.operator.chain.mine_to(height - 1);
-        self.operator.mine(&tx);
+        let coin = self.registrar.log().log_coin;
+        let tx = self.registrar.pay(&[coin], &ScriptBuf::new());
+        self.registrar.chain.mine_to(height - 1);
+        self.registrar.mine(&tx);
     }
 
     fn link_at(&mut self, height: u32, takes: Takes) {
-        self.operator.chain.mine_to(height - 1);
-        self.operator.link(takes);
+        self.registrar.chain.mine_to(height - 1);
+        self.registrar.link(takes);
     }
 }
 
@@ -157,8 +157,8 @@ fn sells(name: &str, token: u64, end: u32) -> Vec<u8> {
 }
 
 /// The entry that renews the name with this token.
-fn renews(operator: &Operator, token: u64, end: u32) -> Vec<u8> {
-    let genesis = token_genesis(&operator.root().to_byte_array(), crate::NETWORK, NAME, &first_coin(token));
+fn renews(registrar: &Registrar, token: u64, end: u32) -> Vec<u8> {
+    let genesis = token_genesis(&registrar.root().to_byte_array(), crate::NETWORK, NAME, &first_coin(token));
     let token = genesis.expect("a good label").contract_id().to_byte_array();
     entry(&[Line::Renewal { label: NAME.into(), token, end }])
 }
@@ -198,7 +198,7 @@ fn sold_after_grace() -> Row {
     let mut row = Row::new("sold-after-grace");
     row.at(1_066_591, Ended);
     row.at(1_066_592, Free);
-    row.operator.append_at(1_066_593, &[sells(NAME, B, 1_119_153)]);
+    row.registrar.append_at(1_066_593, &[sells(NAME, B, 1_119_153)]);
     row.at(1_066_593, Pending);
     row.at(1_066_597, Pending);
     row.at(1_066_598, held(B, 1_119_153, 1_123_185));
@@ -210,7 +210,7 @@ fn sold_after_grace() -> Row {
 fn sold_one_block_earlier() -> Row {
     let mut row = Row::new("sold-one-block-earlier");
     row.at(1_066_591, Ended);
-    row.operator.append_at(1_066_592, &[sells(NAME, B, 1_119_153)]);
+    row.registrar.append_at(1_066_592, &[sells(NAME, B, 1_119_153)]);
     row.at(1_066_592, Free);
     row.at(1_066_597, Free);
     row.at(1_119_153, Free);
@@ -219,7 +219,7 @@ fn sold_one_block_earlier() -> Row {
 
 fn sold_twice() -> Row {
     let mut row = Row::new("sold-twice");
-    row.operator.append_at(1_030_000, &[sells(NAME, B, 1_082_560)]);
+    row.registrar.append_at(1_030_000, &[sells(NAME, B, 1_082_560)]);
     row.at(1_030_000, A_AS_SOLD);
     row.at(1_030_005, A_AS_SOLD);
     row.at(1_062_560, A_AS_SOLD);
@@ -242,26 +242,26 @@ fn end_too_far() -> Row {
 
 fn wrong_payment() -> Row {
     let mut row = Row::new("wrong-payment");
-    let before = row.operator.clone();
-    row.operator.append_at(1_015_000, &[sells("bob", 3, 1_067_560)]);
+    let before = row.registrar.clone();
+    row.registrar.append_at(1_015_000, &[sells("bob", 3, 1_067_560)]);
     row.pay_at(1_020_000);
-    let behind = row.operator.files();
+    let behind = row.registrar.files();
     let both = |alice| [(NAME, alice), ("bob", NotProven)];
     row.read("append-behind-the-sale", &behind, 1_020_000, &both(A_AS_SOLD));
     row.read("append-behind-the-sale", &behind, 1_062_560, &both(A_AS_SOLD));
     row.read("append-behind-the-sale", &behind, 1_062_561, &both(NotProven));
-    row.operator = before;
+    row.registrar = before;
     let newest = "sale-in-the-newest-append";
-    let files = row.operator.files();
+    let files = row.registrar.files();
     row.read(newest, &files, 1_019_999, &[(NAME, A_AS_SOLD)]);
     row.pay_at(1_020_000);
     // the reader needs no payment to see that the log coin is spent
     row.read("copy-without-the-payment", &files, 1_020_000, &[(NAME, NotProven)]);
-    let files = row.operator.files();
+    let files = row.registrar.files();
     row.read(newest, &files, 1_020_000, &[(NAME, NotProven)]);
     row.read(newest, &files, 1_020_999, &[(NAME, NotProven)]);
     row.link_at(1_021_000, Takes::Nothing);
-    let files = row.operator.files();
+    let files = row.registrar.files();
     row.read("behind-the-link", &files, 1_021_000, &[(NAME, A_AS_SOLD)]);
     row
 }
@@ -282,13 +282,13 @@ fn repair_by_a_link() -> Row {
 fn unreadable_append_dropped() -> Row {
     let mut row = Row::new("unreadable-append-dropped");
     let bob = |answer| [(NAME, A_AS_SOLD), ("bob", answer)];
-    row.operator.chain.mine_to(1_019_999);
-    let tx = row.operator.write(&[sells("bob", 3, 1_072_560)], &Form::default());
-    row.operator.mine(&tx);
-    row.operator.lose();
-    let without = row.operator.files();
+    row.registrar.chain.mine_to(1_019_999);
+    let tx = row.registrar.write(&[sells("bob", 3, 1_072_560)], &Form::default());
+    row.registrar.mine(&tx);
+    row.registrar.lose();
+    let without = row.registrar.files();
     row.read("nobody-shows-it", &without, 1_020_000, &[(NAME, NotProven), ("bob", NotProven)]);
-    row.operator.others.push(tx);
+    row.registrar.others.push(tx);
     row.all_at(1_020_000, &bob(NotProven));
     row.all_at(1_020_099, &bob(NotProven));
     row.link_at(1_020_100, Takes::Coin);
@@ -301,12 +301,12 @@ fn unreadable_append_dropped() -> Row {
 
 fn link_cannot_drop_two() -> Row {
     let mut row = Row::new("link-cannot-drop-two");
-    row.operator.append_at(1_020_000, &[sells("bob", 3, 1_072_560)]);
-    let first = row.operator.log().log_coin;
-    row.operator.append_at(1_020_150, &[sells("carol", 4, 1_072_710)]);
+    row.registrar.append_at(1_020_000, &[sells("bob", 3, 1_072_560)]);
+    let first = row.registrar.log().log_coin;
+    row.registrar.append_at(1_020_150, &[sells("carol", 4, 1_072_710)]);
     let answers = [(NAME, A_AS_SOLD), ("bob", held(3, 1_072_560, 1_076_592)), ("carol", held(4, 1_072_710, 1_076_742))];
-    let good = row.operator.files();
-    let mut other = row.operator.clone();
+    let good = row.registrar.files();
+    let mut other = row.registrar.clone();
     let next = other.new_log(&recommended_rules(DEPTH));
     let form = Form { inputs: vec![first], ..Form::default() };
     let tx = other.write_link(next, Takes::Nothing, &form);
@@ -322,7 +322,7 @@ fn link_cannot_drop_two() -> Row {
 fn shorter_grace_period() -> Row {
     let mut row = Row::new("shorter-grace-period");
     let settings = entry(&[Line::Settings { term: 262_800, grace: 2_500, terms: [9; 32] }]);
-    row.operator.append_at(1_020_000, &[settings, sells("bob", 3, 1_062_560)]);
+    row.registrar.append_at(1_020_000, &[settings, sells("bob", 3, 1_062_560)]);
     // a name that is sold behind the settings line has the shorter period
     let bob = held(3, 1_062_560, 1_065_060);
     row.all_at(1_020_005, &[(NAME, A_AS_SOLD), ("bob", bob)]);
@@ -336,19 +336,19 @@ fn shorter_grace_period() -> Row {
 
 fn old_copy() -> Row {
     let mut row = Row::new("old-copy");
-    let sale_alone = row.operator.files();
+    let sale_alone = row.registrar.files();
     let last = "sale-in-the-last-append";
     row.read(last, &sale_alone, 1_029_999, &[(NAME, A_AS_SOLD)]);
-    row.operator.append_at(1_030_000, &[sells("bob", 3, 1_082_560)]);
+    row.registrar.append_at(1_030_000, &[sells("bob", 3, 1_082_560)]);
     row.read(last, &sale_alone, 1_030_000, &[(NAME, NotProven)]);
     row.read(last, &sale_alone, 1_062_560, &[(NAME, NotProven)]);
-    let old = row.operator.files();
+    let old = row.registrar.files();
     row.renew_at(1_062_500);
     let without = "without-the-renewal";
     row.read(without, &old, 1_062_505, &[(NAME, A_AS_SOLD)]);
     row.read(without, &old, 1_062_560, &[(NAME, A_AS_SOLD)]);
     row.read(without, &old, 1_062_561, &[(NAME, NotProven)]);
-    let whole = row.operator.files();
+    let whole = row.registrar.files();
     row.read("with-the-renewal", &whole, 1_062_561, &[(NAME, A_RENEWED)]);
     row
 }

@@ -1,4 +1,4 @@
-//! What the operator refuses: wrong payments in an asset and in bitcoin, a second buyer of one name, and too many or
+//! What the registrar refuses: wrong payments in an asset and in bitcoin, a second buyer of one name, and too many or
 //! too large questions.
 use std::fs;
 use std::path::Path;
@@ -76,8 +76,8 @@ fn asset_payments(shop: &mut TestShop, buyer: &mut TestBuyer, other: &mut TestBu
     equal("REQ-77", "right-payment-ok", (answered, is_there), (yes(), true), text);
     let no_receive = older_wallet(shop, buyer);
     let text = format!(
-        "a good payment gives {foreign:?} for the offer of another name, {unknown:?} for an offer that the operator did \
-         not make, and {no_receive:?} for one whose invoice the wallet of the operator does not know"
+        "a good payment gives {foreign:?} for the offer of another name, {unknown:?} for an offer that the registrar did \
+         not make, and {no_receive:?} for one whose invoice the wallet of the registrar does not know"
     );
     let no = |why: &str| Err(why.to_owned());
     let expected = (no("amount"), no("no-offer"), no("no-offer"));
@@ -121,13 +121,13 @@ fn asset_payments(shop: &mut TestShop, buyer: &mut TestBuyer, other: &mut TestBu
     low_fee(shop);
 }
 
-/// Copies a folder of the operator with everything in it.
+/// Copies a folder of the registrar with everything in it.
 fn copy(from: &Path, to: &Path) {
     assert!(Command::new("cp").arg("-Rp").args([from, to]).status().expect("a copy").success());
 }
 
-/// The answer to a good payment while the operator has its wallet from before the offer. With the newest wallet the same
-/// payment gets a yes.
+/// The answer to a good payment while the registrar has its wallet from before the offer. With the newest wallet the
+/// same payment gets a yes.
 fn older_wallet(shop: &mut TestShop, buyer: &mut TestBuyer) -> Result<(), String> {
     let (home, older, newest) = (shop.home(), shop.path("older-wallet"), shop.path("newest"));
     let wallet = home.join("wallet");
@@ -284,7 +284,7 @@ fn two_buyers(shop: &TestShop, first: &mut TestBuyer, second: &mut TestBuyer) {
     equal("REQ-79", "sold-to-the-other-one-after-it", (sales, end), (expected, Some(new.offer().end)), text);
 }
 
-/// The free bitcoin of the wallet of the operator, while the service does not run.
+/// The free bitcoin of the wallet of the registrar, while the service does not run.
 fn free_bitcoin(shop: &mut TestShop) -> String {
     let mut printed = String::new();
     shop.restart(|shop| printed = shop.run("wallet", &[]).expect("the wallet opens"));

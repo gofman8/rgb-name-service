@@ -11,7 +11,7 @@ use rgb_names_check::{equal, holds, refused};
 use rgb_names_e2e::program;
 use rgb_names_e2e::test_service::Word;
 use rgb_names_e2e::test_service::world::{BITCOIN, Buyer, DEPTH, SATS, STOCK, UNITS, World};
-use rgb_names_testkit::operator::key_pair;
+use rgb_names_testkit::registrar::key_pair;
 use rgb_names_testkit::{public_key, sale};
 use rgb_names_wallet::order::append_of;
 use rgb_names_wallet::payment_proof::{CONFIRMATIONS, Paid, PaymentProof};
@@ -22,7 +22,7 @@ const OTHER_KEY: u8 = 9;
 
 /// Where the third person takes the log from.
 enum Log<'a> {
-    Publishers,
+    Nameservers,
     Folder(&'a str),
 }
 
@@ -38,7 +38,7 @@ fn check(w: &World, file: &str, log: &Log) -> Result<String, String> {
         arguments.extend(of(name));
     }
     match log {
-        Log::Publishers => arguments.extend(of("--publisher")),
+        Log::Nameservers => arguments.extend(of("--nameserver")),
         Log::Folder(folder) => arguments.extend(["--logs", folder]),
     }
     program::run(&arguments)
@@ -52,14 +52,14 @@ fn read(file: &str) -> PaymentProof {
 fn check_as(w: &World, name: &str, proof: &PaymentProof) -> Result<String, String> {
     let file = w.path(name);
     fs::write(&file, serde_json::to_vec(proof).expect("JSON")).expect("a file");
-    check(w, &file, &Log::Publishers)
+    check(w, &file, &Log::Nameservers)
 }
 
 /// The present log as a file.
 fn save_log(w: &World, name: &str) -> String {
     let folder = w.path(name);
     fs::create_dir(Path::new(&folder)).expect("a folder");
-    w.operator.files.save(Path::new(&folder)).expect("the files of the log");
+    w.registrar.files.save(Path::new(&folder)).expect("the files of the log");
     folder
 }
 
@@ -71,17 +71,17 @@ fn proved(w: &mut World, buyer: &Buyer, name: &str, currency: &str, case: &str) 
     let (offer, txid) = (w.service.offer(), w.payment().transaction().compute_txid());
     let file = w.path(&format!("{name}.json"));
     buyer.ok(&["payment", "proof", name, "--out", &file]);
-    let output = check(w, &file, &Log::Publishers).expect("a good proof");
+    let output = check(w, &file, &Log::Nameservers).expect("a good proof");
     let amount = if currency == BITCOIN { format!("{SATS} sat") } else { format!("{UNITS} units of {}", w.asset) };
     let promise = format!(
-        "promise: the operator gives the name {name} to the token {} up to height {}, for {amount}",
+        "promise: the registrar gives the name {name} to the token {} up to height {}, for {amount}",
         w.token(&order),
         offer.end
     );
     let confirmations = w.stack.confirmations(&txid);
     let height = u64::from(w.newest()) + 1 - confirmations;
     let payment = format!("payment: {txid} in block {height} with {confirmations} confirmations, which is in time");
-    let append = append_of(&w.operator.files, &offer).expect("the append");
+    let append = append_of(&w.registrar.files, &offer).expect("the append");
     let entry = format!("entry: stands in the log with the append {append}");
     let is_good = [promise, payment, entry].iter().all(|line| output.contains(line));
     assert!(w.stack.is_unspent(&first));
@@ -96,12 +96,12 @@ fn young_payment(w: &mut World, bob: &Buyer) {
     w.blocks(2);
     let file = w.path("bella.json");
     bob.ok(&["payment", "proof", "bella", "--out", &file]);
-    let output = check(w, &file, &Log::Publishers);
+    let output = check(w, &file, &Log::Nameservers);
     refused("REQ-105", "two-confirmations-not-proved", output, "has 2 confirmations, and a proof needs 3");
     w.blocks(1);
-    let output = check(w, &file, &Log::Publishers).expect("a good proof");
+    let output = check(w, &file, &Log::Nameservers).expect("a good proof");
     assert!(output.contains("with 3 confirmations"), "{output}");
-    assert!(output.contains("entry: not in the log, and the operator has time up to block"), "{output}");
+    assert!(output.contains("entry: not in the log, and the registrar has time up to block"), "{output}");
     w.write(&[w.line()]);
     w.blocks(DEPTH.into());
 }
@@ -150,13 +150,13 @@ fn changed_files(w: &World, files: &[String; 4]) {
     }
 }
 
-/// The operator gets a new offer key. Old offers still prove, and new ones have the new key.
+/// The registrar gets a new offer key. Old offers still prove, and new ones have the new key.
 fn later_key(w: &mut World, bob: &Buyer, file: &str) {
-    let before = check(w, file, &Log::Publishers).expect("a good proof");
+    let before = check(w, file, &Log::Nameservers).expect("a good proof");
     let line = |output: &str| output.lines().nth(1).unwrap_or_default().to_owned();
     w.write(&[Line::Key(public_key(NEW_KEY).serialize())]);
     w.blocks(DEPTH.into());
-    let output = check(w, file, &Log::Publishers).expect("a good proof");
+    let output = check(w, file, &Log::Nameservers).expect("a good proof");
     let from = w.names().keys[1].from;
     let old = "signed by: the offer key of the log from height 0".to_owned();
     let found = [line(&before), line(&output)];
@@ -173,11 +173,11 @@ fn later_key(w: &mut World, bob: &Buyer, file: &str) {
     w.blocks(1);
     let file = w.path("bruno.json");
     bob.ok(&["payment", "proof", "bruno", "--out", &file]);
-    let output = check(w, &file, &Log::Publishers).expect("a good proof");
+    let output = check(w, &file, &Log::Nameservers).expect("a good proof");
     assert_eq!(line(&output), format!("signed by: the offer key of the log from height {from}"));
 }
 
-/// The operator took a payment and writes no entry.
+/// The registrar took a payment and writes no entry.
 fn missing_entry(w: &mut World, bob: &Buyer) {
     w.next_offer(Word::Yes);
     bob.buy("bodo", BITCOIN, &[]).expect("a purchase");
@@ -191,13 +191,13 @@ fn missing_entry(w: &mut World, bob: &Buyer) {
         output.lines().last().unwrap_or_default().to_owned()
     };
     let old = save_log(w, "old-log");
-    // the operator writes this one in time, and the copy of the third person does not have it
+    // the registrar writes this one in time, and the copy of the third person does not have it
     w.write(&[sale("bea", 1, w.newest() + 40)]);
     w.blocks_until(until);
-    let before = entry(w, &Log::Publishers);
-    assert!(before.contains(&format!("the operator has time up to block {until}")), "{before}");
+    let before = entry(w, &Log::Nameservers);
+    assert!(before.contains(&format!("the registrar has time up to block {until}")), "{before}");
     w.blocks(1);
-    let (missing, unknown) = (entry(w, &Log::Publishers), entry(w, &Log::Folder(&old)));
+    let (missing, unknown) = (entry(w, &Log::Nameservers), entry(w, &Log::Folder(&old)));
     let is_good = unknown.starts_with("entry: not proven: ");
     holds("REQ-105", "old-log-does-not-prove-a-missing-entry", is_good, format!("at block {}: {unknown}", until + 1));
 
@@ -209,7 +209,7 @@ fn missing_entry(w: &mut World, bob: &Buyer) {
     let found = entry(w, &Log::Folder(&behind));
     let says = format!("entry: missing after the last append block {until}");
     let is_good =
-        missing.starts_with(&says) && found.starts_with(&says) && append_of(&w.operator.files, &offer).is_none();
+        missing.starts_with(&says) && found.starts_with(&says) && append_of(&w.registrar.files, &offer).is_none();
     let fact = format!(
         "at block {until}: {before}; with the newest log one block later: {missing}; with an older log that goes on: \
          {found}"

@@ -1,5 +1,5 @@
-//! A thief has the offer key and answers in the place of the operator. The names that are sold stay good, and behind the
-//! line with the next key a wallet refuses each offer of the stolen key.
+//! A thief has the offer key and answers in the place of the registrar. The names that are sold stay good, and behind
+//! the line with the next key a wallet refuses each offer of the stolen key.
 use std::mem;
 
 use bitcoin::hex::DisplayHex;
@@ -61,7 +61,7 @@ fn main() {
     let why = "late: ended: the wallet does not pay the offer: the newest offer key of the log did not sign it";
     refused("REQ-95", "false-offer-refused-after-the-key-line", found, why);
 
-    // the operator goes on with the next key
+    // the registrar goes on with the next key
     shop.sell(&holder, "buy", "next", BITCOIN);
     assert!(!holder.name("next").is_empty());
     let says = ["early", "late"].map(|name| shop.names().says(name.as_bytes()));

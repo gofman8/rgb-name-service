@@ -1,4 +1,4 @@
-//! Somebody has the keys of the operator and spends the coins of its log while a paid sale waits.
+//! Somebody has the keys of the registrar and spends the coins of its log while a paid sale waits.
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
 use bitcoin::{Amount, Txid};
 use rgb_names::audit_log::{Leaf, writer};
@@ -31,10 +31,10 @@ fn main() {
         writer::append(&log, &entries, &[], value - FEE, shop.stack.height() as u32).expect("an append").tx;
     shop.sign(&mut foreign, Leaf::Daily);
     shop.stack.send(&foreign);
-    // the operator looks at its log at each block
+    // the registrar looks at its log at each block
     shop.stack.block(&[]);
     let said = alarm(&shop, foreign.compute_txid());
-    let text = format!("the operator says: {}", said.clone().unwrap_or_default());
+    let text = format!("the registrar says: {}", said.clone().unwrap_or_default());
     holds("REQ-92", "foreign-append-raises-an-alarm", said.is_some(), text);
     assert_eq!(shop.price("another", UNIT, false), Err("stopped".into()));
 
@@ -44,7 +44,7 @@ fn main() {
     shop.stack.send(&payment);
     shop.mine(CONFIRMATIONS);
     let said = alarm(&shop, payment.compute_txid());
-    let text = format!("the operator says: {}", said.clone().unwrap_or_default());
+    let text = format!("the registrar says: {}", said.clone().unwrap_or_default());
     holds("REQ-92", "wrong-payment-raises-an-alarm", said.is_some(), text);
     let written: Vec<Txid> = shop.journal().iter().map(|built| built.id()).collect();
     let confirmations = shop.stack.confirmations(&paying.txid());
@@ -77,7 +77,7 @@ fn own_sale(shop: &TestShop, buyer: &mut TestBuyer) -> Txid {
     shop.mine(CONFIRMATIONS + 1);
     let own = shop.log().appends().last().expect("an append").tx;
     let is_quiet = !shop.service.as_ref().expect("the service runs").says("ALARM");
-    let text = format!("{own} has a block, and the operator says nothing about an alarm");
+    let text = format!("{own} has a block, and the registrar says nothing about an alarm");
     holds("REQ-92", "own-append-raises-none", is_quiet && shop.stack.confirmations(&own) == 1, text);
     own
 }

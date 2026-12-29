@@ -1,10 +1,10 @@
-//! Kills the program of the operator at each step of two sales and of two refunds and starts it again: behind each of its
-//! writes, and before and behind each of its calls.
+//! Kills the program of the registrar at each step of two sales and of two refunds and starts it again: behind each of
+//! its writes, and before and behind each of its calls.
 use bitcoin::Txid;
 use rgb_names::offer::SignedOffer;
 use rgb_names_check::equal;
 use rgb_names_e2e::shop_stops::Did::{Asks, Copied, Gives, Looked, Wrote};
-use rgb_names_e2e::shop_stops::Server::{Electrum, Node, Publisher, Signer};
+use rgb_names_e2e::shop_stops::Server::{Electrum, Nameserver, Node, Signer};
 use rgb_names_e2e::shop_stops::Side::{Before, Behind};
 use rgb_names_e2e::shop_stops::{Back, Gates, Received, Stage, Stop, Stopped, Written, back, received, stop};
 use rgb_names_e2e::test_buyer::{FEE_RATE, Paying};
@@ -39,18 +39,18 @@ fn of_yes(is_asset: bool) -> Vec<Stop> {
     all.into_iter().filter(|stop| is_asset || !matches!(stop.did, Wrote(_))).collect()
 }
 
-/// The steps of an append. The publisher with the number `first` has it before the other one.
+/// The steps of an append. The nameserver with the number `first` has it before the other one.
 fn of_append(first: usize) -> Vec<Stop> {
-    let both = |sides: [_; 2]| Gives(vec![(Publisher(first), sides[0]), (Publisher(1 - first), sides[1])]);
+    let both = |sides: [_; 2]| Gives(vec![(Nameserver(first), sides[0]), (Nameserver(1 - first), sides[1])]);
     vec![
         stop("the paid line without an append", Stage::Yes, Looked),
         stop("the unsigned append in the journal, before signer 0", Stage::Begun, Gives(vec![(Signer(0), Before)])),
         stop("behind signer 0", Stage::Begun, Gives(vec![(Signer(0), Behind)])),
         stop("before signer 1", Stage::Begun, Gives(vec![(Signer(1), Before)])),
         stop("behind signer 1", Stage::Begun, Gives(vec![(Signer(1), Behind)])),
-        stop("the signed append in the journal, before both publishers", Stage::Signed, both([Before, Before])),
-        stop("behind one publisher and before the other one", Stage::Signed, both([Behind, Before])),
-        stop("behind both publishers", Stage::Signed, both([Behind, Behind])),
+        stop("the signed append in the journal, before both nameservers", Stage::Signed, both([Before, Before])),
+        stop("behind one nameserver and before the other one", Stage::Signed, both([Behind, Before])),
+        stop("behind both nameservers", Stage::Signed, both([Behind, Behind])),
         stop("the append for the buyer, and not in the journal", Stage::Append, Wrote(Written::Entry)),
         stop("the journal with the answer, before the append is sent", Stage::Answered, Gives(vec![(Node, Before)])),
         stop("behind the append is sent", Stage::Answered, Gives(vec![(Node, Behind)])),

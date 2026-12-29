@@ -1,4 +1,4 @@
-//! The public log of an operator: its schema, its entries, and the rules that read them. No question to the chain.
+//! The public log of a registrar: its schema, its entries, and the rules that read them. No question to the chain.
 //!
 //! `Log` checks the operations of one file, `State` applies the entries, and `writer` makes the operations.
 pub mod address;

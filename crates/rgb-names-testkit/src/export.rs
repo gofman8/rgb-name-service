@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 
 use crate::files::Files;
 use crate::forge::accepted_by_rgb;
-use crate::operator::seal;
+use crate::registrar::seal;
 
 /// The bytes of the length in front of a short text, and of a longer value.
 const SHORT: usize = 1;

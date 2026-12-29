@@ -1,5 +1,5 @@
 //! The life of one name with the real programs: sale, renewal, end, grace period, release and sale to another wallet.
-//! At each step the log, the verifier, the operator and both wallets answer.
+//! At each step the log, the verifier, the registrar and both wallets answer.
 use std::collections::BTreeSet;
 
 use rgb_names_check::equal;
@@ -23,7 +23,7 @@ struct Step {
     log: (String, Option<u32>),
     /// The end that a payer gets for the proof of the first wallet.
     proof: Option<u32>,
-    /// The operator sells the name to everybody.
+    /// The registrar sells the name to everybody.
     is_for_sale: bool,
     /// The wallets that show the name as their own.
     owns: [bool; 2],

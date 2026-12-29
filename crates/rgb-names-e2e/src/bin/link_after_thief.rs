@@ -5,7 +5,7 @@ use rgb_names::audit_log::{Held, Leaf};
 use rgb_names_check::equal;
 use rgb_names_e2e::Stack;
 use rgb_names_e2e::test_office::{DEPTH, FEE, LOG_COINS, NEXT_COINS, TestOffice, keys_of, no_commitment};
-use rgb_names_operator::writer::Step;
+use rgb_names_registrar::writer::Step;
 use rgb_names_testkit::{public_key, sale};
 use rgbstd::ContractId;
 
@@ -21,7 +21,7 @@ fn main() {
     a_foreign_append_waits(&stack);
 }
 
-/// An operator with a sold name in the chain, and with a next log.
+/// A registrar with a sold name in the chain, and with a next log.
 fn office(stack: &Stack) -> (TestOffice<'_>, ContractId, Option<Held>) {
     let mut office = TestOffice::new(stack, LOG_COINS);
     let next = office.next_log(1, NEXT_COINS);

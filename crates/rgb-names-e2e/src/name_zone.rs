@@ -1,4 +1,4 @@
-//! The names of a [`World`] in the DNS: the real program `rgb-names publisher` with its zone in Knot DNS, wallets that
+//! The names of a [`World`] in the DNS: the real program `rgb-names nameserver` with its zone in Knot DNS, wallets that
 //! send their records to it, and payers that ask a recursive server.
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -22,8 +22,8 @@ const TIME_LIMIT: Duration = Duration::from_secs(60);
 
 pub struct NameZone {
     pub domain: &'static str,
-    /// The interface of the publisher.
-    pub publisher: Address,
+    /// The interface of the nameserver.
+    pub nameserver: Address,
     client: Client,
     dns: TestDns,
     recursive: DnsProxy,
@@ -32,44 +32,44 @@ pub struct NameZone {
 
 impl Drop for NameZone {
     fn drop(&mut self) {
-        self.child.kill().and_then(|()| self.child.wait()).expect("the end of the publisher");
+        self.child.kill().and_then(|()| self.child.wait()).expect("the end of the nameserver");
     }
 }
 
 impl NameZone {
-    /// Starts the publisher of the first domain with the log of the operator and with the free names.
+    /// Starts the nameserver of the first domain with the log of the registrar and with the free names.
     pub fn new(world: &World) -> Self {
         let (dns, [(domain, key), _]) = (TestDns::from_env(), DOMAINS);
         let listen = format!("127.0.0.1:{}", world.stack.port());
         let config = json!({
             "network": "regtest", "domain": domain, "url": format!("http://{listen}"), "listen": listen,
-            "database": "store", "logRoot": { "id": id_text(world.operator.root()), "file": "log.rgb" },
+            "database": "store", "logRoot": { "id": id_text(world.registrar.root()), "file": "log.rgb" },
             "source": { "core": { "url": world.stack.core_url(), "loginFile": "login" } },
             "dns": { "server": dns.server, "keyFile": "zone-key" },
             "pollSeconds": 1, "limits": { "writesPerMinute": 1_000, "readsPerMinute": 10_000, "textSeconds": 0 },
         });
-        let folder = world.folder.path().join("publisher");
+        let folder = world.folder.path().join("nameserver");
         fs::create_dir(&folder).expect("a folder");
         for (name, content) in [
-            ("publisher.json", config.to_string().into_bytes()),
+            ("nameserver.json", config.to_string().into_bytes()),
             ("log.rgb", log(world)),
             ("zone-key", key.into()),
             ("login", format!("{USER}:{PASSWORD}").into()),
         ] {
             fs::write(folder.join(name), content).expect("a file");
         }
-        let file = folder.join("publisher.json");
-        let checked = program::run(&["publisher", "check", "--config", file.to_str().expect("a path in UTF-8")]);
+        let file = folder.join("nameserver.json");
+        let checked = program::run(&["nameserver", "check", "--config", file.to_str().expect("a path in UTF-8")]);
         assert_eq!(checked.as_deref(), Ok("the configuration is good"));
         let mut command = Command::new(program::path());
-        command.args(["publisher", "run", "--config"]).arg(file).stdout(Stdio::piped());
-        let mut child = command.spawn().expect("the publisher starts");
+        command.args(["nameserver", "run", "--config"]).arg(file).stdout(Stdio::piped());
+        let mut child = command.spawn().expect("the nameserver starts");
         let mut line = String::new();
         BufReader::new(child.stdout.take().expect("a pipe")).read_line(&mut line).expect("a line");
         assert_eq!(line.trim_end(), format!("listening on {listen}"));
         NameZone {
             domain,
-            publisher: format!("http://{listen}").parse().expect("an address"),
+            nameserver: format!("http://{listen}").parse().expect("an address"),
             client: Client::new(TIME_LIMIT),
             recursive: DnsProxy::recursive(world.stack.port(), dns.server),
             dns,
@@ -77,38 +77,38 @@ impl NameZone {
         }
     }
 
-    /// Gives the publisher the log, and waits until it has read the newest block.
+    /// Gives the nameserver the log, and waits until it has read the newest block.
     pub fn follow(&self, world: &World) {
-        let (root, tip) = (world.operator.root(), world.stack.best_hash().to_string());
-        self.client.add_log_part(&self.publisher, root, &log(world)).expect("the publisher takes the log");
-        wait("the publisher reaches the node", || {
-            self.client.root(&self.publisher).is_ok_and(|root| root.tip.hash == tip)
+        let (root, tip) = (world.registrar.root(), world.stack.best_hash().to_string());
+        self.client.add_log_part(&self.nameserver, root, &log(world)).expect("the nameserver takes the log");
+        wait("the nameserver reaches the node", || {
+            self.client.root(&self.nameserver).is_ok_and(|root| root.tip.hash == tip)
         });
     }
 
-    /// A new wallet of the program with bitcoin, which sends its records to the publisher.
+    /// A new wallet of the program with bitcoin, which sends its records to the nameserver.
     pub fn wallet(&self, world: &World, name: &str) -> Buyer {
         let buyer = Buyer { folder: world.folder.path().join(name), electrum: world.stack.electrs().to_owned() };
-        let publisher = ["--publisher".to_owned(), self.publisher.to_string()];
-        buyer.ok(&[vec!["create".to_owned()], world.settings(), publisher.to_vec()].concat());
+        let nameserver = ["--nameserver".to_owned(), self.nameserver.to_string()];
+        buyer.ok(&[vec!["create".to_owned()], world.settings(), nameserver.to_vec()].concat());
         buyer.fund(&world.stack);
         buyer
     }
 
     pub fn send(&self, proof: &Proof) -> Result<(), HttpError> {
-        self.client.add_proof(&self.publisher, &proof.name, &proof.to_json().expect("a short proof"))
+        self.client.add_proof(&self.nameserver, &proof.name, &proof.to_json().expect("a short proof"))
     }
 
-    /// The proof that the publisher gives to everybody.
+    /// The proof that the nameserver gives to everybody.
     pub fn proof(&self, name: &str) -> Proof {
-        let json = self.client.get(&self.publisher, &format!("/v1/names/{name}"), 1 << 20).expect("a proof");
+        let json = self.client.get(&self.nameserver, &format!("/v1/names/{name}"), 1 << 20).expect("a proof");
         Proof::from_json(&json).expect("a proof")
     }
 
     /// Waits until the zone has this URI for the name.
     pub fn wait_uri(&self, name: &str, uri: &str) {
         wait("the zone has the record", || {
-            let status = self.client.get(&self.publisher, &format!("/v1/names/{name}/status"), 1 << 20);
+            let status = self.client.get(&self.nameserver, &format!("/v1/names/{name}/status"), 1 << 20);
             let status = status.ok().and_then(|json| serde_json::from_slice::<Value>(&json).ok()).unwrap_or_default();
             status["zone"]["uri"] == *uri && status["sent"] == true
         });
@@ -134,9 +134,9 @@ impl NameZone {
     }
 }
 
-/// The first log of the operator with its block proofs.
+/// The first log of the registrar with its block proofs.
 fn log(world: &World) -> Vec<u8> {
-    let files = &world.operator.files;
+    let files = &world.registrar.files;
     file::save(files.file(files.root()).expect("a log")).expect("a short log")
 }
 

@@ -5,9 +5,9 @@ use std::sync::Arc;
 use bitcoin::{Network, Transaction, Txid};
 use rgb_lib::Assignment;
 use rgb_names::spec::RULE_SET;
-use rgb_names_operator::offers::{Deal, Shelf};
-use rgb_names_operator::service::open_wallet;
-use rgb_names_operator::settings::{OperatorForm, network_of};
+use rgb_names_registrar::offers::{Deal, Shelf};
+use rgb_names_registrar::service::open_wallet;
+use rgb_names_registrar::settings::{RegistrarForm, network_of};
 use rgb_names_resolver::logs::id_text;
 use rgb_names_testkit::NETWORK;
 use rgb_names_verify::logs::Known;
@@ -21,7 +21,7 @@ use crate::stack::{PASSWORD, USER, now};
 use crate::test_dns::DOMAINS;
 use crate::test_service::Buyer;
 use crate::test_shop::{CONFIRMATIONS, DEPTH, paying_to};
-use crate::{PublisherProgram, TestDns, TestPayer, TestShop};
+use crate::{NameserverProgram, TestDns, TestPayer, TestShop};
 
 /// The fee rate of the wallets. The node has no estimate.
 const FEE_RATE: &str = "5";
@@ -32,24 +32,24 @@ pub fn trade(wallet: &Buyer, order: &str, name: &str, currency: &str) -> String 
 }
 
 impl TestShop {
-    /// A new wallet of the program with this operator, both publishers and more settings. The next block has its
+    /// A new wallet of the program with this registrar, both nameservers and more settings. The next block has its
     /// bitcoin.
     pub fn wallet(&self, name: &str, more: &[&str]) -> Buyer {
         let servers = Servers::of(&self.stack);
         let login = self.path("login");
         fs::write(&login, format!("{USER}:{PASSWORD}")).expect("a file");
-        let [first, second] = self.publisher_urls();
+        let [first, second] = self.nameserver_urls();
         let (root, login) = (id_text(self.root), login.to_str().expect("a path in UTF-8"));
         let words = ["create", "--network", "regtest", "--root-id", &root, "--electrum", &servers.electrum];
-        let node = ["--core", self.stack.core_url(), "--core-login", login, "--operator", &self.doors.service];
-        let others = ["--rgb-proxy", &endpoint(&servers), "--publisher", &first, "--publisher", &second];
+        let node = ["--core", self.stack.core_url(), "--core-login", login, "--registrar", &self.doors.service];
+        let others = ["--rgb-proxy", &endpoint(&servers), "--nameserver", &first, "--nameserver", &second];
         let wallet = Buyer { folder: self.path(name), electrum: servers.electrum.clone() };
         wallet.ok(&[&words[..], &node, &others, more].concat());
         wallet.fund(&self.stack);
         wallet
     }
 
-    /// The payment that the operator accepted for an order to `buy` or `renew` a name. It waits for a block.
+    /// The payment that the registrar accepted for an order to `buy` or `renew` a name. It waits for a block.
     pub fn pay(&self, wallet: &Buyer, order: &str, name: &str, currency: &str) -> Transaction {
         let output = trade(wallet, order, name, currency);
         let (_, id) = output.split_once("accepted the payment ").unwrap_or_else(|| panic!("no yes: {output}"));
@@ -67,7 +67,7 @@ impl TestShop {
         assert!(output.contains(&format!("the name works until height {end}")), "{output}");
     }
 
-    /// The offers for a name on the disk of the operator.
+    /// The offers for a name on the disk of the registrar.
     pub fn deals(&self, name: &str) -> Vec<Arc<Deal>> {
         let shelf = Shelf::open(&self.home(), None, Network::Regtest).expect("the offers");
         shelf.all().into_iter().filter(|deal| deal.offer().label == name).collect()
@@ -91,14 +91,14 @@ impl TestShop {
         assert_eq!(wallet.units(&self.asset).0, units);
     }
 
-    /// The settled units in the wallet of the operator, which does not run meanwhile.
-    pub fn operator_units(&mut self) -> u64 {
+    /// The settled units in the wallet of the registrar, which does not run meanwhile.
+    pub fn registrar_units(&mut self) -> u64 {
         let mut units = 0;
         self.restart(|shop| {
-            let form = OperatorForm::load(&shop.home()).expect("the settings");
+            let form = RegistrarForm::load(&shop.home()).expect("the settings");
             let (chain, _) = network_of(&form.log.network).expect("a network");
             let sales = form.sales.expect("the part for the sale");
-            let mut rgb = open_wallet(&shop.home(), &sales, chain).expect("the wallet of the operator");
+            let mut rgb = open_wallet(&shop.home(), &sales, chain).expect("the wallet of the registrar");
             rgb.follow().expect("the wallet follows");
             units = rgb.units(&shop.asset).expect("a balance").0;
         });
@@ -114,14 +114,14 @@ impl TestShop {
         verify(&self.stack.core(), &logs, proof, now())
     }
 
-    /// One more publisher of the operator, which has a zone in the DNS, and a payer that asks for its names.
-    pub fn zone(&mut self) -> (PublisherProgram, TestPayer) {
+    /// One more nameserver of the registrar, which has a zone in the DNS, and a payer that asks for its names.
+    pub fn zone(&mut self) -> (NameserverProgram, TestPayer) {
         let (dns, [(domain, _), _]) = (TestDns::from_env(), DOMAINS);
-        let mut zone = PublisherProgram::new(&self.stack, &self.stack, self.root, Some((&dns, domain)), &json!({}));
+        let mut zone = NameserverProgram::new(&self.stack, &self.stack, self.root, Some((&dns, domain)), &json!({}));
         zone.start();
         let address = zone.address().to_string();
         self.restart(|shop| {
-            shop.change(|settings| settings["log"]["publishers"].as_array_mut().expect("a list").push(address.into()));
+            shop.change(|settings| settings["log"]["nameservers"].as_array_mut().expect("a list").push(address.into()));
         });
         self.settle();
         (zone, TestPayer::new(&self.stack, &dns, self.root))

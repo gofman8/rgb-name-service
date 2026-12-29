@@ -1,6 +1,6 @@
 # Faults for scripts/check_faults.py. A line with "-" goes and a line with "+" comes; the lines that go stand once in the file.
 
-# A publisher gives a payer the log of another root.
+# A nameserver gives a payer the log of another root.
 [any-log-of-the-rule-set-is-the-root]
 area: check 1
 case: REQ-04 changed-genesis-refused
@@ -20,7 +20,7 @@ file: crates/rgb-names/src/label.rs
 -        l if l.starts_with("xn--") => Err(LabelError::Punycode),
 +        l if l.starts_with("xn---") => Err(LabelError::Punycode),
 
-# A publisher shows an append that no block holds.
+# A nameserver shows an append that no block holds.
 [any-block-proof-is-good]
 area: check 3
 case: REQ-17 proof-of-another-transaction-does-not-count
@@ -83,7 +83,7 @@ file: crates/rgb-names-verify/src/logs.rs
 -        if list.is_open && !last.map_or(Ok(false), |last| unspent(last, false))? {
 +        if list.is_open && last.is_none() {
 
-# The operator sells a name that has a holder.
+# The registrar sells a name that has a holder.
 [sale-takes-a-held-name]
 area: sale
 case: REQ-23 sale-in-the-term-no-effect
@@ -140,7 +140,7 @@ file: crates/rgb-names/src/token.rs
 -pub const TICKER: &str = "NAME";
 +pub const TICKER: &str = "NAMES";
 
-# A server between the wallet and the operator raises the price.
+# A server between the wallet and the registrar raises the price.
 [offer-above-the-price]
 area: offer
 case: REQ-67 amount-above-the-price-refused
@@ -160,10 +160,10 @@ file: crates/rgb-names-wallet/src/offer.rs
 
 # A thief with two daily keys can outbid every link.
 [refill-above-the-link-coin]
-area: operator program
+area: registrar program
 case: REQ-93 refill-above-the-link-coin-refused
-check: cargo test --locked -p rgb-names-operator --test operator -- --nocapture --exact a_person_names_a_payment_to_the_log_address
-file: crates/rgb-names-operator/src/writer.rs
+check: cargo test --locked -p rgb-names-registrar --test registrar -- --nocapture --exact a_person_names_a_payment_to_the_log_address
+file: crates/rgb-names-registrar/src/writer.rs
 -        if log > link {
 +        if log > link && link == Amount::ZERO {
 
@@ -171,17 +171,17 @@ file: crates/rgb-names-operator/src/writer.rs
 [signer-forgets-the-log-coin]
 area: signer program
 case: REQ-90 other-append-on-the-coin-refused
-check: cargo test --locked -p rgb-names-operator --test signer -- --nocapture --exact the_record_binds_the_signer
-file: crates/rgb-names-operator/src/signer.rs
+check: cargo test --locked -p rgb-names-registrar --test signer -- --nocapture --exact the_record_binds_the_signer
+file: crates/rgb-names-registrar/src/signer.rs
 -        if last.is_some_and(|last| !is_lower(last)) {
 +        if last.is_some_and(|last| !is_lower(last) && last.spent.is_empty()) {
 
-# A thief on the computer of the operator names an offer key of its own.
+# A thief on the computer of the registrar names an offer key of its own.
 [key-line-without-a-person]
 area: signer program
 case: REQ-87 key-without-a-person-refused
-check: cargo test --locked -p rgb-names-operator --test signer -- --nocapture --exact a_person_allows_a_key_line_and_a_settings_line
-file: crates/rgb-names-operator/src/lines.rs
+check: cargo test --locked -p rgb-names-registrar --test signer -- --nocapture --exact a_person_allows_a_key_line_and_a_settings_line
+file: crates/rgb-names-registrar/src/lines.rs
 -    matches!(line, Line::Key(_) | Line::Settings { .. })
 +    matches!(line, Line::Settings { .. })
 
@@ -189,8 +189,8 @@ file: crates/rgb-names-operator/src/lines.rs
 [offline-keys-sign-other-rules]
 area: offline program
 case: REQ-96 next-log-with-other-rules-refused
-check: cargo test --locked -p rgb-names-operator --test offline -- --nocapture --exact the_offline_program_refuses_everything_else
-file: crates/rgb-names-operator/src/offline.rs
+check: cargo test --locked -p rgb-names-registrar --test offline -- --nocapture --exact the_offline_program_refuses_everything_else
+file: crates/rgb-names-registrar/src/offline.rs
 -    if !next.has_rules_of(log) {
 +    if next.rules().rule_set != log.rules().rule_set {
 
@@ -214,10 +214,10 @@ file: crates/rgb-names/src/select.rs
 
 # A cache of the DNS still gives an invoice that has ended.
 [record-stays-until-its-end]
-area: publisher
+area: nameserver
 case: REQ-119 ends-before-invoice
 check: scripts/e2e.sh publish_ends dns
-file: crates/rgb-names-publisher/src/dns.rs
+file: crates/rgb-names-nameserver/src/dns.rs
 -    let until = end.checked_sub(u64::from(ttl) + REMOVAL_TIME)?;
 +    let until = end.checked_sub(REMOVAL_TIME)?;
 

@@ -1,8 +1,8 @@
 # Offers, messages and files
 
-This file says how the programs of an operator, a wallet and a publisher talk to each other. It is no part of a rule set: it can change without a new root. `messages.json` has one example of each question and of each answer.
+This file says how the programs of a registrar, a wallet and a nameserver talk to each other. It is no part of a rule set: it can change without a new root. `messages.json` has one example of each question and of each answer.
 
-All bodies of the operator and of the signers are JSON. A program refuses an unknown field. A contract ID has 64 hexadecimal digits in lower case in the order of RGB, never the form `rgb:...`. A transaction ID has the usual 64 digits. Amounts and random numbers are decimal texts, because a JSON number does not hold 64 bits everywhere. Heights, output numbers, terms and times are JSON numbers. Files are Base64 text with padding.
+All bodies of the registrar and of the signers are JSON. A program refuses an unknown field. A contract ID has 64 hexadecimal digits in lower case in the order of RGB, never the form `rgb:...`. A transaction ID has the usual 64 digits. Amounts and random numbers are decimal texts, because a JSON number does not hold 64 bits everywhere. Heights, output numbers, terms and times are JSON numbers. Files are Base64 text with padding.
 
 ## 1. The offer
 
@@ -25,14 +25,14 @@ append-until:<height>
 - A number is decimal without a leading zero. A parser writes the text again from the fields and refuses a text that differs in one byte.
 - The digest is the tagged hash of the whole text, as in BIP 340, with the first line as the tag.
 - The signed form adds a line feed and the line `sig:<128 hexadecimal digits>`. This is a BIP 340 signature of the digest with the offer key that the log names.
-- `end` is the end of the line that the operator writes into the log. For a sale it is the newest block of the operator + 1 + the term. For a renewal it is the present end + the term.
+- `end` is the end of the line that the registrar writes into the log. For a sale it is the newest block of the registrar + 1 + the term. For a renewal it is the present end + the term.
 - `pay-until` is the last payment block. A payment is in time if its block is not above it.
 - `append-until` is the last append block. An entry is in time if the height `r` of its append is not above it.
 - An RGB invoice is a witness invoice without a transport endpoint. For the payment it names the asset and the amount.
 
 The offer promises an entry in the log with this name, this token and this end, or a refund.
 
-## 2. The service of the operator
+## 2. The service of the registrar
 
 The wallet always begins. It can send each question again. A refusal is `200 {"no": "<reason>"}`. A wrong form is 400, a body above the limit is 413, too many questions of one client address are 429. 503 means that the program cannot answer now. A question for a price and an order have at most 64 KiB, a payment at most 2 MiB.
 
@@ -42,10 +42,10 @@ The wallet always begins. It can send each question again. A refusal is `200 {"n
 | --- | --- |
 | `root` | the root ID |
 | `name` | the label |
-| `term` | blocks, a multiple of the unit of the operator |
+| `term` | blocks, a multiple of the unit of the registrar |
 | `renewal` | `true` for a renewal, `false` for a sale |
 
-The answer is `{"amounts": {"bitcoin": "<satoshis>", "<contract ID>": "<units>"}}` with one amount for each currency of the operator, or a no.
+The answer is `{"amounts": {"bitcoin": "<satoshis>", "<contract ID>": "<units>"}}` with one amount for each currency of the registrar, or a no.
 
 ### `POST /v1/order`
 
@@ -73,28 +73,28 @@ The answer is `{"yes": true}` or `{"no": "<reason>"}`. The wallet asks the same 
 
 | Reason | Meaning |
 | --- | --- |
-| `other-root` | The operator does not sell names of this root |
+| `other-root` | The registrar does not sell names of this root |
 | `label` | The label breaks the label rules |
-| `refused-name` | The name is on the list of names that the operator refuses |
+| `refused-name` | The name is on the list of names that the registrar refuses |
 | `taken` | The name is not free, or another accepted payment holds it |
 | `not-held` | A renewal of a name that no token has |
 | `other-token` | A renewal for another token than the one that has the name |
 | `term-unit <blocks>` | The term is no multiple of this unit |
 | `term-maximum` | The rules would cut the end |
 | `too-late` | The append could come after the last grace block |
-| `currency` | The operator does not take this currency |
+| `currency` | The registrar does not take this currency |
 | `refund` | The refund address or invoice is not for this currency and network, or the invoice is valid for less than 30 days |
 | `first-coin` | The first coin does not exist, is spent, or is the null output |
 | `log-coin` | The log coin cannot pay for another append |
-| `stopped` | The operator writes nothing into the log at the moment |
-| `no-offer` | The operator has no offer with this digest, or its wallet does not have the invoice of the offer |
+| `stopped` | The registrar writes nothing into the log at the moment |
+| `no-offer` | The registrar has no offer with this digest, or its wallet does not have the invoice of the offer |
 | `late` | The last payment block has come |
 | `paid` | The offer has another payment |
 | `line` | The line of the offer would not do what it says any more |
 | `amount` | No output pays exactly this amount to the address or the invoice of the offer |
-| `transaction <reason of the node>` | The Bitcoin Core node of the operator refuses the transaction |
+| `transaction <reason of the node>` | The Bitcoin Core node of the registrar refuses the transaction |
 | `low-fee` | The fee rate of the payment is too low |
-| `coin` | Another accepted payment spends a coin of this one, or the wallet of the operator made the transaction |
+| `coin` | Another accepted payment spends a coin of this one, or the wallet of the registrar made the transaction |
 | `consignment` | The transfer file is not valid for this transaction and asset, or the transaction also pays another offer |
 | `young-history` | A transaction in the history of the units has too few confirmations |
 
@@ -111,11 +111,11 @@ The answer is `{"signatures": ["<128 hexadecimal digits>", ...]}` with one BIP 3
 
 ## 4. The file of a log
 
-The file is an RGB `Transfer` file with the genesis of one log and its operations in their order, each with its transaction. The block proof of a transaction stands in the field `spv_proof` of its bundle. A publisher writes each block proof that it has. The proof of an append also proves all appends before it.
+The file is an RGB `Transfer` file with the genesis of one log and its operations in their order, each with its transaction. The block proof of a transaction stands in the field `spv_proof` of its bundle. A nameserver writes each block proof that it has. The proof of an append also proves all appends before it.
 
 A part of a log is a file with the genesis and the operations behind a transaction.
 
-## 5. The interface of a publisher for the log
+## 5. The interface of a nameserver for the log
 
 | Request | Answer |
 | --- | --- |
@@ -123,13 +123,13 @@ A part of a log is a file with the genesis and the operations behind a transacti
 | `GET /v1/logs/{id}?after={txid}` | A part of the log with the operations of at most 1,000 transactions behind this one. Without `after` it starts at the first one. 404 `no-place` if the log does not hold this transaction |
 | `POST /v1/logs/{id}` | The body is a part of the log with the new operations, at most 1 MiB. `200 {"taken": <number>}`, 409 `no-place`, 409 `refused-by-node` with the reason of the node, 409 `refused` if RGB or the rules refuse an operation, 404 `no-log`, 413, 429 or 503 |
 | `GET /v1/names/{name}` | JSON: `root`, `name`, `consignment`, `texts`. `consignment` is `null` for a token that never moved |
-| `POST /v1/names/{name}` | The body is the same JSON. The publisher runs the six checks. 200, 422 `refused` with the number of the first check that fails in `check`, 409 `not-kept` if it keeps other texts, 413, 429, or 503 `unknown` if a check has no result now |
+| `POST /v1/names/{name}` | The body is the same JSON. The nameserver runs the six checks. 200, 422 `refused` with the number of the first check that fails in `check`, 409 `not-kept` if it keeps other texts, 413, 429, or 503 `unknown` if a check has no result now |
 
 - `others` holds the transactions that spent a log coin and that no file of the log shows.
 - A refusal is JSON with `error`, a word of the table, and `reason`, a text for a person.
 - A hash of `merkle` has 64 hexadecimal digits in the order of the double SHA-256 hash, from the leaf to the root.
 - A client asks behind the last transaction of its copy up to which each one has the confirmation depth by a good block proof, cuts its copy there and adds what comes. 1,000 transactions mean that there can be more.
-- Anybody can upload an operation. The Bitcoin Core node of the publisher refuses a transaction without the signatures of the keys, and an append that waits has no effect on a name that is held.
+- Anybody can upload an operation. The Bitcoin Core node of the nameserver refuses a transaction without the signatures of the keys, and an append that waits has no effect on a name that is held.
 
 ## 6. The proof of a payment
 
@@ -162,4 +162,4 @@ The file with which a buyer shows a third person that an accepted offer is paid.
 
 `offers` has an offer of a sale for bitcoin and an offer of a renewal for an asset, each with its text, its digest and its signature with the offer key.
 
-`messages` has the questions and the answers of sections 2, 3 and 5, each answer with its status. A body that is a file stands there as Base64 text. An answer 400, 413, 429 or 503 has no example. The root, the name, the token and the first coin are the ones of `operator-v1/tokens.json`. The other IDs, transactions and signatures are made up, and a file is a short ASCII text in the place of an RGB file.
+`messages` has the questions and the answers of sections 2, 3 and 5, each answer with its status. A body that is a file stands there as Base64 text. An answer 400, 413, 429 or 503 has no example. The root, the name, the token and the first coin are the ones of `registrar-v1/tokens.json`. The other IDs, transactions and signatures are made up, and a file is a short ASCII text in the place of an RGB file.

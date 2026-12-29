@@ -7,7 +7,7 @@ use rgb_names_chain::SourceError;
 use rgb_names_chain::chain::{Chain, at_one_block};
 use rgb_names_check::{equal, holds};
 use rgb_names_testkit::{
-    Dice, Files, Form, Operator, Question, Takes, TestChain, entry, regtest_rules, renewal, sale, word,
+    Dice, Files, Form, Question, Registrar, Takes, TestChain, entry, regtest_rules, renewal, sale, word,
 };
 use rgb_names_verify::logs::{ReadError, Says};
 
@@ -21,13 +21,13 @@ fn sells(name: &str, token: u64, end: u32) -> [Vec<u8>; 1] {
     [entry(&[sale(name, token, end)])]
 }
 
-/// An operator that sold `alice` with token 1 and then `bob` with token 2, both with the confirmation depth.
-fn operator() -> Operator {
-    let mut operator = Operator::new(regtest_rules(DEPTH), START - 1);
-    operator.append(&sells("alice", 1, END));
-    operator.append(&sells("bob", 2, END));
-    operator.chain.mine_to(START + 10);
-    operator
+/// A registrar that sold `alice` with token 1 and then `bob` with token 2, both with the confirmation depth.
+fn registrar() -> Registrar {
+    let mut registrar = Registrar::new(regtest_rules(DEPTH), START - 1);
+    registrar.append(&sells("alice", 1, END));
+    registrar.append(&sells("bob", 2, END));
+    registrar.chain.mine_to(START + 10);
+    registrar
 }
 
 /// The answers for the names of the two sales and for one that nobody bought.
@@ -39,19 +39,19 @@ fn words(answers: [&str; 3]) -> [String; 3] {
 
 #[test]
 fn the_last_append_counts_only_if_nothing_can_drop_it() {
-    let good = operator();
+    let good = registrar();
     let all = words(["1", "2", "free"]);
     equal("REQ-32", "unspent-log-coin-counts", good.answers(NAMES), all, "the log coin behind the sale is unspent");
 
     // `bob` stands in the last append of the copy, and the next transaction is one of the others
     let behind = |entries: &[Vec<u8>]| {
-        let mut operator = operator();
-        let tx = operator.write(entries, &Form::default());
-        operator.mine(&tx);
-        operator.lose();
-        let without = operator.answers(NAMES);
-        operator.others.push(tx);
-        (without, operator.answers(NAMES))
+        let mut registrar = registrar();
+        let tx = registrar.write(entries, &Form::default());
+        registrar.mine(&tx);
+        registrar.lose();
+        let without = registrar.answers(NAMES);
+        registrar.others.push(tx);
+        (without, registrar.answers(NAMES))
     };
     let expected = (words(["1", "not proven", "not proven"]), words(["1", "2", "not proven"]));
     let fact = "bob is held with the transaction of the next append in the copy, and not proven without it";
@@ -60,7 +60,7 @@ fn the_last_append_counts_only_if_nothing_can_drop_it() {
     let fact = "the same with an append without an entry, which RGB refuses";
     equal("REQ-32", "log-coin-spent-by-an-unreadable-append-counts", behind(&[]), expected, fact);
 
-    let mut linked = operator();
+    let mut linked = registrar();
     linked.link(Takes::Right);
     let mut old = linked.files();
     old = old.change(0, |bundles| drop(bundles.pop()));
@@ -69,7 +69,7 @@ fn the_last_append_counts_only_if_nothing_can_drop_it() {
     let fact = "bob is held with the link in the copy, and not proven without it";
     equal("REQ-32", "kept-by-a-link-counts", found, expected, fact);
 
-    let mut paid = operator();
+    let mut paid = registrar();
     let coin = paid.log().log_coin;
     let tx = paid.pay(&[coin], &ScriptBuf::new());
     paid.send(&tx);
@@ -95,7 +95,7 @@ fn the_last_append_counts_only_if_nothing_can_drop_it() {
 
 #[test]
 fn waiting_appends_change_the_answer_of_a_name_without_a_holder() {
-    let mut waits = operator();
+    let mut waits = registrar();
     for (name, token) in [("carol", 3), ("dave", 4)] {
         let tx = waits.write(&sells(name, token, END), &Form::default());
         waits.send(&tx);
@@ -103,33 +103,33 @@ fn waiting_appends_change_the_answer_of_a_name_without_a_holder() {
     let found = waits.answers(["carol", "dave", "bob"]);
     let fact = "two sales in two waiting appends, and bob stays held";
     equal("REQ-33", "pending-while-an-append-waits", found, words(["pending", "pending", "2"]), fact);
-    let mut young = operator();
+    let mut young = registrar();
     young.append(&sells("carol", 3, END));
     let found = [waits.answers(["erin"]), young.answers(["erin"])].concat();
     assert_eq!(young.answers(["carol"]), ["pending"]);
     let fact = "a name without a sale, behind two waiting appends and behind one with 1 confirmation";
     equal("REQ-33", "free-in-both-lists", found, vec!["free".to_owned(); 2], fact);
 
-    // the operator shows one more append that it never sent
+    // the registrar shows one more append that it never sent
     let mut never = waits.clone();
     never.write(&sells("erin", 5, END), &Form::default());
     let found = never.answers(["dave", "erin", "frank"]);
     let fact = "the sale in it leaves the name free, and the waiting one in front of it is pending";
     equal("REQ-33", "append-that-was-never-sent-does-not-block", found, words(["pending", "free", "free"]), fact);
 
-    let mut ended = operator();
+    let mut ended = registrar();
     let says = [END, END + 1, END + GRACE - 1, END + GRACE].map(|height| word(ended.says_at(height, "bob")));
     let fact = "held at the end, ended in the next block and in the last but one of the grace period, then free";
     equal("REQ-33", "ended-in-the-grace-period", says, ["2", "ended", "ended", "free"].map(str::to_owned), fact);
 
     // a waiting payment spends the log coin
     let spent = |height: u32, name: &str| {
-        let mut operator = operator();
-        let before = word(operator.says_at(height, name));
-        let coin = operator.log().log_coin;
-        let tx = operator.pay(&[coin], &ScriptBuf::new());
-        operator.send(&tx);
-        [before, word(operator.says(name))]
+        let mut registrar = registrar();
+        let before = word(registrar.says_at(height, name));
+        let coin = registrar.log().log_coin;
+        let tx = registrar.pay(&[coin], &ScriptBuf::new());
+        registrar.send(&tx);
+        [before, word(registrar.says(name))]
     };
     let fact = "free, and not proven while a payment that spends the coin waits";
     let expected = ["free", "not proven"].map(str::to_owned);
@@ -139,7 +139,7 @@ fn waiting_appends_change_the_answer_of_a_name_without_a_holder() {
     equal("REQ-33", "ended-needs-an-unspent-log-coin", spent(END + 1, "bob"), expected, fact);
 
     // the waiting sale has an end that has passed, and its grace period runs: free in one list only
-    let mut between = operator();
+    let mut between = registrar();
     between.chain.mine_to(START + 30);
     let lock = Some(LockTime::from_height(START + 5).unwrap());
     let tx = between.write(&sells("carol", 3, START + 25), &Form { lock, ..Form::default() });
@@ -151,31 +151,31 @@ fn waiting_appends_change_the_answer_of_a_name_without_a_holder() {
 
 #[test]
 fn a_source_that_fails_gives_no_answer() {
-    let mut operator = operator();
-    let files = operator.files();
+    let mut registrar = registrar();
+    let files = registrar.files();
     let ask = |chain: &TestChain| {
         let names = files.read(None, chain)?;
         Ok(NAMES.map(|name| word(names.says(name.as_bytes()))))
     };
     let good = Ok(words(["1", "2", "free"]));
-    equal("REQ-34", "good-source-answers", ask(&operator.chain), good, "two held names and a free one");
+    equal("REQ-34", "good-source-answers", ask(&registrar.chain), good, "two held names and a free one");
     for fault in [SourceError::Cut, SourceError::TimeOut] {
-        assert_eq!(ask(&operator.chain.failing(fault.clone())), Err(ReadError::Source(fault)));
+        assert_eq!(ask(&registrar.chain.failing(fault.clone())), Err(ReadError::Source(fault)));
     }
-    let mut stale = operator.chain.clone();
+    let mut stale = registrar.chain.clone();
     stale.is_old = true;
     let old = ask(&stale);
     equal("REQ-34", "stale-tip-is-unknown", old, Ok(words(["unknown"; 3])), "3 names with an old newest block");
 
     // a block with a payment that spends the log coin comes during the first read
-    let coin = operator.log().log_coin;
-    let tx = operator.pay(&[coin], &ScriptBuf::new());
-    let before = operator.chain.clone();
-    operator.mine(&tx);
+    let coin = registrar.log().log_coin;
+    let tx = registrar.pay(&[coin], &ScriptBuf::new());
+    let before = registrar.chain.clone();
+    registrar.mine(&tx);
     let (opened, reads) = (Cell::new(0), Cell::new(vec![]));
     let open = || {
         opened.set(opened.get() + 1);
-        Ok(if opened.get() == 1 { before.clone() } else { operator.chain.clone() })
+        Ok(if opened.get() == 1 { before.clone() } else { registrar.chain.clone() })
     };
     let read = |chain: &TestChain| {
         let names = files.read(None, chain)?;
@@ -192,16 +192,16 @@ fn a_source_that_fails_gives_no_answer() {
 #[test]
 fn an_old_copy_names_no_other_holder() {
     // alice is renewed, bob is sold again behind the first grace period
-    let mut operator = operator();
-    let root = operator.root();
-    operator.chain.mine_to(START + 19);
-    let before = operator.chain.clone();
-    operator.append_at(START + 20, &[entry(&[renewal(root, "alice", 1, END + 20)])]);
-    let early = operator.chain.clone();
+    let mut registrar = registrar();
+    let root = registrar.root();
+    registrar.chain.mine_to(START + 19);
+    let before = registrar.chain.clone();
+    registrar.append_at(START + 20, &[entry(&[renewal(root, "alice", 1, END + 20)])]);
+    let early = registrar.chain.clone();
     let resold = END + GRACE + 1;
-    operator.append_at(resold, &sells("bob", 3, resold + 40));
-    operator.append(&sells("carol", 4, resold + 40));
-    let whole = operator.files();
+    registrar.append_at(resold, &sells("bob", 3, resold + 40));
+    registrar.append(&sells("carol", 4, resold + 40));
+    let whole = registrar.files();
     let first = |appends: usize| whole.clone().change(0, |bundles| bundles.truncate(appends));
 
     let at = |height: u32, files: &Files| {
@@ -233,24 +233,24 @@ fn no_part_of_a_log_names_another_holder() {
     let (mut copies, mut held) = ([0, 0], [0, 0]);
     for n in 0..LOGS {
         let mut dice = Dice(seed.wrapping_add(n));
-        let mut operator = Operator::new(regtest_rules(DEPTH), START - 1);
-        operator.signs = false;
+        let mut registrar = Registrar::new(regtest_rules(DEPTH), START - 1);
+        registrar.signs = false;
         for token in 1..=u64::from(APPENDS) {
             // the first log is short, so that its first sale is always held
-            let height = operator.chain.height() + if n == 0 { 1 } else { dice.pick(&[1, 5, 30]) };
+            let height = registrar.chain.height() + if n == 0 { 1 } else { dice.pick(&[1, 5, 30]) };
             let (name, end) =
                 (dice.pick(&["alice", "bob"]), height + if token == 1 { 40 } else { 10 + dice.below(45) });
             let old = 1 + u64::from(dice.below(token as u32));
             let line = if token == 1 || dice.one_in(2) {
                 sale(name, token, end)
             } else {
-                renewal(operator.root(), name, old, end)
+                renewal(registrar.root(), name, old, end)
             };
-            operator.append_at(height, &[entry(&[line])]);
+            registrar.append_at(height, &[entry(&[line])]);
         }
-        let whole = operator.files();
+        let whole = registrar.files();
         let read = |files: &Files, later: u32| {
-            let mut chain = operator.chain.clone();
+            let mut chain = registrar.chain.clone();
             chain.mine_to(chain.height() + later);
             files.read(None, &chain).unwrap()
         };

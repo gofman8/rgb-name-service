@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""REQ-46: the two readers of an operator's log give the same answers for random copies of the logs of random operators.
+"""REQ-46: the two readers of a registrar's log give the same answers for random copies of the logs of random registrars.
 
-The Rust side plays the operators and answers for each copy. The Python side, model/audit_log_model.py, reads the same
+The Rust side plays the registrars and answers for each copy. The Python side, model/audit_log_model.py, reads the same
 copies. Then errors are planted into copies of the Python program, one at a time, and each one has to give a difference.
 RNS_SEED takes another seed.
 """
@@ -21,16 +21,16 @@ import cases  # noqa: E402
 
 MODEL = TOP / "model" / "audit_log_model.py"
 SEED = 20261225
-OPERATORS, PART, PROCESSES = 608, 16, 8
-FIRST = 8 * PART  # these operators look for every error, the others for the errors that are left
-LEAST_OPERATORS, LEAST_COPIES, LEAST_ERRORS = 500, 20_000, 25
+REGISTRARS, PART, PROCESSES = 608, 16, 8
+FIRST = 8 * PART  # these registrars look for every error, the others for the errors that are left
+LEAST_REGISTRARS, LEAST_COPIES, LEAST_ERRORS = 500, 20_000, 25
 SECONDS = 300  # for one run of the Python program
 RESULT = re.compile(r"^(\d+) copies, (\d+) with a difference$", re.M)
 # what the Python program says of a copy that it cannot read, and what a program with an error says: no difference
 UNREADABLE = '[("exception", None, f"{type(error).__name__}: {error}")]', "[]"
 
 ANSWERS = ["held", "pending", "free", "ended", "not proven", "unknown"]
-# the least count of each answer, of each case of a link, and of each thing that an operator or a stranger does
+# the least count of each answer, of each case of a link, and of each thing that a registrar or a stranger does
 LEAST = {
     1000: ANSWERS + ["link that keeps the last append", "link that drops a good append",
                      "link that drops an unreadable append", "link behind a payment", "link without effect",
@@ -49,7 +49,7 @@ LEAST = {
           "logs in another order", "second file of a log"],
     20: ["move behind its link", "payment behind the link", "link in front of the link before it",
          "payment to the log address", "payment of 64 bytes", "link that pays the log address"],
-    10: ["proof of another branch", "operator with many waiting appends", "operator with many heights"],
+    10: ["proof of another branch", "registrar with many waiting appends", "registrar with many heights"],
 }
 
 # section of RULES.md, what the error does, the expression, and what stands in its place
@@ -134,7 +134,7 @@ ERRORS = [
 
 
 def build():
-    """The program that plays the operators."""
+    """The program that plays the registrars."""
     command = ["cargo", "build", "--locked", "-p", "rgb-names-testkit", "--example", "random_copies",
                "--message-format=json-render-diagnostics"]
     lines = subprocess.run(command, cwd=TOP, stdout=subprocess.PIPE, check=True).stdout.decode().splitlines()
@@ -167,7 +167,7 @@ def compare(program, copies):
 
 
 def play(program, seed, first, folder, errors):
-    """One part of the operators: the counts of both sides, names with two holders, and the copies that find errors."""
+    """One part of the registrars: the counts of both sides, names with two holders, and the copies that find errors."""
     copies = folder / f"copies-{first}.jsonl"
     run = subprocess.run([program, str(seed), str(first), str(PART), str(copies)], stdout=subprocess.PIPE, check=True)
     made = json.loads(run.stdout.decode())
@@ -188,9 +188,9 @@ def main():
         folder = Path(name)
         errors, parts, found = plant(folder), [], Counter()
         with ThreadPoolExecutor(min(PROCESSES, os.cpu_count() or 1)) as pool:
-            for operators in range(0, FIRST, PART), range(FIRST, OPERATORS, PART):
+            for registrars in range(0, FIRST, PART), range(FIRST, REGISTRARS, PART):
                 left = [error for error in errors if not found[error]]
-                parts += pool.map(lambda first: play(program, seed, first, folder, left), operators)
+                parts += pool.map(lambda first: play(program, seed, first, folder, left), registrars)
                 found = sum((Counter(part["found"]) for part in parts), Counter())
         whole = [error in left for error in errors]
         found = [found[error] for error in errors]
@@ -202,7 +202,7 @@ def main():
             print(part["text"])
     print(", ".join(f"{name} {count}" for name, count in sorted(counts.items())))
     read, different = sum(part["read"] for part in parts), sum(part["different"] for part in parts)
-    assert counts["operators"] >= LEAST_OPERATORS and read >= LEAST_COPIES, (counts["operators"], read)
+    assert counts["registrars"] >= LEAST_REGISTRARS and read >= LEAST_COPIES, (counts["registrars"], read)
     assert read == counts["copies"], (read, counts["copies"])
     few = [f"{name}: {counts[name]}, not {least}" for least, names in LEAST.items() for name in names
            if counts[name] < least]
@@ -213,18 +213,18 @@ def main():
         ("keep the last append", "link that keeps the last append"), ("drop it", "link that drops a good append"),
         ("drop an unreadable one", "link that drops an unreadable append"),
         ("stand behind a payment", "link behind a payment"), ("have no effect", "link without effect")])
-    cases.equal("REQ-46", "random-operators-no-difference", different, 0,
-                f"seed {seed}, {counts['operators']} operators, {read} copies, {different} differences; answers: "
+    cases.equal("REQ-46", "random-registrars-no-difference", different, 0,
+                f"seed {seed}, {counts['registrars']} registrars, {read} copies, {different} differences; answers: "
                 + ", ".join(f"{count} {name}" for name, count in said.items()) + "; links: " + links
                 + f"; {counts['ended list']} ended lists, "
                 + f"{counts['reorganization'] + counts['deep reorganization']} reorganizations")
     two = [name for part in parts for name in part["two"]]
     cases.equal("REQ-46", "no-name-has-two-holders", two, [],
-                f"{counts['holders compared']} times a copy gave a name the token that an older copy of the same operator "
+                f"{counts['holders compared']} times a copy gave a name the token that an older copy of the same registrar "
                 f"had given it at the same state of the chain, {len(two)} times another token; each new block and each "
                 "reorganization is a state of its own")
     for (section, what, _, _), number, is_whole in zip(ERRORS, found, whole):
-        print(f"section {section}: {what}: {number} copies of {OPERATORS if is_whole else FIRST} operators differ")
+        print(f"section {section}: {what}: {number} copies of {REGISTRARS if is_whole else FIRST} registrars differ")
     missed = [f"{section} {what}" for (section, what, _, _), number in zip(ERRORS, found) if not number]
     assert len(ERRORS) >= LEAST_ERRORS, len(ERRORS)
     sections = sorted({section.split(".")[0] for section, _, _, _ in ERRORS}, key=int)

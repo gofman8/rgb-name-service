@@ -1,0 +1,726 @@
+use amplify::confinement::Confined;
+use bitcoin::hashes::Hash;
+use bitcoin::{ScriptBuf, Transaction};
+use rgb_names::audit_log::schema::APPEND_RIGHT;
+use rgb_names::audit_log::writer::Step;
+use rgb_names::audit_log::{Log, Rules, file};
+use rgb_names_resolver::logs::MAX_PART;
+use rgb_names_testkit::node::TestNode;
+use rgb_names_testkit::registrar::Form;
+use rgb_names_testkit::{
+    Dice, NETWORK, Next, OwnLog, RULE_SET, Registrar, Takes, TestNameserver, entry, regtest_rules, sale,
+};
+use rgb_names_verify::log_files::MOST_OTHERS;
+use rgb_names_verify::logs::{Known, Names, Says, read};
+use rgbstd::{Assign, BuilderSeal, Genesis, Transition, TypedAssigns};
+use tempfile::TempDir;
+
+use super::*;
+use crate::config::Roots;
+use crate::names::Reader;
+use crate::store::Store;
+use crate::test_parts::{NOW, roots, rules};
+
+const START: u32 = 100;
+const DEPTH: u8 = 2;
+
+/// A registrar with its node, and a nameserver that follows its log.
+struct Bench {
+    registrar: Registrar,
+    node: TestNode,
+    shared: Shared,
+    follower: Follower,
+    folder: TempDir,
+}
+
+/// The transactions of each log with the heights of their block proofs, the other ones, and the last block.
+type Content = (Vec<Vec<(Txid, Option<u32>)>>, Vec<Txid>, Option<u32>);
+
+fn heights(state: &State, log: ContractId) -> Vec<(Txid, Option<u32>)> {
+    let height = |tx: &Tx| tx.proof.as_ref().map(|proof| proof.block_height.get());
+    state.files().log(log).unwrap().txs().iter().map(|tx| (tx.id(), height(tx))).collect()
+}
+
+fn open(node: &TestNode, folder: &TempDir, store: &Store, root: ContractId) -> Follower {
+    let login_file = folder.path().join("login");
+    std::fs::write(&login_file, "user:password").unwrap();
+    let node = Node { url: node.url.clone(), login_file, network: bitcoin::Network::Regtest };
+    Follower::new(node, Clock::default(), store.logs(RULE_SET, root).unwrap())
+}
+
+fn store(folder: &TempDir, root: ContractId) -> Store {
+    let rules = crate::store::Rules { roots: Roots { log: Some(root), ..roots() }, ..rules() };
+    Store::open(&folder.path().join("store"), rules, NOW).unwrap()
+}
+
+/// The operations of a log from this place on.
+fn part_from(log: &OwnLog, at: usize) -> Transfer {
+    file::assemble(&log.genesis, log.bundles[at..].to_vec()).unwrap()
+}
+
+/// The last operation of a log.
+fn last(log: &OwnLog) -> Transfer {
+    part_from(log, log.bundles.len() - 1)
+}
+
+fn one(genesis: &Genesis, witness: WitnessBundle) -> Transfer {
+    file::assemble(genesis, vec![witness]).unwrap()
+}
+
+impl Bench {
+    /// The nameserver has the genesis of the first log.
+    fn new() -> Self {
+        let bench = Self::empty();
+        assert_eq!(bench.offer(&part_from(bench.registrar.log(), 0)).unwrap(), 0);
+        bench
+    }
+
+    fn empty() -> Self {
+        let (registrar, node) = (Registrar::new(regtest_rules(DEPTH), START), TestNode::new(START));
+        node.fund(&[registrar.log().log_coin, registrar.log().link_coin]);
+        Self::with(registrar, node)
+    }
+
+    /// A nameserver without a log that has read the last block of the node.
+    fn with(registrar: Registrar, node: TestNode) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let store = store(&folder, registrar.root());
+        let follower = open(&node, &folder, &store, registrar.root());
+        let bench = Bench { registrar, node, shared: Shared::new(store), follower, folder };
+        bench.follow();
+        bench
+    }
+
+    fn restart(&mut self) {
+        // the old connection to the database ends first
+        self.shared = Shared::new(crate::test_parts::store());
+        let store = store(&self.folder, self.registrar.root());
+        self.follower = open(&self.node, &self.folder, &store, self.registrar.root());
+        self.shared = Shared::new(store);
+    }
+
+    fn follow(&self) -> u32 {
+        self.follower.follow(&self.shared).unwrap()
+    }
+
+    fn offer(&self, part: &Transfer) -> Result<usize, NotTaken> {
+        self.follower.add(&self.shared, part.genesis.contract_id(), part)
+    }
+
+    /// The transaction of an append with one sale. The nameserver does not know it yet.
+    fn write(&mut self, name: &str) -> Transaction {
+        let height = self.node.height().max(self.registrar.chain.height());
+        self.registrar.chain.mine_to(height);
+        let line = sale(name, name.len() as u64, START + 50);
+        self.registrar.write(&[entry(&[line])], &Form::default())
+    }
+
+    /// An append that the nameserver takes and the next block holds.
+    fn append(&mut self, name: &str) -> Transaction {
+        let tx = self.write(name);
+        assert_eq!(self.offer(&last(self.registrar.log())).unwrap(), 1);
+        self.mine(&[&tx]);
+        tx
+    }
+
+    fn mine(&self, txs: &[&Transaction]) -> u32 {
+        self.node.mine(txs);
+        self.follow()
+    }
+
+    fn new_log(&mut self, rules: &Rules) -> OwnLog {
+        let log = self.registrar.new_log(rules);
+        self.node.fund(&[log.log_coin, log.link_coin]);
+        log
+    }
+
+    fn content(&self) -> Content {
+        let state = self.follower.state();
+        let logs = state.files().chain().into_iter().map(|log| heights(&state, log)).collect();
+        (logs, state.files().copy().others.iter().map(Tx::id).collect(), state.last().map(|(height, _)| height))
+    }
+
+    /// The content of the first log.
+    fn first(&self) -> Vec<(Txid, Option<u32>)> {
+        heights(&self.follower.state(), self.registrar.root())
+    }
+
+    /// The same after a new start with the same database.
+    fn assert_same_after_a_restart(&mut self) {
+        let (before, versions) = (self.content(), self.follower.state().versions().clone());
+        self.restart();
+        assert_eq!(self.content(), before);
+        assert_eq!(self.follower.state().versions(), &versions);
+    }
+
+    /// What a reader with the copy of the nameserver and the node says.
+    fn names(&self) -> Names {
+        let core = self.follower.node.open().unwrap();
+        let state = self.follower.state();
+        let (copy, known) = (state.files().copy(), Known::default());
+        let names = at_newest_block(&core, NOW, |chain| {
+            Ok::<_, SourceError>(read(NETWORK, self.registrar.root(), &RULE_SET, copy, None, &known, chain).unwrap())
+        });
+        names.unwrap()
+    }
+
+    fn says(&self, name: &str) -> String {
+        self.names().says(name.as_bytes()).to_string()
+    }
+}
+
+#[test]
+fn an_append_from_the_upload_to_the_confirmation_depth() {
+    let mut bench = Bench::new();
+    let tx = bench.write("alice");
+    bench.node.calls();
+    assert_eq!(bench.offer(&last(bench.registrar.log())).unwrap(), 1);
+    assert_eq!(bench.first(), [(tx.compute_txid(), None)]);
+    assert!(bench.node.calls().contains(&"testmempoolaccept".to_owned()));
+    // the same upload again, before and after the transaction waits at the node
+    assert_eq!(bench.offer(&last(bench.registrar.log())).unwrap(), 0);
+    bench.node.send(&tx);
+    assert_eq!(bench.offer(&last(bench.registrar.log())).unwrap(), 0);
+    assert!(!bench.node.calls().contains(&"testmempoolaccept".to_owned()));
+    bench.assert_same_after_a_restart();
+    bench.follow();
+
+    assert_eq!(bench.mine(&[&tx]), START + 1);
+    assert_eq!(bench.first(), [(tx.compute_txid(), Some(START + 1))]);
+    assert_eq!(bench.says("alice"), "pending");
+    bench.mine(&[]);
+    assert!(matches!(bench.names().says(b"alice"), Says::Held(_)));
+    bench.assert_same_after_a_restart();
+}
+
+#[test]
+fn the_first_upload_brings_the_first_log() {
+    let mut bench = Bench::empty();
+    assert_eq!(bench.follower.root().unwrap().logs, Vec::<String>::new());
+    bench.write("alice");
+    let other = bench.new_log(&regtest_rules(DEPTH));
+    assert!(matches!(bench.offer(&part_from(&other, 0)), Err(NotTaken::NoLog)));
+    assert_eq!(bench.offer(&part_from(bench.registrar.log(), 0)).unwrap(), 1);
+    assert_eq!(bench.follower.root().unwrap().logs.len(), 1);
+    bench.assert_same_after_a_restart();
+}
+
+#[test]
+fn a_database_belongs_to_one_log() {
+    let (bench, other) = (Bench::new(), Registrar::new(regtest_rules(DEPTH + 1), START));
+    let rules = crate::store::Rules { roots: Roots { log: Some(other.root()), ..roots() }, ..rules() };
+    let opened = Store::open(&bench.folder.path().join("store"), rules, NOW);
+    assert!(matches!(opened, Err(StoreError::OtherRoot)));
+}
+
+#[test]
+fn the_node_and_rgb_can_refuse() {
+    let mut bench = Bench::new();
+    // the parent waits at the node, and the nameserver has not seen it
+    let parent = bench.write("alice");
+    bench.node.send(&parent);
+    bench.write("bob");
+    let both = part_from(bench.registrar.log(), 0);
+    let refused = bench.offer(&last(bench.registrar.log())).unwrap_err();
+    assert!(matches!(refused, NotTaken::NoPlace(_)), "{refused}");
+    assert!(refused.to_string().contains("no accepted operation gives the right"), "{refused}");
+
+    let root = bench.registrar.root();
+    let genesis = bench.registrar.log().genesis.clone();
+    let witness = &both.bundles[0];
+    // another commitment, and an operation of another log
+    let mut broken = witness.clone();
+    broken.tx.output[0].script_pubkey = ScriptBuf::new_op_return([7; 32]);
+    let refused = bench.offer(&one(&genesis, broken)).unwrap_err();
+    assert!(matches!(&refused, NotTaken::Refused(_)) && refused.to_string().contains("does not commit"), "{refused}");
+    let other = Registrar::new(regtest_rules(DEPTH + 1), START);
+    let refused = bench.follower.add(&bench.shared, root, &part_from(other.log(), 0)).unwrap_err();
+    assert!(matches!(refused, NotTaken::OtherLog));
+    assert!(matches!(bench.offer(&part_from(other.log(), 0)), Err(NotTaken::NoLog)));
+
+    // the node refuses, and what stands before the refused operation stays
+    bench.node.made().refuses = Some("mempool-script-verify-flag-failed".into());
+    let refused = bench.offer(&both).unwrap_err();
+    assert!(matches!(&refused, NotTaken::Node(why) if why == "mempool-script-verify-flag-failed"));
+    assert_eq!(bench.first(), [(parent.compute_txid(), None)]);
+    bench.node.made().refuses = None;
+    assert_eq!(bench.offer(&both).unwrap(), 1);
+    assert_eq!(bench.first().len(), 2);
+    bench.assert_same_after_a_restart();
+}
+
+/// The operation without the outputs of its rights. Its ID stays the same.
+fn hide(operation: &Transition) -> Transition {
+    let mut operation = operation.clone();
+    let right = &operation.assignments.values().next().unwrap().as_declarative()[0];
+    let hidden = Assign { seal: BuilderSeal::Concealed(right.to_confidential_seal()), state: right.state };
+    let hidden = Confined::<Vec<_>, 1, 65_535>::with(hidden);
+    *operation.assignments.get_mut(&APPEND_RIGHT).unwrap() = TypedAssigns::Declarative(hidden.into());
+    operation
+}
+
+#[test]
+fn a_file_that_hides_something_takes_no_place() {
+    let mut bench = Bench::new();
+    let tx = bench.write("alice");
+    let (genesis, whole) = (bench.registrar.log().genesis.clone(), bench.registrar.log().bundles[0].clone());
+    let mut hidden = whole.clone();
+    let operation = hide(&whole.bundle.known_transitions[0].transition);
+    assert_eq!(operation.id(), whole.bundle.known_transitions[0].opid);
+    hidden.bundle.known_transitions[0].transition = operation;
+    let mut log = Log::new(NETWORK, &RULE_SET, &genesis).unwrap();
+    assert!(log.add(&hidden).is_ok() && log.has_ended());
+    let refused = bench.offer(&one(&genesis, hidden)).unwrap_err();
+    assert!(refused.to_string().contains("hides"), "{refused}");
+    assert_eq!(bench.offer(&one(&genesis, whole)).unwrap(), 1);
+
+    // an append that the rules do not count: its next right stands on output 0
+    let form = Form { next: Next::Own(0), ..Form::default() };
+    bench.mine(&[&tx]);
+    let wrong = bench.registrar.write(&[entry(&[sale("bob", 2, START + 50)])], &form);
+    let refused = bench.offer(&last(bench.registrar.log())).unwrap_err();
+    assert!(matches!(refused, NotTaken::Refused(NotPlaced::Append)), "{refused}");
+    // in a block its transaction is kept, because it spends the log coin
+    bench.mine(&[&wrong]);
+    assert_eq!(bench.content().1, [wrong.compute_txid()]);
+}
+
+#[test]
+fn the_version_in_the_block_counts() {
+    let mut bench = Bench::new();
+    bench.append("alice");
+    let before = bench.registrar.clone();
+    let first = bench.write("bob");
+    bench.offer(&last(bench.registrar.log())).unwrap();
+    let behind_first = bench.registrar.clone();
+    bench.registrar = before;
+    let second = bench.write("carol");
+    bench.offer(&last(bench.registrar.log())).unwrap();
+    assert_eq!(bench.first()[1..], [(second.compute_txid(), None)]);
+    bench.assert_same_after_a_restart();
+    bench.follow();
+
+    // an append behind the version that has lost its place
+    bench.registrar = behind_first;
+    bench.node.send(&first);
+    let next = bench.write("dave");
+    assert_eq!(bench.offer(&last(bench.registrar.log())).unwrap(), 1);
+    assert_eq!(bench.first()[1..], [(first.compute_txid(), None), (next.compute_txid(), None)]);
+
+    let height = bench.mine(&[&second]);
+    assert_eq!(bench.first()[1..], [(second.compute_txid(), Some(height))]);
+    assert_eq!(bench.follower.state().versions().len(), 2);
+    // a reorganization brings the other version
+    bench.node.remove(1);
+    bench.mine(&[&first, &next]);
+    assert_eq!(bench.first()[1..], [(first.compute_txid(), Some(height)), (next.compute_txid(), Some(height))]);
+    // a version that lost against the confirmation depth is forgotten
+    assert_eq!(bench.follower.state().versions().len(), 1);
+    bench.mine(&[]);
+    assert!(bench.follower.state().versions().is_empty());
+    bench.assert_same_after_a_restart();
+}
+
+#[test]
+fn a_transaction_that_spends_no_coin_of_the_log_moves_nothing() {
+    let mut bench = Bench::new();
+    let start = bench.registrar.clone();
+    bench.append("alice");
+    let front = bench.registrar.clone();
+    // two versions wait, and the first one has lost its place
+    bench.write("bob");
+    bench.offer(&last(bench.registrar.log())).unwrap();
+    let behind_bob = std::mem::replace(&mut bench.registrar, front.clone());
+    bench.write("carol");
+    bench.offer(&last(bench.registrar.log())).unwrap();
+    let (before, versions) = (bench.content(), bench.follower.state().versions().clone());
+
+    // the operation takes a right of alice, of carol and of bob, and its transaction spends a coin of the stranger
+    for mut stranger in [start, front, behind_bob] {
+        let coin = stranger.coin(ScriptBuf::new());
+        bench.node.fund(&[coin]);
+        let operation = stranger.log().operation(&Step::Append(&[entry(&[sale("mallory", 7, START + 50)])]));
+        let address = stranger.log().address();
+        stranger.commit(vec![operation], &[coin], &address, &Form::default());
+        bench.node.calls();
+        let refused = bench.offer(&last(stranger.log())).unwrap_err();
+        assert!(matches!(refused, NotTaken::Refused(_) | NotTaken::NoPlace(_)), "{refused}");
+        assert!(bench.node.calls().contains(&"testmempoolaccept".to_owned()));
+        assert_eq!((bench.content(), bench.follower.state().versions()), (before.clone(), &versions));
+    }
+}
+
+#[test]
+fn a_waiting_move_gives_its_place_behind_a_later_append() {
+    let mut bench = Bench::new();
+    let before = bench.registrar.clone();
+    bench.registrar.write_move(None, &Form::default());
+    bench.offer(&last(bench.registrar.log())).unwrap();
+    let append = bench.append("alice");
+    // another version of the move with one more input
+    let mut other = before;
+    let coin = other.link_coin();
+    bench.node.fund(&[coin]);
+    let moved = other.write_move(None, &Form { inputs: vec![coin], ..Form::default() });
+    assert_eq!(bench.offer(&last(other.log())).unwrap(), 1);
+    assert_eq!(bench.first(), [(append.compute_txid(), Some(START + 1)), (moved.compute_txid(), None)]);
+    assert!(matches!(bench.names().says(b"alice"), Says::Pending));
+    bench.assert_same_after_a_restart();
+}
+
+#[test]
+fn blocks_leave_the_chain() {
+    let mut bench = Bench::new();
+    let (alice, bob) = (bench.append("alice"), bench.append("bob"));
+    let coin = bench.registrar.log().log_coin;
+    let wrong = bench.registrar.pay(&[coin], &ScriptBuf::new());
+    bench.mine(&[&wrong]);
+    assert_eq!(bench.content().1, [wrong.compute_txid()]);
+    bench.node.remove(2);
+    bench.node.mine_empty(1);
+    assert_eq!(bench.follow(), START + 2);
+    let both = [(alice.compute_txid(), Some(START + 1)), (bob.compute_txid(), None)];
+    assert_eq!((bench.first(), bench.content().1), (both.to_vec(), vec![]));
+    bench.assert_same_after_a_restart();
+    bench.mine(&[&bob]);
+    assert_eq!(bench.first()[1], (bob.compute_txid(), Some(START + 3)));
+
+    // the nameserver was stopped during a reorganization
+    bench.node.remove(2);
+    bench.node.mine_empty(4);
+    bench.restart();
+    assert_eq!(bench.follow(), START + 5);
+    assert_eq!(bench.first(), both);
+}
+
+#[test]
+fn a_wrong_payment_a_link_and_the_next_log() {
+    let mut bench = Bench::new();
+    bench.append("alice");
+    let coin = bench.registrar.log().log_coin;
+    // an append waits while the wrong payment comes into the chain
+    let lost = bench.write("bob");
+    bench.offer(&last(bench.registrar.log())).unwrap();
+    let wrong = bench.registrar.pay(&[coin], &ScriptBuf::new());
+    bench.mine(&[&wrong]);
+    bench.mine(&[]);
+    assert_eq!(bench.content().1, [wrong.compute_txid()]);
+    assert_eq!(bench.says("alice"), "not proven");
+    // the append has lost its coin for good
+    assert!(bench.first().iter().all(|(tx, _)| *tx != lost.compute_txid()));
+    bench.assert_same_after_a_restart();
+    bench.follow();
+
+    let next = bench.new_log(&regtest_rules(DEPTH));
+    let refused = bench.offer(&part_from(&next, 0)).unwrap_err();
+    assert!(matches!(refused, NotTaken::NoLog), "{refused}");
+    bench.registrar.log_mut().bundles.pop();
+    let link = bench.registrar.write_link(next.clone(), Takes::Nothing, &Form::default());
+    let first = bench.registrar.logs[0].clone();
+    assert_eq!(bench.offer(&last(&first)).unwrap(), 1);
+    assert_eq!(bench.offer(&part_from(&next, 0)).unwrap(), 0);
+    bench.mine(&[&link]);
+    bench.append("carol");
+    bench.mine(&[]);
+    assert!(["alice", "carol"].iter().all(|name| bench.says(name) == "held"));
+    assert_eq!(bench.follower.root().unwrap().logs, [&first, &next].map(|log| id_text(log.id())));
+    bench.assert_same_after_a_restart();
+}
+
+fn id_text(log: ContractId) -> String {
+    rgb_names_resolver::logs::id_text(log)
+}
+
+#[test]
+fn an_operation_that_comes_after_its_block() {
+    let mut bench = Bench::new();
+    let (alice, bob) = (bench.write("alice"), bench.write("bob"));
+    bench.mine(&[&alice]);
+    bench.mine(&[&bob]);
+    // both look like appends, and the nameserver keeps them until it gets their operations
+    assert_eq!(bench.content().1, [alice.compute_txid(), bob.compute_txid()]);
+    bench.node.calls();
+    assert_eq!(bench.offer(&part_from(bench.registrar.log(), 0)).unwrap(), 2);
+    assert!(!bench.node.calls().contains(&"testmempoolaccept".to_owned()));
+    let expected = [(alice.compute_txid(), Some(START + 1)), (bob.compute_txid(), Some(START + 2))];
+    assert_eq!((bench.first(), bench.content().1), (expected.to_vec(), vec![]));
+    bench.assert_same_after_a_restart();
+
+    // a nameserver that began behind these blocks asks the node, or takes the block proofs of the file
+    let folder = tempfile::tempdir().unwrap();
+    let root = bench.registrar.root();
+    let new = |folder: &TempDir| {
+        let store = store(folder, root);
+        let follower = open(&bench.node, folder, &store, root);
+        let shared = Shared::new(store);
+        follower.follow(&shared).unwrap();
+        (follower, shared)
+    };
+    let (follower, shared) = new(&folder);
+    let refused = follower.add(&shared, root, &part_from(bench.registrar.log(), 0)).unwrap_err();
+    // the output of the first append is spent, so nothing shows its place
+    assert!(matches!(&refused, NotTaken::Node(why) if why == "missing-inputs"), "{refused}");
+    let mut proven = part_from(bench.registrar.log(), 0);
+    proven.bundles.get_mut(1).unwrap().spv_proof = bench.node.proof(&bob.compute_txid());
+    let mut false_proof = proven.clone();
+    false_proof.bundles.get_mut(1).unwrap().spv_proof = bench.node.proof(&alice.compute_txid());
+    assert!(follower.add(&shared, root, &false_proof).is_err());
+    bench.node.calls();
+    assert_eq!(follower.add(&shared, root, &proven).unwrap(), 2);
+    assert!(!bench.node.calls().contains(&"testmempoolaccept".to_owned()));
+    let expected = [(alice.compute_txid(), None), (bob.compute_txid(), Some(START + 2))];
+    assert_eq!(heights(&follower.state(), root), expected);
+}
+
+#[test]
+fn a_reorganization_below_the_first_block_of_the_nameserver() {
+    let mut bench = Bench::empty();
+    let alice = bench.write("alice");
+    bench.node.mine(&[&alice]);
+    bench.node.mine_empty(2);
+    // this nameserver starts behind the block and gets the block proof with the file
+    bench.shared = Shared::new(store(&tempfile::tempdir().unwrap(), bench.registrar.root()));
+    bench.follower = open(&bench.node, &bench.folder, &bench.shared.lock(), bench.registrar.root());
+    bench.follow();
+    let mut proven = last(bench.registrar.log());
+    proven.bundles.get_mut(0).unwrap().spv_proof = bench.node.proof(&alice.compute_txid());
+    assert_eq!(bench.offer(&proven).unwrap(), 1);
+    assert_eq!(bench.first(), [(alice.compute_txid(), Some(START + 1))]);
+    bench.node.remove(3);
+    bench.node.mine_empty(4);
+    assert_eq!(bench.follow(), START + 4);
+    assert_eq!(bench.first(), [(alice.compute_txid(), None)]);
+}
+
+#[test]
+fn a_block_proof_of_a_block_that_the_nameserver_has_not_read() {
+    let mut bench = Bench::new();
+    let alice = bench.write("alice");
+    let height = bench.node.mine(&[&alice]);
+    let mut proven = last(bench.registrar.log());
+    let witness = proven.bundles.get_mut(0).unwrap();
+    witness.spv_proof = bench.node.proof(&alice.compute_txid());
+    bench.follower.state_mut().place(bench.registrar.root(), witness).unwrap();
+    assert_eq!(bench.first(), [(alice.compute_txid(), None)]);
+    bench.follow();
+    assert_eq!(bench.first(), [(alice.compute_txid(), Some(height))]);
+}
+
+#[test]
+fn a_transaction_with_a_block_that_nobody_proves() {
+    let mut bench = Bench::empty();
+    let alice = bench.write("alice");
+    bench.node.mine(&[&alice]);
+    bench.node.mine_empty(1);
+    // the nameserver starts behind the block
+    let folder = tempfile::tempdir().unwrap();
+    let store = store(&folder, bench.registrar.root());
+    let follower = open(&bench.node, &folder, &store, bench.registrar.root());
+    let shared = Shared::new(store);
+    follower.follow(&shared).unwrap();
+    assert_eq!(follower.add(&shared, bench.registrar.root(), &last(bench.registrar.log())).unwrap(), 1);
+    let expected = [(alice.compute_txid(), Some(START + 1))];
+    assert_eq!(heights(&follower.state(), bench.registrar.root()), expected);
+}
+
+#[test]
+fn a_node_that_has_deleted_a_block() {
+    let mut bench = Bench::new();
+    bench.append("alice");
+    let bob = bench.write("bob");
+    bench.offer(&last(bench.registrar.log())).unwrap();
+    bench.node.mine(&[&bob]);
+    bench.node.mine_empty(3);
+    bench.node.made().deleted = START + 3;
+    assert_eq!(bench.follow(), START + 5);
+    assert_eq!(bench.first()[1], (bob.compute_txid(), None));
+    // the proof comes with an upload
+    let mut proven = last(bench.registrar.log());
+    proven.bundles.get_mut(0).unwrap().spv_proof = bench.node.proof(&bob.compute_txid());
+    assert_eq!(bench.offer(&proven).unwrap(), 0);
+    assert_eq!(bench.first()[1], (bob.compute_txid(), Some(START + 2)));
+    bench.assert_same_after_a_restart();
+}
+
+#[test]
+fn a_log_has_a_limit_for_what_waits() {
+    let mut bench = Bench::new();
+    bench.registrar.signs = false;
+    let before = bench.registrar.clone();
+    let mut versions = vec![];
+    for n in 0..MAX_WAITING {
+        bench.registrar = before.clone();
+        versions.push(bench.write(&format!("name-{n}")));
+        assert_eq!(bench.offer(&last(bench.registrar.log())).unwrap(), 1, "{n}");
+    }
+    bench.registrar = before;
+    bench.write("one-more");
+    let more = last(bench.registrar.log());
+    assert!(matches!(bench.offer(&more), Err(NotTaken::Full)));
+    // the first version comes into the chain, and at the confirmation depth the others are gone
+    let height = bench.mine(&[&versions[0]]);
+    assert_eq!(bench.first(), [(versions[0].compute_txid(), Some(height))]);
+    assert_eq!(bench.follower.state().versions().len(), MAX_WAITING - 1);
+    bench.mine(&[]);
+    assert!(bench.follower.state().versions().is_empty());
+    assert!(matches!(bench.offer(&more), Err(NotTaken::Node(why)) if why == "missing-inputs"));
+    bench.assert_same_after_a_restart();
+}
+
+#[test]
+fn an_answer_has_every_block_proof() {
+    let mut bench = Bench::empty();
+    let genesis = bench.registrar.log().genesis.clone();
+    // the move has the oldest height, and there are more heights than the nameserver looks at in one part
+    let mut txs = vec![bench.registrar.write_move(None, &Form::default())];
+    txs.extend((0..MAX_HEIGHTS + 5).map(|n| bench.write(&format!("name-{n}"))));
+    let mut bundles = bench.registrar.log().bundles.clone();
+    let mut expected = vec![];
+    for (tx, witness) in txs.iter().zip(&mut bundles) {
+        expected.push((tx.compute_txid(), Some(bench.node.mine(&[tx]))));
+        witness.spv_proof = bench.node.proof(&tx.compute_txid());
+    }
+    bench.follow();
+    assert_eq!(bench.offer(&file::assemble(&genesis, bundles).unwrap()).unwrap(), expected.len());
+    // the newest proofs cover these appends
+    expected[1..=5].iter_mut().for_each(|(_, height)| *height = None);
+    let waits = bench.write("waits").compute_txid();
+    bench.offer(&last(bench.registrar.log())).unwrap();
+    expected.push((waits, None));
+    assert_eq!(bench.first(), expected);
+
+    let shown = |after| {
+        let part = bench.follower.part(bench.registrar.root(), after)?;
+        let height = |witness: &WitnessBundle| witness.spv_proof.as_ref().map(|proof| proof.block_height.get());
+        Some(part.bundles.iter().map(|witness| (witness.tx.compute_txid(), height(witness))).collect::<Vec<_>>())
+    };
+    assert_eq!(shown(None).unwrap(), expected[..MAX_PART]);
+    assert_eq!(shown(Some(expected[MAX_PART - 1].0)).unwrap(), expected[MAX_PART..]);
+    assert_eq!(shown(Some(Txid::from_raw_hash(Hash::all_zeros()))), None);
+}
+
+#[test]
+fn a_full_list_of_other_transactions_stops_nothing() {
+    let mut bench = Bench::new();
+    let script = bench.registrar.log().address();
+    let mut coin = bench.registrar.log().log_coin;
+    let mut wrong = vec![];
+    for _ in 0..=MOST_OTHERS {
+        let tx = bench.registrar.pay(&[coin], &script);
+        coin = OutPoint::new(tx.compute_txid(), 1);
+        wrong.push(tx);
+    }
+    let height = bench.mine(&wrong.iter().collect::<Vec<_>>());
+    let expected: Vec<_> = wrong[..MOST_OTHERS].iter().map(Transaction::compute_txid).collect();
+    assert_eq!(bench.content(), (vec![vec![]], expected, Some(height)));
+    bench.assert_same_after_a_restart();
+}
+
+#[test]
+fn an_answer_waits_for_the_disk() {
+    let mut bench = Bench::new();
+    bench.write("alice");
+    let part = last(bench.registrar.log());
+    let writes = |on: bool| bench.shared.lock().db.pragma_update(None, "query_only", !on).unwrap();
+    writes(false);
+    for _ in 0..2 {
+        assert!(matches!(bench.offer(&part), Err(NotTaken::Store(_))));
+    }
+    writes(true);
+    bench.follow();
+    assert_eq!(bench.offer(&part).unwrap(), 0);
+    bench.assert_same_after_a_restart();
+    assert_eq!(bench.first().len(), 1);
+}
+
+#[test]
+fn a_node_that_fails() {
+    let mut bench = Bench::new();
+    let alice = bench.write("alice");
+    let part = last(bench.registrar.log());
+    bench.node.made().fails = true;
+    assert!(matches!(bench.offer(&part), Err(NotTaken::Unknown(_))));
+    // the next upload does not wait for the node
+    bench.node.calls();
+    assert!(matches!(bench.offer(&part), Err(NotTaken::NotRead)));
+    assert!(bench.node.calls().is_empty());
+    bench.node.made().fails = false;
+    bench.follow();
+    assert_eq!(bench.offer(&part).unwrap(), 1);
+    assert_eq!(bench.first(), [(alice.compute_txid(), None)]);
+}
+
+#[test]
+fn no_byte_of_a_stranger_causes_a_panic() {
+    let mut bench = Bench::new();
+    bench.append("alice");
+    bench.write("bob");
+    let mut part = part_from(bench.registrar.log(), 0);
+    let alice = part.bundles[0].tx.compute_txid();
+    part.bundles.get_mut(0).unwrap().spv_proof = bench.node.proof(&alice);
+    let bytes = file::save(&part).unwrap();
+    let (mut dice, mut read) = (Dice(1), 0);
+    for _ in 0..3_000 {
+        let mut bytes = bytes.clone();
+        for _ in 0..=dice.below(3) {
+            let at = dice.below(bytes.len() as u32) as usize;
+            bytes[at] = dice.below(256) as u8;
+        }
+        if let Ok(part) = file::load(&bytes, bytes.len()) {
+            read += 1;
+            bench.follower.add(&bench.shared, bench.registrar.root(), &part).ok();
+        }
+    }
+    assert!(read > 100, "{read}");
+    assert_eq!(bench.first()[0], (alice, Some(START + 1)));
+    bench.assert_same_after_a_restart();
+}
+
+#[test]
+fn another_nameserver_gives_what_is_missing() {
+    let mut source = Bench::new();
+    let alice = source.append("alice");
+    let coin = source.registrar.log().log_coin;
+    let wrong = source.registrar.pay(&[coin], &ScriptBuf::new());
+    source.mine(&[&wrong]);
+    let next = source.new_log(&regtest_rules(DEPTH));
+    let link = source.registrar.write_link(next, Takes::Nothing, &Form::default());
+    source.offer(&last(&source.registrar.logs[0])).unwrap();
+    source.offer(&part_from(source.registrar.log(), 0)).unwrap();
+    source.mine(&[&link]);
+    source.append("bob");
+    let waits = source.write("carol");
+    source.offer(&last(source.registrar.log())).unwrap();
+
+    // the other nameserver adds what a stranger could: a payment of nobody's log, and one without a block
+    let mut files = source.follower.state().files().clone();
+    let stranger = source.registrar.coin(ScriptBuf::new());
+    source.node.fund(&[stranger]);
+    let foreign = source.registrar.pay(&[stranger], &ScriptBuf::new());
+    source.mine(&[&foreign]);
+    files.add_other(Tx::new(foreign.clone(), source.node.proof(&foreign.compute_txid()))).unwrap();
+    let last_coin = source.registrar.log().log_coin;
+    let unproven = source.registrar.pay(&[last_coin], &ScriptBuf::new());
+    files.add_other(Tx::new(unproven, source.node.proof(&foreign.compute_txid()))).unwrap();
+    let server = TestNameserver::new(files, 1_000);
+    let other = Other::new(server.address.parse().unwrap());
+
+    // this nameserver starts without a log, behind every block
+    let copy = Bench::with(source.registrar.clone(), source.node.clone());
+    assert_eq!(copy.follower.copy(&copy.shared, &other).unwrap(), 4);
+    assert_eq!(copy.content(), source.content());
+    assert_eq!(copy.content().1, [wrong.compute_txid()]);
+    let names = |bench: &Bench| ["alice", "bob", "carol", "dave"].map(|name| bench.says(name));
+    assert_eq!(names(&copy), names(&source));
+    assert_eq!(copy.first()[0], (alice.compute_txid(), Some(START + 1)));
+
+    // the next question asks the node about nothing that it has
+    copy.node.calls();
+    assert_eq!(copy.follower.copy(&copy.shared, &other).unwrap(), 0);
+    assert!(!copy.node.calls().contains(&"testmempoolaccept".to_owned()));
+    // a version that the block does not hold stays out
+    server.files().cut(source.registrar.root(), 0);
+    copy.mine(&[&waits]);
+    assert_eq!(copy.follower.copy(&copy.shared, &other).unwrap(), 0);
+    assert_eq!(copy.content().0[1].len(), 2);
+}

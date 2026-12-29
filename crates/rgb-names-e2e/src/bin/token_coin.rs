@@ -29,7 +29,7 @@ use rgbstd::containers::FileContent;
 use tempfile::TempDir;
 
 const DAY: u64 = 24 * 60 * 60;
-/// How long an invoice for a refund is valid. The operator asks for 30 days.
+/// How long an invoice for a refund is valid. The registrar asks for 30 days.
 const REFUND_TIME: u64 = 60 * DAY;
 /// The value of a free output, and the satoshis on an output that takes units.
 const OUTPUT: u32 = 3_000;
@@ -139,7 +139,7 @@ impl Released {
     }
 
     /// Orders a name for units and makes the payment, which nobody has yet.
-    fn order(&mut self, shop: &TestShop, operator: &Service, name: &str) -> Ordered {
+    fn order(&mut self, shop: &TestShop, registrar: &Service, name: &str) -> Ordered {
         let root = shop.root.to_byte_array();
         let (_, sale) = self.make_token(&details(&root, name));
         let (asset, policy) = (Some(shop.asset.clone()), ReceiveAmountPolicy::Whatever);
@@ -148,13 +148,13 @@ impl Released {
         let refund = refund.expect("an invoice").invoice;
         let question = Question { root: &root, name, term: test_shop::UNIT };
         let currency = Currency::parse(&asset_text(&shop.asset)).expect("a currency");
-        let offer = operator.order(question, currency, &refund, Token::New(&sale)).expect("an answer");
+        let offer = registrar.order(question, currency, &refund, Token::New(&sale)).expect("an answer");
         let offer = offer.expect("an offer");
         let (transaction, file) = self.payment(&shop.asset, test_shop::UNITS, &offer.offer().pay_to);
         Ordered { first: sale.first_coin, offer, transaction, file }
     }
 
-    /// The operator has accepted the payment.
+    /// The registrar has accepted the payment.
     fn accepted(&mut self, ordered: &Ordered) {
         let to = recipient(&ordered.offer.offer().pay_to, test_shop::UNITS).recipient_id;
         self.wallet.provide_out_of_band_ack(self.online, to).expect("a sent payment");
@@ -330,12 +330,12 @@ fn first_send_after_a_restore(w: &mut World, bob: &Buyer, coins: &[(String, OutP
     stays(w, &again, "send-after-restore-leaves-token", coins, &fact);
 }
 
-/// Another wallet program puts the units and the token on one coin and buys from the real operator. With two coins the
+/// Another wallet program puts the units and the token on one coin and buys from the real registrar. With two coins the
 /// same program gets its name.
 fn two_assets_on_a_coin(stack: Stack) {
     let mut shop = TestShop::on(stack, |_| {});
     let servers = Servers::of(&shop.stack);
-    let operator = Service::new(shop.doors.service.parse().expect("an address"));
+    let registrar = Service::new(shop.doors.service.parse().expect("an address"));
     let asset = shop.asset.clone();
     let (mut found, mut facts) = (vec![], vec![]);
     for (name, outputs, assets) in [("clara", 2, 1), ("cora", 1, 2)] {
@@ -351,10 +351,10 @@ fn two_assets_on_a_coin(stack: Stack) {
         shop.issuer.refresh();
         assert_eq!(wallet.settled(&asset), test_shop::UNITS);
         let units = wallet.outputs_of(&asset);
-        let ordered = wallet.order(&shop, &operator, name);
+        let ordered = wallet.order(&shop, &registrar, name);
         assert_eq!(units.contains(&ordered.first), assets == 2);
         let digest = ordered.offer.offer().digest();
-        let ask = || operator.pay(&digest, &ordered.transaction, Some(&ordered.file)).expect("an answer");
+        let ask = || registrar.pay(&digest, &ordered.transaction, Some(&ordered.file)).expect("an answer");
 
         let is_yes = ask() == Said { no: None, append: None, refund: None };
         wallet.accepted(&ordered);

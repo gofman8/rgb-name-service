@@ -8,9 +8,9 @@ use rgb_names::select::NoNumber;
 use rgb_names_verify::logs::Says;
 
 use crate::error::{WalletError, list};
+use crate::nameserver::NameserverError;
 use crate::offer::OfferFault;
 use crate::order::{Entry, LineOf};
-use crate::publisher::PublisherError;
 use crate::rgb::check::asset_id;
 use crate::service::{NoAnswer, Reason};
 
@@ -39,17 +39,17 @@ pub enum Deed {
     Token { asset_id: String },
     /// The wallet keeps a signed offer.
     Offer { amount: u64, currency: String, end: u32, pay_until: u32 },
-    /// The operator took the payment.
+    /// The registrar took the payment.
     Accepted(Txid),
-    /// The operator refused the payment, so its money is free again.
+    /// The registrar refused the payment, so its money is free again.
     Refused { txid: Txid, why: Reason },
-    /// The operator gave no clear answer in time, so the money of the payment is free again.
+    /// The registrar gave no clear answer in time, so the money of the payment is free again.
     Silence { txid: Txid, until: u32 },
     /// The entry has the confirmation depth.
     Works { asset_id: String, end: u32 },
     /// The next append has the entry too.
     Final { end: u32 },
-    /// The operator paid this amount back. The rest of the payment is missing.
+    /// The registrar paid this amount back. The rest of the payment is missing.
     Refunded { txid: Txid, amount: u64, missing: u64 },
     /// The wallet has a free coloured output for the next transfer.
     Spare { fee: Option<u64> },
@@ -63,9 +63,9 @@ pub enum Deed {
     Bought { asset_id: String, end: u32 },
     /// The token of the name is on an output of another wallet.
     Sold { txid: String },
-    /// At least one publisher keeps the new record.
+    /// At least one nameserver keeps the new record.
     Published { seq: u64, expires: u64 },
-    /// At least one publisher keeps a record that ends all earlier ones.
+    /// At least one nameserver keeps a record that ends all earlier ones.
     Withdrawn { seq: u64 },
 }
 
@@ -82,12 +82,12 @@ pub struct Move {
 pub enum Wait {
     /// The answer of the log about the name.
     Log(Says),
-    /// No publisher or too few of them gave the log.
+    /// No nameserver or too few of them gave the log.
     NoLog(String),
     /// The payment has no confirmation.
     Payment(Txid),
-    /// The operator program gave no clear answer.
-    Operator(NoAnswer),
+    /// The registrar program gave no clear answer.
+    Registrar(NoAnswer),
     /// The same order can be good later.
     Later(Reason),
     /// The answer to a payment is not clear. At this height it counts as a no.
@@ -111,21 +111,21 @@ pub enum Wait {
     },
     /// The log does not have what the offer promises.
     WrongEntry(Entry),
-    /// The operator shows an append without the line of the offer.
+    /// The registrar shows an append without the line of the offer.
     WrongAppend {
         txid: Txid,
         line: LineOf,
     },
     /// Somebody can still send the refused payment.
     Refused(Txid),
-    /// Somebody sent the refused payment, and the operator has not paid it back. Without a height it has no block yet.
+    /// Somebody sent the refused payment, and the registrar has not paid it back. Without a height it has no block yet.
     SentAnyway {
         txid: Txid,
         height: Option<u32>,
     },
     /// The refund does not have the confirmation depth yet.
     Refund(Txid),
-    /// The operator paid fewer units back than it got.
+    /// The registrar paid fewer units back than it got.
     SmallRefund {
         txid: Txid,
         amount: u64,
@@ -154,16 +154,16 @@ pub enum Wait {
     Jump {
         seq: u64,
     },
-    /// The wallet goes on when the publisher answers and keeps the texts.
-    Publisher {
+    /// The wallet goes on when the nameserver answers and keeps the texts.
+    Nameserver {
         address: String,
-        why: PublisherError,
+        why: NameserverError,
     },
-    /// These publishers do not keep the last texts yet.
-    Publishers(Vec<String>),
-    /// The publishers of other names took the time for all publishers.
+    /// These nameservers do not keep the last texts yet.
+    Nameservers(Vec<String>),
+    /// The nameservers of other names took the time for all nameservers.
     Round,
-    /// Every publisher keeps the record. A payment to its invoice can come at any time.
+    /// Every nameserver keeps the record. A payment to its invoice can come at any time.
     Record {
         seq: u64,
         expires: u64,
@@ -191,12 +191,12 @@ impl News {
         match self {
             News::Waits(Wait::FeeRate | Wait::TokenOutput | Wait::Answer { .. }) => Pause::None,
             News::Waits(
-                Wait::Publisher { .. }
-                | Wait::Publishers(_)
+                Wait::Nameserver { .. }
+                | Wait::Nameservers(_)
                 | Wait::Round
                 | Wait::Record { .. }
                 | Wait::NoLog(_)
-                | Wait::Operator(_)
+                | Wait::Registrar(_)
                 | Wait::Later(_)
                 | Wait::Entry { .. }
                 | Wait::Broken { .. }
@@ -219,7 +219,7 @@ impl News {
 pub enum Pause {
     /// Something can happen at any time.
     None,
-    /// A payment to a published invoice or the answer of a publisher can come at any time, but nobody waits for it.
+    /// A payment to a published invoice or the answer of a nameserver can come at any time, but nobody waits for it.
     Minute,
     /// Only a new block takes the work further.
     Block,
@@ -231,9 +231,9 @@ pub enum End {
     Taken(Says),
     /// The name has another token or its last grace block has passed, so the wallet pays no renewal.
     NotRenewable(Says),
-    /// The operator refuses the order.
-    Operator(Reason),
-    /// The operator does not take this currency.
+    /// The registrar refuses the order.
+    Registrar(Reason),
+    /// The registrar does not take this currency.
     NoCurrency(String),
     /// The price is above the limit of the user.
     Price {
@@ -241,7 +241,7 @@ pub enum End {
         most: u64,
     },
     Offer(OfferFault),
-    /// The operator named the invoice of an earlier offer again.
+    /// The registrar named the invoice of an earlier offer again.
     UsedInvoice,
     /// The refused payment can never confirm.
     Free(Txid),
@@ -276,7 +276,7 @@ pub enum End {
     /// The token arrived with a history that a verifier refuses.
     NoProof(String),
     Number(NoNumber),
-    /// No publisher has a record that a withdrawal could end.
+    /// No nameserver has a record that a withdrawal could end.
     NoRecord,
     /// The backup file holds a published record.
     OldRecord,
@@ -310,12 +310,12 @@ impl fmt::Display for Deed {
             Deed::Token { asset_id } => write!(f, "made the token {asset_id} for the name"),
             Deed::Offer { amount, currency, end, pay_until } => write!(
                 f,
-                "the operator offers the name up to height {end} for {amount} {}, to pay before block {pay_until}",
+                "the registrar offers the name up to height {end} for {amount} {}, to pay before block {pay_until}",
                 unit(currency)
             ),
-            Deed::Accepted(txid) => write!(f, "the operator accepted the payment {txid}"),
+            Deed::Accepted(txid) => write!(f, "the registrar accepted the payment {txid}"),
             Deed::Refused { txid, why } => {
-                write!(f, "the operator refused the payment {txid}: {why}. The wallet can spend its money again")
+                write!(f, "the registrar refused the payment {txid}: {why}. The wallet can spend its money again")
             }
             Deed::Silence { txid, until } => write!(
                 f,
@@ -326,11 +326,11 @@ impl fmt::Display for Deed {
                 write!(f, "the name works until height {end}, and the wallet holds its token {asset_id}")
             }
             Deed::Final { end } => write!(f, "the term up to height {end} is final"),
-            Deed::Refunded { txid, missing: 0, .. } => write!(f, "the operator paid the money back with {txid}"),
+            Deed::Refunded { txid, missing: 0, .. } => write!(f, "the registrar paid the money back with {txid}"),
             Deed::Refunded { txid, amount, missing } => {
                 write!(
                     f,
-                    "the operator paid {amount} sat back with {txid}, and {missing} sat of the payment are missing"
+                    "the registrar paid {amount} sat back with {txid}, and {missing} sat of the payment are missing"
                 )
             }
             Deed::Spare { fee } => {
@@ -389,35 +389,39 @@ impl fmt::Display for Wait {
             Wait::Log(says) => write!(f, "the log says {says} for this name"),
             Wait::NoLog(why) => f.write_str(why),
             Wait::Payment(txid) => write!(f, "the payment {txid} has no confirmation"),
-            Wait::Operator(why) => write!(f, "{why}"),
-            Wait::Later(why) => write!(f, "the operator does not sell the name now: {why}"),
+            Wait::Registrar(why) => write!(f, "{why}"),
+            Wait::Later(why) => write!(f, "the registrar does not sell the name now: {why}"),
             Wait::Answer { until, why } => {
                 write!(f, "the payment has no clear answer, and at height {until} this counts as a no: {why}")
             }
-            Wait::Entry { until } => write!(f, "the operator has time up to block {until} to write the entry"),
+            Wait::Entry { until } => write!(f, "the registrar has time up to block {until} to write the entry"),
             Wait::Append(txid) => write!(f, "the append {txid} has the entry and waits for the confirmation depth"),
             Wait::NextAppend { end } => {
                 write!(f, "the name works until height {end}, and this is final with the next append")
             }
             Wait::Broken { until } => write!(
                 f,
-                "the operator broke its promise: up to block {until} neither the entry nor a refund came. The wallet \
+                "the registrar broke its promise: up to block {until} neither the entry nor a refund came. The wallet \
                  goes on asking"
             ),
             Wait::WrongEntry(entry) => match entry {
                 Entry::OtherToken(token) => {
-                    write!(f, "the operator broke its promise: the log gives the name to the token {}", asset_id(token))
+                    write!(
+                        f,
+                        "the registrar broke its promise: the log gives the name to the token {}",
+                        asset_id(token)
+                    )
                 }
                 Entry::EarlierEnd(end) => {
-                    write!(f, "the operator broke its promise: the log gives the name the earlier end {end}")
+                    write!(f, "the registrar broke its promise: the log gives the name the earlier end {end}")
                 }
                 Entry::Dropped(txid) => {
-                    write!(f, "the operator broke its promise: a link dropped the append {txid} with the entry")
+                    write!(f, "the registrar broke its promise: a link dropped the append {txid} with the entry")
                 }
                 _ => f.write_str("the log does not have the entry"),
             },
             Wait::WrongAppend { txid, line } => {
-                write!(f, "the operator broke its promise: its append {txid} ")?;
+                write!(f, "the registrar broke its promise: its append {txid} ")?;
                 match line {
                     LineOf::OtherToken(token) => write!(f, "gives the name to the token {}", asset_id(token)),
                     LineOf::EarlierEnd(end) => write!(f, "gives the name the earlier end {end}"),
@@ -433,13 +437,13 @@ impl fmt::Display for Wait {
             }
             Wait::SentAnyway { txid, height: Some(height) } => write!(
                 f,
-                "somebody sent the refused payment {txid}, which is in block {height}. The wallet asks the operator for \
+                "somebody sent the refused payment {txid}, which is in block {height}. The wallet asks the registrar for \
                  the refund"
             ),
             Wait::Refund(txid) => write!(f, "the refund {txid} does not have the confirmation depth yet"),
             Wait::SmallRefund { txid, amount, wanted } => write!(
                 f,
-                "the operator broke its promise: its refund {txid} has the amount {amount}, and the payment had {wanted}"
+                "the registrar broke its promise: its refund {txid} has the amount {amount}, and the payment had {wanted}"
             ),
             Wait::Depth { at } => write!(f, "the confirmation depth is reached at height {at}"),
             Wait::FeeRate => write!(f, "{}", WalletError::NoFeeRate),
@@ -464,14 +468,14 @@ impl fmt::Display for Wait {
             Wait::Holder(token) => write!(f, "{}, so it signs no record", WalletError::OtherHolder(token.clone())),
             Wait::Jump { seq } => write!(
                 f,
-                "a publisher has a text of this holder with a number far above the last one of this wallet, so the \
+                "a nameserver has a text of this holder with a number far above the last one of this wallet, so the \
                  next number is {seq}: accept the jump if you signed that text with another copy of the wallet"
             ),
-            Wait::Publisher { address, why } => write!(f, "the publisher {address}: {why}"),
-            Wait::Publishers(missing) => {
+            Wait::Nameserver { address, why } => write!(f, "the nameserver {address}: {why}"),
+            Wait::Nameservers(missing) => {
                 write!(f, "the record is not at {} yet, and the wallet tries again in a minute", missing.join(", "))
             }
-            Wait::Round => f.write_str("the publishers were slow, so the wallet goes on with this record in a minute"),
+            Wait::Round => f.write_str("the nameservers were slow, so the wallet goes on with this record in a minute"),
             Wait::Record { seq, expires } => {
                 write!(f, "the record {seq} is valid before the Unix time {}", UnixTime((*expires).into()))
             }
@@ -488,8 +492,8 @@ impl fmt::Display for End {
                 "the log says {says} for this name and does not have it for the token of the order any more, so the \
                  wallet pays nothing"
             ),
-            End::Operator(why) => write!(f, "the operator refuses the order: {why}"),
-            End::NoCurrency(currency) => write!(f, "the operator does not sell the name for {currency}"),
+            End::Registrar(why) => write!(f, "the registrar refuses the order: {why}"),
+            End::NoCurrency(currency) => write!(f, "the registrar does not sell the name for {currency}"),
             End::Price { price, most } => write!(f, "the price is {price}, which is above your limit of {most}"),
             End::Offer(fault) => write!(f, "the wallet does not pay the offer: {fault}"),
             End::UsedInvoice => {
@@ -538,7 +542,7 @@ impl fmt::Display for End {
                 write!(f, "the token of the name arrived, but nobody accepts the proof of its holder: {why}")
             }
             End::Number(why) => write!(f, "{why}"),
-            End::NoRecord => f.write_str("no publisher has a record of this name"),
+            End::NoRecord => f.write_str("no nameserver has a record of this name"),
             End::OldRecord => f.write_str(
                 "the backup file holds a published record: publish it again, and the wallet signs with a new record key",
             ),

@@ -2,7 +2,7 @@
 
 Reference material behind the concept note: the rules for sales and renewals, the checks that make a name valid, the rules for wallets, the full tables and lists, the comparisons with normal DNS, ENS, Spaces, BRC-20 and Runes, the root for free names, open decisions, prior art and sources.
 
-The exact rules stand in [`spec/operator-v1/RULES.md`](spec/operator-v1/RULES.md) and [`spec/free-v1/RULES.md`](spec/free-v1/RULES.md). [`docs/OPERATOR-LOG.md`](docs/OPERATOR-LOG.md) describes the work of the registrar, its keys and the bad days. The words come from DNS: a registrar sells names, and a nameserver answers for them. The section Comparison with normal DNS explains each role.
+The exact rules stand in [`spec/registrar-v1/RULES.md`](spec/registrar-v1/RULES.md) and [`spec/free-v1/RULES.md`](spec/free-v1/RULES.md). [`docs/REGISTRAR-LOG.md`](docs/REGISTRAR-LOG.md) describes the work of the registrar, its keys and the bad days. The words come from DNS: a registrar sells names, and a nameserver answers for them. The section Comparison with normal DNS explains each role.
 
 ## Sales, renewals and expiry
 
@@ -143,8 +143,6 @@ This design uses the words of DNS where the roles are close. The table names eac
 **Two registrars.** In `alice@names.example` the registrar of this design sells `alice`. The domain `names.example` comes from an ordinary domain registrar and belongs to the party that runs the nameserver. If this domain lapses, the owner of `alice` keeps the name in the log, and another nameserver can serve it under another domain.
 
 **What a nameserver consists of.** The program of this repository keeps the log and the records and answers over HTTP. It hands the records of valid names to a DNS server, which signs them with DNSSEC and answers DNS queries.
-
-**The words in the software.** The programs, the rules and the guide say `operator` for the registrar and `publisher` for the nameserver.
 
 ## Comparison with ENS
 

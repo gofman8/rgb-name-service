@@ -7,7 +7,7 @@ use rgb_names::offer::SignedOffer;
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_e2e::stack::wait;
 use rgb_names_e2e::test_buyer::Paying;
-use rgb_names_e2e::test_operator::{paid, test_keys};
+use rgb_names_e2e::test_registrar::{paid, test_keys};
 use rgb_names_e2e::test_service::world::BITCOIN;
 use rgb_names_e2e::test_shop::{CONFIRMATIONS, DEPTH, UNIT, old_coin};
 use rgb_names_e2e::{TestBuyer, TestShop};
@@ -74,7 +74,7 @@ fn node_behind(shop: &TestShop, buyer: &mut TestBuyer) {
     let signer = shop.signers[1].as_ref().expect("the signer runs");
     let early = (shop.waiting(), signer.says(SIGNED));
     let heights = [shop.stack.height(), shop.stack.second().height()];
-    let text = format!("the nodes have the blocks {heights:?}, and the operator says: {}", said.unwrap_or_default());
+    let text = format!("the nodes have the blocks {heights:?}, and the registrar says: {}", said.unwrap_or_default());
     equal("REQ-91", "node-behind-says-later", (early, heights[0]), ((vec![], false), heights[1] + 1), text);
     shop.stack.join_second();
     wait("the append", || !shop.waiting().is_empty());

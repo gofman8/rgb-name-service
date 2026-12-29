@@ -1,4 +1,4 @@
-//! The offer of an operator, with the golden offers of `spec/messages.json`.
+//! The offer of a registrar, with the golden offers of `spec/messages.json`.
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::secp256k1::{Keypair, Secp256k1};
 use rgb_names::label::LabelError;

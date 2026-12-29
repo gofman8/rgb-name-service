@@ -22,7 +22,7 @@ use schemata::{OS_ASSET, UniqueDigitalAsset};
 use strict_encoding::StrictSerialize;
 
 use crate::chain::TestChain;
-use crate::operator::{self, Operator};
+use crate::registrar::{self, Registrar};
 use crate::source::TestSource;
 use crate::{NETWORK, entry};
 
@@ -46,7 +46,7 @@ pub struct Owner {
 impl Owner {
     /// The secret key repeats this byte.
     pub fn new(byte: u8) -> Self {
-        let (secp, pair): (_, Keypair) = (Secp256k1::new(), operator::key_pair(byte));
+        let (secp, pair): (_, Keypair) = (Secp256k1::new(), registrar::key_pair(byte));
         let key = pair.tap_tweak(&secp, None).to_keypair().x_only_public_key().0;
         Owner { secret: pair.secret_key(), script: ScriptBuf::new_p2tr_tweaked(key.dangerous_assume_tweaked()) }
     }
@@ -122,10 +122,10 @@ impl Token {
     }
 }
 
-/// A name that an operator sold, with its token and its holder.
+/// A name that a registrar sold, with its token and its holder.
 #[derive(Clone, Debug)]
 pub struct SoldName {
-    pub operator: Operator,
+    pub registrar: Registrar,
     pub label: String,
     pub first: FirstCoin,
     pub token: Token,
@@ -133,31 +133,31 @@ pub struct SoldName {
 }
 
 impl SoldName {
-    /// The operator pays the first coin to this owner and sells the name up to the height `end`. Both have the
+    /// The registrar pays the first coin to this owner and sells the name up to the height `end`. Both have the
     /// confirmation depth.
-    pub fn new(mut operator: Operator, label: &str, owner: Owner, end: u32) -> Self {
-        let coin = operator.coin(owner.script.clone());
+    pub fn new(mut registrar: Registrar, label: &str, owner: Owner, end: u32) -> Self {
+        let coin = registrar.coin(owner.script.clone());
         let tx = pay(coin, &owner.script);
-        operator.mine(&tx);
+        registrar.mine(&tx);
         let first =
             FirstCoin { first_coin: OutPoint::new(tx.compute_txid(), 1), time: 1_800_000_000, random_number: 7 };
-        operator.append(&[entry(&[Line::Sale { label: label.into(), first, end }])]);
-        let token = Token::new(operator.root(), label, &first);
-        let mut name = SoldName { operator, label: label.into(), first, token, owner };
+        registrar.append(&[entry(&[Line::Sale { label: label.into(), first, end }])]);
+        let token = Token::new(registrar.root(), label, &first);
+        let mut name = SoldName { registrar, label: label.into(), first, token, owner };
         name.settle();
         name
     }
 
     /// The transactions of the last block get the confirmation depth.
     pub fn settle(&mut self) {
-        let height = self.operator.chain.height() + u32::from(self.operator.rules.depth) - 1;
-        self.operator.chain.mine_to(height);
+        let height = self.registrar.chain.height() + u32::from(self.registrar.rules.depth) - 1;
+        self.registrar.chain.mine_to(height);
     }
 
     /// The token moves to this owner in the next block and gets the confirmation depth.
     pub fn move_to(&mut self, owner: Owner) {
         let tx = self.token.move_to(&owner.script);
-        self.operator.mine(&tx);
+        self.registrar.mine(&tx);
         self.owner = owner;
         self.settle();
     }
@@ -165,12 +165,12 @@ impl SoldName {
     /// The file of the history. None for a token that never moved.
     pub fn consignment(&self) -> Option<Vec<u8>> {
         let is_moved = !self.token.bundles.is_empty();
-        is_moved.then(|| file::save(&self.token.history(&self.operator.chain)).expect("a file"))
+        is_moved.then(|| file::save(&self.token.history(&self.registrar.chain)).expect("a file"))
     }
 
     pub fn statement(&self, seq: u64, body: Body) -> Statement {
         let signer = Signer::Output(self.token.coin);
-        let root = self.operator.root().to_byte_array();
+        let root = self.registrar.root().to_byte_array();
         Statement { root, name: self.label.clone(), signer, seq, expires: NOW + 1_000, body }
     }
 
@@ -187,7 +187,7 @@ impl SoldName {
     /// The proof of the holder with one record.
     pub fn proof(&self) -> Proof {
         Proof {
-            root: self.operator.root().to_byte_array(),
+            root: self.registrar.root().to_byte_array(),
             name: self.label.clone(),
             consignment: self.consignment(),
             texts: vec![self.record(1).encode()],
@@ -195,21 +195,21 @@ impl SoldName {
     }
 
     pub fn source(&self) -> TestSource {
-        TestSource::new(&self.operator.chain)
+        TestSource::new(&self.registrar.chain)
     }
 
-    /// Runs the six checks with the files of the operator.
+    /// Runs the six checks with the files of the registrar.
     pub fn verify(&self, source: &TestSource, proof: &Proof) -> Result<Verified, Refusal> {
         self.with_logs(|logs| readable::verify(source, logs, proof, NOW))
     }
 
-    /// Runs the checks 1 to 5 with the files of the operator.
+    /// Runs the checks 1 to 5 with the files of the registrar.
     pub fn holder(&self, source: &TestSource, proof: &Proof) -> Result<Holder, Refusal> {
         self.with_logs(|logs| readable::holder(source, logs, proof, NOW))
     }
 
     pub fn with_logs<T>(&self, run: impl FnOnce(&Logs) -> T) -> T {
-        let (files, known) = (self.operator.files(), Known::default());
+        let (files, known) = (self.registrar.files(), Known::default());
         let (network, root) = (files.network, files.root);
         run(&Logs { network, root, rule_set: &files.rule_set, copy: &files.copy(), known: &known })
     }

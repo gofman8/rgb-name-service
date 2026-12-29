@@ -46,8 +46,8 @@ fn from_the_seed(w: &mut World, alice: &Buyer, dora: &Buyer) {
     let fact = format!("at height {tip}: {}", line_of(&output, "gina"));
     holds("RUN-09", "name-in-the-grace-period-restored", imported(gina), fact);
     let is_untyped = bought.iter().all(|(name, ..)| !order.contains(&format!(" {name} ")));
-    let publishers = order.matches("--publisher").count();
-    holds("RUN-09", "no-label-typed", is_untyped && publishers == 1, format!("{publishers} publisher, no name"));
+    let nameservers = order.matches("--nameserver").count();
+    holds("RUN-09", "no-label-typed", is_untyped && nameservers == 1, format!("{nameservers} nameserver, no name"));
     let names = again.ok(&["names"]);
     let fact = format!("the restore ends well without the token {}: {}", sold.1, names.replace('\n', "; "));
     holds("RUN-09", "moved-name-does-not-block", !names.contains("sold") && names.contains("alice: until"), fact);

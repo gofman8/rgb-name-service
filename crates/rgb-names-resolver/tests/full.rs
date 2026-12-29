@@ -1,4 +1,4 @@
-//! The full mode against a signed DNS zone and publishers on this computer. Some of them lie, are late or are silent.
+//! The full mode against a signed DNS zone and nameservers on this computer. Some of them lie, are late or are silent.
 use std::cell::Cell;
 use std::fs;
 use std::net::TcpListener;
@@ -14,11 +14,11 @@ use rgb_names_resolver::http::{Address, Client};
 use rgb_names_resolver::logs::{MAX_PART, id_text};
 use rgb_names_resolver::{Checked, Domains, Entry, Full, FullAnswer, FullError, ResolveError, Resolver};
 use rgb_names_testkit::free_name::marked_uri;
-use rgb_names_testkit::publisher::{problem, root as root_json};
+use rgb_names_testkit::nameserver::{problem, root as root_json};
 use rgb_names_testkit::token::NOW;
 use rgb_names_testkit::{
-    FreeName, NETWORK, Operator, Owner, SoldName, TestChain, TestPublisher, TestSource, TestZone, entry, regtest_rules,
-    sale,
+    FreeName, NETWORK, Owner, Registrar, SoldName, TestChain, TestNameserver, TestSource, TestZone, entry,
+    regtest_rules, sale,
 };
 use rgb_names_verify::log_files::LogFiles;
 use rgb_names_verify::{MAX_CONSIGNMENT, Proof, Reason, check};
@@ -28,29 +28,29 @@ const START: u32 = 1_000;
 const END: u32 = START + 50;
 const ALICE: &str = "alice@names.example";
 
-fn operator() -> Operator {
-    Operator::new(Rules { rule_set: RULE_SET, ..regtest_rules(2) }, START)
+fn registrar() -> Registrar {
+    Registrar::new(Rules { rule_set: RULE_SET, ..regtest_rules(2) }, START)
 }
 
-/// An operator that sold `alice` to the owner with this test key.
+/// A registrar that sold `alice` to the owner with this test key.
 fn alice(owner: u8) -> SoldName {
-    SoldName::new(operator(), "alice", Owner::new(owner), END)
+    SoldName::new(registrar(), "alice", Owner::new(owner), END)
 }
 
-/// A publisher with everything that there is about the name now.
-fn publisher(name: &SoldName) -> TestPublisher {
-    let publisher = TestPublisher::new(name.operator.log_files(), MAX_PART);
-    publisher.set_proof(&name.proof());
-    publisher
+/// A nameserver with everything that there is about the name now.
+fn nameserver(name: &SoldName) -> TestNameserver {
+    let nameserver = TestNameserver::new(name.registrar.log_files(), MAX_PART);
+    nameserver.set_proof(&name.proof());
+    nameserver
 }
 
-/// A publisher that has only texts of free names.
-fn without_logs() -> TestPublisher {
-    TestPublisher::new(LogFiles::new(NETWORK, RULE_SET, operator().root()), MAX_PART)
+/// A nameserver that has only texts of free names.
+fn without_logs() -> TestNameserver {
+    TestNameserver::new(LogFiles::new(NETWORK, RULE_SET, registrar().root()), MAX_PART)
 }
 
 fn root_of(name: &SoldName) -> [u8; 32] {
-    name.operator.root().to_byte_array()
+    name.registrar.root().to_byte_array()
 }
 
 /// The URI in the record of the holder.
@@ -80,9 +80,9 @@ impl Payer {
         Resolver::new(self.zone.address).with_anchors(vec![self.zone.anchor.parse().unwrap()])
     }
 
-    fn full(&self, root: [u8; 32], publishers: &[&TestPublisher]) -> Full {
-        let addresses = publishers.iter().map(|publisher| publisher.address.parse().unwrap()).collect();
-        Full::new(self.resolver(), Domains::One(Entry { root: Some(root), publishers: addresses }))
+    fn full(&self, root: [u8; 32], nameservers: &[&TestNameserver]) -> Full {
+        let addresses = nameservers.iter().map(|nameserver| nameserver.address.parse().unwrap()).collect();
+        Full::new(self.resolver(), Domains::One(Entry { root: Some(root), nameservers: addresses }))
             .with_client(Client::new(Duration::from_secs(5)))
     }
 
@@ -125,15 +125,15 @@ fn word(error: &FullError) -> String {
 fn a_right_answer_and_a_wrong_record_in_the_zone() {
     let mut name = alice(21);
     name.move_to(Owner::new(22));
-    let (publisher, right) = (publisher(&name), uri_of(&name));
+    let (nameserver, right) = (nameserver(&name), uri_of(&name));
     let payer = Payer::new(ALICE, &right);
-    let full = payer.full(root_of(&name), &[&publisher]);
-    let ask = || payer.ask(&full, ALICE, &name.operator.chain);
+    let full = payer.full(root_of(&name), &[&nameserver]);
+    let ask = || payer.ask(&full, ALICE, &name.registrar.chain);
 
     let found = ask().unwrap();
     let Checked::Readable(verified) = &found.checked else { panic!("a readable name") };
     let end = verified.holder.held.end;
-    let fact = format!("root {}, holder {}, end at height {end}", id_text(name.operator.root()), holder(&found));
+    let fact = format!("root {}, holder {}, end at height {end}", id_text(name.registrar.root()), holder(&found));
     equal(
         "REQ-126",
         "full-check-ok",
@@ -154,13 +154,13 @@ fn a_right_answer_and_a_wrong_record_in_the_zone() {
     payer.zone.set(ALICE, &right);
     assert_eq!(ask().unwrap().answer.uri, right);
     // without a record the check of the holder still comes furthest, also beside a history that is none
-    publisher.set_proof(&Proof { texts: vec![], ..name.proof() });
-    let liar = TestPublisher::new(name.operator.log_files(), MAX_PART);
+    nameserver.set_proof(&Proof { texts: vec![], ..name.proof() });
+    let liar = TestNameserver::new(name.registrar.log_files(), MAX_PART);
     liar.set_proof(&Proof { consignment: Some(vec![0xff; 9]), texts: vec![], ..name.proof() });
-    let error = payer.ask(&payer.full(root_of(&name), &[&liar, &publisher]), ALICE, &name.operator.chain);
+    let error = payer.ask(&payer.full(root_of(&name), &[&liar, &nameserver]), ALICE, &name.registrar.chain);
     assert_eq!(no_record(error), NoAnswer::NoRecord);
-    publisher.set_proof(&name.proof());
-    // a record that the publisher does not put into the zone
+    nameserver.set_proof(&name.proof());
+    // a record that the nameserver does not put into the zone
     payer.zone.remove(ALICE);
     assert!(matches!(ask(), Err(FullError::Light(ResolveError::NoRecord))));
 }
@@ -168,26 +168,26 @@ fn a_right_answer_and_a_wrong_record_in_the_zone() {
 #[test]
 fn the_local_file_says_which_root_counts() {
     let name = alice(21);
-    let (publisher, uri) = (publisher(&name), uri_of(&name));
+    let (nameserver, uri) = (nameserver(&name), uri_of(&name));
     let payer = Payer::new(ALICE, &uri);
     payer.zone.set("alice@other.example", &uri);
-    let (folder, root) = (tempfile::tempdir().unwrap(), id_text(name.operator.root()));
+    let (folder, root) = (tempfile::tempdir().unwrap(), id_text(name.registrar.root()));
     let file = folder.path().join("domains.json");
-    let entry = json!({ "root": root, "publishers": [publisher.address] });
-    let without_root = json!({ "publishers": [publisher.address] });
+    let entry = json!({ "root": root, "nameservers": [nameserver.address] });
+    let without_root = json!({ "nameservers": [nameserver.address] });
     let domains = json!({ "domains": { "names.example": entry, "free.example": without_root } });
     fs::write(&file, domains.to_string()).unwrap();
     let full = Full::new(payer.resolver(), Domains::read(&file).unwrap());
     let ask = |name: &str, chain| payer.ask(&full, name, chain);
 
-    let found = ask(ALICE, &name.operator.chain).unwrap();
+    let found = ask(ALICE, &name.registrar.chain).unwrap();
     payer.zone.queries();
-    publisher.requests();
+    nameserver.requests();
     for domain in ["other.example", "free.example", "below.names.example"] {
-        let error = ask(&format!("alice@{domain}"), &name.operator.chain).unwrap_err();
+        let error = ask(&format!("alice@{domain}"), &name.registrar.chain).unwrap_err();
         assert!(matches!(&error, FullError::NoEntry(found) if found == domain), "{error}");
     }
-    let asked = payer.zone.queries().len() + publisher.requests().len();
+    let asked = payer.zone.queries().len() + nameserver.requests().len();
     let fact = format!("root {root} for names.example, and 0 questions about 3 domains without a root");
     equal("REQ-126", "root-from-local-file", (id_text(found.root.into()), asked), (root, 0), fact);
 
@@ -197,22 +197,22 @@ fn the_local_file_says_which_root_counts() {
 
 #[test]
 fn another_root_of_the_domain() {
-    // both operators sold the name, and the domain serves only the second one
-    let second = Operator::new(Rules { rule_set: RULE_SET, ..regtest_rules(3) }, START);
+    // both registrars sold the name, and the domain serves only the second one
+    let second = Registrar::new(Rules { rule_set: RULE_SET, ..regtest_rules(3) }, START);
     let (own, other) = (alice(21), SoldName::new(second, "alice", Owner::new(31), END));
     assert_ne!(root_of(&own), root_of(&other));
-    let (served, uri) = (publisher(&other), uri_of(&other));
+    let (served, uri) = (nameserver(&other), uri_of(&other));
     let payer = Payer::new(ALICE, &uri);
-    let ask = |root| payer.ask(&payer.full(root, &[&served]), ALICE, &other.operator.chain);
+    let ask = |root| payer.ask(&payer.full(root, &[&served]), ALICE, &other.registrar.chain);
 
-    let expected = id_text(own.operator.root());
+    let expected = id_text(own.registrar.root());
     let reason = format!("the domain names.example serves another root than {expected}, which the user names");
     let refusal = ask(root_of(&own));
     assert!(matches!(refusal, Err(FullError::OtherRoot { .. })));
     refused("REQ-126", "other-root-of-domain-refused", refusal, &reason);
     assert_eq!(holder(&ask(root_of(&other)).unwrap()), other.token.coin.to_string());
 
-    // the publisher puts the expected root ID over the logs and the proof of the other root
+    // the nameserver puts the expected root ID over the logs and the proof of the other root
     let mut lie = root_json(&served.files());
     lie["root"] = json!(expected);
     served.set("/v1/root", (200, lie.to_string().into_bytes()));
@@ -221,86 +221,86 @@ fn another_root_of_the_domain() {
 }
 
 #[test]
-fn an_old_log_and_a_publisher_that_lies() {
-    // the first holder sells the name on, and one publisher does not say so
+fn an_old_log_and_a_nameserver_that_lies() {
+    // the first holder sells the name on, and one nameserver does not say so
     let mut name = alice(21);
-    let (old, before, root) = (publisher(&name), name.token.coin, root_of(&name));
+    let (old, before, root) = (nameserver(&name), name.token.coin, root_of(&name));
     let old_uri = marked_uri("old", None);
     let old_record = name.owner.sign(name.statement(9, Body::Record { uri: old_uri.clone() })).encode();
     old.set_proof(&Proof { texts: vec![old_record.clone()], ..name.proof() });
     let payer = Payer::new(ALICE, &old_uri);
-    let chain = name.operator.chain.clone();
+    let chain = name.registrar.chain.clone();
     assert_eq!(holder(&payer.ask(&payer.full(root, &[&old]), ALICE, &chain).unwrap()), before.to_string());
 
     name.move_to(Owner::new(22));
-    name.operator.append(&[entry(&[sale("bob", 1, END)])]);
+    name.registrar.append(&[entry(&[sale("bob", 1, END)])]);
     name.settle();
-    let (new, uri) = (publisher(&name), uri_of(&name));
+    let (new, uri) = (nameserver(&name), uri_of(&name));
     // this one gives the new log with the old record, and this one ends each connection
-    let liar = TestPublisher::new(name.operator.log_files(), MAX_PART);
+    let liar = TestNameserver::new(name.registrar.log_files(), MAX_PART);
     liar.set_proof(&Proof { root, name: "alice".into(), consignment: None, texts: vec![old_record] });
-    let silent = TestPublisher::false_one(name.operator.root(), |_| problem(503, "busy"));
-    let ask = |publishers: &[&TestPublisher]| payer.ask(&payer.full(root, publishers), ALICE, &name.operator.chain);
+    let silent = TestNameserver::false_one(name.registrar.root(), |_| problem(503, "busy"));
+    let ask = |nameservers: &[&TestNameserver]| payer.ask(&payer.full(root, nameservers), ALICE, &name.registrar.chain);
     let mut words = vec![];
-    for publishers in [&[&old][..], &[&liar], &[&old, &liar, &silent]] {
-        words.push(word(&ask(publishers).unwrap_err()));
+    for nameservers in [&[&old][..], &[&liar], &[&old, &liar, &silent]] {
+        words.push(word(&ask(nameservers).unwrap_err()));
     }
-    // with a good publisher the wrong record of the zone shows
+    // with a good nameserver the wrong record of the zone shows
     assert!(matches!(ask(&[&old, &liar, &silent, &new]), Err(FullError::OtherUri { signed, .. }) if signed == uri));
     payer.zone.set(ALICE, &uri);
     let mut holders = vec![];
-    for publishers in [[&old, &liar, &silent, &new], [&new, &silent, &liar, &old]] {
-        let found = ask(publishers.as_slice()).unwrap();
+    for nameservers in [[&old, &liar, &silent, &new], [&new, &silent, &liar, &old]] {
+        let found = ask(nameservers.as_slice()).unwrap();
         assert_eq!(found.faults.0.len(), 1);
         assert!(found.faults.to_string().contains(&silent.address), "{}", found.faults);
         holders.push(holder(&found));
     }
     let expected = (vec!["not proven".to_owned(); 3], vec![name.token.coin.to_string(); 2]);
-    let fact = format!("3 times \"not proven\" without a good publisher, and with one the holder {}", holders[0]);
-    equal("REQ-126", "old-log-of-a-publisher-names-no-other-holder", (words, holders), expected, fact);
+    let fact = format!("3 times \"not proven\" without a good nameserver, and with one the holder {}", holders[0]);
+    equal("REQ-126", "old-log-of-a-nameserver-names-no-other-holder", (words, holders), expected, fact);
 }
 
 #[test]
 fn a_payer_that_keeps_the_logs_gets_only_what_is_new() {
     let mut name = alice(21);
-    let (served, payer) = (publisher(&name), Payer::new(ALICE, &uri_of(&name)));
+    let (served, payer) = (nameserver(&name), Payer::new(ALICE, &uri_of(&name)));
     let folder = tempfile::tempdir().unwrap();
     let full = payer.full(root_of(&name), &[&served]).with_logs(folder.path().join("logs"));
-    let log = format!("GET /v1/logs/{}", id_text(name.operator.root()));
+    let log = format!("GET /v1/logs/{}", id_text(name.registrar.root()));
     let ask = |chain: &TestChain| {
         assert_eq!(holder(&payer.ask(&full, ALICE, chain).unwrap()), name.token.coin.to_string());
         served.requests().swap_remove(1)
     };
-    assert_eq!(ask(&name.operator.chain), log);
-    let settled = served.files().log(name.operator.root()).unwrap().txs().last().unwrap().id();
-    assert_eq!(ask(&name.operator.chain), format!("{log}?after={settled}"));
+    assert_eq!(ask(&name.registrar.chain), log);
+    let settled = served.files().log(name.registrar.root()).unwrap().txs().last().unwrap().id();
+    assert_eq!(ask(&name.registrar.chain), format!("{log}?after={settled}"));
 
-    // the kept logs show that the ones of the publisher are old
-    name.operator.append(&[entry(&[sale("bob", 1, END)])]);
+    // the kept logs show that the ones of the nameserver are old
+    name.registrar.append(&[entry(&[sale("bob", 1, END)])]);
     name.settle();
-    let old = std::mem::replace(&mut *served.files(), name.operator.log_files());
-    payer.ask(&full, ALICE, &name.operator.chain).unwrap();
+    let old = std::mem::replace(&mut *served.files(), name.registrar.log_files());
+    payer.ask(&full, ALICE, &name.registrar.chain).unwrap();
     *served.files() = old;
-    let carol = |full: &Full| word(&payer.ask(full, "carol@names.example", &name.operator.chain).unwrap_err());
+    let carol = |full: &Full| word(&payer.ask(full, "carol@names.example", &name.registrar.chain).unwrap_err());
     assert_eq!(carol(&full), "free");
     assert_eq!(carol(&payer.full(root_of(&name), &[&served])), "not proven");
 
     // a file that is no log
-    let file = folder.path().join("logs").join(id_text(name.operator.root())).join("other.rgb");
+    let file = folder.path().join("logs").join(id_text(name.registrar.root())).join("other.rgb");
     fs::write(file, "no log").unwrap();
-    assert!(matches!(payer.ask(&full, ALICE, &name.operator.chain), Err(FullError::Logs(_))));
+    assert!(matches!(payer.ask(&full, ALICE, &name.registrar.chain), Err(FullError::Logs(_))));
 }
 
 #[test]
-fn a_name_that_the_operator_sold_again() {
+fn a_name_that_the_registrar_sold_again() {
     let first = alice(21);
-    let (old, root) = (publisher(&first), root_of(&first));
-    let mut operator = first.operator.clone();
-    operator.chain.mine_to(END + 30);
-    let second = SoldName::new(operator, "alice", Owner::new(22), END + 90);
-    let (new, chain) = (publisher(&second), &second.operator.chain);
+    let (old, root) = (nameserver(&first), root_of(&first));
+    let mut registrar = first.registrar.clone();
+    registrar.chain.mine_to(END + 30);
+    let second = SoldName::new(registrar, "alice", Owner::new(22), END + 90);
+    let (new, chain) = (nameserver(&second), &second.registrar.chain);
     let payer = Payer::new(ALICE, &uri_of(&second));
-    let ask = |publishers: &[&TestPublisher]| payer.ask(&payer.full(root, publishers), ALICE, chain);
+    let ask = |nameservers: &[&TestNameserver]| payer.ask(&payer.full(root, nameservers), ALICE, chain);
     assert_eq!(word(&ask(&[&old]).unwrap_err()), "not proven");
     assert_eq!(holder(&ask(&[&old, &new]).unwrap()), second.token.coin.to_string());
     assert_ne!(first.token.coin, second.token.coin);
@@ -309,26 +309,26 @@ fn a_name_that_the_operator_sold_again() {
 #[test]
 fn each_answer_without_a_holder_has_its_word_and_a_sentence() {
     let mut name = alice(21);
-    name.operator.append(&[entry(&[sale("young", 1, END)])]);
+    name.registrar.append(&[entry(&[sale("young", 1, END)])]);
     let payer = Payer::new(ALICE, &uri_of(&name));
     let ask = |label: &str, chain: &TestChain| {
-        let served = publisher(&name);
+        let served = nameserver(&name);
         payer.ask(&payer.full(root_of(&name), &[&served]), &format!("{label}@names.example"), chain)
     };
-    let chain = &name.operator.chain;
+    let chain = &name.registrar.chain;
     assert_eq!(holder(&ask("alice", chain).unwrap()), name.token.coin.to_string());
     payer.zone.queries();
-    let (mut late, mut old, mut hidden) = (chain.clone(), chain.clone(), name.operator.clone());
+    let (mut late, mut old, mut hidden) = (chain.clone(), chain.clone(), name.registrar.clone());
     late.mine_to(END + 1);
     old.is_old = true;
-    // the chain has an append that no publisher shows
+    // the chain has an append that no nameserver shows
     hidden.append(&[entry(&[sale("carol", 2, END)])]);
     hidden.chain.mine();
     for (label, chain, says, sentence) in [
         ("young", chain, "pending", "a sale or a renewal waits for its confirmations, ask again in some blocks"),
         ("nobody", chain, "free", "nobody holds the name"),
         ("alice", &late, "ended", "the term of the name has ended and nobody has renewed it"),
-        ("carol", &hidden.chain, "not proven", "nothing proves who holds the name now, ask another publisher too"),
+        ("carol", &hidden.chain, "not proven", "nothing proves who holds the name now, ask another nameserver too"),
         ("alice", &old, "unknown", "the source of Bitcoin data gives no sure answer, ask again later"),
     ] {
         let error = ask(label, chain).unwrap_err();
@@ -345,7 +345,7 @@ fn each_answer_without_a_holder_has_its_word_and_a_sentence() {
     assert_eq!(payer.zone.queries(), Vec::<String>::new(), "the DNS cannot name a holder");
 
     // a source that does not open, and a server that the user does not trust
-    let served = publisher(&name);
+    let served = nameserver(&name);
     let full = payer.full(root_of(&name), &[&served]);
     let closed = || Err(SourceError::TimeOut);
     let error = full.resolve(ALICE, false, NETWORK, Some(&closed), || NOW).unwrap_err();
@@ -360,17 +360,17 @@ fn each_answer_without_a_holder_has_its_word_and_a_sentence() {
 }
 
 #[test]
-fn publishers_without_an_answer() {
+fn nameservers_without_an_answer() {
     let name = alice(21);
-    let (good, chain) = (publisher(&name), &name.operator.chain);
+    let (good, chain) = (nameserver(&name), &name.registrar.chain);
     let payer = Payer::new(ALICE, &uri_of(&name));
     // one takes connections and says nothing, and nobody listens at the other address
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let nobody = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let addresses = [silent.local_addr().unwrap(), nobody].map(|address| format!("http://{address}"));
     let ask = |addresses: &[&str]| {
-        let publishers = addresses.iter().map(|address| address.parse::<Address>().unwrap()).collect();
-        let entry = Entry { root: Some(root_of(&name)), publishers };
+        let nameservers = addresses.iter().map(|address| address.parse::<Address>().unwrap()).collect();
+        let entry = Entry { root: Some(root_of(&name)), nameservers };
         let full = Full::new(payer.resolver(), Domains::One(entry));
         payer.ask(&full.with_client(Client::new(Duration::from_millis(300))), ALICE, chain)
     };
@@ -383,11 +383,11 @@ fn publishers_without_an_answer() {
     // bytes that are no answer
     for junk in [&b"{}"[..], b"", b"\xff\x00", b"[1,2]"] {
         let bytes = junk.to_vec();
-        let liar = TestPublisher::false_one(name.operator.root(), move |_| (200, bytes.clone()));
+        let liar = TestNameserver::false_one(name.registrar.root(), move |_| (200, bytes.clone()));
         assert_eq!(word(&ask(&[&liar.address]).unwrap_err()), "not proven");
         assert_eq!(ask(&[&liar.address, &good.address]).unwrap().faults.0.len(), 1);
         // the logs are good, and the proof is none
-        let half = publisher(&name);
+        let half = nameserver(&name);
         half.set("/v1/names/alice", (200, junk.to_vec()));
         let error = ask(&[&half.address]).unwrap_err();
         assert!(matches!(&error, FullError::Refused { refusal, .. } if refusal.check == check::RECORD), "{error}");
@@ -395,11 +395,11 @@ fn publishers_without_an_answer() {
     }
 }
 
-/// The payer of a free name, whose publisher has these texts.
+/// The payer of a free name, whose nameserver has these texts.
 fn ask_free(payer: &Payer, name: &FreeName, texts: &[String]) -> Result<FullAnswer, FullError> {
-    let publisher = without_logs();
-    publisher.set_proof(&name.proof(texts));
-    let full = payer.full([1; 32], &[&publisher]);
+    let nameserver = without_logs();
+    nameserver.set_proof(&name.proof(texts));
+    let full = payer.full([1; 32], &[&nameserver]);
     payer.ask(&full, &format!("{}@names.example", name.alias), &TestChain::new(START))
 }
 
@@ -451,22 +451,22 @@ fn a_free_name_asks_nobody_for_bitcoin_or_rgb_data() {
     let free_at = format!("{}@names.example", free.alias);
     let payer = Payer::new(&free_at, &uri);
     payer.zone.set(ALICE, &uri_of(&sold));
-    let served = publisher(&sold);
+    let served = nameserver(&sold);
     served.set_proof(&free.proof(&[free.record(1, NOW + 1_000, &uri)]));
     let full = payer.full(root_of(&sold), &[&served]);
     let ask = |name: &str| {
-        payer.ask(&full, name, &sold.operator.chain).unwrap();
+        payer.ask(&full, name, &sold.registrar.chain).unwrap();
         (payer.opened.replace(0), served.requests())
     };
     let (opened, requests) = ask(&free_at);
     // the same payer asks both for a readable name
-    let log = format!("GET /v1/logs/{}", id_text(sold.operator.root()));
+    let log = format!("GET /v1/logs/{}", id_text(sold.registrar.root()));
     assert_eq!(ask(ALICE), (1, vec!["GET /v1/root".into(), log, "GET /v1/names/alice".into()]));
     let fact = format!("the source was opened {opened} times, and the only request is {}", requests.join(", "));
     let expected = (0, vec![format!("GET /v1/names/{}", free.alias)]);
     equal("REQ-128", "no-bitcoin-or-rgb-request", (opened, requests), expected, fact);
     // it also needs neither of them
-    let without_root = Domains::One(Entry { root: None, publishers: vec![served.address.parse().unwrap()] });
+    let without_root = Domains::One(Entry { root: None, nameservers: vec![served.address.parse().unwrap()] });
     let full = Full::new(payer.resolver(), without_root);
     assert_eq!(full.resolve(&free_at, false, NETWORK, None, || NOW).unwrap().answer.uri, uri);
 }
@@ -496,7 +496,7 @@ fn wrong_answers_for_a_free_name() {
     assert!(run(json(&good), NOW + 999).is_ok());
     assert_eq!(no_record(run(json(&good), NOW + 1_000)), NoAnswer::Expired);
     let long = run(vec![b' '; MAX_CONSIGNMENT], NOW).unwrap_err();
-    assert!(long.to_string().contains("the answer of the publisher has more than"), "{long}");
+    assert!(long.to_string().contains("the answer of the nameserver has more than"), "{long}");
 }
 
 #[test]

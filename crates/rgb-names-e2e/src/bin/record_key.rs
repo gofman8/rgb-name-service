@@ -69,7 +69,7 @@ fn main() {
         output = alice.advance();
         output.contains(&format!("{name}: published the record "))
     };
-    // the wallet looks at its publishers again after a minute, which is the limit of one poll
+    // the wallet looks at its nameservers again after a minute, which is the limit of one poll
     assert!(reaches(&mut signs) || reaches(&mut signs), "the wallet signs no new record");
     let texts = read(&file).texts;
     let new = select(&name, &texts);

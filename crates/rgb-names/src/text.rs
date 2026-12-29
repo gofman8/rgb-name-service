@@ -363,7 +363,7 @@ impl Signed {
         &self.signature
     }
 
-    /// The form that a wallet sends and a publisher stores.
+    /// The form that a wallet sends and a nameserver stores.
     pub fn encode(&self) -> String {
         format!("{}\nsig:{}", self.statement.text(), self.signature)
     }

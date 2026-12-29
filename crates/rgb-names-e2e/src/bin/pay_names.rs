@@ -1,5 +1,5 @@
 //! A payer who knows only a name, and in the full mode also the root ID, pays an RGB asset with the real program. The
-//! receiver has a readable name and a free name, and a real publisher keeps both in the DNS.
+//! receiver has a readable name and a free name, and a real nameserver keeps both in the DNS.
 use std::fs;
 
 use bitcoin::Txid;
@@ -78,7 +78,7 @@ fn main() {
     assert_eq!([field(&printed, "mode"), field(&printed, "URI")], [Some("light"), Some(uri(&record))]);
 
     // the payer has the root ID in a local file, and an own node
-    let entry = json!({ "root": id_text(s.world.operator.root()), "publishers": [s.zone.publisher.to_string()] });
+    let entry = json!({ "root": id_text(s.world.registrar.root()), "nameservers": [s.zone.nameserver.to_string()] });
     let [file, login] = ["domains.json", "login-of-payer"].map(|name| s.world.path(name));
     fs::write(&file, json!({ "domains": { s.zone.domain: entry } }).to_string()).expect("a file");
     fs::write(&login, format!("{USER}:{PASSWORD}")).expect("a file");
@@ -105,7 +105,7 @@ fn main() {
     let refusal = over(&[]).expect_err("a server without trust");
     assert!(refusal.contains("is \"unknown\""), "{refusal}");
 
-    // without an argument the root, the publishers and the node of the wallet count
+    // without an argument the root, the nameservers and the node of the wallet count
     let printed = s.paid("second-payment-on-same-record", LABEL, 4, &[]);
     assert!(field(&printed, "mode").is_some_and(|mode| mode.starts_with("full, with the root of the wallet")));
     assert_eq!(field(&printed, "URI"), Some(uri(&record)));

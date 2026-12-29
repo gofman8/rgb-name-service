@@ -11,7 +11,7 @@ use rgb_names_check::equal;
 
 /// The files that the last section of each `RULES.md` names, in its order.
 const FREE: [&str; 3] = ["RULES.md", "aliases.json", "records.json"];
-const OPERATOR: [&str; 5] = ["RULES.md", "entries.json", "tokens.json", "worked-cases.json", "../free-v1/MANIFEST"];
+const REGISTRAR: [&str; 5] = ["RULES.md", "entries.json", "tokens.json", "worked-cases.json", "../free-v1/MANIFEST"];
 const WRITE: &str = "run: cargo run -p rgb-names --example rule_set";
 
 /// The files of `spec/` in memory, by their path.
@@ -23,7 +23,7 @@ fn folder(name: &str) -> PathBuf {
 
 fn files() -> Files {
     let mut files = Files::new();
-    for name in ["free-v1", "operator-v1"] {
+    for name in ["free-v1", "registrar-v1"] {
         for entry in fs::read_dir(folder(name)).unwrap() {
             let entry = entry.unwrap();
             files.insert(format!("{name}/{}", entry.file_name().to_str().unwrap()), fs::read(entry.path()).unwrap());
@@ -58,7 +58,7 @@ fn constants(mut files: Files) -> Constants {
         hash
     };
     let free_rule_set = hash("free-v1", &FREE);
-    let rule_set = hash("operator-v1", &OPERATOR);
+    let rule_set = hash("registrar-v1", &REGISTRAR);
     let id = |network| Header::read(&free_root_file(&free_rule_set, network).unwrap()).unwrap().contract_id;
     Constants { rule_set, free_rule_set, free_roots: NETWORKS.map(|(network, _)| (network, id(network))) }
 }
@@ -66,7 +66,7 @@ fn constants(mut files: Files) -> Constants {
 #[test]
 fn each_manifest_has_the_hash_of_each_file_and_the_constants_follow() {
     let files = files();
-    for (folder, names) in [("free-v1", &FREE[..]), ("operator-v1", &OPERATOR[..])] {
+    for (folder, names) in [("free-v1", &FREE[..]), ("registrar-v1", &REGISTRAR[..])] {
         let stored = String::from_utf8_lossy(&files[&format!("{folder}/MANIFEST")]).into_owned();
         assert_eq!(stored.as_bytes(), manifest(&files, folder, names), "{WRITE}\n{stored}");
         // no file stands in the folder without a line in the manifest
@@ -81,11 +81,11 @@ fn each_manifest_has_the_hash_of_each_file_and_the_constants_follow() {
 }
 
 #[test]
-fn a_change_of_the_operator_rules_leaves_the_free_roots() {
+fn a_change_of_the_registrar_rules_leaves_the_free_roots() {
     let files = files();
     let good = constants(files.clone());
     assert_eq!((good.rule_set, good.free_rule_set, good.free_roots), (RULE_SET, FREE_RULE_SET, FREE_ROOT_IDS));
-    // one more byte in the file: is there a new hash of the operator, a new free hash, and how many new IDs
+    // one more byte in the file: is there a new hash of the registrar, a new free hash, and how many new IDs
     let changed = |path: &str| {
         let mut files = files.clone();
         files.get_mut(path).unwrap().push(b'\n');
@@ -97,15 +97,15 @@ fn a_change_of_the_operator_rules_leaves_the_free_roots() {
         let paths = files.keys().filter(|path| path.starts_with(folder) && !path.ends_with("MANIFEST"));
         paths.map(|path| changed(path)).collect::<Vec<_>>()
     };
-    let (operator, free) = (in_folder("operator-v1/"), in_folder("free-v1/"));
+    let (registrar, free) = (in_folder("registrar-v1/"), in_folder("free-v1/"));
     let ids = |changes: &[(bool, bool, usize)]| changes.iter().map(|(.., ids)| ids.to_string()).collect::<Vec<_>>();
     let fact = format!(
-        "new IDs of 5 after a change of one file: operator-v1 {}, free-v1 {}",
-        ids(&operator).join(" "),
+        "new IDs of 5 after a change of one file: registrar-v1 {}, free-v1 {}",
+        ids(&registrar).join(" "),
         ids(&free).join(" ")
     );
     let expected = (vec![(true, false, 0); 4], vec![(true, true, 5); 3]);
-    equal("REQ-55", "free-root-has-its-own-rules", (operator, free), expected, fact);
+    equal("REQ-55", "free-root-has-its-own-rules", (registrar, free), expected, fact);
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn each_network_has_the_free_root_of_the_rule_set() {
 fn the_rules_name_the_schemas() {
     let files = files();
     for (path, id) in
-        [("free-v1/RULES.md", layout::FREE.schema_id()), ("operator-v1/RULES.md", schemata::UDA_SCHEMA_ID)]
+        [("free-v1/RULES.md", layout::FREE.schema_id()), ("registrar-v1/RULES.md", schemata::UDA_SCHEMA_ID)]
     {
         let rules = String::from_utf8(files[path].clone()).unwrap();
         let id = id.to_byte_array().to_lower_hex_string();

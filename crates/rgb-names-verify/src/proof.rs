@@ -1,4 +1,4 @@
-//! The proof of a name that travels between a wallet, a publisher and a verifier. It has one JSON form.
+//! The proof of a name that travels between a wallet, a nameserver and a verifier. It has one JSON form.
 use std::fmt;
 
 use bitcoin::base64::{Engine, engine::general_purpose::STANDARD};
@@ -20,7 +20,7 @@ pub const MAX_PROOF: usize = MAX_CONSIGNMENT.div_ceil(3) * 4 + 2 * MAX_TEXTS * M
 pub struct Proof {
     /// The contract ID of the root: 64 hexadecimal digits in lower case in JSON.
     pub root: [u8; 32],
-    /// The label under the root of an operator, or the alias under the free root.
+    /// The label under the root of a registrar, or the alias under the free root.
     pub name: String,
     /// The consignment file of the name token: canonical Base64 in JSON. A free name and a token that never moved have
     /// none.

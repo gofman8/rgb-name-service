@@ -1,4 +1,4 @@
-//! The payments that the operator sends back, and those that it does not.
+//! The payments that the registrar sends back, and those that it does not.
 use bitcoin::{ScriptBuf, Txid};
 use rgb_names::offer::SignedOffer;
 use rgb_names::token::Sale;
@@ -65,7 +65,7 @@ fn returned(shop: &TestShop, buyer: &mut TestBuyer, other: &mut TestBuyer) {
         assert_eq!(shop.hand_in(&paying), yes());
         paying
     });
-    // the operator says no, and the payment gets into the chain
+    // the registrar says no, and the payment gets into the chain
     let less = no.offer().amount - 1;
     let after_no = buyer.pay_to(&no, &no.offer().pay_to.clone(), less, FEE_RATE);
     assert_eq!(shop.hand_in(&after_no), Err("amount".into()));
@@ -135,7 +135,7 @@ fn returned(shop: &TestShop, buyer: &mut TestBuyer, other: &mut TestBuyer) {
     equal("REQ-83", "replaced-late-payment-gives-no-refund", found, (None, 0), text);
 }
 
-/// The offer that the operator gives for the same order again.
+/// The offer that the registrar gives for the same order again.
 fn again(shop: &TestShop, order: &Value) -> Result<String, String> {
     shop.offer(order).map(|signed| signed.write())
 }

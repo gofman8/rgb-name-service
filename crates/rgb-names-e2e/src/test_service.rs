@@ -1,4 +1,4 @@
-//! The program of an operator that follows a script and signs with the test offer key. It writes no log and sends no
+//! The program of a registrar that follows a script and signs with the test offer key. It writes no log and sends no
 //! transaction: the scenario does this itself, between two commands of the wallet.
 use std::collections::BTreeMap;
 use std::io::{BufReader, Write};
@@ -14,7 +14,7 @@ use rgb_names::audit_log::FirstCoin;
 use rgb_names::offer::{Currency, Offer};
 use rgb_names::token::sold_token_id;
 use rgb_names_chain::Core;
-use rgb_names_testkit::operator::key_pair;
+use rgb_names_testkit::registrar::key_pair;
 use rgb_names_testkit::{NETWORK, OFFER_KEY};
 use serde_json::{Value, json};
 
@@ -277,7 +277,7 @@ impl Script {
     }
 }
 
-/// The text of an asset ID in the messages of an operator.
+/// The text of an asset ID in the messages of a registrar.
 pub fn currency_of(asset_id: &str) -> String {
     let id: rgbstd::ContractId = asset_id.parse().expect("a contract ID");
     id.to_byte_array().to_lower_hex_string()

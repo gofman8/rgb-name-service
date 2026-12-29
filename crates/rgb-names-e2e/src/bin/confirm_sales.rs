@@ -1,4 +1,4 @@
-//! The confirmations that the operator waits for before it writes a sale into its log.
+//! The confirmations that the registrar waits for before it writes a sale into its log.
 use bitcoin::{Transaction, Txid};
 use rgb_names::token::Sale;
 use rgb_names_check::{equal, holds};
@@ -6,7 +6,7 @@ use rgb_names_e2e::stack::wait;
 use rgb_names_e2e::test_buyer::Paying;
 use rgb_names_e2e::test_shop::{CONFIRMATIONS, UNIT, new_coin, old_coin};
 use rgb_names_e2e::{TestBuyer, TestShop};
-use rgb_names_operator::journal::Built;
+use rgb_names_registrar::journal::Built;
 use serde_json::json;
 
 /// Another number of confirmations for the settings.
@@ -21,7 +21,7 @@ fn main() {
     own_node_counts(&mut shop, &mut buyer);
 }
 
-/// The buyer pays for a name with this token, and the operator says yes.
+/// The buyer pays for a name with this token, and the registrar says yes.
 fn pay(shop: &TestShop, buyer: &mut TestBuyer, name: &str, is_asset: bool, token: &Sale) -> Paying {
     let order = buyer.order_with(name, UNIT, is_asset, token);
     let paying = buyer.pay(&shop.offer(&order).expect("an offer"));
@@ -29,7 +29,7 @@ fn pay(shop: &TestShop, buyer: &mut TestBuyer, name: &str, is_asset: bool, token
     paying
 }
 
-/// The append with the sale of this name, and the newest block when the operator wrote it.
+/// The append with the sale of this name, and the newest block when the registrar wrote it.
 fn append(shop: &TestShop, name: &str) -> Option<(Txid, u32)> {
     let holds = |built: &Built| built.line().is_some_and(|line| line.label() == Some(name.as_bytes()));
     shop.journal().iter().find(|built| holds(built)).map(|built| (built.id(), built.height))

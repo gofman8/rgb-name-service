@@ -2,8 +2,8 @@
 //! `cargo run -p rgb-names --example rule_set` writes the hashes of this file.
 use rgbstd::ChainNet;
 
-/// The rule set of a root for readable names: SHA-256 of `spec/operator-v1/MANIFEST`.
-pub const RULE_SET: [u8; 32] = hex32("9d8a6b973af4afd0b8c0456887591da5bd8297878be30333d64ca8c7a09f19ed");
+/// The rule set of a root for readable names: SHA-256 of `spec/registrar-v1/MANIFEST`.
+pub const RULE_SET: [u8; 32] = hex32("1dcd73b081425046dc741ab711e12c3ba04094e27c37b1612fe4d828293fbd84");
 
 /// The rule set of the free root and of all records: SHA-256 of `spec/free-v1/MANIFEST`.
 pub const FREE_RULE_SET: [u8; 32] = hex32("a58d4afd3c8c3af70229205a757f75586a014734a838e9371013287566e5d492");

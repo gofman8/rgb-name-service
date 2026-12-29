@@ -1,4 +1,4 @@
-//! Random operators write real transactions into their logs. In each state four sources give the same answers, and the
+//! Random registrars write real transactions into their logs. In each state four sources give the same answers, and the
 //! second reader, `model/audit_log_model.py`, gives them too.
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -13,8 +13,8 @@ use rgb_names_chain::at_newest_block;
 use rgb_names_check::equal;
 use rgb_names_e2e::readers::Answers;
 use rgb_names_e2e::stack::now;
-use rgb_names_e2e::test_operator::{paid, test_keys};
-use rgb_names_e2e::{Readers, Stack, TestOperator};
+use rgb_names_e2e::test_registrar::{paid, test_keys};
+use rgb_names_e2e::{Readers, Stack, TestRegistrar};
 use rgb_names_testkit::export::export;
 use rgb_names_testkit::{Dice, Files, NETWORK, RULE_SET, entry, regtest_rules};
 use rgb_names_verify::logs::Says;
@@ -22,7 +22,7 @@ use rgbstd::ContractId;
 use serde_json::json;
 use tempfile::TempDir;
 
-const OPERATORS: usize = 20;
+const REGISTRARS: usize = 20;
 const ROUNDS: u32 = 16;
 const DEPTH: u8 = 2;
 /// `test_keys` has keys for so many logs.
@@ -43,7 +43,7 @@ impl Counts {
 }
 
 struct Player {
-    operator: TestOperator,
+    registrar: TestRegistrar,
     /// The logs that wait for a link.
     next: Vec<ContractId>,
     /// A wrong payment has spent the last log coin.
@@ -101,31 +101,31 @@ impl Game {
         entries
     }
 
-    /// The next operation of an operator goes into the mempool of the first node.
+    /// The next operation of a registrar goes into the mempool of the first node.
     fn play(&mut self, player: &mut Player) {
         let (what, tx) = match self.dice.below(12) {
             _ if player.is_stuck && player.next.is_empty() => return,
             _ if player.is_stuck => {
                 let next = player.next.remove(0);
                 player.is_stuck = false;
-                ("link behind a wrong payment", player.operator.link(next, false, &[]))
+                ("link behind a wrong payment", player.registrar.link(next, false, &[]))
             }
             0 if !player.next.is_empty() => {
-                let (next, coin) = (player.next.remove(0), player.operator.log_coin());
-                ("link that keeps the last append", player.operator.link(next, true, &[coin]))
+                let (next, coin) = (player.next.remove(0), player.registrar.log_coin());
+                ("link that keeps the last append", player.registrar.link(next, true, &[coin]))
             }
-            1 if !player.next.is_empty() && !player.operator.log().appends().is_empty() => {
-                let (next, coin) = (player.next.remove(0), player.operator.log_coin());
-                ("link that drops the last append", player.operator.link(next, false, &[coin]))
+            1 if !player.next.is_empty() && !player.registrar.log().appends().is_empty() => {
+                let (next, coin) = (player.next.remove(0), player.registrar.log_coin());
+                ("link that drops the last append", player.registrar.link(next, false, &[coin]))
             }
             2 if !player.next.is_empty() => {
                 player.is_stuck = true;
-                ("wrong payment", player.operator.pay(&ScriptBuf::from(vec![0x51]).to_p2wsh()))
+                ("wrong payment", player.registrar.pay(&ScriptBuf::from(vec![0x51]).to_p2wsh()))
             }
-            3 => ("move", player.operator.move_link()),
+            3 => ("move", player.registrar.move_link()),
             _ => {
                 let (entries, height) = (self.entries(player), self.height() - self.dice.below(4));
-                ("append", player.operator.append(&entries, height))
+                ("append", player.registrar.append(&entries, height))
             }
         };
         self.stack.rpc("sendrawtransaction", json!([serialize_hex(&tx)]));
@@ -145,10 +145,11 @@ impl Game {
         }
     }
 
-    /// Every source gives the same answers for the copy of an operator. The copy and the answers go to the second reader.
+    /// Every source gives the same answers for the copy of a registrar. The copy and the answers go to the second
+    /// reader.
     fn read(&mut self, name: &str, player: &mut Player) {
-        player.operator.prove(&self.stack);
-        let (root, kept) = (player.operator.root(), &player.operator.files);
+        player.registrar.prove(&self.stack);
+        let (root, kept) = (player.registrar.root(), &player.registrar.files);
         let alone = self.dice.pick(&NAMES);
         let found = self.readers.all(root, kept.copy(), &NAMES, &[alone]);
         for answer in found.names.values() {
@@ -174,7 +175,7 @@ impl Game {
 
     fn read_all(&mut self, name: &str, players: &mut [Player]) {
         for (n, player) in players.iter_mut().enumerate() {
-            self.read(&format!("operator {n}, {name}"), player);
+            self.read(&format!("registrar {n}, {name}"), player);
         }
     }
 
@@ -221,11 +222,11 @@ fn main() {
     let mut dice = Dice(seed);
     let player = |n: usize| {
         let keys = |log: usize| test_keys(((n + log) % KEYS) as u8);
-        let mut operator = TestOperator::new(&stack, regtest_rules(DEPTH), keys(0));
-        let next = (1..=1 + dice.below(2) as usize).map(|log| operator.next_log(&stack, keys(log))).collect();
-        Player { operator, next, is_stuck: false, last: None, txs: vec![] }
+        let mut registrar = TestRegistrar::new(&stack, regtest_rules(DEPTH), keys(0));
+        let next = (1..=1 + dice.below(2) as usize).map(|log| registrar.next_log(&stack, keys(log))).collect();
+        Player { registrar, next, is_stuck: false, last: None, txs: vec![] }
     };
-    let mut players: Vec<_> = (0..OPERATORS).map(player).collect();
+    let mut players: Vec<_> = (0..REGISTRARS).map(player).collect();
     stack.wait_same_tip();
     let lines = BufWriter::new(File::create(&path).expect("a file"));
     let (readers, counts) = (Readers::new(&stack), Counts::default());
@@ -248,11 +249,11 @@ fn main() {
     print!("{text}{}", String::from_utf8_lossy(&second.stderr));
     let result = text.lines().find(|line| line.contains(" with a difference")).unwrap_or_default();
     let fact = format!(
-        "seed {seed}, {OPERATORS} operators, {} transactions, {} copies up to height {}: {result}",
+        "seed {seed}, {REGISTRARS} registrars, {} transactions, {} copies up to height {}: {result}",
         game.transactions,
         game.copies,
         game.height()
     );
     let expected = (true, format!("{} copies, 0 with a difference", game.copies));
-    equal("REQ-46", "random-operators-on-regtest", (second.status.success(), result.to_owned()), expected, fact);
+    equal("REQ-46", "random-registrars-on-regtest", (second.status.success(), result.to_owned()), expected, fact);
 }

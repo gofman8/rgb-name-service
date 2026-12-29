@@ -8,9 +8,9 @@ use rgb_names::audit_log::{FirstCoin, Id, Line, Rules};
 use rgb_names::offer::{Currency, Offer, OfferError};
 use rgb_names::spec;
 use rgb_names_check::{equal, holds, refused};
-use rgb_names_testkit::operator::key_pair;
+use rgb_names_testkit::registrar::key_pair;
 use rgb_names_testkit::{
-    Form, NETWORK, OFFER_KEY, Operator, RULE_SET, entry, first_coin, public_key, regtest_rules, sale,
+    Form, NETWORK, OFFER_KEY, RULE_SET, Registrar, entry, first_coin, public_key, regtest_rules, sale,
 };
 use rgb_names_verify::logs::{Copy, Held, Known, ReadError, Says, read};
 use rgbstd::contract::{FilteredContractState, UnfilteredContractState};
@@ -25,12 +25,12 @@ const DEPTH: u8 = 2;
 /// The address of an offer.
 const PAY_TO: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
-fn operator_with(rules: Rules) -> Operator {
-    Operator::new(rules, START - 1)
+fn registrar_with(rules: Rules) -> Registrar {
+    Registrar::new(rules, START - 1)
 }
 
-fn operator() -> Operator {
-    operator_with(regtest_rules(DEPTH))
+fn registrar() -> Registrar {
+    registrar_with(regtest_rules(DEPTH))
 }
 
 /// The number, the end and the last grace block of the token that has a name.
@@ -42,8 +42,8 @@ fn token(held: &Held) -> Token {
 }
 
 /// The token that the whole list gives a name.
-fn state(operator: &Operator, name: &str) -> Option<Token> {
-    operator.names().later.names.get(name.as_bytes()).map(token)
+fn state(registrar: &Registrar, name: &str) -> Option<Token> {
+    registrar.names().later.names.get(name.as_bytes()).map(token)
 }
 
 /// A token with the grace period of the root.
@@ -60,8 +60,8 @@ fn answer(says: Says) -> String {
 }
 
 /// The entry that renews a name with the token of this number.
-fn renewal(operator: &Operator, name: &str, number: u64, end: u32) -> Vec<u8> {
-    entry(&[rgb_names_testkit::renewal(operator.root(), name, number, end)])
+fn renewal(registrar: &Registrar, name: &str, number: u64, end: u32) -> Vec<u8> {
+    entry(&[rgb_names_testkit::renewal(registrar.root(), name, number, end)])
 }
 
 fn settings(term: u32, grace: u32) -> Vec<u8> {
@@ -72,24 +72,24 @@ fn settings(term: u32, grace: u32) -> Vec<u8> {
 const END: u32 = START + 20;
 const LAST: u32 = END + GRACE;
 
-/// An operator that sold `alice` with token 1 at `START`.
-fn sold() -> Operator {
-    let mut operator = operator();
-    operator.append(&[entry(&[sale("alice", 1, END)])]);
-    assert_eq!(state(&operator, "alice"), term(1, END));
-    operator
+/// A registrar that sold `alice` with token 1 at `START`.
+fn sold() -> Registrar {
+    let mut registrar = registrar();
+    registrar.append(&[entry(&[sale("alice", 1, END)])]);
+    assert_eq!(state(&registrar, "alice"), term(1, END));
+    registrar
 }
 
 #[test]
 fn a_verifier_takes_only_a_root_of_its_rule_set() {
     // the programs give the hash of the manifest of their rules
-    let manifest = sha256::Hash::hash(include_bytes!("../../../spec/operator-v1/MANIFEST")).to_byte_array();
-    let operator = operator_with(Rules { rule_set: manifest, ..regtest_rules(DEPTH) });
-    let files = operator.files();
+    let manifest = sha256::Hash::hash(include_bytes!("../../../spec/registrar-v1/MANIFEST")).to_byte_array();
+    let registrar = registrar_with(Rules { rule_set: manifest, ..regtest_rules(DEPTH) });
+    let files = registrar.files();
     let read_with = |rule_set: &Id| {
         let mut copy = Copy::default();
         let added = copy.add(NETWORK, rule_set, &files.logs[0]);
-        (added, read(NETWORK, files.root, rule_set, &copy, None, &Known::default(), &operator.chain))
+        (added, read(NETWORK, files.root, rule_set, &copy, None, &Known::default(), &registrar.chain))
     };
     let (added, names) = read_with(&spec::RULE_SET);
     added.unwrap();
@@ -99,19 +99,19 @@ fn a_verifier_takes_only_a_root_of_its_rule_set() {
     assert_eq!(names.unwrap_err(), ReadError::NoRoot);
     refused("REQ-05", "other-rule-set-refused", added, "the rules field names another rule set");
     // a log that was read for another rule set is no root either
-    let names = read(NETWORK, files.root, &RULE_SET, &files.copy(), None, &Known::default(), &operator.chain);
+    let names = read(NETWORK, files.root, &RULE_SET, &files.copy(), None, &Known::default(), &registrar.chain);
     assert_eq!(names.unwrap_err(), ReadError::NoRoot);
 }
 
 #[test]
 fn every_line_and_every_entry_of_an_append_counts() {
-    let mut operator = operator();
+    let mut registrar = registrar();
     let first = entry(&[sale("a", 1, END), sale("b", 2, END), sale("c", 3, END)]);
     let second = entry(&[sale("d", 4, END), sale("b", 5, END + 1), sale("e", 6, END), sale("e", 7, END + 1)]);
-    operator.append(&[first, second, entry(&[Line::Key([5; 32])])]);
-    let found = |names: &[&str]| names.iter().map(|name| state(&operator, name).unwrap().0).collect::<Vec<_>>();
+    registrar.append(&[first, second, entry(&[Line::Key([5; 32])])]);
+    let found = |names: &[&str]| names.iter().map(|name| state(&registrar, name).unwrap().0).collect::<Vec<_>>();
     equal("REQ-11", "many-lines-in-one-entry", found(&["a", "b", "c"]), vec![1, 2, 3], "3 names from 3 lines");
-    let found_two = (found(&["a", "d"]), operator.names().key);
+    let found_two = (found(&["a", "d"]), registrar.names().key);
     equal("REQ-11", "many-entries-in-one-append", found_two, (vec![1, 4], [5; 32]), "3 entries have their effect");
     let fact = "the first of two sales has the name, in one entry and in two";
     equal("REQ-11", "first-sale-of-a-name-in-an-append-wins", found(&["b", "e"]), vec![2, 6], fact);
@@ -119,18 +119,18 @@ fn every_line_and_every_entry_of_an_append_counts() {
 
 #[test]
 fn an_unknown_kind_breaks_nothing() {
-    let mut operator = operator();
+    let mut registrar = registrar();
     let unknown = [&[5], &entry(&[sale("alice", 1, END)])[1..]].concat();
-    operator.append(&[unknown.clone(), entry(&[sale("bob", 2, END)])]);
-    let names = operator.names();
+    registrar.append(&[unknown.clone(), entry(&[sale("bob", 2, END)])]);
+    let names = registrar.names();
     let nothing = (names.later.names.len(), names.later.term, names.later.grace, names.key);
     let expected = (1, TERM, GRACE, public_key(OFFER_KEY).serialize());
     equal("REQ-12", "unknown-kind-no-effect", nothing, expected, "no name, no setting and no key from it");
-    let bob = state(&operator, "bob");
+    let bob = state(&registrar, "bob");
     equal("REQ-12", "good-entry-beside-it-counts", bob, term(2, END), "the sale behind it counts");
-    operator.append(&[unknown]);
-    operator.append(&[entry(&[sale("alice", 3, END)])]);
-    let found = (operator.names().all, state(&operator, "alice"));
+    registrar.append(&[unknown]);
+    registrar.append(&[entry(&[sale("alice", 3, END)])]);
+    let found = (registrar.names().all, state(&registrar, "alice"));
     let fact = "the append behind an append with it alone counts";
     equal("REQ-12", "log-goes-on-behind-it", found, (3, term(3, END)), fact);
 }
@@ -139,9 +139,9 @@ fn an_unknown_kind_breaks_nothing() {
 fn a_line_of_another_form_ends_its_entry_and_a_false_label_only_its_line() {
     let whole = entry(&[sale("alice", 1, END)]);
     let after = |entries: &[Vec<u8>]| {
-        let mut operator = operator();
-        operator.append(entries);
-        let names = operator.names().later.names.into_keys().map(|name| String::from_utf8(name).unwrap());
+        let mut registrar = registrar();
+        registrar.append(entries);
+        let names = registrar.names().later.names.into_keys().map(|name| String::from_utf8(name).unwrap());
         let mut names: Vec<_> = names.collect();
         names.sort();
         names
@@ -168,8 +168,8 @@ fn a_line_of_another_form_ends_its_entry_and_a_false_label_only_its_line() {
 }
 
 /// The entries in the order in which the RGB library shows them as the state of the contract, the oldest first.
-fn list_of_rgb(operator: &Operator) -> Vec<Vec<u8>> {
-    let log = operator.log();
+fn list_of_rgb(registrar: &Registrar) -> Vec<Vec<u8>> {
+    let log = registrar.log();
     let mut state = FilteredContractState::<UnfilteredContractState>::init((AUDIT_LOG.schema(), log.id()));
     state.evolve_state(OrdOpRef::Genesis(&log.genesis)).unwrap();
     for witness in &log.bundles {
@@ -187,15 +187,15 @@ fn list_of_rgb(operator: &Operator) -> Vec<Vec<u8>> {
 #[test]
 fn lines_apply_in_the_order_of_the_log() {
     let key = |n| entry(&[Line::Key([n; 32])]);
-    let mut by_coin = operator();
+    let mut by_coin = registrar();
     by_coin.append(&[entry(&[sale("alice", 1, END)]), key(1)]);
     by_coin.append(&[entry(&[sale("alice", 2, END)]), key(2)]);
-    let result = |operator: &Operator| (state(operator, "alice").unwrap().0, operator.names().key[0]);
+    let result = |registrar: &Registrar| (state(registrar, "alice").unwrap().0, registrar.names().key[0]);
     equal("REQ-14", "order-by-log-coin", result(&by_coin), (1, 2), "the first sale and the last key of two appends");
-    let mut by_entry = operator();
+    let mut by_entry = registrar();
     by_entry.append(&[key(1), entry(&[sale("alice", 2, END)]), entry(&[sale("alice", 1, END)]), key(2)]);
     equal("REQ-14", "order-by-entry", result(&by_entry), (2, 2), "the first sale and the last key of four entries");
-    let mut by_line = operator();
+    let mut by_line = registrar();
     let keys = entry(&[Line::Key([3; 32]), Line::Key([2; 32]), Line::Key([4; 32])]);
     by_line.append(&[entry(&[sale("alice", 3, END), sale("alice", 1, END)]), keys]);
     equal("REQ-14", "order-by-line", result(&by_line), (3, 4), "the first sale and the last key of an entry");
@@ -203,12 +203,12 @@ fn lines_apply_in_the_order_of_the_log() {
     let mut other_orders = 0;
     for n in 0..20 {
         let sales = [10 + n, 50 + n].map(|token| entry(&[sale("alice", token, END)]));
-        let mut operator = operator();
+        let mut registrar = registrar();
         for sale in &sales {
-            operator.append(std::slice::from_ref(sale));
+            registrar.append(std::slice::from_ref(sale));
         }
-        assert_eq!(result(&operator).0, 10 + n);
-        let list = list_of_rgb(&operator);
+        assert_eq!(result(&registrar).0, 10 + n);
+        let list = list_of_rgb(&registrar);
         let is_other = list.iter().eq(sales.iter().rev());
         assert!(is_other || list == sales);
         other_orders += u32::from(is_other);
@@ -220,9 +220,9 @@ fn lines_apply_in_the_order_of_the_log() {
 #[test]
 fn a_sale_gives_a_free_name_a_term() {
     let buy = |line: Line| {
-        let mut operator = operator();
-        operator.append(&[entry(&[line])]);
-        operator.names().later.names.get(b"alice".as_slice()).copied()
+        let mut registrar = registrar();
+        registrar.append(&[entry(&[line])]);
+        registrar.names().later.names.get(b"alice".as_slice()).copied()
     };
     let until = |end| buy(sale("alice", 1, end)).as_ref().map(token);
     equal("REQ-22", "free-name-sold", until(END), term(1, END), "the end of the line and 8 blocks of grace");
@@ -242,12 +242,12 @@ fn a_sale_gives_a_free_name_a_term() {
     let (found, expected) = (outputs.map(buy_with), outputs.map(|first| Some((first, END))));
     equal("REQ-22", "zero-transaction-id-with-another-output-counts", found, expected, "outputs 0, 1 and 4294967294");
 
-    let mut operator = sold();
-    operator.append(&[entry(&[sale("alice", 2, START + 50)])]);
-    let behind_the_grace_period = operator.says_at(LAST, "alice");
+    let mut registrar = sold();
+    registrar.append(&[entry(&[sale("alice", 2, START + 50)])]);
+    let behind_the_grace_period = registrar.says_at(LAST, "alice");
     let next = START + 40;
-    operator.append_at(next, &[entry(&[sale("alice", 3, next + 5)])]);
-    let found = (behind_the_grace_period, state(&operator, "alice"));
+    registrar.append_at(next, &[entry(&[sale("alice", 3, next + 5)])]);
+    let found = (behind_the_grace_period, state(&registrar, "alice"));
     let fact = "the name is free behind the last grace block, and the next sale takes it";
     let expected = (Says::Free, term(3, next + 5));
     equal("REQ-22", "sale-without-effect-stays-without-effect", found, expected, fact);
@@ -255,28 +255,28 @@ fn a_sale_gives_a_free_name_a_term() {
 
 #[test]
 fn a_sale_cannot_take_a_name_from_its_holder() {
-    let mut operator = sold();
+    let mut registrar = sold();
     let mut second = |height| {
-        operator.append_at(height, &[entry(&[sale("alice", 2, height + 50)])]);
-        state(&operator, "alice")
+        registrar.append_at(height, &[entry(&[sale("alice", 2, height + 50)])]);
+        state(&registrar, "alice")
     };
     let in_term = [START + 1, END].map(&mut second);
     equal("REQ-23", "sale-in-the-term-no-effect", in_term, [term(1, END); 2], "at the second block and at the end");
     let in_grace = [END + 1, LAST].map(&mut second);
     let fact = "in the first and the last grace block";
     equal("REQ-23", "sale-in-the-grace-period-no-effect", in_grace, [term(1, END); 2], fact);
-    let found = (state(&operator, "alice"), operator.says_at(LAST + 5, "alice"));
+    let found = (state(&registrar, "alice"), registrar.says_at(LAST + 5, "alice"));
     equal("REQ-23", "holder-and-end-stay", found, (term(1, END), Says::Free), "token 1 with its end, then nobody");
 }
 
 #[test]
 fn the_last_grace_block_divides_renewals_and_sales() {
     let at = |height: u32, renews: bool, number: u64| {
-        let mut operator = sold();
-        let renewal = renewal(&operator, "alice", number, height + 10);
+        let mut registrar = sold();
+        let renewal = renewal(&registrar, "alice", number, height + 10);
         let sale = entry(&[sale("alice", number, height + 10)]);
-        operator.append_at(height, &[if renews { renewal } else { sale }]);
-        state(&operator, "alice")
+        registrar.append_at(height, &[if renews { renewal } else { sale }]);
+        state(&registrar, "alice")
     };
     let (old, next) = (term(1, END), LAST + 1);
     equal("REQ-24", "renewal-in-the-last-grace-block-ok", at(LAST, true, 1), term(1, LAST + 10), "r is the end plus 8");
@@ -290,9 +290,9 @@ fn the_last_grace_block_divides_renewals_and_sales() {
 fn a_renewal_moves_the_end_only_forwards() {
     let old = term(1, END);
     let renewed = |height: u32, number: u64, until: u32| {
-        let mut operator = sold();
-        operator.append_at(height, &[renewal(&operator, "alice", number, until)]);
-        state(&operator, "alice")
+        let mut registrar = sold();
+        registrar.append_at(height, &[renewal(&registrar, "alice", number, until)]);
+        state(&registrar, "alice")
     };
     let (height, fact) = (START + 5, "the end of the line");
     equal("REQ-25", "renewal-in-the-term", renewed(height, 1, END + 10), term(1, END + 10), fact);
@@ -301,22 +301,22 @@ fn a_renewal_moves_the_end_only_forwards() {
     equal("REQ-25", "end-beyond-the-maximum-cut", cut, [term(1, height + TERM); 2], "r and the maximum term");
     equal("REQ-25", "earlier-end-keeps-the-old-end", renewed(height, 1, END - 1), old, "one block earlier");
 
-    let mut operator = sold();
-    operator.append(&[settings(TERM, 5)]);
-    operator.append(&[renewal(&operator, "alice", 1, END + 1)]);
-    let shorter = state(&operator, "alice");
-    operator.append(&[renewal(&operator, "alice", 1, END + 9)]);
-    let found = (shorter, state(&operator, "alice"));
+    let mut registrar = sold();
+    registrar.append(&[settings(TERM, 5)]);
+    registrar.append(&[renewal(&registrar, "alice", 1, END + 1)]);
+    let shorter = state(&registrar, "alice");
+    registrar.append(&[renewal(&registrar, "alice", 1, END + 9)]);
+    let found = (shorter, state(&registrar, "alice"));
     let expected = (Some((1, END + 1, LAST.into())), Some((1, END + 9, u64::from(END + 9 + 5))));
     let fact = "with 5 blocks of grace an end 1 block later keeps it, and an end 9 blocks later moves it";
     equal("REQ-25", "shorter-grace-keeps-the-last-grace-block", found, expected, fact);
 
     equal("REQ-25", "other-token-no-effect", renewed(height, 2, END + 10), old, "the ID of token 2");
-    let mut operator = sold();
-    operator.append_at(LAST + 1, &[entry(&[sale("alice", 2, LAST + 20)])]);
-    operator.append(&[renewal(&operator, "alice", 1, LAST + 40)]);
+    let mut registrar = sold();
+    registrar.append_at(LAST + 1, &[entry(&[sale("alice", 2, LAST + 20)])]);
+    registrar.append(&[renewal(&registrar, "alice", 1, LAST + 40)]);
     let fact = "token 1 had the name before token 2";
-    equal("REQ-25", "former-token-no-effect", state(&operator, "alice"), term(2, LAST + 20), fact);
+    equal("REQ-25", "former-token-no-effect", state(&registrar, "alice"), term(2, LAST + 20), fact);
     let none = [END + 3, END + 2].map(|until| renewed(END + 3, 1, until));
     equal("REQ-25", "end-not-above-the-height-no-effect", none, [old; 2], "r and one block less");
 }
@@ -328,9 +328,9 @@ fn settings_count_between_the_limits_of_the_root() {
         Some((number, START + term, u64::from(START + term + grace)))
     }
     let after = |term, grace| {
-        let mut operator = operator();
-        operator.append(&[settings(60, 9), settings(term, grace), entry(&[sale("alice", 1, u32::MAX)])]);
-        state(&operator, "alice")
+        let mut registrar = registrar();
+        registrar.append(&[settings(60, 9), settings(term, grace), entry(&[sale("alice", 1, u32::MAX)])]);
+        state(&registrar, "alice")
     };
     let old = longest(1, 60, 9);
     equal("REQ-26", "smallest-values-ok", after(11, 4), longest(1, 11, 4), "11 and 4 blocks count for the next line");
@@ -340,51 +340,51 @@ fn settings_count_between_the_limits_of_the_root() {
     equal("REQ-26", "grace-below-the-limit-no-effect", after(20, 3), old, "3 blocks: both old values stay");
     equal("REQ-26", "grace-above-the-limit-no-effect", after(20, 27), old, "27 blocks: both old values stay");
 
-    let mut operator = operator();
+    let mut registrar = registrar();
     let sale = |name, number| entry(&[sale(name, number, u32::MAX)]);
-    operator.append(&[sale("alice", 1), settings(20, 26), sale("bob", 2)]);
-    let both = |operator: &Operator| ["alice", "bob"].map(|name| state(operator, name));
+    registrar.append(&[sale("alice", 1), settings(20, 26), sale("bob", 2)]);
+    let both = |registrar: &Registrar| ["alice", "bob"].map(|name| state(registrar, name));
     let expected = [longest(1, TERM, GRACE), longest(2, 20, 26)];
-    equal("REQ-26", "lines-before-it-stay", both(&operator), expected, "a sale in front of it has the old values");
-    operator.append(&[settings(20, 4)]);
+    equal("REQ-26", "lines-before-it-stay", both(&registrar), expected, "a sale in front of it has the old values");
+    registrar.append(&[settings(20, 4)]);
     let fact = "a longer and a shorter grace period change no sold name";
-    equal("REQ-26", "sold-name-keeps-its-grace-period", both(&operator), expected, fact);
+    equal("REQ-26", "sold-name-keeps-its-grace-period", both(&registrar), expected, fact);
 }
 
 #[test]
 fn the_offer_key_is_the_last_one_in_the_chain() {
     let key = |byte| entry(&[Line::Key(public_key(byte).serialize())]);
-    let found = |operator: &Operator| {
-        let names = operator.names();
+    let found = |registrar: &Registrar| {
+        let names = registrar.names();
         assert_eq!(names.keys.last().map(|offer| offer.key), Some(names.key));
         XOnlyPublicKey::from_slice(&names.key).ok()
     };
-    let mut operator = operator();
-    let first = found(&operator);
-    operator.append(&[key(21), key(22)]);
-    operator.append(&[key(23), entry(&[sale("alice", 1, END)])]);
-    operator.append(&[settings(TERM, GRACE)]);
+    let mut registrar = registrar();
+    let first = found(&registrar);
+    registrar.append(&[key(21), key(22)]);
+    registrar.append(&[key(23), entry(&[sale("alice", 1, END)])]);
+    registrar.append(&[settings(TERM, GRACE)]);
     let expected = (Some(public_key(OFFER_KEY)), Some(public_key(23)));
     let fact = "the key of the root, then the last of 3 lines";
-    equal("REQ-27", "last-key-counts", (first, found(&operator)), expected, fact);
-    operator.append(&[key(24)]);
-    let names = operator.names();
-    let found_one = (names.all - names.deep, found(&operator));
+    equal("REQ-27", "last-key-counts", (first, found(&registrar)), expected, fact);
+    registrar.append(&[key(24)]);
+    let names = registrar.names();
+    let found_one = (names.all - names.deep, found(&registrar));
     let fact = "1 confirmation, and the depth is 2";
     equal("REQ-27", "key-with-one-confirmation-counts", found_one, (1, Some(public_key(24))), fact);
     let from: Vec<_> = names.keys.iter().map(|offer| offer.from).collect();
     assert_eq!(from, [0, START, START, START + 1, START + 3]);
 
-    let waiting = operator.write(&[key(25), entry(&[sale("bob", 2, END)])], &Form::default());
-    operator.send(&waiting);
-    let found_waiting = (operator.says("bob"), found(&operator));
+    let waiting = registrar.write(&[key(25), entry(&[sale("bob", 2, END)])], &Form::default());
+    registrar.send(&waiting);
+    let found_waiting = (registrar.says("bob"), found(&registrar));
     let expected = (Says::Pending, Some(public_key(24)));
     equal("REQ-27", "waiting-key-does-not-count", found_waiting, expected, "the sale beside it is pending");
-    operator.chain.mine();
-    assert_eq!(found(&operator), Some(public_key(25)));
+    registrar.chain.mine();
+    assert_eq!(found(&registrar), Some(public_key(25)));
 
     let offer = Offer {
-        root: operator.root().to_byte_array(),
+        root: registrar.root().to_byte_array(),
         label: "carol".into(),
         token: [3; 32],
         end: END,
@@ -396,10 +396,10 @@ fn the_offer_key_is_the_last_one_in_the_chain() {
         append_until: START + 100,
     };
     let offer = offer.sign(&key_pair(26)).unwrap();
-    operator.append(&[entry(&[Line::Key([0xff; 32])])]);
-    let none = (found(&operator), offer.verify(&operator.names().key));
-    operator.append(&[key(26)]);
-    let next = (found(&operator), offer.verify(&operator.names().key));
+    registrar.append(&[entry(&[Line::Key([0xff; 32])])]);
+    let none = (found(&registrar), offer.verify(&registrar.names().key));
+    registrar.append(&[key(26)]);
+    let next = (found(&registrar), offer.verify(&registrar.names().key));
     let fact = "an offer verifies only behind the next key line";
     let expected = ((None, Err(OfferError::Key)), (Some(public_key(26)), Ok(())));
     equal("REQ-27", "key-that-is-no-key-leaves-no-valid-offer", (none, next), expected, fact);
@@ -407,28 +407,28 @@ fn the_offer_key_is_the_last_one_in_the_chain() {
 
 #[test]
 fn a_name_resolves_until_its_end() {
-    let mut operator = sold();
-    operator.append(&[settings(TERM, GRACE)]);
-    let held = answer(operator.says_at(END, "alice"));
+    let mut registrar = sold();
+    registrar.append(&[settings(TERM, GRACE)]);
+    let held = answer(registrar.says_at(END, "alice"));
     equal("REQ-29", "resolves-at-its-end", held, format!("held by 1 until {END}"), "the newest block is the end");
-    let ended = answer(operator.says_at(END + 1, "alice"));
+    let ended = answer(registrar.says_at(END + 1, "alice"));
     equal("REQ-29", "not-one-block-later", ended, "ended".into(), "one more block");
 }
 
 #[test]
 fn a_renewal_in_the_grace_period_resolves_again() {
-    let mut operator = sold();
-    operator.append(&[settings(TERM, GRACE)]);
-    let in_grace = [END + 1, END + 4].map(|height| answer(operator.says_at(height, "alice")));
-    let mut without = operator.clone();
+    let mut registrar = sold();
+    registrar.append(&[settings(TERM, GRACE)]);
+    let in_grace = [END + 1, END + 4].map(|height| answer(registrar.says_at(height, "alice")));
+    let mut without = registrar.clone();
     let free = [LAST - 1, LAST].map(|height| answer(without.says_at(height, "alice")));
     assert_eq!(free, ["ended", "free"]);
     let fact = "the first and the fourth grace block";
     equal("REQ-30", "grace-does-not-resolve", in_grace, ["ended"; 2].map(str::to_owned), fact);
-    operator.append(&[renewal(&operator, "alice", 1, END + 30)]);
-    let waits = answer(operator.says("alice"));
-    operator.chain.mine();
-    let found = [waits, answer(operator.says("alice"))];
+    registrar.append(&[renewal(&registrar, "alice", 1, END + 30)]);
+    let waits = answer(registrar.says("alice"));
+    registrar.chain.mine();
+    let found = [waits, answer(registrar.says("alice"))];
     let expected = ["pending".to_owned(), format!("held by 1 until {}", END + 30)];
     equal("REQ-30", "renewal-in-grace-resolves-again", found, expected, "pending with 1 confirmation, held with 2");
 }
@@ -436,35 +436,35 @@ fn a_renewal_in_the_grace_period_resolves_again() {
 #[test]
 fn a_line_counts_from_the_confirmation_depth_on() {
     const DEEP: u8 = 6;
-    let mut operator = operator_with(regtest_rules(DEEP));
+    let mut registrar = registrar_with(regtest_rules(DEEP));
     // the answers while the append waits, and with 1 to 6 confirmations
-    let follow = |operator: &mut Operator, entries: &[Vec<u8>], name: &str| {
-        let tx = operator.write(entries, &Form::default());
-        operator.send(&tx);
-        let mut says = vec![answer(operator.says(name))];
+    let follow = |registrar: &mut Registrar, entries: &[Vec<u8>], name: &str| {
+        let tx = registrar.write(entries, &Form::default());
+        registrar.send(&tx);
+        let mut says = vec![answer(registrar.says(name))];
         for confirmations in 1..=u32::from(DEEP) {
-            operator.chain.mine();
+            registrar.chain.mine();
             assert_eq!(
-                operator.chain.proof(&tx.compute_txid()).unwrap().block_height.get(),
-                operator.chain.height() + 1 - confirmations
+                registrar.chain.proof(&tx.compute_txid()).unwrap().block_height.get(),
+                registrar.chain.height() + 1 - confirmations
             );
-            says.push(answer(operator.says(name)));
+            says.push(answer(registrar.says(name)));
         }
         says
     };
     let held = |end| format!("held by 1 until {end}");
-    let mut says = follow(&mut operator, &[entry(&[sale("alice", 1, END)])], "alice");
+    let mut says = follow(&mut registrar, &[entry(&[sale("alice", 1, END)])], "alice");
     equal("REQ-31", "counts-at-the-depth", says.pop(), Some(held(END)), "6 confirmations");
     let fact = "the append waits, then it has 1 to 5 confirmations";
     equal("REQ-31", "pending-one-block-earlier", says, vec!["pending".to_owned(); 6], fact);
 
-    let renewal = [renewal(&operator, "alice", 1, END + 20)];
-    let says = follow(&mut operator.clone(), &renewal, "alice");
+    let renewal = [renewal(&registrar, "alice", 1, END + 20)];
+    let says = follow(&mut registrar.clone(), &renewal, "alice");
     let expected = [vec![held(END); 6], vec![held(END + 20)]].concat();
     let fact = "the old end until 5 confirmations, the new end with 6";
     equal("REQ-31", "waiting-renewal-keeps-a-held-name", says, expected, fact);
 
-    let mut ended = operator.clone();
+    let mut ended = registrar.clone();
     let before = answer(ended.says_at(END + 1, "alice"));
     let says = [vec![before], follow(&mut ended, &renewal, "alice")].concat();
     let pending = vec!["pending".to_owned(); 6];
@@ -473,7 +473,7 @@ fn a_line_counts_from_the_confirmation_depth_on() {
     equal("REQ-31", "waiting-renewal-of-an-ended-name-is-pending", says, expected, fact);
 
     let nothing = [sale("bob", 2, START), sale("Bob", 3, END)].map(|line| entry(&[line]));
-    let says = follow(&mut operator, &nothing, "bob");
+    let says = follow(&mut registrar, &nothing, "bob");
     let fact = "a sale with a past end, waiting and with 1 to 6 confirmations";
     equal("REQ-31", "line-without-effect-stays-free", says, vec!["free".to_owned(); 7], fact);
 }

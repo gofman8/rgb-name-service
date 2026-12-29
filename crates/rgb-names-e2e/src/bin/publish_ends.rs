@@ -5,13 +5,13 @@ use rgb_names::audit_log::{Line, Rules};
 use rgb_names::spec::RULE_SET;
 use rgb_names::text::{Body, RecordKey, Signed, Signer, Statement};
 use rgb_names_check::{equal, holds};
-use rgb_names_e2e::publisher_program::distance;
+use rgb_names_e2e::nameserver_program::distance;
 use rgb_names_e2e::stack::{now, reaches};
 use rgb_names_e2e::test_dns::{DOMAINS, invoice_uri};
-use rgb_names_e2e::test_operator::test_keys;
-use rgb_names_e2e::{AssetWallet, PublisherProgram, Servers, Stack, TestDns, TestName, TestOperator};
-use rgb_names_publisher::dns::{MAX_TTL, PAYER_TIME};
-use rgb_names_testkit::operator::key_pair;
+use rgb_names_e2e::test_registrar::test_keys;
+use rgb_names_e2e::{AssetWallet, NameserverProgram, Servers, Stack, TestDns, TestName, TestRegistrar};
+use rgb_names_nameserver::dns::{MAX_TTL, PAYER_TIME};
+use rgb_names_testkit::registrar::key_pair;
 use rgb_names_testkit::{entry, regtest_rules};
 
 const HOUR: u64 = 3_600;
@@ -41,9 +41,9 @@ struct Test {
     dns: TestDns,
     wallet: AssetWallet,
     buyer: AssetWallet,
-    operator: TestOperator,
+    registrar: TestRegistrar,
     names: Vec<TestName>,
-    publisher: PublisherProgram,
+    nameserver: NameserverProgram,
     /// The last height of a long term.
     end: u32,
     /// The end of each lasting record.
@@ -62,7 +62,7 @@ fn main() {
     end_of_term(&mut test);
     reorganization(&mut test);
     wrong_payment(&mut test);
-    test.publisher.stop();
+    test.nameserver.stop();
 }
 
 impl Test {
@@ -71,25 +71,25 @@ impl Test {
         let servers = Servers::of(&stack);
         let [wallet, buyer] = [(); 2].map(|()| AssetWallet::new(&stack, &servers));
         let rules = Rules { rule_set: RULE_SET, ..regtest_rules(DEPTH) };
-        let mut operator = TestOperator::new(&stack, rules, test_keys(0));
+        let mut registrar = TestRegistrar::new(&stack, rules, test_keys(0));
         let labels = FIRST.into_iter().chain([UNDONE, NEWEST]);
-        let names: Vec<_> = labels.map(|label| TestName::new(&stack, &wallet, operator.root(), label)).collect();
+        let names: Vec<_> = labels.map(|label| TestName::new(&stack, &wallet, registrar.root(), label)).collect();
         stack.mine(DEPTH.into());
 
         let height = stack.height() as u32;
         let end = |label: &str| height + if [RENEWED, NOT_RENEWED].contains(&label) { SHORT_TERM } else { TERM };
         let sales: Vec<_> = names[..FIRST.len()].iter().map(|name| name.sale(end(&name.label))).collect();
-        stack.send(&operator.append(&[entry(&sales)], height));
+        stack.send(&registrar.append(&[entry(&sales)], height));
         stack.mine(DEPTH.into());
         stack.wait_same_tip();
-        operator.prove(&stack);
+        registrar.prove(&stack);
 
         let zone = Some((&dns, DOMAINS[0].0));
-        let mut publisher = PublisherProgram::new(&stack, &stack, operator.root(), zone, &serde_json::json!({}));
-        publisher.start();
-        publisher.follow(&stack);
-        assert_eq!(publisher.add_logs(&operator.files), 1);
-        Test { stack, dns, wallet, buyer, operator, names, publisher, end: height + TERM, late }
+        let mut nameserver = NameserverProgram::new(&stack, &stack, registrar.root(), zone, &serde_json::json!({}));
+        nameserver.start();
+        nameserver.follow(&stack);
+        assert_eq!(nameserver.add_logs(&registrar.files), 1);
+        Test { stack, dns, wallet, buyer, registrar, names, nameserver, end: height + TERM, late }
     }
 
     /// The URI of an invoice that ends long after the scenario.
@@ -107,19 +107,19 @@ impl Test {
 
     /// Uploads the proof and waits for the record.
     fn publish(&self, label: &str, texts: &[&str], uri: &str) {
-        let (status, answer) = self.publisher.add_proof(&self.name(label).proof(texts));
+        let (status, answer) = self.nameserver.add_proof(&self.name(label).proof(texts));
         assert_eq!(status, 200, "{label}: {answer}");
-        self.publisher.wait_uri(label, uri);
+        self.nameserver.wait_uri(label, uri);
     }
 
     fn has(&self, label: &str) -> bool {
-        self.publisher.uri(label).is_some()
+        self.nameserver.uri(label).is_some()
     }
 
-    /// The next append, which the publisher has. It waits for a block.
+    /// The next append, which the nameserver has. It waits for a block.
     fn append(&mut self, line: Line) -> Transaction {
-        let tx = self.operator.append(&[entry(&[line])], self.stack.height() as u32);
-        assert_eq!(self.publisher.add_logs(&self.operator.files), 1);
+        let tx = self.registrar.append(&[entry(&[line])], self.stack.height() as u32);
+        assert_eq!(self.nameserver.add_logs(&self.registrar.files), 1);
         self.stack.send(&tx);
         tx
     }
@@ -134,11 +134,11 @@ impl Test {
         height
     }
 
-    /// Mines blocks with everything that waits, and lets the publisher read them.
+    /// Mines blocks with everything that waits, and lets the nameserver read them.
     fn mine(&self, blocks: u64) {
         self.stack.mine(blocks);
         self.stack.wait_same_tip();
-        self.publisher.follow(&self.stack);
+        self.nameserver.follow(&self.stack);
     }
 
     /// The token goes to a buyer. The transaction waits for a block.
@@ -149,9 +149,9 @@ impl Test {
 
     /// Reports a record that was in the DNS before an event and is not there after it, for this reason.
     fn left(&self, id: &str, case: &str, label: &str, before: bool, reason: &str) {
-        let gone = self.publisher.loses(label);
-        reaches(|| self.publisher.state(label).1.contains(reason));
-        let (state, why, _) = self.publisher.state(label);
+        let gone = self.nameserver.loses(label);
+        reaches(|| self.nameserver.state(label).1.contains(reason));
+        let (state, why, _) = self.nameserver.state(label);
         let good = before && gone && state == "not-good" && why.contains(reason);
         // the other names stay
         let stays = self.has(RENEWED);
@@ -181,12 +181,12 @@ fn ends(test: &Test) {
         [(INVOICE, "ends-before-invoice"), (RECORD, "ends-before-record"), (DELEGATION, "ends-before-delegation")];
     // shortly before the first removal, so that only a record that stays too long stays behind
     let until = cases.map(|(label, _)| {
-        assert_eq!(test.publisher.texts(label)[0].ttl, MAX_TTL);
-        test.publisher.get(&format!("/v1/names/{label}/status")).1["zone"]["until"].as_u64()
+        assert_eq!(test.nameserver.texts(label)[0].ttl, MAX_TTL);
+        test.nameserver.get(&format!("/v1/names/{label}/status")).1["zone"]["until"].as_u64()
     });
     let offset = distance(until.into_iter().min().flatten().expect("the time of the removal") - 3);
-    test.publisher.move_clock(offset);
-    // the last time at which the server gave the record, on the clock of the publisher
+    test.nameserver.move_clock(offset);
+    // the last time at which the server gave the record, on the clock of the nameserver
     let (mut last, mut served) = ([None; 3], [true; 3]);
     reaches(|| {
         for ((last, served), (label, _)) in last.iter_mut().zip(&mut served).zip(cases) {
@@ -212,45 +212,45 @@ fn spent(test: &mut Test) {
     test.left("REQ-120", "gone-after-spend", SPENT, before, "the output that holds the token is spent");
 }
 
-/// A record ends, a token moves and a stranger changes the zone while no publisher runs.
+/// A record ends, a token moves and a stranger changes the zone while no nameserver runs.
 fn while_stopped(test: &mut Test) {
     let (uri, end) = (test.uri(), now() + 2 * HOUR);
     test.publish(EXPIRES, &[&test.record(EXPIRES, end, &uri)], &uri);
-    test.publisher.stop();
+    test.nameserver.stop();
     test.spend(SPENT_WHILE_STOPPED);
     test.stack.mine(1);
     test.stack.wait_same_tip();
-    test.publisher.move_clock(distance(end));
-    let zone = test.dns.zone(test.publisher.domain());
+    test.nameserver.move_clock(distance(end));
+    let zone = test.dns.zone(test.nameserver.domain());
     zone.set("stranger", &uri, MAX_TTL).expect("a change of the zone");
     zone.remove(RENEWED).expect("a change of the zone");
     let before = [EXPIRES, SPENT_WHILE_STOPPED].map(|label| test.has(label));
-    test.publisher.start();
-    let gone = test.publisher.loses(EXPIRES);
-    test.publisher.wait_uri(RENEWED, &uri);
-    let state = test.publisher.state(EXPIRES).0;
+    test.nameserver.start();
+    let gone = test.nameserver.loses(EXPIRES);
+    test.nameserver.wait_uri(RENEWED, &uri);
+    let state = test.nameserver.state(EXPIRES).0;
     let fact = format!(
-        "served without a publisher {}, gone after the start {gone}, and the log still says that the name is {state}",
+        "served without a nameserver {}, gone after the start {gone}, and the log still says that the name is {state}",
         before[0]
     );
     holds("REQ-120", "gone-after-record-expiry", before[0] && gone && state == "good", fact);
     let reason = "the output that holds the token is spent";
     test.left("REQ-120", "gone-after-spend-while-stopped", SPENT_WHILE_STOPPED, before[1], reason);
-    assert!(test.publisher.loses("stranger"));
+    assert!(test.nameserver.loses("stranger"));
 }
 
 /// Two names have the same end, and only one gets a renewal.
 fn end_of_term(test: &mut Test) {
-    let old = test.publisher.state(RENEWED).2.expect("the end of the term");
-    assert_eq!(test.publisher.state(NOT_RENEWED).2, Some(old));
+    let old = test.nameserver.state(RENEWED).2.expect("the end of the term");
+    assert_eq!(test.nameserver.state(NOT_RENEWED).2, Some(old));
     let renewal = test.name(RENEWED).renewal(test.end);
     test.append(renewal);
     test.mine(old - test.stack.height());
     let before = [RENEWED, NOT_RENEWED].map(|label| test.has(label));
     test.mine(1);
     test.left("REQ-120", "gone-after-name-end", NOT_RENEWED, before[1], "ended");
-    let (state, _, end) = test.publisher.state(RENEWED);
-    let found = (before, test.publisher.uri(RENEWED), state.as_str(), end);
+    let (state, _, end) = test.nameserver.state(RENEWED);
+    let found = (before, test.nameserver.uri(RENEWED), state.as_str(), end);
     let fact = format!("the end was {old}, and at the block {} it is {end:?}", test.stack.height());
     let expected = ([true; 2], Some(test.uri()), "good", Some(test.end.into()));
     equal("REQ-120", "stays-after-a-renewal", found, expected, fact);
@@ -261,29 +261,29 @@ fn reorganization(test: &mut Test) {
     let height = test.sell(UNDONE);
     let before = test.has(UNDONE);
     test.stack.replace_blocks(height, &[]);
-    test.publisher.follow(&test.stack);
+    test.nameserver.follow(&test.stack);
     test.left("REQ-120", "gone-after-reorganization", UNDONE, before, "pending");
     test.mine(DEPTH.into());
-    test.publisher.wait_uri(UNDONE, &test.uri());
+    test.nameserver.wait_uri(UNDONE, &test.uri());
 }
 
 /// A wrong payment ends the log, and a link leads to the next one.
 fn wrong_payment(test: &mut Test) {
     test.sell(NEWEST);
     let before = test.has(NEWEST);
-    let wrong = test.operator.pay(&test.operator.keys().public().link_address());
+    let wrong = test.registrar.pay(&test.registrar.keys().public().link_address());
     test.stack.send(&wrong);
     test.mine(DEPTH.into());
     test.left("REQ-121", "newest-sale-gone-after-a-wrong-payment", NEWEST, before, "not proven");
 
-    let next = test.operator.next_log(&test.stack, test_keys(1));
-    let link = test.operator.link(next, false, &[]);
-    assert_eq!(test.publisher.add_logs(&test.operator.files), 1);
+    let next = test.registrar.next_log(&test.stack, test_keys(1));
+    let link = test.registrar.link(next, false, &[]);
+    assert_eq!(test.nameserver.add_logs(&test.registrar.files), 1);
     test.stack.send(&link);
     let early = test.has(NEWEST);
     test.mine(DEPTH.into());
-    let back = reaches(|| test.publisher.uri(NEWEST) == Some(test.uri()));
-    let logs = test.publisher.get("/v1/root").1["logs"].as_array().map_or(0, Vec::len);
+    let back = reaches(|| test.nameserver.uri(NEWEST) == Some(test.uri()));
+    let logs = test.nameserver.get("/v1/root").1["logs"].as_array().map_or(0, Vec::len);
     let fact = format!("the link {} brings the record back without an upload of the proof", link.compute_txid());
     equal("REQ-121", "back-with-the-link", (early, back, logs), (false, true, 2), fact);
 }

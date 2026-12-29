@@ -1,4 +1,4 @@
-//! Random operators that use every part of the rules, and random copies of their logs with the answers of the Rust
+//! Random registrars that use every part of the rules, and random copies of their logs with the answers of the Rust
 //! reader, for the comparison with the reader in the other language.
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
@@ -21,11 +21,11 @@ use crate::dice::Dice;
 use crate::export::{Shared, Taken, answers, input, line};
 use crate::files::Files;
 use crate::forge::put_state;
-use crate::operator::{Form, Next, Operator, OwnLog, Takes, TestKeys, put_next_right};
+use crate::registrar::{Form, Next, OwnLog, Registrar, Takes, TestKeys, put_next_right};
 use crate::stranger::change;
 use crate::{first_coin, regtest_rules};
 
-/// The turns of one operator, and the most copies that a look at its logs gives.
+/// The turns of one registrar, and the most copies that a look at its logs gives.
 const TURNS: u32 = 26;
 const COPIES: u32 = 7;
 /// The last names of the list are false for every root, and some others for a root with a small range of lengths.
@@ -71,7 +71,7 @@ enum Behind {
 
 struct Play<'a, W> {
     dice: Dice,
-    operator: Operator,
+    registrar: Registrar,
     /// Each log as it was before its first operation.
     empty: HashMap<ContractId, OwnLog>,
     /// The log that goes on.
@@ -90,7 +90,7 @@ struct Play<'a, W> {
     strange: Vec<Transaction>,
     /// Files from before a reorganization, and files with operations that nobody sent.
     old: Vec<Files>,
-    /// The blocks with transactions of the operator.
+    /// The blocks with transactions of the registrar.
     blocks: Vec<(u32, Vec<Transaction>)>,
     sales: Vec<(String, FirstCoin)>,
     /// The names and the maximum term at the last look.
@@ -112,20 +112,20 @@ struct Play<'a, W> {
     counts: &'a mut Counts,
 }
 
-/// Plays one operator and writes a line for each copy. Gives the names that two copies give to two tokens.
+/// Plays one registrar and writes a line for each copy. Gives the names that two copies give to two tokens.
 pub fn play(seed: u64, number: u64, out: &mut impl Write, counts: &mut Counts) -> io::Result<Vec<String>> {
     let start = crate::hash(seed ^ number.rotate_left(32));
     let mut dice = Dice(u64::from_le_bytes(std::array::from_fn(|n| start[n])));
     let (smallest_label, largest_label) = dice.pick(&[(1, 63), (1, 63), (2, 63), (1, 8), (3, 59)]);
     let grace = Limits { first: 4 + dice.below(12), ..regtest_rules(1).grace };
     let rules = Rules { smallest_label, largest_label, grace, ..regtest_rules(1 + dice.below(4) as u8) };
-    let mut operator = Operator::new(rules, 1_000 + dice.below(2_000));
-    operator.signs = dice.one_in(8);
-    let live = operator.root();
+    let mut registrar = Registrar::new(rules, 1_000 + dice.below(2_000));
+    registrar.signs = dice.one_in(8);
+    let live = registrar.root();
     let mut play = Play {
         dice,
-        empty: HashMap::from([(live, operator.log().clone())]),
-        operator,
+        empty: HashMap::from([(live, registrar.log().clone())]),
+        registrar,
         live,
         links: vec![],
         is_over: false,
@@ -156,8 +156,8 @@ pub fn play(seed: u64, number: u64, out: &mut impl Write, counts: &mut Counts) -
 
 impl<W: Write> Play<'_, W> {
     fn run(&mut self) -> io::Result<()> {
-        self.counts.add("operators");
-        // some operators have more waiting appends or more blocks than a reader looks at
+        self.counts.add("registrars");
+        // some registrars have more waiting appends or more blocks than a reader looks at
         let (crowd, flood) = (self.dice.below(12 * TURNS), self.dice.below(20 * TURNS));
         let mut over = 0;
         for turn in 0..TURNS {
@@ -186,7 +186,7 @@ impl<W: Write> Play<'_, W> {
     // The chain.
 
     fn height(&self) -> u32 {
-        self.operator.chain.height()
+        self.registrar.chain.height()
     }
 
     fn new_state(&mut self) -> u64 {
@@ -196,7 +196,7 @@ impl<W: Write> Play<'_, W> {
 
     fn mine_to(&mut self, height: u32) {
         if height > self.height() {
-            self.operator.chain.mine_to(height);
+            self.registrar.chain.mine_to(height);
             self.state = self.new_state();
         }
     }
@@ -211,17 +211,17 @@ impl<W: Write> Play<'_, W> {
         self.mine_to(self.height() + blocks);
     }
 
-    /// Every transaction of the operator.
+    /// Every transaction of the registrar.
     fn own(&self) -> impl Iterator<Item = &Transaction> {
-        let bundles = self.operator.logs.iter().flat_map(|log| &log.bundles).map(|witness| &witness.tx);
-        bundles.chain(&self.operator.others).chain(&self.hidden)
+        let bundles = self.registrar.logs.iter().flat_map(|log| &log.bundles).map(|witness| &witness.tx);
+        bundles.chain(&self.registrar.others).chain(&self.hidden)
     }
 
     /// Mostly a block with all waiting transactions.
     fn block(&mut self) {
         let height = self.height();
         for (at, tx) in std::mem::take(&mut self.later) {
-            if at <= height && self.operator.chain.send(&tx).is_ok() {
+            if at <= height && self.registrar.chain.send(&tx).is_ok() {
                 self.is_late = true;
             } else if height < at + 9 {
                 self.later.push((at, tx));
@@ -229,21 +229,21 @@ impl<W: Write> Play<'_, W> {
         }
         // the transactions of other people stand in front of them or behind them
         for _ in 0..if self.dice.one_in(3) { 1 + self.dice.below(3) } else { 0 } {
-            let coin = self.operator.coin(ScriptBuf::new());
-            let tx = self.operator.pay(&[coin], &ScriptBuf::new());
-            self.operator.others.pop();
-            self.operator.send(&tx);
+            let coin = self.registrar.coin(ScriptBuf::new());
+            let tx = self.registrar.pay(&[coin], &ScriptBuf::new());
+            self.registrar.others.pop();
+            self.registrar.send(&tx);
             self.strange.push(tx);
         }
         if self.dice.one_in(5) {
             return;
         }
-        let in_no_block = |tx: &&Transaction| self.operator.chain.place(&tx.compute_txid()).is_none();
+        let in_no_block = |tx: &&Transaction| self.registrar.chain.place(&tx.compute_txid()).is_none();
         let new: Vec<_> = self.own().filter(in_no_block).cloned().collect();
-        let height = self.operator.chain.mine();
+        let height = self.registrar.chain.mine();
         self.state = self.new_state();
         let new: Vec<_> =
-            new.into_iter().filter(|tx| self.operator.chain.place(&tx.compute_txid()).is_some()).collect();
+            new.into_iter().filter(|tx| self.registrar.chain.place(&tx.compute_txid()).is_some()).collect();
         if !new.is_empty() {
             self.blocks.push((height, new));
         }
@@ -258,10 +258,10 @@ impl<W: Write> Play<'_, W> {
         let Some(from) = self.blocks.get(last).map(|(at, _)| *at).filter(|from| from + 7 > height) else { return };
         self.keep_files();
         let removed = self.blocks.split_off(last);
-        self.operator.chain.remove(from);
-        self.operator.chain.forget();
+        self.registrar.chain.remove(from);
+        self.registrar.chain.forget();
         self.state = self.new_state();
-        let is_deep = height + 1 - from >= self.operator.rules.depth.into();
+        let is_deep = height + 1 - from >= self.registrar.rules.depth.into();
         self.counts.add(if is_deep { "deep reorganization" } else { "reorganization" });
         if self.dice.one_in(2) {
             // new blocks take the same transactions
@@ -276,36 +276,36 @@ impl<W: Write> Play<'_, W> {
         self.mine_to(from + more);
     }
 
-    // The operator.
+    // The registrar.
 
     fn log(&self, id: ContractId) -> &OwnLog {
-        self.operator.logs.iter().find(|log| log.id() == id).expect("a log of the operator")
+        self.registrar.logs.iter().find(|log| log.id() == id).expect("a log of the registrar")
     }
 
     fn log_mut(&mut self, id: ContractId) -> &mut OwnLog {
-        self.operator.logs.iter_mut().find(|log| log.id() == id).expect("a log of the operator")
+        self.registrar.logs.iter_mut().find(|log| log.id() == id).expect("a log of the registrar")
     }
 
     fn keep_files(&mut self) {
-        self.old.push(self.operator.files());
+        self.old.push(self.registrar.files());
         let first = self.old.len().saturating_sub(4);
         self.old.drain(..first);
     }
 
-    /// The operator goes on from the operations that the chain has or will have.
+    /// The registrar goes on from the operations that the chain has or will have.
     fn recover(&mut self) {
         let later: Vec<_> = self.later.iter().map(|(_, tx)| tx.compute_txid()).collect();
-        let chain = &self.operator.chain;
+        let chain = &self.registrar.chain;
         let has = |id: &Txid| later.contains(id) || chain.has(id);
         let has_tx = |tx: &Transaction| has(&tx.compute_txid());
         self.hidden.retain(has_tx);
-        self.operator.others.retain(has_tx);
+        self.registrar.others.retain(has_tx);
         self.links.retain(|(_, tx, _)| has(tx));
-        for log in &mut self.operator.logs {
+        for log in &mut self.registrar.logs {
             let bundles = std::mem::replace(log, self.empty[&log.id()].clone()).bundles;
             bundles.into_iter().filter(|witness| has_tx(&witness.tx)).for_each(|witness| log.take(witness));
         }
-        self.live = self.operator.root();
+        self.live = self.registrar.root();
         self.follow_links();
         self.follow();
     }
@@ -324,7 +324,7 @@ impl<W: Write> Play<'_, W> {
             let coin = self.log(self.live).log_coin;
             let spends = |tx: &&Transaction| tx.input.iter().any(|input| input.previous_output == coin);
             let pays = |tx: &&Transaction| tx.output.get(1).is_some_and(|output| output.script_pubkey == address);
-            let is_next = |tx: &&Transaction| self.operator.chain.has(&tx.compute_txid());
+            let is_next = |tx: &&Transaction| self.registrar.chain.has(&tx.compute_txid());
             let next = self.own().filter(spends).filter(pays).find(is_next).map(Transaction::compute_txid);
             let Some(next) = next else { return };
             self.log_mut(self.live).log_coin = OutPoint::new(next, 1);
@@ -339,7 +339,7 @@ impl<W: Write> Play<'_, W> {
             let mut known = witness.bundle.known_transitions.iter();
             pays_other(&witness.tx) && known.any(|known| known.transition.transition_type == APPEND)
         });
-        if bad || !self.operator.chain.lives(&coins.0) {
+        if bad || !self.registrar.chain.lives(&coins.0) {
             Behind::Payment
         } else if coins.0 != coins.1 {
             Behind::Unreadable
@@ -356,15 +356,15 @@ impl<W: Write> Play<'_, W> {
                 once.push(*coin)
             }
         });
-        self.operator.commit(operations, &once, to, form)
+        self.registrar.commit(operations, &once, to, form)
     }
 
-    /// Sends the transaction. False: nobody has it, and the operator goes on without it.
+    /// Sends the transaction. False: nobody has it, and the registrar goes on without it.
     fn send(&mut self, tx: &Transaction) -> bool {
         if self.dice.one_in(16) {
             self.counts.add("operation that nobody sent");
             self.keep_files();
-        } else if self.operator.chain.send(tx).is_ok() {
+        } else if self.registrar.chain.send(tx).is_ok() {
             return true;
         }
         self.recover();
@@ -373,7 +373,7 @@ impl<W: Write> Play<'_, W> {
 
     fn turn(&mut self) {
         let own = self.log(self.live);
-        let has_link_right = own.rights.link.is_some() && self.operator.chain.lives(&own.link_coin);
+        let has_link_right = own.rights.link.is_some() && self.registrar.chain.lives(&own.link_coin);
         let behind = self.behind();
         // no link can repair this log
         self.is_over = behind != Behind::Nothing && !has_link_right;
@@ -385,7 +385,7 @@ impl<W: Write> Play<'_, W> {
                 17..20 if has_link_right => self.move_link(),
                 20 => {
                     self.keep_files();
-                    self.operator.chain.forget();
+                    self.registrar.chain.forget();
                     self.recover();
                 }
                 21 => {}
@@ -406,11 +406,11 @@ impl<W: Write> Play<'_, W> {
     fn new_log(&mut self, can_follow: bool) -> ContractId {
         if self.dice.one_in(2) {
             let byte = 10 + 6 * self.dice.below(30) as u8;
-            self.operator.keys = TestKeys::new([byte, byte + 1, byte + 2], [byte + 3, byte + 4, byte + 5]);
+            self.registrar.keys = TestKeys::new([byte, byte + 1, byte + 2], [byte + 3, byte + 4, byte + 5]);
         }
-        let rules = self.operator.rules;
+        let rules = self.registrar.rules;
         let kind = if can_follow { 9 } else { self.dice.below(4) };
-        let mut log = self.operator.new_log(&match kind {
+        let mut log = self.registrar.new_log(&match kind {
             0 => Rules { rule_set: [0x12; 32], ..rules },
             1 => Rules { term: Limits { first: rules.term.first + 1, ..rules.term }, ..rules },
             _ => rules,
@@ -423,14 +423,14 @@ impl<W: Write> Play<'_, W> {
         log = OwnLog::of(log.genesis, log.keys, log.log_coin, log.link_coin);
         let id = log.id();
         self.empty.insert(id, log.clone());
-        self.operator.logs.push(log);
+        self.registrar.logs.push(log);
         id
     }
 
     // The entries.
 
     fn token(&mut self, label: &str, first: &FirstCoin) -> [u8; 32] {
-        let root = self.operator.root().to_byte_array();
+        let root = self.registrar.root().to_byte_array();
         let token = || token_genesis(&root, crate::NETWORK, label, first).map(|genesis| genesis.contract_id());
         let place = self.tokens.entry((label.to_owned(), *first));
         *place.or_insert_with(|| token().map_or([7; 32], |id| id.to_byte_array()))
@@ -591,7 +591,7 @@ impl<W: Write> Play<'_, W> {
         }
         match self.dice.below(60) {
             0 => form.next = Next::Own(0),
-            1 => form.next = Next::Coin(self.operator.coin(ScriptBuf::new())),
+            1 => form.next = Next::Coin(self.registrar.coin(ScriptBuf::new())),
             2 => form.to = Some(ScriptBuf::new()),
             _ => {}
         }
@@ -608,7 +608,7 @@ impl<W: Write> Play<'_, W> {
         if self.send(&tx) && self.dice.one_in(14) {
             self.counts.add("append that nobody can read");
             self.log_mut(log).bundles.pop();
-            let of = if self.dice.one_in(4) { &mut self.hidden } else { &mut self.operator.others };
+            let of = if self.dice.one_in(4) { &mut self.hidden } else { &mut self.registrar.others };
             of.push(tx);
             self.recover();
         }
@@ -618,7 +618,7 @@ impl<W: Write> Play<'_, W> {
     fn pay(&mut self) {
         let own = self.log(self.live);
         let (coin, address, other) = (own.log_coin, own.address(), ScriptBuf::new());
-        if !self.operator.chain.lives(&coin) {
+        if !self.registrar.chain.lives(&coin) {
             return;
         }
         let looks_like_an_append = self.dice.one_in(4);
@@ -639,20 +639,20 @@ impl<W: Write> Play<'_, W> {
                 let input = vec![TxIn { previous_output: coin, ..Default::default() }];
                 let tx = Transaction { version: Version::TWO, lock_time: LockTime::ZERO, input, output: vec![output] };
                 assert_eq!(tx.base_size(), 64);
-                self.operator.others.push(tx.clone());
+                self.registrar.others.push(tx.clone());
                 tx
             }
-            _ => self.operator.pay(&[coin], to),
+            _ => self.registrar.pay(&[coin], to),
         };
         self.counts.add(if looks_like_an_append { "payment to the log address" } else { "wrong payment" });
-        if self.send(&tx) && self.operator.others.last() == Some(&tx) && self.dice.one_in(6) {
-            self.hidden.extend(self.operator.others.pop());
+        if self.send(&tx) && self.registrar.others.last() == Some(&tx) && self.dice.one_in(6) {
+            self.hidden.extend(self.registrar.others.pop());
         }
     }
 
     /// Moves the link right of the live log.
     fn move_link(&mut self) {
-        let to = self.dice.one_in(2).then(|| self.operator.link_coin());
+        let to = self.dice.one_in(2).then(|| self.registrar.link_coin());
         let own = self.log(self.live);
         let (id, address, log_coin, link_coin) = (own.id(), own.address(), own.log_coin, own.link_coin);
         let link_address = own.keys.public().link_address();
@@ -663,7 +663,7 @@ impl<W: Write> Play<'_, W> {
                 // beside an append
                 let entries = self.entries();
                 let append = self.log(id).operation(&Step::Append(&entries));
-                let form = Form { lock: Some(self.operator.lock()), ..Form::default() };
+                let form = Form { lock: Some(self.registrar.lock()), ..Form::default() };
                 let operations = if self.dice.one_in(2) { vec![moved, append] } else { vec![append, moved] };
                 let tx = self.commit(operations, &[link_coin, log_coin], &address, &form);
                 self.send(&tx);
@@ -735,10 +735,10 @@ impl<W: Write> Play<'_, W> {
         let can_follow = !self.dice.one_in(10);
         let next = match self.dice.below(4) {
             0 if !can_follow => ContractId::from_byte_array(self.dice.bytes()),
-            1 if !can_follow => self.dice.pick(&self.operator.logs).id(),
+            1 if !can_follow => self.dice.pick(&self.registrar.logs).id(),
             _ => self.new_log(can_follow),
         };
-        let is_new = self.operator.logs.last().is_some_and(|log| log.id() == next) && next != self.live;
+        let is_new = self.registrar.logs.last().is_some_and(|log| log.id() == next) && next != self.live;
         if is_new && self.dice.one_in(4) {
             self.counts.add("append in front of the link");
             self.append(next, None);
@@ -758,7 +758,7 @@ impl<W: Write> Play<'_, W> {
         let mut operations = vec![];
         let mut moved_to = None;
         if self.dice.one_in(8) {
-            let coin = self.operator.link_coin();
+            let coin = self.registrar.link_coin();
             let moved = own.operation(&Step::Move(Some(coin)));
             (rights, moved_to) = (rights.after(&moved), Some(coin));
             operations.push(moved);
@@ -784,7 +784,7 @@ impl<W: Write> Play<'_, W> {
             let entries = self.entries();
             operations.push(next_log.operation(&Step::Append(&entries)));
             coins.push(next_log.right_coin);
-            form.lock = Some(self.operator.lock());
+            form.lock = Some(self.registrar.lock());
             self.counts.add("link and append in one transaction");
         }
         let pays_the_log = self.dice.one_in(12);
@@ -805,7 +805,7 @@ impl<W: Write> Play<'_, W> {
         }
         if takes == Takes::Nothing && behind == Behind::Nothing && !self.dice.one_in(3) {
             // the payment that ends the log comes behind the link
-            let payment = self.operator.pay(&[own.log_coin], &ScriptBuf::new());
+            let payment = self.registrar.pay(&[own.log_coin], &ScriptBuf::new());
             self.later.push((self.height() + 1 + self.dice.below(6), payment));
             self.counts.add("payment behind the link");
             has_effect = true;
@@ -827,18 +827,18 @@ impl<W: Write> Play<'_, W> {
         if self.is_over || self.behind() != Behind::Nothing {
             return Ok(());
         }
-        self.counts.add("operator with many waiting appends");
+        self.counts.add("registrar with many waiting appends");
         for _ in 0..MAX_WAITING as u32 - 3 + self.dice.below(8) {
             let label = self.label();
             let entry = write_entry(&[self.sale(&label)]).expect("one line");
             let own = self.log(self.live);
             let (address, coin) = (own.address(), own.right_coin);
             let operation = own.operation(&Step::Append(&[entry]));
-            let form = Form { lock: Some(self.operator.lock()), ..Form::default() };
+            let form = Form { lock: Some(self.registrar.lock()), ..Form::default() };
             let tx = self.commit(vec![operation], &[coin], &address, &form);
-            self.operator.send(&tx);
+            self.registrar.send(&tx);
         }
-        let (files, chain) = (self.operator.files(), self.operator.chain.clone());
+        let (files, chain) = (self.registrar.files(), self.registrar.chain.clone());
         self.read(&files, &chain, self.state, "many waiting appends")?;
         // the reader looks at the first ones only, also if a file ends there
         let mut cut = files.clone();
@@ -854,13 +854,13 @@ impl<W: Write> Play<'_, W> {
     /// Block proofs at about so many heights as a reader looks at.
     fn many_heights(&mut self) -> io::Result<()> {
         let Some(tx) = self.strange.last().cloned() else { return Ok(()) };
-        self.counts.add("operator with many heights");
+        self.counts.add("registrar with many heights");
         let base = self.height();
         for _ in 0..4 {
-            let mut files = self.operator.files();
+            let mut files = self.registrar.files();
             let count = MAX_HEIGHTS as u32 - 5 + self.dice.below(7);
             // some of the heights can have less than the confirmation depth
-            let (state, mut chain) = (self.new_state(), self.operator.chain.clone());
+            let (state, mut chain) = (self.new_state(), self.registrar.chain.clone());
             chain.mine_to(base + count + self.dice.pick(&[0, 1, 2, 50]));
             files.others.extend((1..=count).map(|n| {
                 let block_height = (base + n).try_into().expect("a height");
@@ -873,8 +873,8 @@ impl<W: Write> Play<'_, W> {
 
     /// Some copies of the logs at the present state of the chain, at an older one and at one with more empty blocks.
     fn look(&mut self) -> io::Result<()> {
-        let files = self.operator.files();
-        let chain = self.operator.chain.clone();
+        let files = self.registrar.files();
+        let chain = self.registrar.chain.clone();
         chain.asked();
         let names = self.read(&files, &chain, self.state, "all files")?;
         self.term = names.later.term;
@@ -928,7 +928,7 @@ impl<W: Write> Play<'_, W> {
         }
         self.counts.add("copies");
         let height = chain.height();
-        let name = format!("operator {} copy {} state {state} height {height}: {what}", self.number, self.copies);
+        let name = format!("registrar {} copy {} state {state} height {height}: {what}", self.number, self.copies);
         for label in names.now.names.keys() {
             let Says::Held(held) = names.says(label) else { continue };
             let label = String::from_utf8(label.clone()).expect("a good label");

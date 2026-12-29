@@ -1,4 +1,4 @@
-//! Buys and renews names at their operator, passes them on, holds their tokens with rgb-lib, and signs their records.
+//! Buys and renews names at their registrar, passes them on, holds their tokens with rgb-lib, and signs their records.
 //!
 //! [`Wallet::advance`] takes every open work one step further by the present state of the chain. Everything that a
 //! later call needs is on the disk before a transaction is sent, so a start after a stop is the same call.
@@ -9,11 +9,11 @@ mod buy;
 pub mod error;
 mod holding;
 mod names;
+pub mod nameserver;
 pub mod offer;
 pub mod order;
 pub mod payment_proof;
 mod payments;
-pub mod publisher;
 mod record;
 pub mod report;
 mod restore;
@@ -27,8 +27,8 @@ pub mod wallet;
 pub use assets::{Asset, ReceiveRequest, SendRequest, SentAsset};
 pub use buy::{Kind, OrderRequest, OrderStatus};
 pub use error::WalletError;
-pub use names::PUBLISHERS;
-pub use publisher::{FolderPublisher, HttpPublisher, Publisher, PublisherError, PublisherStatus, Roots};
+pub use names::NAMESERVERS;
+pub use nameserver::{FolderNameserver, HttpNameserver, Nameserver, NameserverError, NameserverStatus, Roots};
 pub use record::{MAX_INVOICE_LIFE, MIN_INVOICE_LIFE, PublishRequest, RecordStatus};
 pub use report::{Deed, End, Move, News, Pause, Report, Wait};
 pub use restore::RestoreOrder;

@@ -16,8 +16,8 @@ use crate::error::WalletError;
 use crate::store::Settings;
 use crate::wallet::{ONLY_OWNER, Wallet};
 
-/// A payment for a name needs the log from so many publishers.
-pub const PUBLISHERS: usize = 2;
+/// A payment for a name needs the log from so many nameservers.
+pub const NAMESERVERS: usize = 2;
 /// The folder with the logs.
 const LOGS: &str = "logs";
 /// The time for the start of an answer. The wallet is closed for other programs meanwhile.
@@ -28,7 +28,7 @@ const DEPTH: u64 = 6;
 /// The names by the best copy of the logs at the newest block.
 pub(crate) struct Fresh {
     pub names: Arc<Names>,
-    /// Why too few publishers answered for a payment.
+    /// Why too few nameservers answered for a payment.
     pub missing: Option<WalletError>,
 }
 
@@ -42,7 +42,7 @@ pub(crate) fn open(folder: &Path, settings: &Settings) -> Result<LogFiles, Walle
 }
 
 impl Wallet {
-    /// The names at the newest block. The wallet asks the publishers once for each block.
+    /// The names at the newest block. The wallet asks the nameservers once for each block.
     pub(crate) fn names(&mut self, now: u64) -> Result<Arc<Names>, WalletError> {
         let tip = self.tip(now)?.hash;
         match &self.names {
@@ -51,18 +51,18 @@ impl Wallet {
         }
     }
 
-    /// Asks each publisher for the logs and keeps the best copy.
+    /// Asks each nameserver for the logs and keeps the best copy.
     pub(crate) fn fresh_names(&mut self, now: u64) -> Result<Fresh, WalletError> {
         // the settings check the form of an address
-        let publishers = self.settings.publishers.iter().filter(|text| text.contains("://"));
-        let publishers: Vec<Address> = publishers.filter_map(|text| text.parse().ok()).collect();
-        if publishers.is_empty() && self.logs.log(self.logs.root()).is_none() {
+        let nameservers = self.settings.nameservers.iter().filter(|text| text.contains("://"));
+        let nameservers: Vec<Address> = nameservers.filter_map(|text| text.parse().ok()).collect();
+        if nameservers.is_empty() && self.logs.log(self.logs.root()).is_none() {
             return Err(WalletError::NoLogs);
         }
         let source = self.source()?;
         let tip = source.tip(now).map(|tip| tip.hash);
         let client = Client::default().answers_in(ANSWER);
-        let asked = client.newest_logs(&publishers, self.logs.clone(), &*source, None, &self.known, now);
+        let asked = client.newest_logs(&nameservers, self.logs.clone(), &*source, None, &self.known, now);
         let asked = asked.map_err(|e| WalletError::Logs(plain(&e.to_string())))?;
         if !asked.is_own {
             let folder = self.folder.join(LOGS);
@@ -73,7 +73,7 @@ impl Wallet {
         let names = Arc::new(asked.names);
         self.names = tip.ok().map(|tip| (tip, names.clone()));
         let silent = asked.silent.iter().map(|(address, why)| plain(&format!("; {address}: {why}"))).collect();
-        let missing = asked.answers < PUBLISHERS;
+        let missing = asked.answers < NAMESERVERS;
         let missing = missing.then_some(WalletError::FewLogs { answers: asked.answers, silent });
         Ok(Fresh { names, missing })
     }

@@ -13,7 +13,7 @@ use rgb_names::{bip322, label, uri};
 
 use crate::error::WalletError;
 use crate::holding::{Signing, signed};
-use crate::publisher::{Publisher, PublisherError};
+use crate::nameserver::{Nameserver, NameserverError};
 use crate::report::{Deed, End, News, Wait};
 use crate::rgb::{PAYMENTS, ReceiveOrder, Target};
 use crate::store::{Invoice, Record, RecordOrder};
@@ -30,24 +30,24 @@ const DELEGATION_LIFE: u64 = 365 * DAY;
 const DELEGATION_INVOICES: u64 = 48;
 /// The wallet signs a new record when this part of the life of the invoice is left, or this part of its payments.
 const LAST_PART: u64 = 4;
-/// The time between two looks at the publishers of a complete record, in seconds.
+/// The time between two looks at the nameservers of a complete record, in seconds.
 const LOOK_PAUSE: u64 = HOUR;
-/// The same while a publisher does not keep the record.
+/// The same while a nameserver does not keep the record.
 const SEND_PAUSE: u64 = 60;
 /// The expiry of a record that ends the earlier ones. No clock is before it.
 const WITHDRAWN: u64 = 0;
-/// The longest time that a new record waits for a publisher without an answer, in seconds.
+/// The longest time that a new record waits for a nameserver without an answer, in seconds.
 const SILENCE: u64 = DAY;
 /// The same as a part of the life of the invoice, so that the new record comes before the end of the old one.
 const SILENT_PART: u64 = 8;
-/// The time between two questions to a publisher that serves another root, in seconds.
+/// The time between two questions to a nameserver that serves another root, in seconds.
 const OTHER_ROOT_PAUSE: u64 = DAY;
-/// The time that the answers of one publisher for one name can take without a rest after them.
+/// The time that the answers of one nameserver for one name can take without a rest after them.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// The shortest rest in seconds, and the least number of times that it is longer than the answers were.
 const REST: u64 = 5 * 60;
 const REST_TIMES: u64 = 5;
-/// After this time for the publishers of some names, the others wait for the next call of [`Wallet::advance`].
+/// After this time for the nameservers of some names, the others wait for the next call of [`Wallet::advance`].
 const ROUND: Duration = Duration::from_secs(30);
 
 /// The record that the user wants.
@@ -72,33 +72,33 @@ pub struct RecordStatus {
     /// The wallet keeps the record published.
     pub live: bool,
     pub kept_by: Vec<String>,
-    /// The publishers that do not keep the last texts yet.
+    /// The nameservers that do not keep the last texts yet.
     pub missing: Vec<String>,
     pub end: Option<String>,
 }
 
-/// The texts of a name from every publisher, and those that gave no answer.
+/// The texts of a name from every nameserver, and those that gave no answer.
 #[derive(Default)]
 struct Look {
     texts: Vec<(String, Vec<String>)>,
-    silent: Vec<(String, PublisherError)>,
+    silent: Vec<(String, NameserverError)>,
 }
 
-/// The time that the publishers have taken. The wallet is closed for other programs meanwhile.
+/// The time that the nameservers have taken. The wallet is closed for other programs meanwhile.
 #[derive(Default)]
 pub(crate) struct Asked {
-    /// The time of each publisher for the present name.
+    /// The time of each nameserver for the present name.
     name: BTreeMap<String, Duration>,
     /// The time of all of them in one call of [`Wallet::advance`].
     round: Duration,
 }
 
 impl Asked {
-    fn ask<T>(&mut self, publisher: &dyn Publisher, question: impl FnOnce(&dyn Publisher) -> T) -> T {
+    fn ask<T>(&mut self, nameserver: &dyn Nameserver, question: impl FnOnce(&dyn Nameserver) -> T) -> T {
         let start = Instant::now();
-        let answer = question(publisher);
+        let answer = question(nameserver);
         let time = start.elapsed();
-        *self.name.entry(publisher.address().to_owned()).or_default() += time;
+        *self.name.entry(nameserver.address().to_owned()).or_default() += time;
         self.round += time;
         answer
     }
@@ -111,7 +111,7 @@ impl Look {
 
     fn silent(&self) -> impl Iterator<Item = News> {
         let silent = self.silent.iter().cloned();
-        silent.map(|(address, why)| News::Waits(Wait::Publisher { address, why }))
+        silent.map(|(address, why)| News::Waits(Wait::Nameserver { address, why }))
     }
 }
 
@@ -129,8 +129,8 @@ impl Record {
         delegations.map(|delegation| delegation.expires).max().unwrap_or(0)
     }
 
-    /// True if a publisher without an answer can still give one that a new record needs. A withdrawal is urgent.
-    fn awaits_publishers(&self, now: u64) -> bool {
+    /// True if a nameserver without an answer can still give one that a new record needs. A withdrawal is urgent.
+    fn awaits_nameservers(&self, now: u64) -> bool {
         let patience = SILENCE.min(self.valid / SILENT_PART);
         self.live && self.silent.values().any(|since| now < since.saturating_add(patience))
     }
@@ -170,8 +170,8 @@ impl Wallet {
     }
 
     fn order_record(&mut self, name: &str, now: u64, order: impl FnOnce(&mut Record)) -> Result<(), WalletError> {
-        if self.publishers.is_empty() {
-            return Err(WalletError::NoPublisher);
+        if self.nameservers.is_empty() {
+            return Err(WalletError::NoNameserver);
         }
         if label::has_alias_form(name) {
             self.alias_index(name)?;
@@ -195,7 +195,7 @@ impl Wallet {
         let told = |record: &Record| record.live || record.end.is_some() || !record.texts.is_empty();
         let records = self.state.records.iter().filter(|(_, record)| told(record));
         let status = |(name, record): (&String, &Record)| {
-            let addresses = self.publishers_of(record);
+            let addresses = self.nameservers_of(record);
             RecordStatus {
                 name: name.clone(),
                 signed: record.present().map(|record| (record.seq, record.expires)),
@@ -208,14 +208,14 @@ impl Wallet {
         records.map(status).collect()
     }
 
-    /// The publishers that can keep the record.
-    fn publishers_of(&self, record: &Record) -> BTreeSet<String> {
-        let addresses = self.publishers.iter().map(|publisher| publisher.address().to_owned());
+    /// The nameservers that can keep the record.
+    fn nameservers_of(&self, record: &Record) -> BTreeSet<String> {
+        let addresses = self.nameservers.iter().map(|nameserver| nameserver.address().to_owned());
         addresses.filter(|address| !record.other_root.contains_key(address)).collect()
     }
 
-    /// Lets each publisher rest that was slow for the last name, so that other programs can open the wallet.
-    pub(crate) fn rest_publishers(&mut self, now: u64) -> Result<(), WalletError> {
+    /// Lets each nameserver rest that was slow for the last name, so that other programs can open the wallet.
+    pub(crate) fn rest_nameservers(&mut self, now: u64) -> Result<(), WalletError> {
         let slow = std::mem::take(&mut self.asked.name).into_iter().filter(|(_, time)| *time >= PATIENCE);
         let rest = |time: Duration| now.saturating_add(time.as_secs().saturating_mul(REST_TIMES).max(REST));
         self.change(|state| {
@@ -224,7 +224,7 @@ impl Wallet {
         })
     }
 
-    /// Signs a new record if one is ordered or needed, and sends the last texts to each publisher without them.
+    /// Signs a new record if one is ordered or needed, and sends the last texts to each nameserver without them.
     pub(crate) fn advance_record(&mut self, name: &str, now: u64) -> Result<Vec<News>, WalletError> {
         self.forget_invoices(name, now)?;
         let Some(record) = self.state.records.get(name).cloned() else {
@@ -233,10 +233,10 @@ impl Wallet {
         if record.order.is_none() && !record.live && record.texts.is_empty() {
             return Ok(vec![]);
         }
-        if self.publishers.is_empty() && (record.live || record.order.is_some()) {
-            return Err(WalletError::NoPublisher);
+        if self.nameservers.is_empty() && (record.live || record.order.is_some()) {
+            return Err(WalletError::NoNameserver);
         }
-        let complete = self.publishers_of(&record).is_subset(&record.kept_by);
+        let complete = self.nameservers_of(&record).is_subset(&record.kept_by);
         let worn = record.live && self.is_worn(&record, now)?;
         let due = record.order.is_some() || worn;
         let pause = if complete { LOOK_PAUSE } else { SEND_PAUSE };
@@ -266,7 +266,7 @@ impl Wallet {
         if self.asked.round >= ROUND {
             return Ok(vec![News::Waits(Wait::Round)]);
         }
-        let look = self.look_at_publishers(name, &record, now);
+        let look = self.look_at_nameservers(name, &record, now);
         self.change_record(name, |record| {
             let since = |address: &String| record.silent.get(address).copied().unwrap_or(now);
             record.silent = look.silent.iter().map(|(address, _)| (address.clone(), since(address))).collect();
@@ -278,8 +278,8 @@ impl Wallet {
         }
         let mut news = vec![];
         if due || rank == Place::Beaten {
-            // the number of the next text follows from the texts of every publisher
-            if self.state.records.get(name).is_some_and(|record| record.awaits_publishers(now)) {
+            // the number of the next text follows from the texts of every nameserver
+            if self.state.records.get(name).is_some_and(|record| record.awaits_nameservers(now)) {
                 return Ok(look.silent().collect());
             }
             match self.sign_record(name, &signing.context, &look, worn, now)? {
@@ -288,7 +288,7 @@ impl Wallet {
             }
         }
         let refusals = self.send_texts(&signing, &look, now)?;
-        // a record that no publisher keeps is not published
+        // a record that no nameserver keeps is not published
         let kept = self.state.records.get(name).is_some_and(|record| !record.kept_by.is_empty());
         news.retain(|_| kept);
         news.extend(refusals.into_iter().chain(look.silent()));
@@ -322,31 +322,31 @@ impl Wallet {
         let Some(record) = self.state.records.get(name) else {
             return vec![];
         };
-        let missing: Vec<String> = self.publishers_of(record).difference(&record.kept_by).cloned().collect();
+        let missing: Vec<String> = self.nameservers_of(record).difference(&record.kept_by).cloned().collect();
         if !missing.is_empty() {
-            return vec![News::Waits(Wait::Publishers(missing))];
+            return vec![News::Waits(Wait::Nameservers(missing))];
         }
         if record.kept_by.is_empty() {
-            let why = || PublisherError::OtherRoot;
-            let refusal = |address: &String| News::Waits(Wait::Publisher { address: address.clone(), why: why() });
+            let why = || NameserverError::OtherRoot;
+            let refusal = |address: &String| News::Waits(Wait::Nameserver { address: address.clone(), why: why() });
             return record.other_root.keys().map(refusal).collect();
         }
         let live = record.present().filter(|_| record.live);
         live.map(|Statement { seq, expires, .. }| News::Waits(Wait::Record { seq, expires })).into_iter().collect()
     }
 
-    fn look_at_publishers(&mut self, name: &str, record: &Record, now: u64) -> Look {
+    fn look_at_nameservers(&mut self, name: &str, record: &Record, now: u64) -> Look {
         let mut look = Look::default();
-        for publisher in &self.publishers {
-            let address = publisher.address().to_owned();
+        for nameserver in &self.nameservers {
+            let address = nameserver.address().to_owned();
             let asked = record.other_root.get(&address);
             if asked.is_some_and(|asked| now < asked.saturating_add(OTHER_ROOT_PAUSE)) {
                 continue;
             }
             let rest = self.state.resting.get(&address).filter(|end| now < **end);
             let texts = match rest {
-                Some(end) => Err(PublisherError::Rests(UnixTime((*end).into()))),
-                None => self.asked.ask(&**publisher, |publisher| publisher.texts(name)),
+                Some(end) => Err(NameserverError::Rests(UnixTime((*end).into()))),
+                None => self.asked.ask(&**nameserver, |nameserver| nameserver.texts(name)),
             };
             match texts {
                 Ok(texts) => look.texts.push((address, texts)),
@@ -379,7 +379,7 @@ impl Wallet {
         // the withdrawal has the URI of a record that it ends, which a new delegation of this wallet can hide already
         let ended = record.present().or_else(|| winner(context, &published, now));
         if withdraws && ended.is_none() {
-            // a silent publisher can have the record
+            // a silent nameserver can have the record
             return look.silent().next().map_or_else(|| self.end_record(name, End::NoRecord), Ok);
         }
 
@@ -424,7 +424,7 @@ impl Wallet {
         Ok(News::Did(if withdraws { Deed::Withdrawn { seq } } else { Deed::Published { seq, expires } }))
     }
 
-    /// The next text by the texts of this wallet and of the publishers. A delegation that ends before `until` is too
+    /// The next text by the texts of this wallet and of the nameservers. A delegation that ends before `until` is too
     /// old for it, and with `fresh` each one is.
     fn next(
         &self,
@@ -505,7 +505,7 @@ impl Wallet {
         Ok(News::Ended(end))
     }
 
-    /// Sends the proof with the present texts to each publisher that answers and does not have them. Gives the reasons
+    /// Sends the proof with the present texts to each nameserver that answers and does not have them. Gives the reasons
     /// of those that do not keep them.
     fn send_texts(&mut self, signing: &Signing, look: &Look, now: u64) -> Result<Vec<News>, WalletError> {
         let name = signing.context.name();
@@ -519,15 +519,16 @@ impl Wallet {
             if proof.is_none() {
                 proof = Some(self.proof_of(signing, now)?);
             }
-            let publisher = self.publishers.iter().find(|publisher| publisher.address() == address);
-            let sent = publisher.zip(proof.as_ref());
-            let sent = sent.map(|(publisher, proof)| self.asked.ask(&**publisher, |publisher| publisher.send(proof)));
+            let nameserver = self.nameservers.iter().find(|nameserver| nameserver.address() == address);
+            let sent = nameserver.zip(proof.as_ref());
+            let sent =
+                sent.map(|(nameserver, proof)| self.asked.ask(&**nameserver, |nameserver| nameserver.send(proof)));
             kept.push((address, sent == Some(Ok(()))));
             if let Some(Err(why)) = sent {
-                if why == PublisherError::OtherRoot {
+                if why == NameserverError::OtherRoot {
                     other_root.push((address.clone(), now));
                 }
-                refusals.push(News::Waits(Wait::Publisher { address: address.clone(), why }));
+                refusals.push(News::Waits(Wait::Nameserver { address: address.clone(), why }));
             }
         }
         self.change_record(name, |record| {
@@ -553,7 +554,7 @@ fn winner(context: &Context, texts: &[Signed], now: u64) -> Option<Statement> {
     records.max_by_key(|record| rank(record)).cloned()
 }
 
-/// The last record of this wallet among all texts of the publishers.
+/// The last record of this wallet among all texts of the nameservers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
     Counts,
@@ -567,7 +568,7 @@ fn place(context: &Context, record: &Record, look: &Look, complete: bool, now: u
     let texts = [signed(&record.texts), signed(&look.all())].concat();
     let foreign = context.delegation_in_force(&texts, now).map(Signed::encode);
     let foreign = foreign.filter(|delegation| !record.texts.contains(delegation));
-    // a publisher that kept the withdrawal got every other text after it
+    // a nameserver that kept the withdrawal got every other text after it
     let is_later = |delegation: &String| {
         let mut later = look.texts.iter().filter(|(address, _)| complete || record.kept_by.contains(address));
         later.any(|(_, texts)| texts.contains(delegation))

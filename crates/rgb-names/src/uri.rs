@@ -8,7 +8,7 @@ use std::str::FromStr;
 pub const SCHEME: &str = "bitcoin:?";
 /// The longest URI of a record.
 pub const MAX_URI: usize = 2048;
-/// The longest URI that a publisher takes.
+/// The longest URI that a nameserver takes.
 pub const MAX_PUBLISHED_URI: usize = 900;
 
 /// Every byte that is not unreserved in RFC 3986.

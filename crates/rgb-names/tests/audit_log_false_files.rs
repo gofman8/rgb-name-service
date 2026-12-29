@@ -8,7 +8,7 @@ use amplify::Wrapper;
 use rgb_names::audit_log::{Line, Log, LogError, file};
 use rgb_names_check::{equal, holds};
 use rgb_names_testkit::forge::accepted_by_rgb;
-use rgb_names_testkit::operator::{Form, Operator};
+use rgb_names_testkit::registrar::{Form, Registrar};
 use rgb_names_testkit::{Dice, Forger, NETWORK, RULE_SET, Takes, entry, hash, regtest_rules, sale};
 use rgbstd::containers::Transfer;
 
@@ -33,8 +33,8 @@ struct Count {
 }
 
 fn compare(seed: u64) -> Count {
-    let operator = Operator::new(regtest_rules(2), 100);
-    let (mut forger, mut count) = (Forger::new(operator.log().clone(), seed), Count::default());
+    let registrar = Registrar::new(regtest_rules(2), 100);
+    let (mut forger, mut count) = (Forger::new(registrar.log().clone(), seed), Count::default());
     for n in 0..FILES / THREADS {
         let file = forger.file();
         let (expected, (found, mut log)) = (accepted_by_rgb(&file), accepted(&file).unwrap());
@@ -135,15 +135,15 @@ fn change(bytes: &[u8], seed: u64) -> Read {
 
 #[test]
 fn changed_bytes_give_an_error_or_an_answer() {
-    let mut operator = Operator::new(regtest_rules(2), 100);
+    let mut registrar = Registrar::new(regtest_rules(2), 100);
     for n in 1..5 {
-        operator.append(&[entry(&[sale("alice", n, 150)]), entry(&[Line::Key(hash(n))])]);
+        registrar.append(&[entry(&[sale("alice", n, 150)]), entry(&[Line::Key(hash(n))])]);
     }
-    let coin = operator.link_coin();
-    let tx = operator.write_move(Some(coin), &Form::default());
-    operator.mine(&tx);
-    operator.link(Takes::Right);
-    let bytes = file::save(&operator.logs[0].file(&operator.chain)).unwrap();
+    let coin = registrar.link_coin();
+    let tx = registrar.write_move(Some(coin), &Form::default());
+    registrar.mine(&tx);
+    registrar.link(Takes::Right);
+    let bytes = file::save(&registrar.logs[0].file(&registrar.chain)).unwrap();
     assert_eq!(Log::read(NETWORK, &RULE_SET, &file::load(&bytes, bytes.len()).unwrap()).unwrap().txs().len(), 6);
 
     let seed = Dice::seed();

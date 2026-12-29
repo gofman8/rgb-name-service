@@ -1,4 +1,4 @@
-//! The full mode: the user has the root ID, gets the logs and the proof of the name from publishers, checks them with
+//! The full mode: the user has the root ID, gets the logs and the proof of the name from nameservers, checks them with
 //! an own source of Bitcoin data and compares the record that counts with the answer of the DNS.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -29,7 +29,7 @@ use crate::logs::{AskError, Asked, FetchError, id_text};
 const MAX_DOMAINS: u64 = 1 << 20;
 /// The most bytes of the proof of a free name, which has no consignment.
 pub const MAX_FREE_PROOF: usize = MAX_PROOF - MAX_CONSIGNMENT.div_ceil(3) * 4;
-/// The time for the start of an answer of a publisher, so that a silent one does not hold up the others.
+/// The time for the start of an answer of a nameserver, so that a silent one does not hold up the others.
 const ANSWER_LIMIT: Duration = Duration::from_secs(20);
 
 /// Opens the source of Bitcoin data that the user chose. Only a readable name needs it.
@@ -51,7 +51,7 @@ pub enum FileError {
     Address { domain: String, why: HttpError },
 }
 
-/// The publishers without a usable answer, and why. The text has no control characters.
+/// The nameservers without a usable answer, and why. The text has no control characters.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Faults(pub Vec<(Address, String)>);
 
@@ -87,7 +87,7 @@ pub enum FullError {
     Logs(#[from] LogFilesError),
     #[error("this network has no free root")]
     NoFreeRoot,
-    #[error("the domain {domain} does not say where its publisher is: {why}")]
+    #[error("the domain {domain} does not say where its nameserver is: {why}")]
     Document { domain: String, why: HttpError },
     /// Another computer sends the user to an address of this computer, or to one without encryption.
     #[error("the domain {0} names an interface that does not start with https:// or that is on this computer")]
@@ -118,18 +118,18 @@ fn sentence(says: &Says) -> &'static str {
         Says::Pending => "a sale or a renewal waits for its confirmations, ask again in some blocks",
         Says::Free => "nobody holds the name",
         Says::Ended => "the term of the name has ended and nobody has renewed it",
-        Says::NotProven => "nothing proves who holds the name now, ask another publisher too",
+        Says::NotProven => "nothing proves who holds the name now, ask another nameserver too",
         Says::Unknown => "the source of Bitcoin data gives no sure answer, ask again later",
     }
 }
 
-/// The root of a domain and the publishers of its names, as the user knows them.
+/// The root of a domain and the nameservers of its names, as the user knows them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     /// The root ID for readable names.
     pub root: Option<[u8; 32]>,
-    /// Without a publisher the domain itself names its interface.
-    pub publishers: Vec<Address>,
+    /// Without a nameserver the domain itself names its interface.
+    pub nameservers: Vec<Address>,
 }
 
 /// Which root counts for a domain.
@@ -140,7 +140,7 @@ pub enum Domains {
     /// ```json
     /// { "domains": { "names.example": {
     ///     "root": "64 hexadecimal digits",
-    ///     "publishers": ["https://publisher.example", "https://mirror.example"]
+    ///     "nameservers": ["https://nameserver.example", "https://mirror.example"]
     /// } } }
     /// ```
     File(BTreeMap<String, Entry>),
@@ -159,7 +159,7 @@ struct Form {
 struct EntryForm {
     root: Option<String>,
     #[serde(default)]
-    publishers: Vec<String>,
+    nameservers: Vec<String>,
 }
 
 /// The bytes of a file, which can also be an endless device.
@@ -183,9 +183,9 @@ impl Domains {
             };
             let root = entry.root.map(|id| <[u8; 32]>::from_hex(&id)).transpose();
             let root = root.map_err(|_| FileError::RootId(domain.clone()))?;
-            let publishers = entry.publishers.iter().map(|address| address.parse()).collect::<Result<_, _>>();
-            let publishers = publishers.map_err(|why| FileError::Address { domain: domain.clone(), why })?;
-            if domains.insert(domain, Entry { root, publishers }).is_some() {
+            let nameservers = entry.nameservers.iter().map(|address| address.parse()).collect::<Result<_, _>>();
+            let nameservers = nameservers.map_err(|why| FileError::Address { domain: domain.clone(), why })?;
+            if domains.insert(domain, Entry { root, nameservers }).is_some() {
                 return Err(FileError::Domain(text));
             }
         }
@@ -245,7 +245,7 @@ pub struct Full {
     logs: Option<PathBuf>,
 }
 
-/// What all publishers together have for a name. Nothing of it is checked but the root ID and the name.
+/// What all nameservers together have for a name. Nothing of it is checked but the root ID and the name.
 struct Given {
     /// The histories of the token. The first one is that of a token that never moved.
     consignments: BTreeSet<Option<Vec<u8>>>,
@@ -257,17 +257,17 @@ impl Full {
         Full { resolver, domains, client: Client::default().answers_in(ANSWER_LIMIT), logs: None }
     }
 
-    /// Uses this client for the questions to a publisher.
+    /// Uses this client for the questions to a nameserver.
     pub fn with_client(self, client: Client) -> Self {
         Full { client, ..self }
     }
 
-    /// Keeps the logs of each root in this folder, so that a publisher sends only what is new.
+    /// Keeps the logs of each root in this folder, so that a nameserver sends only what is new.
     pub fn with_logs(self, folder: PathBuf) -> Self {
         Full { logs: Some(folder), ..self }
     }
 
-    /// Reads `name@domain` as [`Resolver::resolve`] does. Then it checks the name with the data of the publishers, and
+    /// Reads `name@domain` as [`Resolver::resolve`] does. Then it checks the name with the data of the nameservers, and
     /// the answer of the DNS has to be the URI of the record that counts.
     ///
     /// A readable name needs a root ID and a source. A free name needs neither.
@@ -308,14 +308,14 @@ impl Full {
     ) -> Result<([u8; 32], Checked, Faults), FullError> {
         let root = free_root_id(network).ok_or(FullError::NoFreeRoot)?;
         let (name, mut faults) = (input.name.text(), Faults::default());
-        let given = self.given(&self.publishers(input)?, &root, &name, MAX_FREE_PROOF, &mut faults);
+        let given = self.given(&self.nameservers(input)?, &root, &name, MAX_FREE_PROOF, &mut faults);
         match verify_free(network, &name, &given.texts, clock()) {
             Ok(selected) => Ok((root, Checked::Free(Box::new(selected)), faults)),
             Err(refusal) => Err(refused(name, refusal, faults)),
         }
     }
 
-    /// Takes the best copy of the logs, and runs the six checks with what the publishers have for the name.
+    /// Takes the best copy of the logs, and runs the six checks with what the nameservers have for the name.
     fn readable(
         &self,
         input: &Input,
@@ -328,7 +328,7 @@ impl Full {
         let (open, id, name) = (source.ok_or(FullError::NoSource)?, ContractId::from(root), input.name.text());
         let not_held =
             |says, why: String, faults| FullError::NotHeld { name: name.clone(), says: Box::new(says), why, faults };
-        let mut publishers = self.publishers(input)?;
+        let mut nameservers = self.nameservers(input)?;
         let source = open().map_err(|e| not_held(Says::Unknown, e.to_string(), Faults::default()))?;
         let (folder, known) = (self.logs.as_ref().map(|folder| folder.join(id_text(id))), Known::default());
         let own = match &folder {
@@ -339,7 +339,7 @@ impl Full {
             None => LogFiles::new(network, RULE_SET, id),
         };
         let only = Some(name.as_bytes());
-        let asked = self.client.newest_logs(&publishers, own, source.as_ref(), only, &known, clock());
+        let asked = self.client.newest_logs(&nameservers, own, source.as_ref(), only, &known, clock());
         let Asked { files, names, is_own, silent, .. } = asked.map_err(|AskError { why, silent }| {
             let is_other = silent.iter().any(|(_, why)| matches!(why, FetchError::OtherRoot));
             match (&why, Faults::from(silent)) {
@@ -358,8 +358,8 @@ impl Full {
             Says::Held(_) => (),
             says => return Err(not_held(says, format!("the newest block has the height {}", names.tip), faults)),
         }
-        publishers.retain(|address| faults.0.iter().all(|(silent, _)| silent != address));
-        let Given { consignments, texts } = self.given(&publishers, &root, &name, MAX_PROOF, &mut faults);
+        nameservers.retain(|address| faults.0.iter().all(|(silent, _)| silent != address));
+        let Given { consignments, texts } = self.given(&nameservers, &root, &name, MAX_PROOF, &mut faults);
         let logs = Logs { network, root: id, rule_set: &RULE_SET, copy: files.copy(), known: &known };
         let mut proof = Proof { root, name: name.clone(), consignment: None, texts };
         let mut last: Option<Refusal> = None;
@@ -378,10 +378,10 @@ impl Full {
         })
     }
 
-    /// Asks each publisher for its proof of the name. An answer that does not fit is a fault of this publisher.
-    fn given(&self, publishers: &[Address], root: &[u8; 32], name: &str, limit: usize, faults: &mut Faults) -> Given {
+    /// Asks each nameserver for its proof of the name. An answer that does not fit is a fault of this nameserver.
+    fn given(&self, nameservers: &[Address], root: &[u8; 32], name: &str, limit: usize, faults: &mut Faults) -> Given {
         let mut given = Given { consignments: BTreeSet::from([None]), texts: vec![] };
-        for address in publishers {
+        for address in nameservers {
             let json = self.client.get(address, &format!("/v1/names/{name}"), limit as u64);
             let proof = json.map_err(|e| e.to_string()).and_then(|json| {
                 let proof = Proof::from_json(&json).map_err(|e| e.to_string())?;
@@ -399,11 +399,11 @@ impl Full {
         given
     }
 
-    /// The publishers that the user names, or else the one that the domain names.
-    fn publishers(&self, input: &Input) -> Result<Vec<Address>, FullError> {
+    /// The nameservers that the user names, or else the one that the domain names.
+    fn nameservers(&self, input: &Input) -> Result<Vec<Address>, FullError> {
         let entry = self.domains.entry(&input.domain);
-        if let Some(entry) = entry.filter(|entry| !entry.publishers.is_empty()) {
-            return Ok(entry.publishers.clone());
+        if let Some(entry) = entry.filter(|entry| !entry.nameservers.is_empty()) {
+            return Ok(entry.nameservers.clone());
         }
         let document = format!("https://{}", input.domain).parse().and_then(|address| self.client.document(&address));
         let document = document.map_err(|why| FullError::Document { domain: input.domain.clone(), why })?;
@@ -444,12 +444,12 @@ mod tests {
     #[test]
     fn the_local_file() {
         let id = "ab".repeat(32);
-        let publishers = ["http://127.0.0.1:1", "https://mirror.example"];
-        let entry = json!({ "root": id, "publishers": publishers });
+        let nameservers = ["http://127.0.0.1:1", "https://mirror.example"];
+        let entry = json!({ "root": id, "nameservers": nameservers });
         let domains = read(json!({ "domains": { "Names.Example": entry, "free.example": {} } })).unwrap();
         let entry = domains.entry("names.example").unwrap();
         assert_eq!(entry.root, Some([0xab; 32]));
-        assert_eq!(entry.publishers.iter().map(Address::to_string).collect::<Vec<_>>(), publishers);
+        assert_eq!(entry.nameservers.iter().map(Address::to_string).collect::<Vec<_>>(), nameservers);
         assert_eq!(domains.entry("free.example"), Some(&Entry::default()));
         assert_eq!(domains.entry("below.names.example"), None);
         for (json, why) in [
@@ -457,9 +457,9 @@ mod tests {
             (json!({ "domains": {}, "network": "regtest" }), "unknown field `network`"),
             (json!({ "domains": { "a..b": {} } }), "a..b is no domain"),
             (json!({ "domains": { "a.b": {}, "A.b": {} } }), "a.b is no domain, or the file names it twice"),
-            (json!({ "domains": { "a.b": { "publisher": "https://a.b" } } }), "unknown field `publisher`"),
+            (json!({ "domains": { "a.b": { "nameserver": "https://a.b" } } }), "unknown field `nameserver`"),
             (json!({ "domains": { "a.b": { "root": "ab" } } }), "no 64 hexadecimal digits"),
-            (json!({ "domains": { "a.b": { "publishers": ["http://mirror.example"] } } }), "starts with https://"),
+            (json!({ "domains": { "a.b": { "nameservers": ["http://mirror.example"] } } }), "starts with https://"),
         ] {
             let found = read(json).unwrap_err().to_string();
             assert!(found.contains(why), "{found}");

@@ -1,6 +1,6 @@
 [package]
 name = "rgb-names"
-description = "The log of an operator, the free root, the name token, records, offers and signatures of the RGB Name Service; no network"
+description = "The log of a registrar, the free root, the name token, records, offers and signatures of the RGB Name Service; no network"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

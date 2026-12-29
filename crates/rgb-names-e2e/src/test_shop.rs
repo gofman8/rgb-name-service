@@ -1,5 +1,5 @@
-//! The operator of a scenario: the real program `rgb-names-operator` with its two signers and two publishers on the two
-//! nodes of the stack. The node of the operator stands behind a proxy.
+//! The registrar of a scenario: the real program `rgb-names-registrar` with its two signers and two nameservers on the
+//! two nodes of the stack. The node of the registrar stands behind a proxy.
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -21,8 +21,8 @@ use rgb_names::audit_log::{FirstCoin, Leaf, Line, Log, read_entry};
 use rgb_names::spec::RULE_SET;
 use rgb_names::token::Sale;
 use rgb_names_chain::{SourceError, at_newest_block};
-use rgb_names_operator::journal::{Built, Journal};
-use rgb_names_operator::settings::root_of;
+use rgb_names_registrar::journal::{Built, Journal};
+use rgb_names_registrar::settings::root_of;
 use rgb_names_resolver::http::{Address, Client};
 use rgb_names_resolver::logs::id_text;
 use rgb_names_testkit::{NETWORK, OFFER_KEY, TestKeys, public_key};
@@ -38,17 +38,17 @@ use crate::program;
 use crate::proxy::Proxy;
 use crate::servers::{Servers, script};
 use crate::stack::{Node, PASSWORD, Stack, USER, now, secret_file, wait};
-use crate::test_operator::paid;
+use crate::test_registrar::paid;
 
 /// The coins of a new log in satoshis.
 pub const LOG_COIN: u64 = 1_000_000;
 pub const LINK_COIN: u64 = 2_000_000;
 /// The link coin of a next log holds as much as its log coin with the money of the log before.
 pub const NEXT_LINK_COIN: u64 = 2 * LOG_COIN + LINK_COIN;
-/// The fee rate of the operator, and the highest one of its signers.
+/// The fee rate of the registrar, and the highest one of its signers.
 pub const FEE_RATE: u64 = 2;
 pub const HIGHEST_RATE: u64 = 100;
-/// What the operator wants for one unit of the term.
+/// What the registrar wants for one unit of the term.
 pub const UNIT: u32 = 11;
 pub const SATOSHIS: u64 = 10_000;
 pub const UNITS: u64 = 20;
@@ -60,9 +60,9 @@ pub const APPEND_BLOCKS: u32 = 12;
 pub const DEPTH: u32 = 2;
 /// The satoshis for the refunds.
 const RESERVE: Amount = Amount::from_sat(1_000_000);
-/// The operator asks its node only for the newest block in so many looks one after the other, if nothing is to do.
+/// The registrar asks its node only for the newest block in so many looks one after the other, if nothing is to do.
 const IDLE_LOOKS: usize = 3;
-/// A signer says this too as long as its node does not have the newest append. The operator asks it again.
+/// A signer says this too as long as its node does not have the newest append. The registrar asks it again.
 pub(crate) const SIGNER_BEHIND: &str = "the complete log does not end at a log coin that exists";
 /// The longest wait for the signatures of one append.
 const SIGNER_PATIENCE: Duration = Duration::from_secs(20);
@@ -74,7 +74,7 @@ const PATIENCE: Duration = Duration::from_secs(120);
 /// The first byte of each offline key.
 const OFFLINE_KEYS: [u8; 3] = [4, 5, 6];
 
-/// A program of the operator. It ends with this value.
+/// A program of the registrar. It ends with this value.
 pub struct Running {
     child: Child,
     lines: Arc<Mutex<Vec<String>>>,
@@ -132,58 +132,58 @@ fn text(path: &Path) -> &str {
     path.to_str().expect("a path in UTF-8")
 }
 
-/// The command for the service of the operator in this folder.
+/// The command for the service of the registrar in this folder.
 fn service(home: &Path) -> Command {
-    let mut command = Command::new(operator());
+    let mut command = Command::new(registrar());
     command.arg("serve").arg("--folder").arg(home);
     command
 }
 
-/// Starts the service of the operator in this folder.
+/// Starts the service of the registrar in this folder.
 pub fn serve(home: &Path) -> Running {
-    Running::start("operator", &mut service(home), "the service listens on")
+    Running::start("registrar", &mut service(home), "the service listens on")
 }
 
 /// The same without waiting until it listens.
 pub fn launch(home: &Path) -> Running {
-    Running::spawn("operator", &mut service(home))
+    Running::spawn("registrar", &mut service(home))
 }
 
 /// The file of the program, which `scripts/e2e.sh` builds beside the scenario.
-fn operator() -> PathBuf {
-    env::current_exe().expect("the path of the scenario").with_file_name("rgb-names-operator")
+fn registrar() -> PathBuf {
+    env::current_exe().expect("the path of the scenario").with_file_name("rgb-names-registrar")
 }
 
-/// Runs a command of the operator and gives its output, or its error.
+/// Runs a command of the registrar and gives its output, or its error.
 pub fn run(arguments: &[&str]) -> Result<String, String> {
-    let output = Command::new(operator()).args(arguments).output().expect("scripts/e2e.sh builds the program");
+    let output = Command::new(registrar()).args(arguments).output().expect("scripts/e2e.sh builds the program");
     let text = |bytes| String::from_utf8(bytes).expect("text").trim_end().to_owned();
     if output.status.success() { Ok(text(output.stdout)) } else { Err(text(output.stderr)) }
 }
 
-/// The addresses of the service and of the publishers.
+/// The addresses of the service and of the nameservers.
 #[derive(Clone)]
 pub struct Doors {
     pub root: ContractId,
     /// `http://host:port` of the service.
     pub service: String,
-    publishers: [Address; 2],
+    nameservers: [Address; 2],
 }
 
 pub struct TestShop {
     pub stack: Stack,
     pub folder: TempDir,
     pub issuer: AssetWallet,
-    /// The proxy in front of the node of the operator.
+    /// The proxy in front of the node of the registrar.
     pub node: Proxy,
     pub doors: Doors,
     /// The asset that pays, as rgb-lib writes its ID, and its contract file.
     pub asset: String,
     pub contract: PathBuf,
     pub signers: [Option<Running>; 2],
-    pub running_publishers: [Option<Running>; 2],
+    pub running_nameservers: [Option<Running>; 2],
     pub service: Option<Running>,
-    /// The settings file of the operator.
+    /// The settings file of the registrar.
     pub settings: Value,
 }
 
@@ -235,18 +235,18 @@ impl Doors {
         self.ask("price", &question).map(|answer| answer["amounts"].clone())
     }
 
-    /// The address of each publisher.
-    pub fn publisher_urls(&self) -> [String; 2] {
-        self.publishers.each_ref().map(ToString::to_string)
+    /// The address of each nameserver.
+    pub fn nameserver_urls(&self) -> [String; 2] {
+        self.nameservers.each_ref().map(ToString::to_string)
     }
 
-    /// The log as this publisher has it.
+    /// The log as this nameserver has it.
     pub fn published(&self, n: usize) -> LogFiles {
         let empty = LogFiles::new(NETWORK, RULE_SET, self.root);
-        Client::new(PATIENCE).fetch_logs(&self.publishers[n], &empty).expect("the publisher gives the log")
+        Client::new(PATIENCE).fetch_logs(&self.nameservers[n], &empty).expect("the nameserver gives the log")
     }
 
-    /// The IDs of the operations of the first log at this publisher.
+    /// The IDs of the operations of the first log at this nameserver.
     pub fn published_ids(&self, n: usize) -> Vec<Txid> {
         let files = self.published(n);
         files
@@ -290,7 +290,7 @@ impl Doors {
         entries.map(|texts| texts.join(" | ")).collect()
     }
 
-    /// The first log with everything that a publisher has.
+    /// The first log with everything that a nameserver has.
     pub fn log(&self) -> Log {
         self.log_with(self.root)
     }
@@ -302,7 +302,7 @@ impl Doors {
 }
 
 impl TestShop {
-    /// Everything runs, and the log has no append. `change` gets the settings of the operator.
+    /// Everything runs, and the log has no append. `change` gets the settings of the registrar.
     pub fn new(change: impl FnOnce(&mut Value)) -> Self {
         Self::on(Stack::from_env(), change)
     }
@@ -311,7 +311,7 @@ impl TestShop {
     pub fn on(stack: Stack, change: impl FnOnce(&mut Value)) -> Self {
         let folder = tempfile::tempdir().expect("a folder");
         let node = Proxy::core(stack.port(), stack.core_url().trim_start_matches("http://"));
-        let home = folder.path().join("operator");
+        let home = folder.path().join("registrar");
         fs::create_dir_all(&home).expect("a folder");
         secret_file(home.join("login"), &format!("{USER}:{PASSWORD}"));
         let root = new_log(&stack, folder.path(), 0, LINK_COIN);
@@ -331,7 +331,7 @@ impl TestShop {
             "log": {
                 "network": "regtest", "root": id_text(root), "feeRate": FEE_RATE, "copy": "../copy",
                 "node": { "url": format!("http://{}", node.address()), "loginFile": "login" },
-                "signers": [address(ports[0]), address(ports[1])], "publishers": [address(ports[2]), address(ports[3])],
+                "signers": [address(ports[0]), address(ports[1])], "nameservers": [address(ports[2]), address(ports[3])],
             },
             "sales": {
                 "listen": format!("127.0.0.1:{}", ports[4]), "clientHeader": "x-client", "questionsPerMinute": 10_000,
@@ -347,10 +347,10 @@ impl TestShop {
             doors: Doors {
                 root,
                 service: address(ports[4]),
-                publishers: [ports[2], ports[3]].map(|port| address(port).parse().expect("an address")),
+                nameservers: [ports[2], ports[3]].map(|port| address(port).parse().expect("an address")),
             },
             signers: [None, None],
-            running_publishers: [None, None],
+            running_nameservers: [None, None],
             service: None,
             stack,
             folder,
@@ -360,15 +360,15 @@ impl TestShop {
             contract,
             settings,
         };
-        for path in ["copy", "operator/wallet"] {
+        for path in ["copy", "registrar/wallet"] {
             fs::create_dir_all(shop.path(path)).expect("a folder");
         }
         shop.write_settings();
         for n in [0, 1] {
             shop.write_signer(n, ports[n], 0);
-            shop.write_publisher(n, ports[n + 2]);
+            shop.write_nameserver(n, ports[n + 2]);
             shop.start_signer(n);
-            shop.start_publisher(n);
+            shop.start_nameserver(n);
         }
         let printed = shop.run("wallet", &[]).expect("the wallet opens");
         let own = program::field(&printed, "address").expect("an address");
@@ -385,12 +385,12 @@ impl TestShop {
         self.folder.path().join(name)
     }
 
-    /// The folder of the operator.
+    /// The folder of the registrar.
     pub fn home(&self) -> PathBuf {
-        self.path("operator")
+        self.path("registrar")
     }
 
-    /// Writes a file of the operator that only its owner can read.
+    /// Writes a file of the registrar that only its owner can read.
     pub fn write_secret(&self, name: &str, text: &str) {
         secret_file(self.home().join(name), text);
     }
@@ -418,8 +418,8 @@ impl TestShop {
         fs::write(folder.join("settings.json"), settings.to_string()).expect("a file");
     }
 
-    fn write_publisher(&self, n: usize, port: u16) {
-        let folder = self.path(&format!("publisher-{n}"));
+    fn write_nameserver(&self, n: usize, port: u16) {
+        let folder = self.path(&format!("nameserver-{n}"));
         fs::create_dir_all(&folder).expect("a folder");
         fs::write(folder.join("login"), format!("{USER}:{PASSWORD}")).expect("a file");
         let config = json!({
@@ -429,28 +429,28 @@ impl TestShop {
             "source": { "core": { "url": self.node_of(n).core_url(), "loginFile": "login" } },
             "limits": { "writesPerMinute": 10_000, "readsPerMinute": 100_000 },
         });
-        fs::write(folder.join("publisher.json"), config.to_string()).expect("a file");
+        fs::write(folder.join("nameserver.json"), config.to_string()).expect("a file");
     }
 
     pub fn start_signer(&mut self, n: usize) {
-        let mut command = Command::new(operator());
+        let mut command = Command::new(registrar());
         let command = command.arg("signer").arg("--folder").arg(self.path(&format!("signer-{n}")));
         self.signers[n] = Some(Running::start(&format!("signer {n}"), command, "listens on"));
     }
 
-    pub fn start_publisher(&mut self, n: usize) {
+    pub fn start_nameserver(&mut self, n: usize) {
         let mut command = Command::new(program::path());
-        let command = command.args(["publisher", "run", "--config"]);
-        let command = command.arg(self.path(&format!("publisher-{n}/publisher.json")));
-        self.running_publishers[n] = Some(Running::start(&format!("publisher {n}"), command, "listening on"));
+        let command = command.args(["nameserver", "run", "--config"]);
+        let command = command.arg(self.path(&format!("nameserver-{n}/nameserver.json")));
+        self.running_nameservers[n] = Some(Running::start(&format!("nameserver {n}"), command, "listening on"));
         self.follows(n);
     }
 
-    /// Waits until a publisher has the newest block of its node.
+    /// Waits until a nameserver has the newest block of its node.
     fn follows(&self, n: usize) {
         let client = Client::new(PATIENCE);
-        wait("the publisher reaches its node", || {
-            let there = client.root(&self.doors.publishers[n]);
+        wait("the nameserver reaches its node", || {
+            let there = client.root(&self.doors.nameservers[n]);
             there.is_ok_and(|root| root.tip.hash == self.node_of(n).best_hash().to_string())
         });
     }
@@ -467,7 +467,7 @@ impl TestShop {
         self.start();
     }
 
-    /// The operator asks this node from now on.
+    /// The registrar asks this node from now on.
     pub fn use_node(&mut self, n: usize) {
         self.restart(|shop| {
             let server = shop.node_of(n).core_url().trim_start_matches("http://").to_owned();
@@ -477,13 +477,13 @@ impl TestShop {
         });
     }
 
-    /// Changes the settings of the operator, which count from its next start on.
+    /// Changes the settings of the registrar, which count from its next start on.
     pub fn change(&mut self, change: impl FnOnce(&mut Value)) {
         change(&mut self.settings);
         self.write_settings();
     }
 
-    /// Runs a command of the operator in its folder.
+    /// Runs a command of the registrar in its folder.
     pub fn run(&self, command: &str, words: &[&str]) -> Result<String, String> {
         run(&[&[command, "--folder", text(&self.home())], words].concat())
     }
@@ -552,16 +552,16 @@ impl TestShop {
         tx
     }
 
-    /// Both signers allow the line of a person, and the operator gets it.
+    /// Both signers allow the line of a person, and the registrar gets it.
     pub fn order_line(&self, words: &[&str]) {
         for n in [0, 1] {
             let folder = self.path(&format!("signer-{n}"));
             run(&[&["allow", "--folder", text(&folder)], words].concat()).expect("the signer notes the line");
         }
-        self.run("line", words).expect("the operator notes the line");
+        self.run("line", words).expect("the registrar notes the line");
     }
 
-    /// Mines blocks one by one, and the operator does at each one what it can.
+    /// Mines blocks one by one, and the registrar does at each one what it can.
     pub fn mine(&self, blocks: u32) {
         for _ in 0..blocks {
             self.stack.mine(1);
@@ -569,14 +569,14 @@ impl TestShop {
         }
     }
 
-    /// Mines a block with exactly these transactions, and the operator does what it can. Gives the height.
+    /// Mines a block with exactly these transactions, and the registrar does what it can. Gives the height.
     pub fn block(&self, transactions: &[&Transaction]) -> u32 {
         let height = self.stack.block(transactions);
         self.settle();
         height as u32
     }
 
-    /// The names of the log at the first publisher at the newest block.
+    /// The names of the log at the first nameserver at the newest block.
     pub fn names(&self) -> Names {
         let files = self.published(0);
         let read = at_newest_block(&self.stack.core(), now(), |chain| {
@@ -590,18 +590,18 @@ impl TestShop {
         if let Says::Held(held) = self.names().says(name.as_bytes()) { Some(held.end) } else { None }
     }
 
-    /// Waits until the operator has nothing to do any more at the newest block.
+    /// Waits until the registrar has nothing to do any more at the newest block.
     pub fn settle(&self) {
         self.stack.wait_same_tip();
-        (0..2).filter(|n| self.running_publishers[*n].is_some()).for_each(|n| self.follows(n));
+        (0..2).filter(|n| self.running_nameservers[*n].is_some()).for_each(|n| self.follows(n));
         self.idle();
     }
 
-    /// Waits until the operator has nothing to do at the newest block of its own node, which the Electrum server has.
+    /// Waits until the registrar has nothing to do at the newest block of its own node, which the Electrum server has.
     pub fn idle(&self) {
         let newest = |(method, _): &(String, Value)| method == "getbestblockhash" || method == "getblockheader";
         let (start, mut unsigned) = (self.node.calls().len(), None);
-        // the operator says it only once for each block, and the append stays without its signatures
+        // the registrar says it only once for each block, and the append stays without its signatures
         let mut is_behind = || {
             let is_told = self.service.as_ref().is_some_and(|service| service.says(SIGNER_BEHIND));
             let last = self.journal().pop().filter(|append| is_told && !append.is_signed()).map(|append| append.id());
@@ -610,20 +610,20 @@ impl TestShop {
             }
             unsigned.is_some_and(|(_, begin)| begin.elapsed() < SIGNER_PATIENCE)
         };
-        wait("the operator has nothing to do", || {
+        wait("the registrar has nothing to do", || {
             let calls = self.node.calls().split_off(start);
             let looks = calls.iter().rev().take_while(|call| newest(call));
             looks.filter(|(method, _)| method == "getbestblockhash").count() >= IDLE_LOOKS && !is_behind()
         });
     }
 
-    /// The appends of the operator that wait for a block, in the order of the log.
+    /// The appends of the registrar that wait for a block, in the order of the log.
     pub fn waiting(&self) -> Vec<Txid> {
         let there = self.stack.mempool();
         self.journal().iter().map(Built::id).filter(|id| there.contains(id)).collect()
     }
 
-    /// The appends of the operator in its journal, also the older versions.
+    /// The appends of the registrar in its journal, also the older versions.
     pub fn journal(&self) -> Vec<Built> {
         Journal::open(&self.home(), None).expect("the journal").operations.clone()
     }
@@ -634,7 +634,7 @@ fn keys_of(log: u8) -> TestKeys {
     TestKeys::new([1, 2, 3].map(|n| 10 * log + n), OFFLINE_KEYS)
 }
 
-/// Pays the two addresses of a new log and lets the real program write it for the operator.
+/// Pays the two addresses of a new log and lets the real program write it for the registrar.
 fn new_log(stack: &Stack, folder: &Path, log: u8, link_coin: u64) -> ContractId {
     let numbers = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/regtest.json");
     let key = public_key(OFFER_KEY).to_string();
@@ -651,7 +651,7 @@ fn new_log(stack: &Stack, folder: &Path, log: u8, link_coin: u64) -> ContractId 
     let to = json!({ address("log address"): btc(LOG_COIN), address("link address"): btc(link_coin) });
     let payment = stack.rpc("sendmany", json!(["", to]));
     stack.mine(2);
-    let (home, out) = (folder.join("operator"), folder.join(format!("log-{log}.rgb")));
+    let (home, out) = (folder.join("registrar"), folder.join(format!("log-{log}.rgb")));
     let login = home.join("login");
     let mut words = vec!["new-log", "--network", "regtest", "--rules", &rules];
     words.extend(["--payment", payment.as_str().expect("an ID"), "--node", stack.core_url()]);

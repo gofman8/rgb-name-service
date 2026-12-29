@@ -1,6 +1,6 @@
-//! Kills the program `rgb-names-operator serve` around each of its calls and behind each of its writes. A proxy in front
-//! of each server holds a call until the program is dead, so the kill stands behind all that it wrote before. A folder
-//! that takes no new file ends the program's way right behind a write.
+//! Kills the program `rgb-names-registrar serve` around each of its calls and behind each of its writes. A proxy in
+//! front of each server holds a call until the program is dead, so the kill stands behind all that it wrote before. A
+//! folder that takes no new file ends the program's way right behind a write.
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -16,12 +16,12 @@ use bitcoin::hex::DisplayHex;
 use bitcoin::{Network, Script, Txid};
 use rgb_lib::TransferStatus;
 use rgb_names::offer::{Currency, SignedOffer};
-use rgb_names_operator::journal::{Built, Entry, Journal, Origin};
-use rgb_names_operator::offers::{Answer, Deal, Shelf, script_of};
-use rgb_names_operator::record::Records;
-use rgb_names_operator::service::open_wallet;
-use rgb_names_operator::settings::{OperatorForm, network_of};
-use rgb_names_operator::signer::SIGNED;
+use rgb_names_registrar::journal::{Built, Entry, Journal, Origin};
+use rgb_names_registrar::offers::{Answer, Deal, Shelf, script_of};
+use rgb_names_registrar::record::Records;
+use rgb_names_registrar::service::open_wallet;
+use rgb_names_registrar::settings::{RegistrarForm, network_of};
+use rgb_names_registrar::signer::SIGNED;
 use rgb_names_wallet::rgb::check::SaleInvoice;
 use rgb_names_wallet::rgb::{Rgb, sale};
 use serde_json::Value;
@@ -47,13 +47,13 @@ const OFFERS: &str = "offers";
 /// What the program says about a folder that takes no new file.
 const REFUSED: &str = "Permission denied";
 
-/// A server of the operator.
+/// A server of the registrar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Server {
     Node,
     Electrum,
     Signer(usize),
-    Publisher(usize),
+    Nameserver(usize),
 }
 
 impl Server {
@@ -62,7 +62,7 @@ impl Server {
         match self {
             Server::Node => SEND,
             Server::Electrum => BROADCAST,
-            Server::Signer(_) | Server::Publisher(_) => "POST",
+            Server::Signer(_) | Server::Nameserver(_) => "POST",
         }
     }
 }
@@ -85,12 +85,12 @@ struct Shared {
     held: usize,
 }
 
-/// The proxies in front of all servers of the operator.
+/// The proxies in front of all servers of the registrar.
 #[derive(Clone)]
 pub struct Gates(Arc<Mutex<Shared>>);
 
 impl Gates {
-    /// The operator asks its servers through the gates from its next start on.
+    /// The registrar asks its servers through the gates from its next start on.
     pub fn new(shop: &mut TestShop) -> Self {
         let gates = Gates(Arc::new(Mutex::new(Shared { choose: Box::new(|_| None), round: 0, held: 0 })));
         let old = shop.settings.clone();
@@ -101,12 +101,12 @@ impl Gates {
         let web = |server, target| format!("http://{}", front(server, target));
         let node = web(Server::Node, &old["log"]["node"]["url"]);
         let signers = [0, 1].map(|n| web(Server::Signer(n), &old["log"]["signers"][n]));
-        let publishers = [0, 1].map(|n| web(Server::Publisher(n), &old["log"]["publishers"][n]));
+        let nameservers = [0, 1].map(|n| web(Server::Nameserver(n), &old["log"]["nameservers"][n]));
         let electrum = front(Server::Electrum, &old["sales"]["wallet"]["electrum"]);
         shop.change(|settings| {
             settings["log"]["node"]["url"] = node.into();
             settings["log"]["signers"] = signers.to_vec().into();
-            settings["log"]["publishers"] = publishers.to_vec().into();
+            settings["log"]["nameservers"] = nameservers.to_vec().into();
             settings["sales"]["wallet"]["electrum"] = electrum.into();
         });
         gates
@@ -225,7 +225,7 @@ impl Gates {
     }
 }
 
-/// How far an offer is on the disk of the operator.
+/// How far an offer is on the disk of the registrar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
     Nothing,
@@ -292,7 +292,7 @@ pub fn stop(name: &'static str, stage: Stage, did: Did) -> Stop {
     Stop { name, stage, did }
 }
 
-/// The files of the operator with the offer for one name.
+/// The files of the registrar with the offer for one name.
 #[derive(Clone)]
 struct Files {
     home: PathBuf,
@@ -382,11 +382,11 @@ impl Drop for Closed {
     }
 }
 
-/// The wallet of the operator, which does not run now.
+/// The wallet of the registrar, which does not run now.
 fn wallet(shop: &TestShop) -> Rgb {
-    let form = OperatorForm::load(&shop.home()).expect("the settings");
+    let form = RegistrarForm::load(&shop.home()).expect("the settings");
     let (chain, _) = network_of(&form.log.network).expect("a network");
-    open_wallet(&shop.home(), &form.sales.expect("the part for the sale"), chain).expect("the wallet of the operator")
+    open_wallet(&shop.home(), &form.sales.expect("the part for the sale"), chain).expect("the wallet of the registrar")
 }
 
 /// An offer whose program is killed again and again.
@@ -539,7 +539,7 @@ fn shop_deals(shop: &TestShop) -> Vec<Arc<Deal>> {
 fn has(shop: &TestShop, server: Server, tx: Txid) -> bool {
     match server {
         Server::Node | Server::Electrum => shop.stack.mempool().contains(&tx),
-        Server::Publisher(n) => shop.published_ids(n).contains(&tx),
+        Server::Nameserver(n) => shop.published_ids(n).contains(&tx),
         Server::Signer(n) => {
             let (_, records) = Records::open(&shop.path(&format!("signer-{n}")).join(SIGNED)).expect("the record");
             let id = |record: &Vec<u8>| match serde_json::from_slice(record).expect("an entry") {
@@ -565,11 +565,12 @@ fn ask(doors: &Doors, question: &str, body: &Value, is_over: &AtomicBool) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Received {
     pub payments: Vec<Txid>,
-    /// The satoshis on the chain, or the units that the wallet of the operator has.
+    /// The satoshis on the chain, or the units that the wallet of the registrar has.
     pub amount: u64,
 }
 
-/// What each payment brought behind this height, and all units in the wallet of the operator. The service starts again.
+/// What each payment brought behind this height, and all units in the wallet of the registrar. The service starts
+/// again.
 pub fn received(shop: &mut TestShop, start: u64, payments: &[&Paying]) -> (Vec<Received>, u64) {
     let mut found = (vec![], 0);
     shop.restart(|shop| {
@@ -612,7 +613,7 @@ pub struct Back {
     pub refunds: Vec<Txid>,
     /// Satoshis, or the units that the buyer has more.
     pub amount: u64,
-    /// Satoshis of the payment that the refund does not have. A refund in an asset takes its fee from the operator.
+    /// Satoshis of the payment that the refund does not have. A refund in an asset takes its fee from the registrar.
     pub fee: u64,
 }
 

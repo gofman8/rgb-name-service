@@ -52,7 +52,7 @@ enum Stage {
 enum Did {
     /// It wrote the order file.
     Order,
-    /// It asked the operator, who gives no answer.
+    /// It asked the registrar, who gives no answer.
     Ask(&'static str),
     /// It sent a transaction, and the server gives no answer.
     Send,
@@ -245,14 +245,14 @@ impl<'a> Run<'a> {
         false
     }
 
-    /// The operator writes the entry.
+    /// The registrar writes the entry.
     fn enter(&mut self, w: &mut World) {
         self.end = w.service.offer().end;
         w.write(&[w.line()]);
         w.blocks(DEPTH.into());
     }
 
-    /// The next append of the operator is about another name.
+    /// The next append of the registrar is about another name.
     fn finish(&self, w: &mut World) {
         w.write(&[sale(&format!("after-{:x}", w.newest()), 6, w.newest() + 40)]);
         w.blocks(DEPTH.into());
@@ -285,7 +285,7 @@ impl<'a> Run<'a> {
 }
 
 /// Stops an order at each of these places, one after the other, and gives those where the program did not stop. The
-/// operator writes to the log when the next place needs it.
+/// registrar writes to the log when the next place needs it.
 fn stop_at(w: &mut World, electrum: &Proxy, run: &mut Run<'_>, stops: &[Stop]) -> Vec<Stop> {
     let mut missed = vec![];
     for stop in stops {
@@ -337,8 +337,9 @@ fn purchase(w: &mut World, electrum: &Proxy, buyer: &Buyer, name: &str, currency
     }
 }
 
-/// The wallet stops behind the yes, and a block has the payment before it runs again. So only the operator has sent it.
-fn sent_by_the_operator(w: &mut World, electrum: &Proxy, buyer: &Buyer, name: &str) {
+/// The wallet stops behind the yes, and a block has the payment before it runs again. So only the registrar has sent
+/// it.
+fn sent_by_the_registrar(w: &mut World, electrum: &Proxy, buyer: &Buyer, name: &str) {
     let mut run = Run::new(w, buyer, name, BITCOIN, false);
     let stop = (Stage::Answer, Did::Order);
     let missed = stop_at(w, electrum, &mut run, &[stop]);
@@ -429,6 +430,6 @@ fn main() {
     purchase(w, &electrum, &bob, "bob", BITCOIN);
     renewal(w, &electrum, &alice, "alice", &units);
     renewal(w, &electrum, &bob, "bob", BITCOIN);
-    sent_by_the_operator(w, &electrum, &bob, "beth");
+    sent_by_the_registrar(w, &electrum, &bob, "beth");
     random_kills(w, &dora, &units);
 }

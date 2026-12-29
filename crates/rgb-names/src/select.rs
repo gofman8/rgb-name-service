@@ -209,7 +209,7 @@ impl Context {
 pub struct Known<'a> {
     /// The texts that this wallet signed, from its data folder. After a restore from the seed there are none.
     pub own: &'a [Signed],
-    /// The texts of this name from every publisher that the wallet uses. They are not trusted.
+    /// The texts of this name from every nameserver that the wallet uses. They are not trusted.
     pub published: &'a [Signed],
     /// The record keys whose secret this wallet has.
     pub record_keys: &'a [RecordKey],

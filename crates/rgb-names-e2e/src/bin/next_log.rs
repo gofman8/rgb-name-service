@@ -1,5 +1,5 @@
 //! A thief has the daily keys and spends the log coin. Two offline keys end the log with a link to the next one, and the
-//! operator goes on there.
+//! registrar goes on there.
 use bitcoin::hex::DisplayHex;
 use bitcoin::{Amount, OutPoint, Txid};
 use rgb_names::audit_log::{Leaf, writer};
@@ -52,10 +52,10 @@ fn main() {
     let is_replaced = is_replaced && !there.contains(&second.compute_txid());
     let text = format!("{link} takes the place of {} and {}", foreign.compute_txid(), second.compute_txid());
     holds("REQ-100", "link-replaces-two-waiting-appends", is_replaced, text);
-    // both publishers had two waiting appends in the place of the link, and none of them had the next log
+    // both nameservers had two waiting appends in the place of the link, and none of them had the next log
     for n in [0, 1] {
-        assert_eq!(shop.published_ids(n), [first, link], "the first log at the publisher {n}");
-        assert_eq!(shop.published(n).chain(), [shop.root, next], "the logs at the publisher {n}");
+        assert_eq!(shop.published_ids(n), [first, link], "the first log at the nameserver {n}");
+        assert_eq!(shop.published(n).chain(), [shop.root, next], "the logs at the nameserver {n}");
     }
 
     shop.use_signers_of(1);
@@ -91,7 +91,7 @@ fn main() {
     equal("REQ-97", "sales-go-on-in-the-next-log", found, ([true; 3], Some(end + UNIT), 4, 1), text);
 }
 
-/// The operator accepts a payment in bitcoin for the name.
+/// The registrar accepts a payment in bitcoin for the name.
 fn sell(shop: &TestShop, buyer: &mut TestBuyer, name: &str) -> Paying {
     let order = buyer.order_with(name, TERM, false, &old_coin(&shop.stack));
     hand_in(shop, buyer, &order)

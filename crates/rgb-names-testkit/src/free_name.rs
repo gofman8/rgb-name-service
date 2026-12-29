@@ -6,7 +6,7 @@ use rgb_names::{alias, uri};
 use rgb_names_verify::Proof;
 
 use crate::NETWORK;
-use crate::operator::key_pair;
+use crate::registrar::key_pair;
 
 /// The URI of a regtest invoice with this expiry in Unix seconds. `mark` tells two URIs apart.
 pub fn marked_uri(mark: &str, expiry: Option<u64>) -> String {

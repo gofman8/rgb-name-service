@@ -187,7 +187,7 @@ impl Wallet {
         if held.check_depth().is_err() {
             return Ok(vec![News::Waits(Wait::Depth { at: held.deep_at })]);
         }
-        // publishers and payers accept the holder only with this proof
+        // nameservers and payers accept the holder only with this proof
         if let Err(refusal) = self.check_token(&held, now)? {
             if refusal.is_unknown() || refusal.check != check::TOKEN {
                 return Ok(vec![News::Waits(Wait::NoLog(refusal.to_string()))]);

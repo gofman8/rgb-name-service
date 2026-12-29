@@ -1,4 +1,4 @@
-//! The log of an operator as an RGB contract, its rules field, its entries, its tokens and its addresses.
+//! The log of a registrar as an RGB contract, its rules field, its entries, its tokens and its addresses.
 use amplify::ByteArray;
 use amplify::confinement::Confined;
 use bitcoin::absolute::LockTime;
@@ -18,32 +18,32 @@ use rgb_names::root::network;
 use rgb_names::token::{sold_token, token_genesis};
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_testkit::forge::put_state;
-use rgb_names_testkit::operator::{Form, Next, Operator, TestKeys, key_pair};
+use rgb_names_testkit::registrar::{Form, Next, Registrar, TestKeys, key_pair};
 use rgb_names_testkit::{Dice, NETWORK, OFFER_KEY, RULE_SET, Takes, entry, recommended_rules, regtest_rules, sale};
 use rgbstd::containers::WitnessBundle;
 use rgbstd::validation::ValidationConfig;
 use rgbstd::{Assignments, ChainNet, Genesis, GlobalState, Operation, Transition, TypedAssigns};
 use serde_json::Value;
 
-const ENTRIES: &str = include_str!("../../../spec/operator-v1/entries.json");
-const TOKENS: &str = include_str!("../../../spec/operator-v1/tokens.json");
+const ENTRIES: &str = include_str!("../../../spec/registrar-v1/entries.json");
+const TOKENS: &str = include_str!("../../../spec/registrar-v1/tokens.json");
 const HEIGHT: u32 = 100;
 
-fn operator() -> Operator {
-    Operator::new(regtest_rules(2), HEIGHT)
+fn registrar() -> Registrar {
+    Registrar::new(regtest_rules(2), HEIGHT)
 }
 
 /// RGB validation of the pinned release: the number of warnings, or the refusal. No call of the code under test.
-fn validate(operator: &Operator) -> Result<usize, String> {
-    let (file, config) = (operator.log().file(&operator.chain), ValidationConfig::default());
+fn validate(registrar: &Registrar) -> Result<usize, String> {
+    let (file, config) = (registrar.log().file(&registrar.chain), ValidationConfig::default());
     let config = ValidationConfig { chain_net: NETWORK, ..config };
-    let valid = file.validate(&AUDIT_LOG, &operator.chain, &config).map_err(|e| format!("{e:?}"))?;
+    let valid = file.validate(&AUDIT_LOG, &registrar.chain, &config).map_err(|e| format!("{e:?}"))?;
     Ok(valid.split().1.warnings.len())
 }
 
 #[test]
 fn a_root_is_a_contract_with_two_rights_and_three_operations() {
-    let genesis = operator().log().genesis.clone();
+    let genesis = registrar().log().genesis.clone();
     let contract = file::assemble(&genesis, vec![]).unwrap().into_contract();
     let config = ValidationConfig { chain_net: NETWORK, ..Default::default() };
     let pending = contract.validate_deterministic(&AUDIT_LOG, &config).unwrap();
@@ -68,12 +68,12 @@ fn a_root_is_a_contract_with_two_rights_and_three_operations() {
 fn rgb_takes_the_operations_of_a_log_and_no_other_form() {
     let one = entry(&[sale("alice", 1, 150)]);
     let two = [one.clone(), entry(&[Line::Key([9; 32])])];
-    let accepted = |case: &str, operator: &Operator| {
-        let known = Log::read(NETWORK, &RULE_SET, &operator.log().file(&operator.chain)).unwrap().txs().len();
-        let found = (validate(operator), known);
-        equal("REQ-02", case, found, (Ok(0), operator.log().bundles.len()), "accepted without a warning");
+    let accepted = |case: &str, registrar: &Registrar| {
+        let known = Log::read(NETWORK, &RULE_SET, &registrar.log().file(&registrar.chain)).unwrap().txs().len();
+        let found = (validate(registrar), known);
+        equal("REQ-02", case, found, (Ok(0), registrar.log().bundles.len()), "accepted without a warning");
     };
-    let mut good = operator();
+    let mut good = registrar();
     good.append(&two[..1]);
     accepted("append-with-one-entry-ok", &good);
     good.append(&two);
@@ -81,19 +81,19 @@ fn rgb_takes_the_operations_of_a_log_and_no_other_form() {
     for (case, takes_append_right) in
         [("link-that-takes-the-append-right-ok", true), ("link-without-the-append-right-ok", false)]
     {
-        let mut operator = good.clone();
-        let (next, log) = (operator.new_log(&regtest_rules(2)), operator.log().clone());
+        let mut registrar = good.clone();
+        let (next, log) = (registrar.new_log(&regtest_rules(2)), registrar.log().clone());
         let link = log.operation(&Step::Link { next: next.id(), takes_append_right });
         assert_eq!(link.inputs.len(), 1 + usize::from(takes_append_right));
         let coins = [log.link_coin, log.log_coin];
-        let tx = operator.commit(
+        let tx = registrar.commit(
             vec![link],
             &coins[..1 + usize::from(takes_append_right)],
             &next.keys.public().link_address(),
             &Form::default(),
         );
-        operator.mine(&tx);
-        accepted(case, &operator);
+        registrar.mine(&tx);
+        accepted(case, &registrar);
     }
     let mut moved = good.clone();
     let coin = moved.link_coin();
@@ -119,20 +119,20 @@ fn rgb_takes_the_operations_of_a_log_and_no_other_form() {
         ),
     ];
     for (case, change, reason) in changes {
-        let mut operator = good.clone();
-        let log = operator.log().clone();
+        let mut registrar = good.clone();
+        let log = registrar.log().clone();
         let mut append = log.operation(&Step::Append(&two[..1]));
         change(&mut append);
-        let tx = operator.commit(vec![append], &[log.right_coin], &log.address(), &Form::default());
-        operator.mine(&tx);
-        refused("REQ-02", case, validate(&operator), reason);
-        let read = Log::read(NETWORK, &RULE_SET, &operator.log().file(&operator.chain)).unwrap();
+        let tx = registrar.commit(vec![append], &[log.right_coin], &log.address(), &Form::default());
+        registrar.mine(&tx);
+        refused("REQ-02", case, validate(&registrar), reason);
+        let read = Log::read(NETWORK, &RULE_SET, &registrar.log().file(&registrar.chain)).unwrap();
         assert!(read.has_ended() && read.appends().len() == 2, "{case}: the reader takes the operation");
     }
 }
 
 fn root_with(rules: &[u8]) -> Genesis {
-    let mut genesis = operator().log().genesis.clone();
+    let mut genesis = registrar().log().genesis.clone();
     put_state(&mut genesis.globals, RULES, 2, rules);
     genesis
 }
@@ -419,23 +419,24 @@ fn two_of_three_keys_spend_the_addresses_of_a_log() {
 }
 
 #[test]
-fn the_operator_signs_what_the_interpreter_takes() {
-    let mut operator = operator();
-    let address = operator.log().address();
+fn the_registrar_signs_what_the_interpreter_takes() {
+    let mut registrar = registrar();
+    let address = registrar.log().address();
     let entries = [entry(&[sale("alice", 1, 150)])];
     for offline in [false, true] {
-        let tx = operator.write(&entries, &Form { offline, ..Form::default() });
-        operator.mine(&tx);
+        let tx = registrar.write(&entries, &Form { offline, ..Form::default() });
+        registrar.mine(&tx);
         let spent = TxOut { value: tx.output[1].value, script_pubkey: address.clone() };
         assert!(is_spent(&tx, &[spent]));
     }
 }
 
 #[test]
-fn the_writer_makes_the_transactions_of_an_operator() {
-    let mut operator = operator();
+fn the_writer_makes_the_transactions_of_a_registrar() {
+    let mut registrar = registrar();
     let entries = [entry(&[sale("alice", 1, 150)])];
-    let stored = |operator: &Operator| Log::read(NETWORK, &RULE_SET, &operator.logs[0].file(&operator.chain)).unwrap();
+    let stored =
+        |registrar: &Registrar| Log::read(NETWORK, &RULE_SET, &registrar.logs[0].file(&registrar.chain)).unwrap();
     // the same transaction without its signatures, and the size of the signed one
     let compare = |signed: &Transaction, written: WitnessBundle, size: usize| {
         assert_eq!(written.tx.compute_txid(), signed.compute_txid());
@@ -445,34 +446,34 @@ fn the_writer_makes_the_transactions_of_an_operator() {
         assert!(signed.output[0].script_pubkey.is_op_return() && signed.output[0].value == Amount::ZERO);
     };
     let value = Amount::from_sat(10_000);
-    let (log, height) = (stored(&operator), operator.chain.height());
-    let tx = operator.write(&entries, &Form::default());
+    let (log, height) = (stored(&registrar), registrar.chain.height());
+    let tx = registrar.write(&entries, &Form::default());
     assert_eq!((tx.lock_time.to_consensus_u32(), &tx.output[1].script_pubkey), (height, log.address()));
     compare(&tx, writer::append(&log, &entries, &[], value, height).unwrap(), 214);
-    operator.mine(&tx);
+    registrar.mine(&tx);
 
-    let (log, refill) = (stored(&operator), operator.coin(operator.log().address()));
-    let tx = operator.write(&entries, &Form { inputs: vec![refill], ..Form::default() });
+    let (log, refill) = (stored(&registrar), registrar.coin(registrar.log().address()));
+    let tx = registrar.write(&entries, &Form { inputs: vec![refill], ..Form::default() });
     compare(&tx, writer::append(&log, &entries, &[refill], value, height + 1).unwrap(), 330);
-    operator.mine(&tx);
+    registrar.mine(&tx);
 
-    let (log, link_address) = (stored(&operator), operator.log().keys.public().link_address());
-    let tx = operator.write_move(None, &Form::default());
+    let (log, link_address) = (stored(&registrar), registrar.log().keys.public().link_address());
+    let tx = registrar.write_move(None, &Form::default());
     compare(&tx, writer::move_link(&log, &[], &link_address, value).unwrap(), 206);
-    operator.mine(&tx);
+    registrar.mine(&tx);
 
-    let log = stored(&operator);
+    let log = stored(&registrar);
     let coin = log.last(2).1.unwrap();
     assert_eq!((log.append_coin(), log.link_coin()), (Some(coin), Some(OutPoint::new(tx.compute_txid(), 1))));
-    operator.keys = TestKeys::new([11, 12, 13], [4, 5, 6]);
+    registrar.keys = TestKeys::new([11, 12, 13], [4, 5, 6]);
     for (takes, coins, size) in
         [(Takes::Right, &[coin][..], 322), (Takes::Coin, &[coin], 322), (Takes::Nothing, &[], 206)]
     {
-        let mut operator = operator.clone();
-        let next = operator.new_log(&regtest_rules(2));
+        let mut registrar = registrar.clone();
+        let next = registrar.new_log(&regtest_rules(2));
         let (id, to) = (next.id(), next.address());
         let written = writer::link(&log, id, takes == Takes::Right, coins, &to, value).unwrap();
-        compare(&operator.write_link(next, takes, &Form::default()), written, size);
+        compare(&registrar.write_link(next, takes, &Form::default()), written, size);
         let own = writer::link(&log, id, takes == Takes::Right, coins, log.address(), value);
         assert_eq!(own.unwrap_err(), WriteError::LinkPaysLog);
     }
@@ -480,23 +481,24 @@ fn the_writer_makes_the_transactions_of_an_operator() {
 
 #[test]
 fn the_writer_refuses_what_a_log_cannot_take() {
-    let mut operator = operator();
-    let read = |operator: &Operator| Log::read(NETWORK, &RULE_SET, &operator.logs[0].file(&operator.chain)).unwrap();
+    let mut registrar = registrar();
+    let read =
+        |registrar: &Registrar| Log::read(NETWORK, &RULE_SET, &registrar.logs[0].file(&registrar.chain)).unwrap();
     let value = Amount::from_sat(10_000);
-    let (entries, elsewhere) = ([entry(&[Line::Key([3; 32])])], operator.link_coin());
-    let refusal = writer::append(&read(&operator), &[], &[], value, 5).unwrap_err();
+    let (entries, elsewhere) = ([entry(&[Line::Key([3; 32])])], registrar.link_coin());
+    let refusal = writer::append(&read(&registrar), &[], &[], value, 5).unwrap_err();
     assert!(matches!(refusal, WriteError::Refused(Refused::Schema(_))), "{refusal}");
-    let (output, lock) = (TxOut { value, script_pubkey: operator.log().address() }, LockTime::ZERO);
-    let without_coin = writer::write(&read(&operator), &[Step::Append(&entries)], &[elsewhere], output, lock);
+    let (output, lock) = (TxOut { value, script_pubkey: registrar.log().address() }, LockTime::ZERO);
+    let without_coin = writer::write(&read(&registrar), &[Step::Append(&entries)], &[elsewhere], output, lock);
     assert!(matches!(without_coin, Err(WriteError::Refused(Refused::Seal(_)))));
     // an append whose next right stands on another output ends the log
-    let tx = operator.write(&entries, &Form { next: Next::Coin(elsewhere), ..Form::default() });
-    operator.mine(&tx);
-    let log = read(&operator);
+    let tx = registrar.write(&entries, &Form { next: Next::Coin(elsewhere), ..Form::default() });
+    registrar.mine(&tx);
+    let log = read(&registrar);
     assert_eq!((log.has_ended(), log.append_coin()), (true, Some(elsewhere)));
     assert_eq!(writer::append(&log, &entries, &[], value, 5).unwrap_err(), WriteError::NoAppendRight);
-    operator.link(Takes::Nothing);
-    let (log, to) = (read(&operator), ScriptBuf::new());
+    registrar.link(Takes::Nothing);
+    let (log, to) = (read(&registrar), ScriptBuf::new());
     assert_eq!(writer::move_link(&log, &[], &to, value).unwrap_err(), WriteError::NoLinkRight);
     assert_eq!(writer::link(&log, log.id(), false, &[], &to, value).unwrap_err(), WriteError::NoLinkRight);
 
@@ -508,9 +510,9 @@ fn the_writer_refuses_what_a_log_cannot_take() {
 
 #[test]
 fn a_file_is_read_with_a_limit_and_without_bytes_behind_it() {
-    let mut operator = operator();
-    let txs: Vec<_> = (1..4).map(|n| operator.append(&[entry(&[sale("alice", n, 150)])])).collect();
-    let whole = operator.log().file(&operator.chain);
+    let mut registrar = registrar();
+    let txs: Vec<_> = (1..4).map(|n| registrar.append(&[entry(&[sale("alice", n, 150)])])).collect();
+    let whole = registrar.log().file(&registrar.chain);
     let bytes = file::save(&whole).unwrap();
     assert_eq!(file::load(&bytes, bytes.len()).unwrap(), whole);
     let error = |bytes: &[u8], limit| file::load(bytes, limit).unwrap_err().to_string();
@@ -532,17 +534,17 @@ fn a_file_is_read_with_a_limit_and_without_bytes_behind_it() {
 
 #[test]
 fn a_log_that_goes_back_is_the_log_that_was_there() {
-    let mut operator = operator();
-    operator.append(&[entry(&[sale("alice", 1, 150)])]);
-    let coin = operator.link_coin();
-    let tx = operator.write_move(Some(coin), &Form::default());
-    operator.mine(&tx);
-    operator.append(&[entry(&[Line::Key([3; 32])])]);
-    let first = operator.log().clone();
-    let next = operator.new_log(&regtest_rules(2));
-    let tx = operator.write_link(next, Takes::Right, &Form::default());
-    operator.mine(&tx);
-    let bundles = operator.logs[0].bundles.clone();
+    let mut registrar = registrar();
+    registrar.append(&[entry(&[sale("alice", 1, 150)])]);
+    let coin = registrar.link_coin();
+    let tx = registrar.write_move(Some(coin), &Form::default());
+    registrar.mine(&tx);
+    registrar.append(&[entry(&[Line::Key([3; 32])])]);
+    let first = registrar.log().clone();
+    let next = registrar.new_log(&regtest_rules(2));
+    let tx = registrar.write_link(next, Takes::Right, &Form::default());
+    registrar.mine(&tx);
+    let bundles = registrar.logs[0].bundles.clone();
     let mut log = Log::new(NETWORK, &RULE_SET, &first.genesis).unwrap();
     let mut states = vec![log.clone()];
     for witness in &bundles {
@@ -565,12 +567,12 @@ fn a_log_that_goes_back_is_the_log_that_was_there() {
 #[test]
 fn the_same_input_gives_the_same_bytes() {
     let write = || {
-        let mut operator = operator();
-        operator.append(&[entry(&[sale("alice", 1, 150)]), entry(&[Line::Key([3; 32])])]);
-        let tx = operator.write_move(None, &Form::default());
-        operator.mine(&tx);
-        operator.link(Takes::Right);
-        operator.logs.iter().map(|log| file::save(&log.file(&operator.chain)).unwrap()).collect::<Vec<_>>()
+        let mut registrar = registrar();
+        registrar.append(&[entry(&[sale("alice", 1, 150)]), entry(&[Line::Key([3; 32])])]);
+        let tx = registrar.write_move(None, &Form::default());
+        registrar.mine(&tx);
+        registrar.link(Takes::Right);
+        registrar.logs.iter().map(|log| file::save(&log.file(&registrar.chain)).unwrap()).collect::<Vec<_>>()
     };
     assert_eq!(write(), write());
 }

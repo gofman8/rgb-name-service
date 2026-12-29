@@ -7,9 +7,9 @@ use rgb_names::select::{NoAnswer, Refused};
 use rgb_names::text::{RecordKey, Signed, Signer, Statement, TextError};
 use rgb_names_chain::SourceError;
 use rgb_names_check::{equal, holds, refused};
-use rgb_names_testkit::operator::key_pair;
+use rgb_names_testkit::registrar::key_pair;
 use rgb_names_testkit::token::{NOW, pay};
-use rgb_names_testkit::{Asked, NETWORK, Operator, Owner, RULE_SET, SoldName, TestSource, entry, regtest_rules, sale};
+use rgb_names_testkit::{Asked, NETWORK, Owner, RULE_SET, Registrar, SoldName, TestSource, entry, regtest_rules, sale};
 use rgb_names_verify::logs::{Copy, Says};
 use rgb_names_verify::readable::{Logs, prove, verify};
 use rgb_names_verify::{NoRecord, Proof, Reason, Refusal, TextFault, TokenFault, check};
@@ -22,9 +22,9 @@ const SERVER: &str = "server:50002";
 
 /// `alice` with the holder 1, and `bobby` in a later append, so no log coin decides about `alice`.
 fn sold() -> SoldName {
-    let operator = Operator::new(regtest_rules(DEPTH), START - 1);
-    let mut name = SoldName::new(operator, "alice", Owner::new(21), END);
-    name.operator.append(&[entry(&[sale("bobby", 1, END)])]);
+    let registrar = Registrar::new(regtest_rules(DEPTH), START - 1);
+    let mut name = SoldName::new(registrar, "alice", Owner::new(21), END);
+    name.registrar.append(&[entry(&[sale("bobby", 1, END)])]);
     name.settle();
     name
 }
@@ -56,7 +56,7 @@ fn server(name: &SoldName, no_trust: bool) -> TestSource {
 
 #[test]
 fn a_name_that_passes_the_six_checks() {
-    let last_append = SoldName::new(Operator::new(regtest_rules(DEPTH), START - 1), "alice", Owner::new(21), END);
+    let last_append = SoldName::new(Registrar::new(regtest_rules(DEPTH), START - 1), "alice", Owner::new(21), END);
     // a link can still drop the last append
     assert!(!last_append.verify(&last_append.source(), &last_append.proof()).unwrap().holder.is_final);
     let name = sold();
@@ -79,7 +79,7 @@ fn a_name_that_passes_the_six_checks() {
 
     assert_eq!(holder.token, name.token.genesis.contract_id());
     assert_eq!((holder.held.first, holder.held.end, holder.is_final), (name.first, END, true));
-    assert_eq!(holder.newest.height, u64::from(name.operator.chain.height()));
+    assert_eq!(holder.newest.height, u64::from(name.registrar.chain.height()));
     assert_eq!((found.selected.record, &holder.on_trust_of), (name.record(1), &None));
     // the checks 1 to 5 give the same holder and do not look at the texts
     let no_texts = Proof { texts: vec!["no text".into()], ..name.proof() };
@@ -99,7 +99,7 @@ fn each_check_fails_alone_with_its_number() {
             verify(&source, &logs, &good, NOW).unwrap_err()
         })
     };
-    let expected = name.operator.root().to_byte_array();
+    let expected = name.registrar.root().to_byte_array();
     let root = |fault: RootError| (check::ROOT, Reason::Root(fault), None);
     let found = |refusal: Refusal| (refusal.check, refusal.reason.clone(), refusal.says());
 
@@ -117,7 +117,7 @@ fn each_check_fails_alone_with_its_number() {
     assert_eq!(found(punycode), label(LabelError::Punycode));
     let mut rules = regtest_rules(DEPTH);
     rules.smallest_label = 6;
-    let short = SoldName::new(Operator::new(rules, START - 1), "alice", Owner::new(21), END);
+    let short = SoldName::new(Registrar::new(rules, START - 1), "alice", Owner::new(21), END);
     assert_eq!(found(short.verify(&short.source(), &short.proof()).unwrap_err()), label(LabelError::BelowMinimum));
 
     assert!(source.asked().is_empty(), "the checks 1 and 2 ask nothing");
@@ -161,7 +161,7 @@ fn a_program_reads_each_answer_of_the_log() {
     let mut name = sold();
     assert!(matches!(answer(&name, &name.source()), Says::Held(held) if held.end == END));
     let at = |name: &mut SoldName, height: u32| {
-        name.operator.chain.mine_to(height);
+        name.registrar.chain.mine_to(height);
         answer(name, &name.source())
     };
     let old = source(&name, |s| s.chain.get_mut().unwrap().is_old = true);
@@ -172,15 +172,15 @@ fn a_program_reads_each_answer_of_the_log() {
     let mut waits = name.clone();
     waits.label = "carol".into();
     assert_eq!(answer(&waits, &waits.source()), Says::Free);
-    waits.operator.append(&[entry(&[sale("carol", 2, END)])]);
+    waits.registrar.append(&[entry(&[sale("carol", 2, END)])]);
     assert_eq!(answer(&waits, &waits.source()), Says::Pending);
 
     assert!(matches!(at(&mut name, END), Says::Held(_)));
-    let last = END + name.operator.rules.grace.first;
+    let last = END + name.registrar.rules.grace.first;
     assert_eq!([END + 1, last - 1, last].map(|height| at(&mut name, height)), [Says::Ended, Says::Ended, Says::Free]);
     // the append behind the copy of the reader spent the log coin
-    let stale = name.operator.files().copy();
-    name.operator.append(&[entry(&[sale("dave", 3, last + 20)])]);
+    let stale = name.registrar.files().copy();
+    name.registrar.append(&[entry(&[sale("dave", 3, last + 20)])]);
     let source = name.source();
     let refusal = name.with_logs(|logs| verify(&source, &Logs { copy: &stale, ..*logs }, &name.proof(), NOW));
     assert_eq!(refusal.unwrap_err().says(), Some(Says::NotProven));
@@ -189,7 +189,7 @@ fn a_program_reads_each_answer_of_the_log() {
 #[test]
 fn an_error_at_any_question_is_the_answer_unknown() {
     let (sold, moved) = (sold(), moved());
-    let mut open = SoldName::new(Operator::new(regtest_rules(DEPTH), START - 1), "alice", Owner::new(21), END);
+    let mut open = SoldName::new(Registrar::new(regtest_rules(DEPTH), START - 1), "alice", Owner::new(21), END);
     open.move_to(Owner::new(22));
     let cases =
         [(&sold, sold.proof()), (&moved, moved.proof()), (&moved, without_proofs(&moved)), (&open, open.proof())];
@@ -251,7 +251,7 @@ fn a_pruned_node_answers_every_question() {
     let unknown = name.verify(&pruned(&name), &without_proofs(&name)).unwrap_err();
     assert_eq!((unknown.check, unknown.says()), (check::TOKEN, Some(Says::Unknown)));
     // the node says that an output is gone without an index
-    name.operator.mine(&pay(coin, &Owner::new(9).script));
+    name.registrar.mine(&pay(coin, &Owner::new(9).script));
     let refusal = name.verify(&pruned(&name), &name.proof()).unwrap_err();
     assert_eq!((refusal.reason.clone(), refusal.says()), (TokenFault::Gone(coin).into(), Some(Says::NotProven)));
 }
@@ -300,7 +300,7 @@ fn a_server_without_trust_proves_a_fault_and_no_holder() {
     let hidden = Reason::Unproven(TokenFault::NoOutput(coin));
     assert_eq!(found(&name, &|s| s.hidden = Some(coin.txid)), (hidden, Says::Unknown));
     let spend = pay(coin, &Owner::new(9).script);
-    name.operator.mine(&spend);
+    name.registrar.mine(&spend);
     assert_eq!(found(&name, &|_| {}), (Reason::Unproven(TokenFault::Spent(coin)), Says::Unknown));
     let proven = (TokenFault::Spent(coin).into(), Says::NotProven);
     assert_eq!(found(&name, &|s| s.spender = Some(spend.compute_txid())), proven);
@@ -376,10 +376,10 @@ fn a_text_counts_only_for_its_root_label_and_output() {
 
     let mut other_label = name.clone();
     other_label.label = "alicf".into();
-    let other_root = SoldName::new(Operator::new(regtest_rules(3), START - 1), "alice", Owner::new(23), END);
-    assert_ne!(other_root.operator.root(), name.operator.root());
+    let other_root = SoldName::new(Registrar::new(regtest_rules(3), START - 1), "alice", Owner::new(23), END);
+    assert_ne!(other_root.registrar.root(), name.registrar.root());
     let mut root = name.clone();
-    root.operator = other_root.operator;
+    root.registrar = other_root.registrar;
     let mut output = name.clone();
     output.token.coin.vout = 0;
     for (case, other, why) in [

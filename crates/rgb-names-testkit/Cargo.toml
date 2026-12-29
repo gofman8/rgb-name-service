@@ -1,6 +1,6 @@
 [package]
 name = "rgb-names-testkit"
-description = "A made-up chain and an operator with test keys, for the checks of the other crates"
+description = "A made-up chain and a registrar with test keys, for the checks of the other crates"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

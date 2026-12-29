@@ -7,7 +7,7 @@ use bitcoin::hashes::{Hash, sha256};
 use rgb_names::root::{Header, NETWORKS, free_root_file, layout};
 
 const FREE: [&str; 3] = ["RULES.md", "aliases.json", "records.json"];
-const OPERATOR: [&str; 5] = ["RULES.md", "entries.json", "tokens.json", "worked-cases.json", "../free-v1/MANIFEST"];
+const REGISTRAR: [&str; 5] = ["RULES.md", "entries.json", "tokens.json", "worked-cases.json", "../free-v1/MANIFEST"];
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -33,9 +33,9 @@ fn put(text: &mut String, place: &str, hash: &str) -> Result<(), String> {
 fn main() -> Result<(), Box<dyn Error>> {
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
     let spec = package.join("../../spec");
-    // the manifest of the operator names the free one
+    // the manifest of the registrar names the free one
     let free_rule_set = manifest(&spec.join("free-v1"), &FREE)?;
-    let rule_set = manifest(&spec.join("operator-v1"), &OPERATOR)?;
+    let rule_set = manifest(&spec.join("registrar-v1"), &REGISTRAR)?;
 
     let source = package.join("src/spec.rs");
     let mut text = fs::read_to_string(&source)?;

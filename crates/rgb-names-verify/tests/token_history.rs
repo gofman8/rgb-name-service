@@ -6,7 +6,7 @@ use bitcoin::{OutPoint, ScriptBuf, TxMerkleNode, TxOut};
 use rgb_names::audit_log::{FirstCoin, Line, file, writer};
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_testkit::token::{NOW, own, pay};
-use rgb_names_testkit::{Asked, Operator, Owner, SoldName, TestSource, Token, entry, first_coin, regtest_rules, sale};
+use rgb_names_testkit::{Asked, Owner, Registrar, SoldName, TestSource, Token, entry, first_coin, regtest_rules, sale};
 use rgb_names_verify::logs::Says;
 use rgb_names_verify::readable::Holder;
 use rgb_names_verify::{MAX_CONSIGNMENT, Proof, Reason, Refusal, TokenFault, check};
@@ -23,10 +23,10 @@ const DEPTH: u8 = 2;
 
 /// `alice` with this number of moves behind the sale, each with the confirmation depth.
 fn moved(times: u8) -> SoldName {
-    let operator = Operator::new(regtest_rules(DEPTH), START - 1);
-    let mut name = SoldName::new(operator, "alice", Owner::new(21), END);
+    let registrar = Registrar::new(regtest_rules(DEPTH), START - 1);
+    let mut name = SoldName::new(registrar, "alice", Owner::new(21), END);
     // behind a later append no log coin decides about `alice`
-    name.operator.append(&[entry(&[sale("bobby", 1, END)])]);
+    name.registrar.append(&[entry(&[sale("bobby", 1, END)])]);
     (0..times).for_each(|n| name.move_to(Owner::new(22 + n)));
     name
 }
@@ -39,7 +39,7 @@ fn check(name: &SoldName, source: &TestSource, history: &Transfer) -> Result<Hol
 }
 
 fn history(name: &SoldName) -> Transfer {
-    name.token.history(&name.operator.chain)
+    name.token.history(&name.registrar.chain)
 }
 
 /// The history with other bundles.
@@ -56,7 +56,7 @@ fn of_genesis(genesis: &Genesis) -> Transfer {
 fn mine(name: &mut SoldName, operations: Vec<Transition>, coins: &[OutPoint], to: &ScriptBuf) -> Vec<WitnessBundle> {
     let output = TxOut { value: bitcoin::Amount::from_sat(1_000), script_pubkey: to.clone() };
     let bundles = writer::transaction(operations, coins, output, LockTime::ZERO).unwrap();
-    name.operator.mine(&bundles[0].tx);
+    name.registrar.mine(&bundles[0].tx);
     name.settle();
     bundles
 }
@@ -65,12 +65,12 @@ fn mine(name: &mut SoldName, operations: Vec<Transition>, coins: &[OutPoint], to
 fn token(name: &SoldName, label: &str, change: impl Fn(&mut FirstCoin)) -> Token {
     let mut first = name.first;
     change(&mut first);
-    Token::new(name.operator.root(), label, &first)
+    Token::new(name.registrar.root(), label, &first)
 }
 
 fn with_ticker(name: &SoldName, ticker: &str) -> Token {
     let mut token = name.token.clone();
-    let details = rgb_names::token::details(&name.operator.root().to_byte_array(), &name.label);
+    let details = rgb_names::token::details(&name.registrar.root().to_byte_array(), &name.label);
     let spec = AssetSpec::with(ticker, "RGB name", Precision::Indivisible, Some(&details)).unwrap();
     token.genesis.globals.remove(&GS_NOMINAL).unwrap();
     let spec = spec.to_strict_serialized::<65_535>().unwrap();
@@ -195,7 +195,7 @@ fn every_transaction_of_a_history_needs_its_own_place() {
     let asks_for_proof = |source: &TestSource| source.asked().contains(&Asked::BlockProof(first));
     assert!(!asks_for_proof(&shows_no_place), "a good block proof is enough");
 
-    let good = name.operator.chain.proof(&first).unwrap();
+    let good = name.registrar.chain.proof(&first).unwrap();
     let forged = |change: &dyn Fn(&mut rgbstd::containers::SpvProof)| {
         let mut proof = good.clone();
         change(&mut proof);
@@ -206,7 +206,7 @@ fn every_transaction_of_a_history_needs_its_own_place() {
     let at = |height: u32| forged(&|proof| proof.block_height = height.try_into().unwrap());
     let branch = |nodes: Vec<TxMerkleNode>| forged(&|proof| proof.merkle = Confined::try_from(nodes.clone()).unwrap());
     let other = TxMerkleNode::from_byte_array([7; 32]);
-    let tip = name.operator.chain.height();
+    let tip = name.registrar.chain.height();
     let cases = [
         ("no proof", None),
         ("another branch", branch(vec![other])),
@@ -242,7 +242,7 @@ fn every_transaction_of_a_history_needs_its_own_place() {
 fn every_transaction_of_a_history_needs_the_confirmation_depth() {
     let mut name = moved(1);
     let tx = name.token.move_to(&Owner::new(30).script);
-    let height = name.operator.mine(&tx);
+    let height = name.registrar.mine(&tx);
     let shallow = format!("the transaction {} of the consignment has 1 of the 2 confirmations", tx.compute_txid());
     let result = check(&name, &name.source(), &history(&name));
     refused("REQ-112", "shallow-transaction-refused", result, &shallow);
@@ -255,15 +255,15 @@ fn every_transaction_of_a_history_needs_the_confirmation_depth() {
     assert_eq!(check(&name, &name.source(), &history(&name)).unwrap().output.outpoint, name.token.coin);
 
     // the token moves to an output that has the depth already
-    let coin = name.operator.coin(name.owner.script.clone());
+    let coin = name.registrar.coin(name.owner.script.clone());
     let payment = pay(coin, &name.owner.script);
-    name.operator.mine(&payment);
+    name.registrar.mine(&payment);
     name.settle();
     let deep = OutPoint::new(payment.compute_txid(), 1);
     let seal = BuilderSeal::Revealed(GraphSeal::with_blinding(deep.txid, deep.vout, 0));
     let next = name.token.transfer(name.token.last, seal);
     let witness = name.token.commit(vec![next], &[name.token.coin], &ScriptBuf::new());
-    name.operator.mine(&witness.tx);
+    name.registrar.mine(&witness.tx);
     name.token.bundles.push(witness.clone());
     let shallow = format!("the transaction {} of the consignment has 1 of the 2", witness.tx.compute_txid());
     let result = check(&name, &name.source(), &history(&name));
@@ -288,17 +288,17 @@ fn a_history_that_rgb_refuses_is_refused() {
     changed("doesn't close seal with the witness", &|bundles| bundles[1].tx = bundles[0].tx.clone());
 }
 
-/// The operator sells `alice` with this first coin.
-fn sold_with(mut operator: Operator, first: FirstCoin) -> SoldName {
-    operator.append(&[entry(&[Line::Sale { label: "alice".into(), first, end: END }])]);
-    let token = Token::new(operator.root(), "alice", &first);
-    let mut name = SoldName { operator, label: "alice".into(), first, token, owner: Owner::new(21) };
+/// The registrar sells `alice` with this first coin.
+fn sold_with(mut registrar: Registrar, first: FirstCoin) -> SoldName {
+    registrar.append(&[entry(&[Line::Sale { label: "alice".into(), first, end: END }])]);
+    let token = Token::new(registrar.root(), "alice", &first);
+    let mut name = SoldName { registrar, label: "alice".into(), first, token, owner: Owner::new(21) };
     name.settle();
     name
 }
 
-fn operator() -> Operator {
-    Operator::new(regtest_rules(DEPTH), START - 1)
+fn registrar() -> Registrar {
+    Registrar::new(regtest_rules(DEPTH), START - 1)
 }
 
 /// The refusal of a token that never moved. A pruned node has to be enough for it.
@@ -322,19 +322,19 @@ fn a_name_whose_first_coin_is_gone_is_not_proven() {
     };
     let never = "first-coin-that-never-existed-not-proven";
     let values = first_coin(5);
-    not_proven(never, &sold_with(operator(), values));
+    not_proven(never, &sold_with(registrar(), values));
     // a transaction without this output, and one that still waits
     for (output, is_mined) in [(2, true), (1, false)] {
-        let mut operator = operator();
-        let coin = operator.coin(Owner::new(21).script);
+        let mut registrar = registrar();
+        let coin = registrar.coin(Owner::new(21).script);
         let tx = pay(coin, &Owner::new(21).script);
         if is_mined {
-            operator.mine(&tx);
+            registrar.mine(&tx);
         }
         let mut name =
-            sold_with(operator, FirstCoin { first_coin: OutPoint::new(tx.compute_txid(), output), ..values });
+            sold_with(registrar, FirstCoin { first_coin: OutPoint::new(tx.compute_txid(), output), ..values });
         if !is_mined {
-            name.operator.send(&tx);
+            name.registrar.send(&tx);
         }
         not_proven(never, &name);
     }
@@ -343,9 +343,9 @@ fn a_name_whose_first_coin_is_gone_is_not_proven() {
     let mut name = moved(0);
     assert!(name.holder(&name.source(), &name.proof()).is_ok());
     let spend = pay(name.first.first_coin, &Owner::new(9).script);
-    name.operator.send(&spend);
+    name.registrar.send(&spend);
     not_proven(spent, &name);
-    name.operator.chain.mine();
+    name.registrar.chain.mine();
     not_proven(spent, &name);
     name.settle();
     not_proven(spent, &name);
@@ -353,16 +353,16 @@ fn a_name_whose_first_coin_is_gone_is_not_proven() {
 
 #[test]
 fn a_name_without_a_token_is_blocked_until_its_last_grace_block() {
-    let bad = sold_with(operator(), first_coin(5));
-    let last = END + bad.operator.rules.grace.first;
-    // the operator sells the name again at this height, to a coin that exists
+    let bad = sold_with(registrar(), first_coin(5));
+    let last = END + bad.registrar.rules.grace.first;
+    // the registrar sells the name again at this height, to a coin that exists
     let sold_again = |height: u32| {
         let mut name = bad.clone();
-        let coin = name.operator.coin(name.owner.script.clone());
+        let coin = name.registrar.coin(name.owner.script.clone());
         let tx = pay(coin, &name.owner.script);
-        name.operator.mine(&tx);
+        name.registrar.mine(&tx);
         let first = FirstCoin { first_coin: OutPoint::new(tx.compute_txid(), 1), ..first_coin(6) };
-        name.operator.append_at(height, &[entry(&[Line::Sale { label: "alice".into(), first, end: height + 20 }])]);
+        name.registrar.append_at(height, &[entry(&[Line::Sale { label: "alice".into(), first, end: height + 20 }])]);
         name.settle();
         let found = name.holder(&name.source(), &name.proof()).map(|holder| holder.output.outpoint);
         (found.map_err(|refusal| refusal.says().unwrap()), first.first_coin)
@@ -379,7 +379,7 @@ fn a_name_without_a_token_is_blocked_until_its_last_grace_block() {
 fn a_spent_output_has_no_token() {
     let mut name = moved(2);
     let former = Token { bundles: name.token.bundles[..1].to_vec(), ..name.token.clone() };
-    let of_former = former.history(&name.operator.chain);
+    let of_former = former.history(&name.registrar.chain);
     let first_buyer = OutPoint::new(former.bundles[0].tx.compute_txid(), 1);
     let gone = |outpoint: OutPoint| format!("the output {outpoint} does not have the token");
     refused("REQ-114", "former-holder-refused", check(&name, &name.source(), &of_former), &gone(first_buyer));
@@ -388,12 +388,12 @@ fn a_spent_output_has_no_token() {
     refused("REQ-114", "former-holder-refused", check(&name, &name.source(), &genesis), &seller);
 
     assert!(check(&name, &name.source(), &history(&name)).is_ok());
-    name.operator.send(&pay(name.token.coin, &Owner::new(9).script));
+    name.registrar.send(&pay(name.token.coin, &Owner::new(9).script));
     let spent = gone(name.token.coin);
     // the first block of the transaction and a deeper one change nothing
     for _ in 0..3 {
         refused("REQ-114", "spent-output-refused", check(&name, &name.source(), &history(&name)), &spent);
-        name.operator.chain.mine();
+        name.registrar.chain.mine();
     }
 }
 
@@ -432,7 +432,7 @@ fn a_fork_of_the_history_gives_no_second_holder() {
 #[test]
 fn two_operations_of_one_transaction_cannot_both_move_the_token() {
     let mut name = moved(1);
-    let coin = name.operator.coin(name.owner.script.clone());
+    let coin = name.registrar.coin(name.owner.script.clone());
     let to_coin = BuilderSeal::Revealed(GraphSeal::with_blinding(coin.txid, coin.vout, 0));
     let from = name.token.last;
     let operations = [own(1), to_coin].map(|seal| name.token.transfer(from, seal));
@@ -460,9 +460,9 @@ fn two_operations_of_one_transaction_cannot_both_move_the_token() {
 /// Moves the token to an output that the same transaction spends, and from there to its output 1.
 fn moved_through(name: &mut SoldName) -> (OutPoint, WitnessBundle) {
     let seller = name.owner.script.clone();
-    let coin = name.operator.coin(seller.clone());
+    let coin = name.registrar.coin(seller.clone());
     let tx = pay(coin, &seller);
-    name.operator.mine(&tx);
+    name.registrar.mine(&tx);
     let through = OutPoint::new(tx.compute_txid(), 1);
     let seal = BuilderSeal::Revealed(GraphSeal::with_blinding(through.txid, through.vout, 0));
     let to_through = name.token.transfer(name.token.last, seal);
@@ -514,8 +514,8 @@ fn an_input_map_of_a_seller_takes_no_token_from_the_buyer() {
 fn a_history_does_not_go_on_behind_a_spent_output() {
     let mut name = moved(1);
     let lost = pay(name.token.coin, &Owner::new(9).script);
-    name.operator.mine(&lost);
-    let coin = name.operator.coin(name.owner.script.clone());
+    name.registrar.mine(&lost);
+    let coin = name.registrar.coin(name.owner.script.clone());
     // the next operation stands in a transaction that spends another coin, or the output behind the lost one
     for coin in [coin, OutPoint::new(lost.compute_txid(), 1)] {
         let next = name.token.transfer(name.token.last, own(1));
@@ -550,7 +550,7 @@ fn a_transaction_of_64_bytes_proves_nothing() {
     let mut small = pay(name.token.coin, &ScriptBuf::from_bytes(vec![0x51; 4]));
     small.output.truncate(1);
     assert_eq!(small.base_size(), 64);
-    name.operator.mine(&small);
+    name.registrar.mine(&small);
     name.settle();
     let next = name.token.transfer(name.token.last, own(0));
     let mut witness = name.token.commit(vec![next], &[name.token.coin], &ScriptBuf::new());
@@ -566,7 +566,7 @@ fn one_good_block_proof_of_a_transaction_is_enough() {
     let (_, witness) = moved_through(&mut name);
     let first = history(&name).bundles[0].clone();
     // the same transaction stands in the file twice, and each time the file shows one of its two operations
-    let good = name.operator.chain.proof(&witness.tx.compute_txid());
+    let good = name.registrar.chain.proof(&witness.tx.compute_txid());
     let mut wrong = good.clone().unwrap();
     wrong.pos ^= 1;
     let parts = |proofs: [_; 2]| {
@@ -596,18 +596,18 @@ fn a_block_proof_of_a_block_that_left_the_chain_counts_as_none() {
     let mut name = moved(2);
     let old = history(&name);
     let tx = name.token.coin.txid;
-    let height = name.operator.chain.place(&tx).unwrap();
-    name.operator.chain.remove(height);
+    let height = name.registrar.chain.place(&tx).unwrap();
+    name.registrar.chain.remove(height);
     let not_confirmed = TokenFault::NotConfirmed(tx);
     let refusal = check(&name, &name.source(), &old).unwrap_err();
     assert_eq!((refusal.reason.clone(), refusal.says()), (not_confirmed.into(), Some(Says::NotProven)));
     // the transaction comes into a later block
     let waiting = name.token.bundles[1].tx.clone();
-    name.operator.chain.forget();
-    name.operator.chain.mine_to(height + 1);
-    name.operator.mine(&waiting);
+    name.registrar.chain.forget();
+    name.registrar.chain.mine_to(height + 1);
+    name.registrar.mine(&waiting);
     name.settle();
-    assert_eq!(name.operator.chain.place(&tx), Some(height + 2));
+    assert_eq!(name.registrar.chain.place(&tx), Some(height + 2));
     assert_eq!(check(&name, &name.source(), &old).unwrap().output.height, u64::from(height) + 2);
     let mut pruned = name.source();
     pruned.pruned = true;
@@ -619,7 +619,7 @@ fn a_block_proof_of_a_block_that_left_the_chain_counts_as_none() {
 fn the_output_of_a_buyer_can_stand_in_another_transaction() {
     let mut name = moved(1);
     let buyer = Owner::new(23);
-    let coin = name.operator.coin(buyer.script.clone());
+    let coin = name.registrar.coin(buyer.script.clone());
     let payment = pay(coin, &buyer.script);
     let mine_of_buyer = OutPoint::new(payment.compute_txid(), 1);
     let seal = GraphSeal::with_blinding(mine_of_buyer.txid, mine_of_buyer.vout, 9);
@@ -635,9 +635,9 @@ fn the_output_of_a_buyer_can_stand_in_another_transaction() {
     let bundles = vec![first, shown];
     let gone = format!("the output {mine_of_buyer} does not have the token");
     fails(&name, bundles.clone(), &gone);
-    name.operator.send(&payment);
+    name.registrar.send(&payment);
     fails(&name, bundles.clone(), &gone);
-    name.operator.chain.mine();
+    name.registrar.chain.mine();
     fails(&name, bundles.clone(), "with the token has 1 of the 2 confirmations");
     name.settle();
     let found = check(&name, &name.source(), &with(&name, bundles.clone())).unwrap();
@@ -650,7 +650,7 @@ fn an_operation_of_another_contract_takes_no_place_in_the_history() {
     // the operation of the other token names the last operation of this one as its input
     let other = token(&name, "alicf", |_| {});
     let foreign = other.transfer(name.token.last, own(1));
-    let coin = name.operator.coin(name.owner.script.clone());
+    let coin = name.registrar.coin(name.owner.script.clone());
     let witness = mine(&mut name, vec![foreign], &[coin], &Owner::new(9).script).remove(0);
     fails(&name, vec![name.token.bundles[0].clone(), witness], "is not properly anchored");
 }
@@ -675,9 +675,9 @@ fn a_long_history_asks_for_one_header_for_each_transaction() {
     let before = name.source();
     for n in 1..=300 {
         let tx = name.token.move_to(&name.owner.script.clone());
-        name.operator.send(&tx);
+        name.registrar.send(&tx);
         if n % 100 == 0 {
-            name.operator.chain.mine();
+            name.registrar.chain.mine();
         }
     }
     name.settle();

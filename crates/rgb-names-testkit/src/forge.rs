@@ -22,7 +22,7 @@ use rgbstd::{
 };
 
 use crate::dice::Dice;
-use crate::operator::{OwnLog, outpoint};
+use crate::registrar::{OwnLog, outpoint};
 use crate::{NETWORK, RULE_SET, entry, hash};
 
 /// The places of the transactions that the validator of the RGB libraries accepts, if each refused one is left out.

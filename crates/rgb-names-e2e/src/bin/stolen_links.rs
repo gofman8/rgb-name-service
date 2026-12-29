@@ -1,5 +1,5 @@
 //! A thief has two offline keys and ends the log with a link to a log of its own. It can drop the newest append and no
-//! other term. The operator program raises an alarm and writes nothing more.
+//! other term. The registrar program raises an alarm and writes nothing more.
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::secp256k1::Secp256k1;
 use bitcoin::{Amount, OutPoint, Txid};
@@ -8,8 +8,8 @@ use rgb_names::audit_log::{Held, Leaf, Line};
 use rgb_names_check::{equal, holds};
 use rgb_names_e2e::Stack;
 use rgb_names_e2e::test_office::{DEPTH, FEE, LOG_COINS, NEXT_COINS, TestOffice, keys_of};
-use rgb_names_e2e::test_operator::paid;
-use rgb_names_operator::writer::Step;
+use rgb_names_e2e::test_registrar::paid;
+use rgb_names_registrar::writer::Step;
 use rgb_names_testkit::{NETWORK, TestKeys, entry, renewal, sale};
 use rgb_names_verify::log_files::LogFiles;
 use rgbstd::ContractId;
@@ -37,7 +37,7 @@ fn main() {
     the_newest_append_goes(&stack);
 }
 
-/// An operator with three sold names in the chain, each one in an append of its own.
+/// A registrar with three sold names in the chain, each one in an append of its own.
 fn office(stack: &Stack) -> TestOffice<'_> {
     let mut office = TestOffice::new(stack, LOG_COINS);
     let end = stack.height() as u32 + TERM;
@@ -64,7 +64,7 @@ impl Thief {
         Thief { files, log, keys }
     }
 
-    /// Two offline keys of the operator sign a link to the log of the thief. It keeps the newest append or drops it.
+    /// Two offline keys of the registrar sign a link to the log of the thief. It keeps the newest append or drops it.
     fn link(&mut self, office: &TestOffice, keeps: bool) -> Txid {
         let first = self.files.log(office.root).expect("the first log");
         let coins = [first.link_coin(), first.append_coin()].map(|coin| coin.expect("a coin"));
@@ -80,7 +80,7 @@ impl Thief {
         witness.tx.compute_txid()
     }
 
-    /// The thief writes these lines into its log, and both publishers get them.
+    /// The thief writes these lines into its log, and both nameservers get them.
     fn write(&mut self, office: &TestOffice, lines: Vec<Line>) -> Txid {
         for line in lines {
             let log = self.files.log(self.log).expect("the log of the thief");
@@ -96,7 +96,7 @@ impl Thief {
     }
 
     fn upload(&self, office: &TestOffice) {
-        office.publishers.iter().for_each(|publisher| _ = publisher.add_logs(&self.files));
+        office.nameservers.iter().for_each(|nameserver| _ = nameserver.add_logs(&self.files));
     }
 }
 

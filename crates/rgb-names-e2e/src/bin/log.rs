@@ -1,4 +1,4 @@
-//! The public log of an operator on regtest. An operator with test keys writes real transactions, and four readers
+//! The public log of a registrar on regtest. A registrar with test keys writes real transactions, and four readers
 //! give the same answers: with Bitcoin Core, with a pruned node without an index, and with two connections to an
 //! Electrum server.
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,8 +17,8 @@ use rgb_names_check::equal;
 use rgb_names_e2e::proxy::ElectrumLine;
 use rgb_names_e2e::readers::{Answers, TIME, ask};
 use rgb_names_e2e::stack::{address, now};
-use rgb_names_e2e::test_operator::{paid, test_keys};
-use rgb_names_e2e::{Proxy, Readers, Reply, Stack, TestOperator};
+use rgb_names_e2e::test_registrar::{paid, test_keys};
+use rgb_names_e2e::{Proxy, Readers, Reply, Stack, TestRegistrar};
 use rgb_names_testkit::{Files, NETWORK, RULE_SET, TestKeys, entry, recommended_rules};
 use rgb_names_verify::log_files::LogFiles;
 use rgb_names_verify::logs::{Copy, Known, ReadError, read};
@@ -44,10 +44,10 @@ const SHORT: Duration = Duration::from_secs(1);
 /// The calls that a reader needs of Bitcoin Core.
 const CALLS: [&str; 4] = ["getblockchaininfo", "getblockhash", "getblockheader", "gettxout"];
 
-/// An operator and the answer for each name that the readers have to give.
+/// A registrar and the answer for each name that the readers have to give.
 #[derive(Clone)]
 struct Root {
-    operator: TestOperator,
+    registrar: TestRegistrar,
     expected: BTreeMap<&'static str, String>,
     /// The name whose answer changed last. A payer asks for it alone.
     changed: &'static str,
@@ -55,8 +55,8 @@ struct Root {
 
 impl Root {
     fn new(s: &Scenario, keys: TestKeys) -> Self {
-        let operator = TestOperator::new(&s.stack, recommended_rules(DEPTH), keys);
-        Root { operator, expected: BTreeMap::new(), changed: "" }
+        let registrar = TestRegistrar::new(&s.stack, recommended_rules(DEPTH), keys);
+        Root { registrar, expected: BTreeMap::new(), changed: "" }
     }
 
     fn expect(&mut self, name: &'static str, answer: impl Into<String>) {
@@ -65,11 +65,11 @@ impl Root {
     }
 
     fn id(&self) -> ContractId {
-        self.operator.root()
+        self.registrar.root()
     }
 
     fn files(&self) -> &LogFiles {
-        &self.operator.files
+        &self.registrar.files
     }
 
     fn names(&self) -> Vec<&'static str> {
@@ -78,7 +78,7 @@ impl Root {
 
     /// The transaction of the next append with one entry.
     fn append(&mut self, s: &Scenario, line: Line) -> Transaction {
-        self.operator.append(&[entry(&[line])], s.height())
+        self.registrar.append(&[entry(&[line])], s.height())
     }
 
     /// Writes an append with one entry into the next block.
@@ -138,7 +138,7 @@ impl Scenario {
     /// Every reader gives the expected answers with the block proofs of now.
     fn same(&mut self, what: &str, root: &mut Root) -> Answers {
         self.stack.wait_same_tip();
-        root.operator.prove(&self.stack);
+        root.registrar.prove(&self.stack);
         let found = self.readers.all(root.id(), root.files().copy(), &root.names(), &[root.changed]);
         let words: BTreeMap<_, _> = root.names().into_iter().map(|name| (name, found.word(name))).collect();
         assert_eq!(words, root.expected, "{what}");
@@ -170,7 +170,7 @@ fn first_log(s: &mut Scenario) -> Root {
     let soon = s.height() + 4;
     let bob = Line::Sale { label: "bob".into(), first: s.tokens[2], end: soon };
     let lines = [entry(&[s.sale("alice", 1), bob]), entry(&[Line::Key([5; 32])])];
-    let tx = root.operator.append(&lines, s.height());
+    let tx = root.registrar.append(&lines, s.height());
     s.mine(&tx);
     s.stack.mine(1);
     root.expect("alice", held(1));
@@ -181,17 +181,17 @@ fn first_log(s: &mut Scenario) -> Root {
     let later = END + 10;
     let settings = Line::Settings { term: 60_000, grace: 2_016, terms: [7; 32] };
     let renewal = Line::Renewal { label: "alice".into(), token: holder.token.to_byte_array(), end: later };
-    let tx = root.operator.append(&[entry(&[settings]), entry(&[renewal])], s.height());
+    let tx = root.registrar.append(&[entry(&[settings]), entry(&[renewal])], s.height());
     s.mine(&tx);
-    s.mine(&root.operator.move_link());
-    s.mine(&root.operator.pay(&ScriptBuf::from(vec![0x51]).to_p2wsh()));
+    s.mine(&root.registrar.move_link());
+    s.mine(&root.registrar.pay(&ScriptBuf::from(vec![0x51]).to_p2wsh()));
     // the last append is in doubt, and only a link decides about it
     root.expect("bob", "not proven");
     root.expect("zoe", "not proven");
     let found = s.same("a wrong payment", &mut root);
     assert_eq!((found.all, found.links, found.coin), (1, 0, None));
-    let next = root.operator.next_log(&s.stack, test_keys(2));
-    s.mine(&root.operator.link(next, false, &[]));
+    let next = root.registrar.next_log(&s.stack, test_keys(2));
+    s.mine(&root.registrar.link(next, false, &[]));
     root.mine(s, s.sale("carol", 3));
     s.stack.mine(1);
     root.expect("alice", format!("1 until {later}"));
@@ -211,9 +211,9 @@ fn signers(witness: &Witness) -> Vec<XOnlyPublicKey> {
 }
 
 fn link_by_the_offline_keys(s: &mut Scenario, root: &mut Root) {
-    let next = root.operator.next_log(&s.stack, test_keys(3));
-    let (keys, coin) = (root.operator.keys().public(), root.operator.log_coin());
-    let link = root.operator.link(next, true, &[coin]);
+    let next = root.registrar.next_log(&s.stack, test_keys(3));
+    let (keys, coin) = (root.registrar.keys().public(), root.registrar.log_coin());
+    let link = root.registrar.link(next, true, &[coin]);
     assert!(link.input.iter().any(|input| input.previous_output == coin));
     let height = s.mine(&link);
     root.mine(s, s.sale("dave", 4));
@@ -228,19 +228,19 @@ fn link_by_the_offline_keys(s: &mut Scenario, root: &mut Root) {
 
 fn link_behind_two_appends(s: &mut Scenario, root: &mut Root) {
     root.mine(s, s.sale("erin", 5));
-    let older = root.operator.log_coin();
+    let older = root.registrar.log_coin();
     root.mine(s, s.sale("frank", 6));
-    let last = root.operator.log_coin();
-    let next = root.operator.next_log(&s.stack, test_keys(4));
+    let last = root.registrar.log_coin();
+    let next = root.registrar.next_log(&s.stack, test_keys(4));
     root.expect("erin", held(5));
     root.expect("frank", held(6));
     let before = s.same("two appends", root);
     let mut other = root.clone();
-    let bad = other.operator.link(next, false, &[older]);
-    let good = root.operator.link(next, false, &[last]);
+    let bad = other.registrar.link(next, false, &[older]);
+    let good = root.registrar.link(next, false, &[last]);
     // RGB takes the link, but it has no block and changes no answer
     assert_eq!(s.same("a link that Bitcoin refuses", &mut other), before);
-    let in_a_block = json!([address(root.operator.log().address()).to_string(), [serialize_hex(&bad)]]);
+    let in_a_block = json!([address(root.registrar.log().address()).to_string(), [serialize_hex(&bad)]]);
     let in_a_block = s.stack.try_rpc("generateblock", in_a_block).expect_err("a block with a spent input");
     let spent = "bad-txns-inputs-missingorspent";
     let found = (s.takes(&good), s.takes(&bad), in_a_block.contains(spent));
@@ -278,7 +278,7 @@ fn second_root(s: &mut Scenario, root: &Root) -> Root {
     second.mine(s, s.sale("bob", 12));
     // no sale of a held name has an effect
     let again = entry(&[s.sale("bob", 13), s.sale("alice", 14)]);
-    let tx = second.operator.append(&[again], s.height());
+    let tx = second.registrar.append(&[again], s.height());
     s.mine(&tx);
     second.mine(s, s.sale("carol", 15));
     s.stack.mine(1);
@@ -332,7 +332,7 @@ fn missing_appends(s: &Scenario, root: &Root) {
     let copies: Vec<_> =
         parts.into_iter().map(|part| copy_of(root, file::assemble(&file.genesis, part).expect("a file"))).collect();
     // each output of the log looks unspent, or the server knows nothing about the log
-    let log = root.operator.log();
+    let log = root.registrar.log();
     let coins = log.last(0).1.into_iter().chain(log.appends().iter().map(|append| append.coin()));
     let unspent = |coin: OutPoint| json!({ "tx_hash": coin.txid, "tx_pos": coin.vout, "height": 1, "value": 1 });
     let unspent: Value = coins.map(unspent).collect();
@@ -396,7 +396,7 @@ fn loaded(s: &Scenario, files: &LogFiles) -> Vec<Txid> {
 /// that the copy does not have, and while it waits and the copy has it.
 fn loads(s: &Scenario, root: &mut Root) -> (usize, [usize; 3]) {
     s.stack.wait_same_tip();
-    root.operator.prove(&s.stack);
+    root.registrar.prove(&s.stack);
     let nothing = loaded(s, root.files());
     let before = root.files().clone();
     let tx = root.append(s, Line::Key([6; 32]));
@@ -404,7 +404,7 @@ fn loads(s: &Scenario, root: &mut Root) -> (usize, [usize; 3]) {
     let waits = [&before, root.files()].map(|files| loaded(s, files));
     let only = vec![tx.compute_txid()];
     assert_eq!((&nothing, &waits), (&vec![], &[only.clone(), only]));
-    let script = script_hash(root.operator.log().address());
+    let script = script_hash(root.registrar.log().address());
     let mut line = ElectrumLine::open(s.stack.electrs()).expect("a connection");
     let history = line.call("blockchain.scripthash.get_history", &json!([script])).expect("a history");
     s.stack.mine(1);
@@ -418,7 +418,8 @@ fn long_log(s: &mut Scenario, root: &mut Root) {
     while left > 0 {
         let count = left.min(TOGETHER);
         let height = s.height();
-        let block: Vec<_> = (0..count).map(|_| root.operator.append(&[entry(&[Line::Key([6; 32])])], height)).collect();
+        let block: Vec<_> =
+            (0..count).map(|_| root.registrar.append(&[entry(&[Line::Key([6; 32])])], height)).collect();
         s.stack.block(&block.iter().collect::<Vec<_>>());
         left -= count;
     }
@@ -537,11 +538,11 @@ fn append_leaves(s: &mut Scenario, root: &mut Root) {
 
 /// A link leaves the chain, and then an append of the old log takes its place.
 fn link_leaves(s: &mut Scenario, root: &mut Root) {
-    let old = root.operator.log().id();
-    let next = root.operator.next_log(&s.stack, test_keys(6));
+    let old = root.registrar.log().id();
+    let next = root.registrar.next_log(&s.stack, test_keys(6));
     let mut linked = root.clone();
-    let coin = linked.operator.log_coin();
-    let link = linked.operator.link(next, true, &[coin]);
+    let coin = linked.registrar.log_coin();
+    let link = linked.registrar.link(next, true, &[coin]);
     let height = s.mine(&link);
     linked.mine(s, s.sale("iris", 16));
     s.stack.mine(1);
