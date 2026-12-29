@@ -3,18 +3,20 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use bitcoin::Txid;
 use bitcoin::hashes::Hash;
-use common::office::{Office, RATE, TestSales, first_input};
+use common::office::{DEPTH, Office, RATE, TestSales, first_input};
 use common::{HIGHEST, VALUE};
 use rgb_names::audit_log::Line;
 use rgb_names::audit_log::file::{self, MAX_FILE};
 use rgb_names::spec::RULE_SET;
 use rgb_names::token::token_genesis;
+use rgb_names_check::equal;
 use rgb_names_registrar::fees::MAX_WAITING;
 use rgb_names_registrar::journal::Origin;
 use rgb_names_registrar::sales::LogState;
@@ -23,6 +25,7 @@ use rgb_names_testkit::uploads::Uploads;
 use rgb_names_testkit::{NETWORK, first_coin, sale};
 use rgb_names_verify::log_files::LogFiles;
 use rgbstd::Operation;
+use serde_json::{Value, json};
 
 fn waits(step: &Result<Step, String>, reason: &str) -> bool {
     matches!(step, Ok(Step::Waits(why)) if why.contains(reason))
@@ -112,6 +115,24 @@ fn an_append_without_a_line_makes_the_last_one_final() {
     office.sent(&mut sales);
     assert_eq!((is_last(&office, bob), is_last(&office, carol)), (false, true));
     assert_eq!((office.step(&mut sales), office.journal().len()), (Ok(Step::Nothing), 4));
+}
+
+/// The settings can have a larger confirmation depth than the root. A smaller one does not count.
+#[test]
+fn a_confirmation_depth_of_the_registrar() {
+    let office = Office::usual();
+    let depth = |own: Option<u8>| {
+        let file = office.folder.join("settings.json");
+        let mut settings: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        settings["log"]["confirmationDepth"] = json!(own);
+        fs::write(&file, settings.to_string()).unwrap();
+        let mut writer = office.writer();
+        writer.refresh().unwrap();
+        writer.board().status().names.as_ref().unwrap().depth
+    };
+    let found = [None, Some(1), Some(DEPTH + 3)].map(depth);
+    let fact = format!("without a number, with 1 and with {} the program takes {found:?}", DEPTH + 3);
+    equal("REQ-132", "registrar-takes-its-own-depth", found, [DEPTH, DEPTH, DEPTH + 3], fact);
 }
 
 /// Somebody takes the signed append from a nameserver and sends it before the program does. The buyer still gets the

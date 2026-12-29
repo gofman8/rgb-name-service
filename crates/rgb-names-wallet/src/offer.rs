@@ -1,11 +1,16 @@
-//! The check of an offer before the wallet pays it. It asks no server.
+//! The check of an offer before the wallet pays it, and the promise in an offer to renew the name later. It asks no
+//! server.
+use std::fmt;
+
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::{Address, Network};
-use rgb_names::offer::{Currency, OfferError, SignedOffer};
+use rgb_names::offer::{Currency, Offer, OfferError, Promise, SignedOffer};
 use rgb_names_verify::logs::Names;
 
 use crate::order::Way;
+use crate::report::unit;
 use crate::rgb::check::{SaleInvoice, asset_id};
+use crate::service::Reason;
 
 /// The last append block of an offer is at most so many blocks away.
 pub const MAX_WAIT: u32 = 144;
@@ -82,6 +87,47 @@ pub enum OfferFault {
     GraceOver(u64),
     #[error("the last append block {until} is above the last grace block {last}")]
     GraceShort { until: u32, last: u64 },
+}
+
+/// The promise of an offer to renew its name, with the currency of the price.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Promised {
+    pub promise: Promise,
+    pub currency: Currency,
+}
+
+impl Promised {
+    pub fn of(offer: &Offer) -> Option<Self> {
+        offer.promise.map(|promise| Promised { promise, currency: offer.currency })
+    }
+
+    /// The first newest block at which the rules of the log allow the renewal. None: the promise does not count any
+    /// more. The name has another token or a later end, or the last block of an order has passed.
+    pub fn from(&self, offer: &Offer, names: &Names) -> Option<u32> {
+        let (label, next) = (offer.label.as_bytes(), u64::from(names.tip) + 1);
+        let held = names.later.names.get(label).filter(|held| held.end == offer.end && !held.is_over(next))?;
+        names.token(label, held).ok().filter(|id| id.to_byte_array() == offer.token)?;
+        let from = held.end.saturating_add(self.promise.term).saturating_sub(names.later.term.saturating_add(1));
+        (names.tip <= self.promise.until).then_some(from)
+    }
+
+    /// What in this answer to a question for the price breaks the promise. A registrar that sells nothing for a while,
+    /// or that has another payment for the name, does not break it.
+    pub fn broken_by(&self, said: &Result<u64, Reason>) -> Option<String> {
+        match said {
+            Ok(price) if *price > self.promise.amount => Some(format!("it asks {price}")),
+            Err(why) if !why.is_for_now() && !why.is_taken() => Some(format!("it says {why}")),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Promised {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let Promise { term, amount, until } = self.promise;
+        let unit = unit(&self.currency.to_string()).to_owned();
+        write!(f, "{term} more blocks for at most {amount} {unit}, ordered up to height {until}")
+    }
 }
 
 /// Checks a signed offer against the order, the log and the height of the newest block.

@@ -40,7 +40,7 @@ pub enum SaleFault {
     Late(u32),
     #[error("this wallet asks no price for the name")]
     NoPrice,
-    #[error("an input of the payment is spent or has no block yet")]
+    #[error("an input of the payment is spent, or it has no block yet: then sign the payment after the next block")]
     Input,
     #[error("the payment does not take the token of the name")]
     NoToken,

@@ -3530,6 +3530,7 @@ dependencies = [
  "hickory-proto",
  "rgb-names",
  "rgb-names-chain",
+ "rgb-names-check",
  "rgb-names-resolver",
  "rgb-names-testkit",
  "rgb-names-verify",

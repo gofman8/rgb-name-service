@@ -2,6 +2,7 @@ use bitcoin::{ScriptBuf, Transaction};
 use rgb_names::audit_log::{FirstCoin, Line, file};
 use rgb_names::text::{Body, Signer, Statement};
 use rgb_names_chain::SourceError;
+use rgb_names_check::equal;
 use rgb_names_resolver::logs::id_text;
 use rgb_names_testkit::node::TestNode;
 use rgb_names_testkit::registrar::Form;
@@ -250,6 +251,11 @@ const DEPTH: u8 = 2;
 
 impl Test {
     fn new() -> Self {
+        Self::with_depth(None)
+    }
+
+    /// The nameserver has this confirmation depth in its configuration.
+    fn with_depth(own: Option<u8>) -> Self {
         let (registrar, node) = (Registrar::new(regtest_rules(DEPTH), 100), TestNode::new(100));
         node.fund(&[registrar.log().log_coin, registrar.log().link_coin]);
         let folder = tempfile::tempdir().unwrap();
@@ -259,6 +265,7 @@ impl Test {
         let running = Running::new(|config: &mut Config| {
             config.log_root = Some(LogRoot { id: id_text(registrar.root()), file: Some(log) });
             config.source = Some(SourceConfig::Core { url: node.url.clone(), login_file });
+            config.confirmation_depth = own;
             // each step of the test asks for a reading
             config.poll_seconds = 60 * 60;
         });
@@ -419,6 +426,34 @@ fn a_proof_passes_the_six_checks() {
     let mut other = new.clone();
     other.consignment.as_mut().unwrap().push(0);
     assert_eq!(test.post(&other), Err((503, check::LOG.into())));
+}
+
+#[test]
+fn an_own_confirmation_depth() {
+    const OWN: u8 = DEPTH + 2;
+    let follow = |own: Option<u8>| {
+        let mut test = Test::with_depth(own);
+        let (alice, sale) = test.sell("alice", 2, 150);
+        test.mine(&[&sale]);
+        let mut taken = vec![test.post(&test.proof(&alice)).is_ok()];
+        while taken.len() < OWN.into() {
+            test.mine(&[]);
+            taken.push(test.post(&test.proof(&alice)).is_ok());
+        }
+        (test.running.get("/v1/status").1["confirmations"].clone(), taken)
+    };
+    let fact = |found: &(serde_json::Value, Vec<bool>)| {
+        format!("the status shows {}, and the name counts with 1 to {OWN} confirmations: {:?}", found.0, found.1)
+    };
+    let own = follow(Some(OWN));
+    let text = fact(&own);
+    let expected = (OWN.into(), vec![false, false, false, true]);
+    equal("REQ-132", "nameserver-waits-for-its-own-depth", own, expected, text);
+    // the root decides without an own number, and against one that is too small
+    let of_root = [None, Some(1)].map(follow);
+    let text = fact(&of_root[1]);
+    let expected = (DEPTH.into(), vec![false, true, true, true]);
+    equal("REQ-132", "nameserver-takes-no-smaller-depth", of_root, [expected.clone(), expected], text);
 }
 
 #[test]

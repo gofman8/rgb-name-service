@@ -88,6 +88,13 @@ impl Follower {
         state.files().file(state.files().root()).is_some()
     }
 
+    /// The confirmation depth of the readable names, if the nameserver has the first log.
+    pub fn confirmations(&self) -> Option<u8> {
+        let state = self.state();
+        let files = state.files();
+        Some(files.copy().depth(files.log(files.root())?.rules()))
+    }
+
     /// Looks at every name at the last block that the nameserver has read. Only the holder of `work` calls it.
     pub(super) fn look(&self, shared: &Shared, core: &Core) -> Result<(), NotTaken> {
         let watched = shared.lock().watched()?;

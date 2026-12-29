@@ -12,7 +12,7 @@ use rgb_names::audit_log::schema::{APPEND, APPEND_RIGHT, AUDIT_LOG, FORMAT, LINK
 use rgb_names::audit_log::writer::{self, Step, WriteError};
 use rgb_names::audit_log::{
     EntryError, FirstCoin, Id, Leaf, Limits, Line, Log, LogError, Refused, Rules, RulesError, SpendError, file,
-    read_entry, write_entry,
+    read_entry, reader_depth, write_entry,
 };
 use rgb_names::root::network;
 use rgb_names::token::{sold_token, token_genesis};
@@ -302,6 +302,14 @@ fn entries_and_rules_fields_have_the_bytes_of_the_vectors() {
     for entry in no_effect {
         assert!(read_entry(&bytes(&entry["hex"])).is_none_or(|lines| lines.is_empty()), "{}", entry["why"]);
     }
+}
+
+#[test]
+fn a_reader_has_a_confirmation_depth_of_its_own() {
+    let networks = ["mainnet", "signet", "testnet3", "regtest"].map(|name| network(name).expect("a network"));
+    let found = [None, Some(1), Some(12)].map(|wanted| networks.map(|network| reader_depth(network, wanted)));
+    let fact = format!("without a wish {:?} on mainnet, signet, testnet and regtest", found[0]);
+    equal("REQ-132", "six-without-a-wish", found, [[6, 6, 6, 1], [1; 4], [12; 4]], fact);
 }
 
 #[test]

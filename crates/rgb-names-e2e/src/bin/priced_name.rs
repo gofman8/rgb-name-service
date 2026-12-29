@@ -20,7 +20,7 @@ const STOCK: u64 = 1_000;
 /// A price in units, and one in satoshis.
 const PRICES: [u64; 2] = [70, 40_000];
 /// The blocks in which a seller signs.
-const BLOCKS: u32 = 12;
+const BLOCKS: u32 = 6;
 /// The first maximum term of the log.
 const LARGEST: u32 = 5 * UNIT;
 /// The least number of kills at random moments.
@@ -50,8 +50,10 @@ fn main() {
     for wallet in [&ben, &carl] {
         w.shop.give(wallet, STOCK);
     }
-    w.buy("exchange", &anna, &["alice", "emma", "fred"]);
-    w.buy("buy", &anna, &["bob"]);
+    // the later entries make the one of bob final
+    w.buy("buy", &anna, &["bob"], LARGEST);
+    w.buy("exchange", &anna, &["alice", "emma", "fred"], LARGEST);
+    w.are_final(&anna, &["bob", "alice", "emma", "fred"]);
 
     w.refused_files(&anna, &ben, &carl);
     let old = w.sale("moved-token-for-units", "alice", [&anna, &ben], true);
@@ -60,13 +62,19 @@ fn main() {
     w.sale("token-that-never-moved", "bob", [&anna, &ben], false);
     w.two_buyers(&anna, [&ben, &carl]);
     w.silent_seller(&anna, &ben, &carl);
+    // each side can be the buyer of many sales
+    for wallet in [&anna, &ben] {
+        wallet.fund(&w.shop.stack);
+    }
+    w.buy("exchange", &anna, &["gina"], LARGEST);
+    w.are_final(&anna, &["gina"]);
     w.kills(&anna, &ben);
 }
 
 impl World {
-    /// A wallet gets names from the registrar for the longest term, and their entries are final.
-    fn buy(&self, way: &str, wallet: &Buyer, names: &[&str]) {
-        let term = LARGEST.to_string();
+    /// A wallet gets names from the registrar.
+    fn buy(&self, way: &str, wallet: &Buyer, names: &[&str], term: u32) {
+        let term = term.to_string();
         for name in names {
             let words = Buyer::order(way, name, BITCOIN, &["--term", &term, "--fee-rate", "5"]);
             wallet.ok(&words);
@@ -78,9 +86,12 @@ impl World {
         }
         self.shop.mine(CONFIRMATIONS);
         wallet.advance();
+    }
+
+    fn are_final(&self, wallet: &Buyer, names: &[&str]) {
         for name in names {
             let line = wallet.name(name);
-            assert!(line.contains(", final"), "{name}: {line}");
+            assert!(line.contains(", final, "), "{name}: {line}");
         }
     }
 
@@ -124,6 +135,8 @@ impl World {
         let again = fs::read(&payment).expect("a file")
             == fs::read(self.pay(buyer, &offer).expect("the same one")).expect("a file");
         let waits = buyer.advance();
+        // the wallet of the buyer can have made a new output for the payment
+        self.shop.mine(1);
         let signed = seller.ok(&["name", "sign", text(&payment)]);
         let txid: Txid = signed.lines().next().unwrap_or_default().parse().expect("an ID");
         let tx = self.shop.stack.transaction(&txid);
@@ -144,12 +157,13 @@ impl World {
         let end = self.shop.end_of(name).expect("the log has the name");
         let line = buyer.name(name);
         let is_holder = line.starts_with(&format!("{name}: until height {end}")) && seller.name(name).is_empty();
-        let verified = self.shop.verify(&buyer.proof(name));
+        let holder = self.shop.holder(&buyer.proof(name));
         let fact = format!(
-            "{txid} takes the coin {token}, units before {before:?} and after {after:?}; the buyer has {line}, a payer \
-             finds {verified:?}; {waits}; {said:?}"
+            "{txid} takes the coin {token}, units before {before:?} and after {after:?}; the buyer has {line}, the \
+             token is on {holder:?}; {waits}; {said:?}"
         );
-        holds("RUN-17", case, again && moves_token && is_paid && is_holder && verified.is_ok(), fact);
+        let is_there = holder.is_ok_and(|coin| coin.txid == txid);
+        holds("RUN-17", case, again && moves_token && is_paid && is_holder && is_there, fact);
         offer
     }
 
@@ -211,10 +225,16 @@ impl World {
 
     /// The file of a name that has another holder now.
     fn sold_name(&self, old: &Path, anna: &Buyer, carl: &Buyer) {
-        refused("RUN-17", "sold-name-refused", self.pay(carl, old), "not on the output that the file names");
+        refused("RUN-17", "sold-name-refused", self.pay(carl, old), "or a transaction spends it");
         let unused = anna.folder.join("unused.json");
         let words = ["name", "offer", "alice", "--price", "1", "--currency", BITCOIN, "--out", text(&unused)];
-        refused("RUN-17", "seller-without-the-name-refused", anna.run(&words), "");
+        let refusal = anna.run(&words);
+        refused(
+            "RUN-17",
+            "seller-without-the-name-refused",
+            refusal,
+            "this wallet does not hold the token of the name",
+        );
     }
 
     /// Two buyers pay for the same file, and only one gets the name.
@@ -227,6 +247,7 @@ impl World {
             tx.input.iter_mut().for_each(|input| input.witness = Witness::new());
             file["transaction"] = json!(serialize_hex(&tx));
         });
+        self.shop.mine(1);
         let unsigned = anna.run(&["name", "sign", text(&bare)]);
         refused("RUN-17", "payment-without-signature-refused", unsigned, "lacks a signature of the buyer");
         anna.ok(&["name", "sign", text(&payments[0])]);
@@ -281,7 +302,7 @@ impl World {
         holds("RUN-17", "killed-programs", is_good, fact);
     }
 
-    /// One sale of `fred` with kills of both wallets.
+    /// One sale of `gina` with kills of both wallets.
     fn killed(
         &self,
         [seller, buyer]: [&Buyer; 2],
@@ -290,8 +311,8 @@ impl World {
         stages: &mut Vec<&'static str>,
     ) -> (bool, String) {
         let before = self.money([seller, buyer]);
-        let offer = self.offer(seller, "fred", in_units);
-        let payment = buyer.folder.join("fred-offer-payment.json");
+        let offer = self.offer(seller, "gina", in_units);
+        let payment = buyer.folder.join("gina-offer-payment.json");
         fs::remove_file(&payment).ok();
         let buy = ["name", "buy", text(&offer), "--at-most", "40000", "--fee-rate", "5", "--out", text(&payment)];
         let mut longest = 1_500;
@@ -309,6 +330,7 @@ impl World {
         };
         while run(buyer, &buy, "buy") {}
         let payment = self.pay(buyer, &offer).expect("the same payment");
+        self.shop.mine(1);
         while run(seller, &["name", "sign", text(&payment)], "sign") {}
         let signed = seller.run(&["name", "sign", text(&payment)]);
         run(buyer, &["advance"], "advance");
@@ -319,7 +341,7 @@ impl World {
         let after = self.money([seller, buyer]);
         let price = if in_units { PRICES[0] } else { 0 };
         let is_paid = after == Money { seller: before.seller + price, buyer: before.buyer - price };
-        let is_moved = seller.name("fred").is_empty() && !buyer.name("fred").is_empty();
+        let is_moved = seller.name("gina").is_empty() && !buyer.name("gina").is_empty();
         let fact = format!("{price} units, before {before:?}, after {after:?}, {signed:?}, {said:?}");
         (is_paid && is_moved, fact)
     }

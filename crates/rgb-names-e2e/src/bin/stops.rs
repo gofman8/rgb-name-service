@@ -20,6 +20,8 @@ use serde_json::Value;
 
 /// The least number of kills at random moments.
 const KILLS: usize = 20;
+/// The milliseconds in which each step of an order ends for sure.
+const LONGEST: u32 = 60_000;
 /// The longest run of the program until it reaches a stop.
 const LIMIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_micros(100);
@@ -382,6 +384,7 @@ fn kill(w: &mut World, run: &mut Run<'_>, dice: &mut Dice) -> Vec<Stage> {
             stages.push(stage);
         }
         longest = if stage == before { longest + longest / 3 } else { longest - longest / 3 };
+        assert!(longest < LONGEST, "the order stays at {stage:?}");
         if stage >= Stage::Answer && run.end == 0 {
             run.enter(w);
         }
@@ -399,6 +402,9 @@ fn random_kills(w: &mut World, buyer: &Buyer, units: &str) {
     let (mut dice, mut facts, mut stages, mut is_good) = (Dice(seed), vec![], vec![], true);
     for round in 0.. {
         let name = format!("dora-{round}");
+        if buyer.units(&w.asset).0 < UNITS {
+            w.give(buyer, &w.asset.clone(), Fungible(STOCK));
+        }
         let (first, second) = if round % 2 == 0 { (units, BITCOIN) } else { (BITCOIN, units) };
         for (currency, is_renewal) in [(first, false), (second, true)] {
             let mut run = Run::new(w, buyer, &name, currency, is_renewal);

@@ -183,7 +183,7 @@ fn wrong_asset(shop: &mut TestShop, buyer: &mut TestBuyer) {
     refused("REQ-77", "wrong-asset-refused", answer(shop, &paying), "consignment");
 }
 
-/// Units with one confirmation pay one offer now and another one later.
+/// Units with one confirmation pay nothing now, and they pay later.
 fn young_history(shop: &mut TestShop) {
     let mut buyer = TestBuyer::with(shop, &[60_000; 2], &[60; 2], 1);
     let [first, second] = ["young", "older"].map(|name| offer(shop, &mut buyer, name, true));
@@ -192,6 +192,9 @@ fn young_history(shop: &mut TestShop) {
     shop.mine(CONFIRMATIONS - 1);
     assert_eq!(shop.hand_in(&second), yes(), "the history has {CONFIRMATIONS} confirmations");
     refused("REQ-77", "young-history-refused", at_one, "young-history");
+    let again = shop.hand_in(&first);
+    let is_taken = again == yes() && shop.stack.mempool().contains(&first.txid());
+    holds("REQ-77", "same-payment-taken-later", is_taken, format!("{} gets {again:?}", first.txid()));
 }
 
 fn low_fee(shop: &mut TestShop) {

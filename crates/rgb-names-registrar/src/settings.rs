@@ -196,6 +196,10 @@ pub struct SalesForm {
     /// Without it the program sells only for a payment that comes first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange: Option<ExchangeSettings>,
+    /// Each offer promises the next renewal by the same term for the price of its day, up to the end of the grace period.
+    /// The program keeps such a promise also behind a change of the prices, the term unit or the refused names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub promise_renewals: bool,
     pub wallet: WalletForm,
     /// The file with the password of the wallet backups in the folder `copy` of the log.
     #[serde(default, skip_serializing_if = "Option::is_none")]

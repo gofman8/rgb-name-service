@@ -87,8 +87,6 @@ pub enum WalletError {
     NoOrder,
     #[error("the wallet has no payment for this name that the registrar accepted")]
     NotPaid,
-    #[error("an exchange needs no proof: the payment and the token moved in the same transaction")]
-    Exchanged,
     #[error("the Electrum server shows no block with the payment {0} yet")]
     NoBlock(Txid),
     #[error("the address is damaged or belongs to another network")]

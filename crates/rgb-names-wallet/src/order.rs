@@ -334,21 +334,25 @@ pub fn line_of(files: &LogFiles, written: &Written, offer: &Offer) -> Option<Lin
     })
 }
 
-/// The append in the logs with the line of an offer.
+/// The append in the logs with the line of an offer. A later renewal has a later end, and of two appends with the same
+/// line a link dropped the first one.
 pub fn append_of(files: &LogFiles, offer: &Offer) -> Option<Txid> {
-    let is_right = |line: Line| match line {
-        Line::Sale { label, first, end } if label == offer.label.as_bytes() && end >= offer.end => {
-            sold_token_id(&offer.root, files.network(), &offer.label, &first) == Ok(offer.token)
-        }
-        Line::Renewal { label, token, end } => {
-            label == offer.label.as_bytes() && token == offer.token && end >= offer.end
-        }
-        _ => false,
+    let end_of = |line: Line| {
+        let (label, token, end) = match line {
+            Line::Sale { label, first, end } => {
+                (label, sold_token_id(&offer.root, files.network(), &offer.label, &first).ok()?, end)
+            }
+            Line::Renewal { label, token, end } => (label, token, end),
+            _ => return None,
+        };
+        (label == offer.label.as_bytes() && token == offer.token && end >= offer.end).then_some(end)
     };
     let appends = files.chain().into_iter().filter_map(|id| files.log(id)).flat_map(|log| log.appends());
-    let mut right =
-        appends.filter(|append| append.entries.iter().filter_map(|entry| read_entry(entry)).flatten().any(is_right));
-    right.next_back().map(|append| append.tx)
+    let found = appends.filter_map(|append| {
+        let lines = append.entries.iter().filter_map(|entry| read_entry(entry)).flatten();
+        Some((lines.filter_map(end_of).min()?, append.tx))
+    });
+    found.rev().min_by_key(|(end, _)| *end).map(|(_, txid)| txid)
 }
 
 mod currency_text {
@@ -452,6 +456,20 @@ pub(crate) mod tests {
         assert_eq!(seen(&short, END + TERM, None), Entry::EarlierEnd(END + TERM - 1));
         registrar.append(&[write(&[renewal(root, "alice", 1, END + TERM)])]);
         assert_eq!(seen(&registrar, END + TERM, None), Entry::Waiting);
+    }
+
+    #[test]
+    fn each_offer_has_its_own_append() {
+        let mut registrar = Registrar::new(regtest_rules(2), START);
+        let (root, first) = (registrar.root(), registrar.append(&[write(&[sale("alice", 1, END)])]));
+        let mut dropped = registrar.clone();
+        let second = registrar.append(&[write(&[renewal(root, "alice", 1, END + TERM)])]);
+        let of = |registrar: &Registrar, end| append_of(&files_of(registrar), &offer(registrar, end));
+        assert_eq!([END, END + TERM].map(|end| of(&registrar, end)), [Some(first), Some(second)]);
+        assert_eq!(of(&registrar, END + 2 * TERM), None);
+        dropped.link(Takes::Coin);
+        let again = dropped.append(&[write(&[sale("alice", 1, END)])]);
+        assert_eq!(of(&dropped, END), Some(again));
     }
 
     #[test]

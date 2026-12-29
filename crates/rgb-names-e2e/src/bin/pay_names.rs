@@ -67,6 +67,7 @@ fn main() {
     world.give(&payer, &asset, Fungible(STOCK));
     let alias = shop.ok(&["alias"]).lines().next().expect("a free name").to_owned();
     world.sell(&shop, LABEL, BITCOIN);
+    let append = world.registrar.log().txs().last().expect("the entry of the name").id();
     zone.follow(&world);
     let [free, record] = [&*alias, LABEL].map(|name| zone.record(&shop, name).1);
     let mut s = Scenario { world, zone, shop, payer };
@@ -104,6 +105,25 @@ fn main() {
     equal("REQ-51", "same-answer-as-the-own-node", found, (Some("full"), Some(uri(&record)), true), fact);
     let refusal = over(&[]).expect_err("a server without trust");
     assert!(refusal.contains("is \"unknown\""), "{refusal}");
+
+    // the payer asks for as many confirmations as the entry has, for one more, and again behind the next block
+    let ask = |s: &Scenario, number: u64| {
+        let wanted = ["--network", "regtest", "--confirmations", &number.to_string()].map(str::to_owned);
+        let words = wanted.iter().map(String::as_str).chain(mode).collect::<Vec<_>>();
+        s.zone.ask("resolve", LABEL, &words)
+    };
+    let has = s.world.stack.confirmations(&append);
+    let is_answer = |answer: &Result<String, String>| {
+        answer.as_ref().is_ok_and(|printed| field(printed, "URI") == Some(uri(&record)))
+    };
+    let answers = [has, has + 1].map(|number| ask(&s, number));
+    s.world.blocks(1);
+    let later = ask(&s, has + 1);
+    let refusal = answers[1].as_ref().err().cloned().unwrap_or_default();
+    assert!(refusal.contains("is \"pending\""), "{refusal}");
+    let found = [&answers[0], &answers[1], &later].map(is_answer);
+    let fact = format!("the entry has {has} confirmations; {has} are enough, and one more only a block later");
+    equal("REQ-132", "payer-waits-for-the-own-depth", found, [true, false, true], fact);
 
     // without an argument the root, the nameservers and the node of the wallet count
     let printed = s.paid("second-payment-on-same-record", LABEL, 4, &[]);

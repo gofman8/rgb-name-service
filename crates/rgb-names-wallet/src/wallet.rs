@@ -360,6 +360,8 @@ impl Wallet {
                 (Ok(Says::Held(held)), None, Ok(names)) => {
                     let asset_id = names.token(label.as_bytes(), held)?.to_string();
                     let own = self.own_token(asset_id, &mut work)?;
+                    let promises = self.promises(&label, names).into_iter().filter(|_| own.is_some());
+                    work.extend(promises.map(|(promised, _)| format!("the registrar promised {promised}")));
                     own.map(|(asset_id, moved)| Own { asset_id, end: held.end, moved })
                 }
                 _ => None,

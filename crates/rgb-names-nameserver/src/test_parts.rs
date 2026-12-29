@@ -471,7 +471,8 @@ impl Running {
         let mut config = config();
         change(&mut config);
         config.check().unwrap();
-        let roots = Roots { log: config.log_id().unwrap().or(roots().log), ..roots() };
+        let depth = config.roots().unwrap().depth;
+        let roots = Roots { log: config.log_id().unwrap().or(roots().log), depth, ..roots() };
         let rules = Nameserver::rules(&config, &roots);
         let store = Store::with(rusqlite::Connection::open_in_memory().unwrap(), rules, clock.now()).unwrap();
         let log = Nameserver::open_log(&config, &roots, &store, RULE_SET, clock.clone()).unwrap();

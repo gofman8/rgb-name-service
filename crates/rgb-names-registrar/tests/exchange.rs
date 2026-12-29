@@ -7,6 +7,8 @@ use bitcoin::{OutPoint, Transaction, Txid};
 use common::buyer::{Begun, Buyer, Terms};
 use common::stand::{CONFIRMATIONS, PRICE, Paying, Stand, TERM, UNITS, address, script, wait};
 use rgb_names::offer::SignedOffer;
+use rgb_names_check::equal;
+use rgb_names_wallet::rgb::check::asset_id;
 use serde_json::{Value, json};
 
 const OPEN: u32 = 3;
@@ -57,6 +59,13 @@ fn paid(stand: &Stand, offer: &SignedOffer, paying: &Paying) -> Value {
     })
 }
 
+/// The registrar gives this answer instead of its signature.
+#[track_caller]
+fn says_no(case: &str, answer: Value, no: &str) {
+    let fact = format!("the answer is {answer}");
+    equal("REQ-133", case, answer, json!({ "no": no }), fact);
+}
+
 fn whole(answer: &Value) -> Transaction {
     assert_eq!(answer["yes"], true, "{answer}");
     deserialize_hex(answer["transaction"].as_str().unwrap()).unwrap()
@@ -85,7 +94,7 @@ fn a_name_for_bitcoin() {
     assert_eq!(stand.offer(&question(&stand, "alice", TERM)).write(), offer.write());
     let begun = buyer.build(&stand, &offer);
     assert!(stand.core().send(&begun.paying.transaction).is_err());
-    assert_eq!(stand.pay(&offer, &begun.paying), json!({ "no": "not-written" }));
+    says_no("payment-before-the-line-refused", stand.pay(&offer, &begun.paying), "not-written");
     written(&stand, &offer);
     let sold = sold(&stand, &mut buyer, &offer, &begun);
     let to = script(&offer.offer().pay_to);
@@ -97,7 +106,7 @@ fn a_name_for_bitcoin() {
     assert_eq!(whole(&stand.pay(&offer, &begun.paying)), sold);
     let mut late = Buyer::new(stand.core());
     let other = late.build(&stand, &offer);
-    assert_eq!(stand.pay(&offer, &other.paying), json!({ "no": "paid" }));
+    says_no("second-payment-refused", stand.pay(&offer, &other.paying), "paid");
     assert_eq!(price(&stand, "alice", TERM), json!({ "no": "taken" }));
     stand.stop();
     assert_eq!(stand.wallet().token_output(&begun.token).unwrap(), None);
@@ -116,10 +125,11 @@ fn a_name_for_an_asset() {
     buyer.end(&few);
     let begun = buyer.build_with(&stand, &offer, &Terms::of(&stand, &offer));
     written(&stand, &offer);
-    assert_eq!(paid(&stand, &offer, &few.paying), json!({ "no": "amount" }));
+    says_no("too-few-units-refused", paid(&stand, &offer, &few.paying), "amount");
     let without = Paying { file: None, ..begun.paying.clone() };
-    assert_eq!(stand.pay(&offer, &without), json!({ "no": "consignment" }));
-    assert_eq!(stand.pay(&offer, &Paying { file: few.paying.file, ..without }), json!({ "no": "consignment" }));
+    says_no("no-transfer-file-refused", stand.pay(&offer, &without), "consignment");
+    let other = Paying { file: few.paying.file, ..without };
+    says_no("other-transfer-file-refused", stand.pay(&offer, &other), "consignment");
     sold(&stand, &mut buyer, &offer, &begun);
     assert_eq!(buyer.rgb.units(&payer.asset()).unwrap().0, 3 * UNITS);
     stand.core().mine_to(stand.core().height() + CONFIRMATIONS);
@@ -150,16 +160,13 @@ fn wrong_payments_of_an_exchange() {
     let bob = Terms { pay_to: good.pay_to.clone(), ..Terms::of(&stand, &other) };
     let bob = build(bob);
     let slow = build(Terms { fee_rate: 1, ..good });
-    let mut bare = little.clone();
-    bare.transaction.input.iter_mut().for_each(|input| input.witness.clear());
     written(&stand, &offer);
-    assert_eq!(paid(&stand, &offer, &little), json!({ "no": "amount" }));
-    assert_eq!(stand.pay(&offer, &strange), json!({ "no": "amount" }));
-    assert_eq!(stand.pay(&offer, &bob), json!({ "no": "token-coin" }));
+    says_no("one-satoshi-less-refused", paid(&stand, &offer, &little), "amount");
+    says_no("other-address-refused", stand.pay(&offer, &strange), "amount");
+    says_no("other-token-refused", stand.pay(&offer, &bob), "token-coin");
     let mut unsigned = slow.clone();
     unsigned.transaction.input.iter_mut().for_each(|input| input.witness.clear());
-    let no = stand.pay(&offer, &unsigned)["no"].as_str().unwrap().to_owned();
-    assert!(no.starts_with("transaction"), "{no}");
+    says_no("no-signature-refused", stand.pay(&offer, &unsigned), "transaction an input has no signature");
     assert_eq!(stand.entry(&offer).get("payment"), None);
     // the same offer still takes a good one
     whole(&stand.pay(&offer, &slow));
@@ -181,14 +188,14 @@ fn a_name_that_nobody_paid_is_sold_later() {
             .ok()
             .filter(|answer| *answer != json!({ "no": "taken" }) && answer.get("offer").is_none())
     });
-    assert_eq!(answer, json!({ "no": format!("in-stock {}", 2 * TERM) }));
+    says_no("shorter-term-from-the-stock-refused", answer, &format!("in-stock {}", 2 * TERM));
     let sale = stand.sale("alice", &address(1));
     assert_eq!(stand.ask("order", &sale).unwrap(), json!({ "no": "taken" }));
     let offer = stand.offer(&question(&stand, "alice", 2 * TERM));
     assert_eq!(offer.offer().token, first.offer().token);
     assert_eq!(stand.entry(&offer)["token"]["inStock"], true);
     let begun = buyer.build(&stand, &offer);
-    assert_eq!(stand.pay(&first, &begun.paying), json!({ "no": "late" }));
+    says_no("late-payment-refused", stand.pay(&first, &begun.paying), "late");
     written(&stand, &offer);
     sold(&stand, &mut buyer, &offer, &begun);
 }
@@ -201,7 +208,8 @@ fn a_few_exchanges_wait_at_the_same_time() {
     let mut coins: Vec<_> = offers.iter().map(|offer| Terms::of(&stand, offer).coin).collect();
     coins.dedup();
     assert_eq!(coins.len(), names.len());
-    assert_eq!(stand.ask("order", &question(&stand, "dave", TERM)).unwrap(), json!({ "no": "open-orders" }));
+    let fourth = stand.ask("order", &question(&stand, "dave", TERM)).unwrap();
+    says_no("too-many-open-orders-refused", fourth, "open-orders");
     // everybody can pay an exchange that waits, with its own price
     assert_eq!(price(&stand, "bob", TERM), json!({ "amounts": { "bitcoin": PRICE.to_string() } }));
     assert_eq!(price(&stand, "bob", 2 * TERM), json!({ "no": "taken" }));
@@ -258,7 +266,9 @@ fn a_coin_that_is_spent_twice_ends_the_exchange() {
     stand.told("the exchange has ended");
     let mut other = Buyer::new(stand.core());
     let next = stand.offer(&question(&stand, "alice", 2 * TERM));
-    assert_eq!(next.offer().token, offer.offer().token);
+    let tokens = [&next, &offer].map(|offer| asset_id(&offer.offer().token));
+    let fact = format!("the next buyer gets the same token {}", tokens[0]);
+    equal("REQ-133", "money-spent-elsewhere-frees-the-name", &tokens[0], &tokens[1], fact);
     let begun = other.build(&stand, &next);
     written(&stand, &next);
     sold(&stand, &mut other, &next, &begun);

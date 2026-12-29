@@ -31,7 +31,7 @@ renewal:<term>:<amount>:<height>, or none
 - `append-until` is the last append block. An entry is in time if the height `r` of its append is not above it.
 - An RGB invoice is a witness invoice without a transport endpoint. For the payment it names the asset and the amount.
 
-- `renewal` is a promise for later: until this height the registrar takes an order for a renewal of this token by `term` blocks, for at most `amount` in the currency of the offer. `none` means that it promises no renewal.
+- `renewal` is a promise for the next renewal: as long as the name ends at `end` in the log, and up to this height, the registrar takes an order for `term` more blocks of this token, for at most `amount` in the currency of the offer. Its prices and its refused names of that day do not matter. The rules of the log still count, such as the maximum term. `none` means that it promises no renewal.
 
 There are two kinds of offers:
 
@@ -117,7 +117,7 @@ In an exchange the buyer builds the transaction, and the registrar signs last:
 | `low-fee` | The fee rate of the payment is too low |
 | `coin` | Another accepted payment spends a coin of this one, or the wallet of the registrar made the transaction |
 | `consignment` | The transfer file is not valid for this transaction and asset, or the transaction also pays another offer |
-| `young-history` | A transaction in the history of the units has too few confirmations |
+| `young-history` | A transaction in the history of the units has too few confirmations. The same payment is good when it has more, before the last payment block |
 
 ## 3. The signer
 
@@ -154,16 +154,18 @@ A part of a log is a file with the genesis and the operations behind a transacti
 
 ## 6. The proof of a payment
 
-The file with which a buyer shows a third person that an accepted offer is paid. An exchange needs none, because the buyer has the token as soon as the registrar has the payment. It is JSON with at most 16 MiB:
+The file with which a buyer shows a third person that an accepted offer is paid. After an exchange it only matters for a promise to renew, because the buyer has the token as soon as the registrar has the payment. It is JSON with at most 16 MiB:
 
 | Field | Content |
 | --- | --- |
 | `offer` | the signed offer of section 1 |
-| `payment` | `{"consignment": "<Base64>"}` with the RGB transfer file of a payment in an asset, or `{"bitcoin": {"tx": "<hexadecimal digits>", "proof": {...}}}` with the transaction and its block proof, in the form of `others` in section 5 |
+| `payment` | `{"consignment": "<Base64>"}` with the RGB transfer file of a payment in an asset, `{"bitcoin": {"tx": "<hexadecimal digits>", "proof": {...}}}` with the transaction and its block proof, in the form of `others` in section 5, or `{"exchange": {...}}` with the same content for the transaction of an exchange |
 
 - The offer has the signature of an offer key that stands in the log, also of one that a later key line replaced.
 - The transaction pays the amount of the offer to its address or its invoice. It has a block, and 3 confirmations.
+- The transaction of an exchange spends the first coin of the token to which the log gives the name. The registrar held this coin and signed last, so it had its price.
 - The log then shows if the promised entry stands in it. It is missing only if the newest block is above the last append block, and if this copy of the log is not an old one.
+- A promise to renew counts while the log gives the name to this token with the end of the offer, and up to the last block of the promise. If the registrar keeps it, only a new question to the registrar shows.
 - The file does not show a refund, and not that the first coin was spent or too young. `rgb-names wallet payment check` says so.
 
 ## 7. The examples

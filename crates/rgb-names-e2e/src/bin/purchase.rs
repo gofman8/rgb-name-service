@@ -27,6 +27,8 @@ use serde_json::{Value, json};
 /// The fee rate that a user sets, in sat/vB.
 const SET_RATE: u64 = 7;
 const HOUR: u64 = 60 * 60;
+/// The confirmation depth of one wallet, which is larger than the one of the root.
+const OWN_DEPTH: u8 = DEPTH + 2;
 
 /// Changes an offer before the signature.
 type Fault = Box<dyn Fn(&mut Offer) + Send>;
@@ -107,6 +109,44 @@ fn good_purchase(w: &mut World, alice: &Buyer) {
     let reports: Vec<&str> = said.iter().flat_map(|output| faults(output)).collect();
     let fact = format!("{} calls from the payment to the final sale report no broken promise", said.len());
     equal("REQ-104", "right-entry-not-reported", reports, vec![], fact);
+}
+
+/// A wallet with a larger confirmation depth than the one of the root.
+fn own_depth(w: &mut World, careful: &Buyer) {
+    w.next_offer(Word::Yes);
+    careful.buy("careful", BITCOIN, &[]).expect("a purchase");
+    let end = w.service.offer().end;
+    let append = w.write(&[w.line()]).compute_txid();
+    let part = w.last_part();
+    w.service.change(|script| script.append = Some((append, part)));
+    let mut works = vec![];
+    for _ in 0..OWN_DEPTH {
+        w.blocks(1);
+        careful.advance();
+        works.push(careful.ok(&["names"]).starts_with(&format!("careful: until height {end}, working")));
+    }
+    let fact = format!("the name works with 1 to {OWN_DEPTH} confirmations of {append}: {works:?}");
+    let expected = [vec![false; usize::from(OWN_DEPTH) - 1], vec![true]].concat();
+    equal("REQ-132", "wallet-waits-for-its-own-depth", works, expected, fact);
+}
+
+/// The registrar takes the same payment when its units have more confirmations.
+fn young_units(w: &mut World, buyer: &Buyer) {
+    let asset = w.asset.clone();
+    w.give(buyer, &asset, Assignment::Fungible(STOCK));
+    w.next_offer(Word::No("young-history"));
+    let output = buyer.buy("young", &w.units, &[]).expect("an order");
+    let txid = w.payment().transaction().compute_txid();
+    let is_waiting = output.contains("the registrar takes them when they have more confirmations");
+    assert!(!output.contains("refused") && !w.stack.mempool().contains(&txid), "{output}");
+    w.service.change(|script| script.word = Word::Yes);
+    w.blocks(1);
+    let output = buyer.advance();
+    let is_same = output.contains(&format!("accepted the payment {txid}")) && w.stack.mempool().contains(&txid);
+    let fact = format!("the wallet keeps {txid} after the no and hands it in again: {output}");
+    holds("REQ-71", "young-units-wait", is_waiting && is_same, fact);
+    let output = w.enter(buyer);
+    assert!(output.contains("young: the name works until height "), "{output}");
 }
 
 /// The price without an order, and an order without a limit.
@@ -631,6 +671,8 @@ fn main() {
     let mut world = World::new();
     let w = &mut world;
     let [alice, bob, carol, dora, erin] = ["alice", "bob", "carol", "dora", "erin"].map(|name| w.buyer(name));
+    let careful = w.buyer_with("careful", &["--confirmations", &OWN_DEPTH.to_string()]);
+    let fresh = w.buyer("fresh");
     w.blocks(1);
     good_purchase(w, &alice);
     renewals(w, &alice, &dora);
@@ -652,4 +694,6 @@ fn main() {
     false_refund(w, &bob);
     wrong_entries(w, &bob);
     dropped_entry(w, &bob);
+    own_depth(w, &careful);
+    young_units(w, &fresh);
 }

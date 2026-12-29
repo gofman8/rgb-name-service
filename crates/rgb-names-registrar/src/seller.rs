@@ -232,6 +232,9 @@ impl Seller {
         for deal in self.desk.shelf.all() {
             let (offer, facts, append) = (deal.offer(), self.facts(&deal, &status), status.append(&deal.id));
             let has_line = status.names.as_ref().is_some_and(|names| stands(names, &deal.line));
+            if let Some(promise) = offer.promise.filter(|promise| self.tip <= promise.until) {
+                held.promises.entry(offer.token).or_default().push((offer.end, offer.currency, promise));
+            }
             if facts.is_open() {
                 let open =
                     Open { term: deal.entry.order.term, currency: offer.currency.to_string(), amount: offer.amount };
@@ -265,8 +268,11 @@ impl Seller {
         if let Some(deal) = self.same(order, &status) {
             return Ok(deal.signed.write());
         }
-        let mut plan = self.shop.plan(&wish, &status, &self.holds())?;
-        let amount = self.shop.amount(&currency, wish.term).ok_or(No::Currency)?;
+        let held = self.holds();
+        let mut plan = self.shop.plan(&wish, &status, &held)?;
+        let Some(names) = status.names.clone() else { return Err(Refusal::Later("the log is not read yet".into())) };
+        let amounts = self.shop.amounts(&wish, &names, &held);
+        let amount = *amounts.get(&currency.to_string()).ok_or(No::Currency)?;
         if order.refund.as_ref().is_some_and(|refund| !self.is_refund(&currency, refund)) {
             return Err(No::Refund.into());
         }
@@ -274,7 +280,7 @@ impl Seller {
             let coin = node::coin(&self.desk.node, first.first_coin, true).map_err(|e| later(e.into()))?;
             coin.ok_or(No::FirstCoin)?;
         }
-        if status.names.as_ref().map(|names| names.key) != Some(self.key.public().serialize()) {
+        if names.key != self.key.public().serialize() {
             return Err(Refusal::Later("the log names another offer key than the file of this program".into()));
         }
         let mut token = None;
@@ -284,7 +290,7 @@ impl Seller {
             let (id, first) = self.token_for(&wish.label).map_err(later)?;
             self.has_token_coin(&first)?;
             wish.kind = Kind::Exchange(Some(first));
-            plan = self.shop.plan(&wish, &status, &self.holds())?;
+            plan = self.shop.plan(&wish, &status, &held)?;
             if plan.token != id {
                 return Err(No::Taken.into());
             }
@@ -292,6 +298,7 @@ impl Seller {
             token = Some(TokenForm { first: first.into(), in_stock });
         }
         let (pay_to, receive) = self.receiver(&currency, amount).map_err(later)?;
+        let promise = self.shop.promise(&wish, &currency, plan.end, &names);
         let offer = Offer {
             root: wish.root,
             label: wish.label,
@@ -303,7 +310,7 @@ impl Seller {
             refund: order.refund.clone(),
             pay_until: plan.pay_until,
             append_until: plan.append_until,
-            promise: None,
+            promise,
         };
         let signed = self.key.sign_offer(offer).map_err(|e| Refusal::Later(e.to_string()))?;
         let number = self.desk.shelf.all().last().map_or(1, |last| last.entry.number + 1);
@@ -378,14 +385,17 @@ impl Seller {
             if payment.txid != txid {
                 return Err(No::Paid.into());
             }
-            return match payment.answer {
-                Answer::YesNotSent => self.has_newest().and_then(|()| self.send(&deal).map_err(later)),
-                Answer::Yes => Ok(deal),
+            let goes_back = deal.entry.goes_back.is_some() || deal.entry.refund.is_some();
+            match &payment.answer {
+                Answer::YesNotSent => return self.has_newest().and_then(|()| self.send(&deal).map_err(later)),
+                Answer::Yes => return Ok(deal),
+                // the history of the units gets older, so the same payment can be good later
+                Answer::No(why) if *why == No::YoungHistory.to_string() && !goes_back => {}
                 Answer::No(_) => {
                     self.keep_file(&deal, file).map_err(later)?;
-                    Ok(deal)
+                    return Ok(deal);
                 }
-            };
+            }
         }
         if deal.offer().is_exchange() {
             return self.pay_exchange(&deal, tx, file);

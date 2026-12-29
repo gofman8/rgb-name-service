@@ -6,7 +6,8 @@ use bitcoin::OutPoint;
 use bitcoin::hashes::Hash;
 use rgb_names::audit_log::{FirstCoin, Id, Line};
 use rgb_names::label::label_ok;
-use rgb_names::offer::Currency;
+use rgb_names::offer::{Currency, Promise};
+use rgb_names_verify::logs::Names;
 
 use crate::effect::NoEffect;
 use crate::sales::{LogState, Status};
@@ -132,6 +133,8 @@ pub struct Held {
     pub open: BTreeMap<String, Open>,
     /// The names in the log whose tokens the registrar holds because nobody paid, with these tokens.
     pub stock: BTreeMap<String, Id>,
+    /// The promises to renew by the tokens of the offers, with the ends that their lines gave.
+    pub promises: BTreeMap<Id, Vec<(u32, Currency, Promise)>>,
 }
 
 /// The limits of the exchanges.
@@ -159,6 +162,8 @@ pub struct Shop {
     pub append_blocks: u32,
     /// None: the registrar makes no exchange.
     pub exchange: Option<Exchanges>,
+    /// Each offer promises a renewal.
+    pub promises: bool,
 }
 
 /// The appends that an exchange needs: its line, and one more that makes it final.
@@ -177,9 +182,51 @@ impl Shop {
         Some(price.saturating_mul((term / self.unit.max(1)).into()))
     }
 
-    pub fn amounts(&self, term: u32) -> BTreeMap<String, String> {
-        let amount = |currency| self.amount(currency, term).unwrap_or_default().to_string();
-        self.prices.iter().map(|(name, (currency, _))| (name.clone(), amount(currency))).collect()
+    /// True if the shop sells this name and this term at all.
+    fn sells(&self, wish: &Wish) -> bool {
+        !self.refused_names.contains(&wish.label) && wish.term.is_multiple_of(self.unit)
+    }
+
+    /// The amounts that earlier offers promise for this renewal. A renewal moves the end, which uses up the promise.
+    fn promised<'a>(
+        &self,
+        wish: &Wish,
+        names: &Names,
+        held: &'a Held,
+    ) -> impl Iterator<Item = (&'a Currency, u64)> + use<'a> {
+        let label = wish.label.as_bytes();
+        let holder = names.later.names.get(label).filter(|_| matches!(wish.kind, Kind::Renewal(_)));
+        let token = holder.and_then(|holder| Some((holder.end, names.token(label, holder).ok()?)));
+        let promises = token.and_then(|(end, token)| Some((end, held.promises.get(&token.to_byte_array())?)));
+        let (term, tip) = (wish.term, names.tip);
+        let open = promises.into_iter().flat_map(move |(end, promises)| {
+            let is_open = move |(of, _, promise): &&(u32, Currency, Promise)| {
+                *of == end && promise.term == term && tip <= promise.until
+            };
+            promises.iter().filter(is_open)
+        });
+        open.map(|(_, currency, promise)| (currency, promise.amount))
+    }
+
+    /// The amounts for a wish by the names of their currencies. A lower promise counts instead of the price.
+    pub fn amounts(&self, wish: &Wish, names: &Names, held: &Held) -> BTreeMap<String, u64> {
+        let prices = self.prices.iter().filter(|_| self.sells(wish));
+        let now = prices.filter_map(|(name, (currency, _))| Some((name.clone(), self.amount(currency, wish.term)?)));
+        let mut amounts: BTreeMap<_, _> = now.collect();
+        for (currency, promised) in self.promised(wish, names, held) {
+            let amount = amounts.entry(currency.to_string()).or_insert(promised);
+            *amount = promised.min(*amount);
+        }
+        amounts
+    }
+
+    /// The promise in an offer whose line has this end: the same term once more for the price of now. It lasts as long as
+    /// an order for the renewal can still be in time.
+    pub fn promise(&self, wish: &Wish, currency: &Currency, end: u32, names: &Names) -> Option<Promise> {
+        let amount = self.amount(currency, wish.term).filter(|_| self.promises && self.sells(wish))?;
+        let last = end.saturating_add(names.later.grace);
+        let until = last.checked_sub(u32::from(self.confirmations) + 2).filter(|until| *until > names.tip)?;
+        Some(Promise { term: wish.term, amount, until })
     }
 
     /// The last payment block and the last append block of an offer that is made at the newest block `tip`. `end` is the
@@ -200,7 +247,9 @@ impl Shop {
             let amounts = BTreeMap::from([(open.currency.clone(), open.amount.to_string())]);
             return if is_same { Ok(amounts) } else { Err(No::Taken.into()) };
         }
-        self.plan(wish, status, held).map(|_| self.amounts(wish.term))
+        self.plan(wish, status, held)?;
+        let amounts = status.names.as_ref().map(|names| self.amounts(wish, names, held)).unwrap_or_default();
+        Ok(amounts.into_iter().map(|(currency, amount)| (currency, amount.to_string())).collect())
     }
 
     /// The last append block and the last payment block of an exchange that is made at the newest block `tip`.
@@ -221,10 +270,11 @@ impl Shop {
         if !label_ok(label, names.rules.smallest_label, names.rules.largest_label) {
             return Err(No::Label.into());
         }
-        if self.refused_names.contains(&wish.label) {
+        let is_promised = self.promised(wish, names, held).next().is_some();
+        if !is_promised && self.refused_names.contains(&wish.label) {
             return Err(No::RefusedName.into());
         }
-        if wish.term == 0 || !wish.term.is_multiple_of(self.unit) {
+        if wish.term == 0 || !is_promised && !wish.term.is_multiple_of(self.unit) {
             return Err(No::TermUnit(self.unit).into());
         }
         let limits = match (wish.kind, self.exchange) {
@@ -318,6 +368,7 @@ pub fn no_line(why: NoEffect) -> No {
 
 #[cfg(test)]
 mod tests {
+    use rgb_names_check::equal;
     use rgb_names_testkit::{Registrar, entry, first_coin, regtest_rules, sale};
 
     use super::*;
@@ -338,6 +389,7 @@ mod tests {
             pay_blocks: 6,
             append_blocks: 12,
             exchange: Some(Exchanges { open_orders: 3, open_orders_per_client: 2, pay_blocks: 20, largest_term: 44 }),
+            promises: true,
         }
     }
 
@@ -369,8 +421,52 @@ mod tests {
         assert_eq!(price(&Currency::Bitcoin), [Some(10_000), Some(20_000), Some(50_000)]);
         assert_eq!(price(&asset), [Some(20), Some(40), Some(100)]);
         assert_eq!(price(&Currency::Asset([8; 32])), [None; 3]);
-        let amounts = [("bitcoin".into(), "20000".into()), (asset.to_string(), "40".into())];
-        assert_eq!(shop.amounts(2 * UNIT), amounts.into());
+        let sale = wish("bob", 2 * UNIT, Kind::Sale(None));
+        let amounts = [("bitcoin".to_owned(), "20000".to_owned()), (asset.to_string(), "40".to_owned())];
+        assert_eq!(shop.price(&sale, &status(TIP), &Held::default()), Ok(amounts.into()));
+    }
+
+    #[test]
+    fn a_promise_to_renew() {
+        let (now, names) = (shop(), status(TIP).names.unwrap());
+        let (bitcoin, asset) = (Currency::Bitcoin, Currency::Asset([7; 32]));
+        let sale = |label: &str| wish(label, 22, Kind::Sale(None));
+        // the grace period has 8 blocks, and an order in time needs five blocks at its end
+        let promise = Promise { term: 22, amount: 40, until: 123 + 3 };
+        let found = now.promise(&sale("bob"), &asset, 123, &names);
+        equal("REQ-134", "price-of-the-day-until-the-grace-period", &found, &Some(promise), format!("{found:?}"));
+        assert_eq!(now.promise(&sale("admin"), &asset, 123, &names), None);
+        assert_eq!(now.promise(&sale("bob"), &Currency::Asset([8; 32]), 123, &names), None);
+        assert_eq!(Shop { promises: false, ..shop() }.promise(&sale("bob"), &asset, 123, &names), None);
+
+        // the shop has other prices and another unit later, and it refuses the name
+        let wish = |term| wish("alice", term, Kind::Renewal(None));
+        let token = now.plan(&wish(11), &status(TIP), &Held::default()).unwrap().token;
+        let prices = [("bitcoin".to_owned(), (bitcoin, 90_000))].into();
+        let later = Shop { unit: 4, prices, refused_names: ["alice".to_owned()].into(), ..shop() };
+        let promises = [(asset, 20, 113), (bitcoin, 10_000, 105)]
+            .map(|(currency, amount, until)| (currency, Promise { term: 11, amount, until }));
+        let promised = |token, end| {
+            let promises = promises.map(|(currency, promise)| (end, currency, promise)).to_vec();
+            Held { promises: [(token, promises)].into(), ..Held::default() }
+        };
+        let ask = |shop: &Shop, term, tip| shop.price(&wish(term), &status(tip), &promised(token, 110));
+        let units = |units: u64| (asset.to_string(), units.to_string());
+        let both = [("bitcoin".to_owned(), "10000".to_owned()), units(20)];
+        let kept = [105, 106, 113].map(|tip| ask(&later, 11, tip));
+        let expected = [Ok(both.into()), Ok([units(20)].into()), Ok([units(20)].into())];
+        equal("REQ-134", "old-price-behind-a-higher-one", &kept, &expected, format!("{kept:?}"));
+        let refused = || Err(No::RefusedName.into());
+        equal("REQ-134", "not-behind-its-last-block", ask(&later, 11, 114), refused(), "refused at the height 114");
+        equal("REQ-134", "not-for-another-term", ask(&later, 8, TIP), refused(), "refused for 8 blocks");
+        let ask_with = |held| later.price(&wish(11), &status(TIP), &held);
+        equal("REQ-134", "not-for-another-token", ask_with(promised([1; 32], 110)), refused(), "refused");
+        // a renewal moves the end and uses the promise up
+        equal("REQ-134", "not-for-a-second-renewal", ask_with(promised(token, 99)), refused(), "refused");
+        let cheap = Shop { prices: [(asset.to_string(), (asset, 5))].into(), ..shop() };
+        let low = [11, 22].map(|term| ask(&cheap, term, 106));
+        let expected = [Ok([units(5)].into()), Ok([units(10)].into())];
+        equal("REQ-134", "lower-price-of-the-shop-counts", &low, &expected, format!("{low:?}"));
     }
 
     #[test]
@@ -492,10 +588,11 @@ mod tests {
         let held =
             Held { names: ["bob".to_owned()].into(), open: [("bob".to_owned(), open)].into(), ..Held::default() };
         let price = |label: &str, term, kind| shop().price(&wish(label, term, kind), &status, &held);
-        assert_eq!(price("bob", 22, Kind::Exchange(None)), Ok([(asset, "40".to_owned())].into()));
+        assert_eq!(price("bob", 22, Kind::Exchange(None)), Ok([(asset.clone(), "40".to_owned())].into()));
         assert_eq!(price("bob", 11, Kind::Exchange(None)), Err(No::Taken.into()));
         assert_eq!(price("bob", 22, Kind::Sale(None)), Err(No::Taken.into()));
-        assert_eq!(price("carol", 22, Kind::Exchange(None)), Ok(shop().amounts(22)));
+        let amounts = [("bitcoin".to_owned(), "20000".to_owned()), (asset, "40".to_owned())];
+        assert_eq!(price("carol", 22, Kind::Exchange(None)), Ok(amounts.into()));
     }
 
     #[test]

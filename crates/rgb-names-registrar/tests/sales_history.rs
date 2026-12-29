@@ -4,6 +4,7 @@ mod common;
 
 use common::stand::{CONFIRMATIONS, Part, Payer, Paying, Stand, UNITS, address};
 use rgb_names::offer::SignedOffer;
+use rgb_names_check::equal;
 use rgb_names_wallet::rgb::sale::Received;
 use serde_json::json;
 
@@ -60,6 +61,23 @@ fn units_that_come_from_a_payment_of_a_stranger_are_good() {
     assert_eq!(stand.pay(&offer, &paying), json!({ "yes": true }));
     stand.confirm(&paying);
     stand.append(&offer, &paying);
+}
+
+/// A no that only names the age of the units is not the last word.
+#[test]
+fn units_that_moved_a_short_time_ago_are_good_later() {
+    let (stand, mut payer) = Stand::with_asset();
+    let [strange, offer] = ["mallory", "alice"].map(|name| asset_sale(&stand, name, &mut payer));
+    let parent = payer.send(&[Part::new(&strange, 1)]);
+    stand.core().mine_these(std::slice::from_ref(&parent.transaction));
+    payer.follow();
+    let paying = payer.give(&[Part::new(&offer, UNITS)]);
+    let early = [(); 2].map(|_| stand.pay(&offer, &paying));
+    assert_eq!(early, [(); 2].map(|_| json!({ "no": "young-history" })));
+    (1..CONFIRMATIONS).for_each(|_| assert!(stand.core().mine_these(&[]) > 0));
+    let (late, no) = (stand.pay(&offer, &paying), &early[0]);
+    let fact = format!("{no}, and {late} after {CONFIRMATIONS} confirmations of the units");
+    equal("REQ-77", "same-payment-taken-later", late, json!({ "yes": true }), fact);
 }
 
 /// The wallet needs outputs for refunds in an asset, and a wrong payment in bitcoin is all that it has.

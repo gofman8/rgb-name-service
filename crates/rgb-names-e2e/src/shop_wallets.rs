@@ -2,7 +2,7 @@
 use std::fs;
 use std::sync::Arc;
 
-use bitcoin::{Network, Transaction, Txid};
+use bitcoin::{Network, OutPoint, Transaction, Txid};
 use rgb_lib::Assignment;
 use rgb_names::spec::RULE_SET;
 use rgb_names_registrar::offers::{Deal, Shelf};
@@ -11,7 +11,7 @@ use rgb_names_registrar::settings::{RegistrarForm, network_of};
 use rgb_names_resolver::logs::id_text;
 use rgb_names_testkit::NETWORK;
 use rgb_names_verify::logs::Known;
-use rgb_names_verify::readable::{Logs, Verified, verify};
+use rgb_names_verify::readable::{Logs, Verified, holder, verify};
 use rgb_names_verify::{Proof, Refusal};
 use serde_json::json;
 
@@ -108,10 +108,17 @@ impl TestShop {
 
     /// What a payer with an own node gets for the proof of a name.
     pub fn verify(&self, proof: &Proof) -> Result<Verified, Refusal> {
+        self.with_logs(|logs| verify(&self.stack.core(), logs, proof, now()))
+    }
+
+    /// The output with the token of a name, as somebody with an own node finds it.
+    pub fn holder(&self, proof: &Proof) -> Result<OutPoint, Refusal> {
+        self.with_logs(|logs| Ok(holder(&self.stack.core(), logs, proof, now())?.output.outpoint))
+    }
+
+    fn with_logs<T>(&self, check: impl FnOnce(&Logs) -> T) -> T {
         let (files, known) = (self.published(0), Known::default());
-        let logs =
-            Logs { network: NETWORK, root: files.root(), rule_set: &RULE_SET, copy: files.copy(), known: &known };
-        verify(&self.stack.core(), &logs, proof, now())
+        check(&Logs { network: NETWORK, root: files.root(), rule_set: &RULE_SET, copy: files.copy(), known: &known })
     }
 
     /// One more nameserver of the registrar, which has a zone in the DNS, and a payer that asks for its names.

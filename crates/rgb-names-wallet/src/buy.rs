@@ -16,7 +16,7 @@ use rgb_names_verify::logs::{Names, Says};
 
 use crate::error::WalletError;
 use crate::names::{Fresh, check_label};
-use crate::offer::{Wanted, check_offer};
+use crate::offer::{Promised, Wanted, check_offer};
 use crate::order::{
     Answer, Asked, Entry, LineOf, Offered, Order, PaidFrom, Payment, Step, Token, Way, append_of, entry,
 };
@@ -382,7 +382,9 @@ impl Wallet {
             Ok(names) => names,
             Err(stop) => return self.stop(number, stop, news),
         };
-        let price = match self.ask_price(&order.name, order.term, &order.currency, order.way)? {
+        let asked = self.ask_price(&order.name, order.term, &order.currency, order.way)?;
+        news.extend(self.broken_promise(order, &names, &asked));
+        let price = match asked {
             Ok(price) if price > order.at_most => {
                 return self.end_order(number, End::Price { price, most: order.at_most }, news);
             }
@@ -429,6 +431,31 @@ impl Wallet {
         let Offer { amount, currency, end, pay_until, .. } = offer;
         news.push(News::Did(Deed::Offer { amount, currency: currency.to_string(), end, pay_until }));
         Ok(true)
+    }
+
+    /// The promises of the registrar to renew this name, which still count, with the first newest block at which the rules
+    /// of the log allow each renewal.
+    pub(crate) fn promises(&self, label: &str, names: &Names) -> Vec<(Promised, u32)> {
+        let is_paid = |order: &&Order| order.name == label && order.answer == Some(Answer::Yes);
+        let offers = self.orders.values().filter(is_paid).filter_map(|order| Some(order.offer.as_ref()?.0.offer()));
+        let promised = offers.filter_map(|offer| Some((offer, Promised::of(offer)?)));
+        promised.filter_map(|(offer, promised)| Some((promised, promised.from(offer, names)?))).collect()
+    }
+
+    /// The news that this answer to a question for the price breaks a promise.
+    fn broken_promise(&self, order: &Order, names: &Names, asked: &Result<u64, Stop>) -> Option<News> {
+        let said = match asked {
+            Ok(price) => Ok(*price),
+            Err(Stop::End(End::Registrar(why))) => Err(why.clone()),
+            Err(Stop::End(End::NoCurrency(_))) => Err(Reason::from("currency".to_owned())),
+            Err(_) => return None,
+        };
+        let is_it = |(promised, from): &(Promised, u32)| {
+            let is_same = promised.currency == order.currency && promised.promise.term == order.term;
+            is_same && order.way == Way::Renewal && *from <= names.tip
+        };
+        let (promised, _) = self.promises(&order.name, names).into_iter().find(is_it)?;
+        promised.broken_by(&said).map(|why| News::Broken(promised, why))
     }
 
     fn wanted<'a>(&self, order: &'a Order, token: Option<&Token>, question: &'a Asked) -> Wanted<'a> {
@@ -676,17 +703,23 @@ impl Wallet {
         // the height comes first, so that the last question is not older than the last payment block
         let height = self.tip(now)?.height;
         let mut said = self.ask_about(number, order)?;
+        if let Ok(Said { no: Some(why), .. }) = &said
+            && height < u64::from(until)
+        {
+            if why.is_young() {
+                return wait(news, Wait::Young { until });
+            }
+            if order.way == Way::Exchange && why.is_early() {
+                return wait(news, Wait::Written { until });
+            }
+        }
         let mut whole = None;
-        if order.way == Way::Exchange {
-            match &said {
-                Ok(Said { no: Some(why), .. }) if why.is_early() && height < u64::from(until) => {
-                    return wait(news, Wait::Written { until });
-                }
-                Ok(yes @ Said { no: None, .. }) => match Wallet::whole_exchange(yes, payment) {
-                    Ok(transaction) => whole = Some(transaction),
-                    Err(why) => said = Err(why),
-                },
-                _ => {}
+        if order.way == Way::Exchange
+            && let Ok(yes @ Said { no: None, .. }) = &said
+        {
+            match Wallet::whole_exchange(yes, payment) {
+                Ok(transaction) => whole = Some(transaction),
+                Err(why) => said = Err(why),
             }
         }
         let (answer, deed) = match said {
@@ -919,7 +952,7 @@ mod tests {
     use rgb_names::spec::RULE_SET;
     use rgb_names::token::sold_token_id;
     use rgb_names_chain::Limits;
-    use rgb_names_check::{holds, refused};
+    use rgb_names_check::{equal, holds, refused};
     use rgb_names_testkit::registrar::key_pair;
     use rgb_names_testkit::{
         Form, NETWORK, OFFER_KEY, Registrar, TestNameserver, TestSource, entry as write, first_coin, regtest_rules,
@@ -986,6 +1019,7 @@ mod tests {
             let root = self.wallet.settings.root_id;
             let first = first_coin(1);
             let id = sold_token_id(&root, NETWORK, "alice", &first).expect("a token");
+            let is_exchange = way == Way::Exchange;
             let offer = Offer {
                 root,
                 label: "alice".into(),
@@ -994,8 +1028,8 @@ mod tests {
                 currency: Currency::Bitcoin,
                 amount: 1_000,
                 pay_to: ADDRESS.into(),
-                refund: Some(ADDRESS.into()),
-                pay_until: START + 99,
+                refund: (!is_exchange).then(|| ADDRESS.into()),
+                pay_until: if is_exchange { START + 101 } else { START + 99 },
                 append_until: START + 100,
                 promise: None,
             };
@@ -1059,6 +1093,36 @@ mod tests {
         let mut ended = sold(START + 3);
         ended.chain.mine_to(START + 4);
         assert_eq!(stops(&ended), [News::Ended(End::Taken(Says::Ended))]);
+    }
+
+    /// The registrar can still change a line that is not final, and a wrong line gives the buyer nothing.
+    #[test]
+    fn an_exchange_waits_for_its_final_entry() {
+        let sold = |n, end, is_final| {
+            let mut registrar = registrar();
+            registrar.append(&[write(&[sale("alice", n, end)])]);
+            if is_final {
+                registrar.append(&[write(&[sale("bob", 3, END)])]);
+            }
+            registrar.chain.mine();
+            registrar
+        };
+        let stops = |registrar: &Registrar| Case::new(registrar).pay(Way::Exchange);
+        let waits = |wait| Ok(vec![News::Waits(wait)]);
+        let mut young = registrar();
+        young.append(&[write(&[sale("alice", 1, END)])]);
+        let found = [registrar(), young, sold(1, END, false)].map(|registrar| stops(&registrar));
+        let written = || waits(Wait::Written { until: START + 101 });
+        let expected = [waits(Wait::Entry { until: START + 100 }), written(), written()];
+        equal("REQ-135", "entry-that-is-not-final-waits", &found, &expected, format!("{found:?}"));
+        let found = stops(&sold(1, END - 1, true));
+        let expected = waits(Wait::WrongEntry(Entry::EarlierEnd(END - 1)));
+        equal("REQ-135", "entry-with-an-earlier-end-not-paid", &found, &expected, format!("{found:?}"));
+        let found = stops(&sold(2, END, true));
+        let is_other = matches!(found.as_deref(), Ok([News::Waits(Wait::WrongEntry(Entry::OtherToken(_)))]));
+        holds("REQ-135", "entry-with-another-token-not-paid", is_other, format!("{found:?}"));
+        // only the right final entry lets the wallet go on, which has no money here
+        assert!(stops(&sold(1, END, true)).is_err());
     }
 
     #[test]

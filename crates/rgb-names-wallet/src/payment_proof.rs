@@ -1,11 +1,12 @@
 //! The proof of a payment for a third person, who has no wallet: the signed offer, the payment and the log show who
-//! promised what, that it is paid, and if the promised entry stands in the log.
+//! promised what, that it is paid, and if the promised entry stands in the log. With it everybody can ask the registrar
+//! for a renewal that it promised.
 use std::fs;
 
 use bitcoin::address::NetworkUnchecked;
 use bitcoin::base64::{Engine, engine::general_purpose::STANDARD};
 use bitcoin::block::Header;
-use bitcoin::{Address, BlockHash, OutPoint, ScriptBuf, Txid};
+use bitcoin::{Address, BlockHash, OutPoint, ScriptBuf, Transaction, Txid};
 use rgb_names::audit_log::{OfferKey, State, Tx};
 use rgb_names::offer::{Currency, Offer, OfferError, SignedOffer};
 use rgb_names_chain::chain::{Chain, ChainAt};
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::buy::transfer_file;
 use crate::error::WalletError;
+use crate::offer::Promised;
 use crate::order::{Answer, Offered, Order, PaidFrom, append_of};
 use crate::rgb::check::{SaleInvoice, TransferCheck};
 use crate::store::read_file;
@@ -44,6 +46,9 @@ pub enum Paid {
     Consignment(String),
     /// A payment in bitcoin with its block proof.
     Bitcoin(OtherForm),
+    /// The transaction that moved the token from the registrar to its buyer, with its block proof. It has the signature
+    /// of the registrar, so the registrar had its price.
+    Exchange(OtherForm),
 }
 
 /// What a good proof shows at one newest block.
@@ -58,6 +63,17 @@ pub struct Proved {
     pub height: u32,
     pub confirmations: u32,
     pub promise: Promise,
+    pub renewal: Option<Renewal>,
+}
+
+/// The promise to renew at the newest block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Renewal {
+    pub promised: Promised,
+    /// The first newest block at which the rules of the log allow the renewal, or None if the promise does not count any
+    /// more.
+    pub from: Option<u32>,
+    pub tip: u32,
 }
 
 /// The entry that the offer promises.
@@ -94,6 +110,8 @@ pub enum ProofFault {
     Transfer(#[from] rgb_lib::Error),
     #[error("no transaction of the file pays {0} to the address or the invoice of the offer")]
     NotPaid(u64),
+    #[error("the transaction of the file does not spend the first coin of the token that the log gives the name to")]
+    NotTaken,
     #[error("the payment {0} has no block proof")]
     NoBlock(Txid),
     #[error("the payment {txid} has {found} confirmations, and a proof needs {CONFIRMATIONS}")]
@@ -126,18 +144,20 @@ impl Wallet {
             return Err(WalletError::NotPaid);
         };
         let paid = match payment.paid_from {
-            PaidFrom::Exchange(_) => return Err(WalletError::Exchanged),
+            PaidFrom::Exchange(_) => Paid::Exchange(self.with_block(&payment.transaction)?),
             PaidFrom::Transfer(_) => {
                 Paid::Consignment(STANDARD.encode(read_file(&transfer_file(&self.folder, *number, name))?))
             }
-            PaidFrom::Bitcoin(_) => {
-                let server = format!("tcp://{}", self.settings.electrum);
-                let server = AnyResolver::electrum_blocking(&server, None).map_err(|_| SourceError::NoAnswer)?;
-                let proof = server.resolve_spv_proof(payment.txid).map_err(|_| WalletError::NoBlock(payment.txid))?;
-                Paid::Bitcoin(OtherForm::from(&Tx::new(payment.transaction.clone(), Some(proof))))
-            }
+            PaidFrom::Bitcoin(_) => Paid::Bitcoin(self.with_block(&payment.transaction)?),
         };
         Ok(PaymentProof { offer: signed.write(), payment: paid })
+    }
+
+    fn with_block(&self, tx: &Transaction) -> Result<OtherForm, WalletError> {
+        let (txid, server) = (tx.compute_txid(), format!("tcp://{}", self.settings.electrum));
+        let server = AnyResolver::electrum_blocking(&server, None).map_err(|_| SourceError::NoAnswer)?;
+        let proof = server.resolve_spv_proof(txid).map_err(|_| WalletError::NoBlock(txid))?;
+        Ok(OtherForm::from(&Tx::new(tx.clone(), Some(proof))))
     }
 }
 
@@ -182,7 +202,7 @@ impl PaymentProof {
             let names = names(by.logs, chain)?;
             let signer = names.keys.iter().rposition(|offer_key| signed.verify(&offer_key.key).is_ok());
             let signer = signer.ok_or(ProofFault::Key)?;
-            let (txid, height) = self.payment.check(offer, by, chain)?;
+            let (txid, height) = self.payment.check(offer, by, &names, chain)?;
             let confirmations = (chain.tip() + 1).saturating_sub(height);
             if confirmations < CONFIRMATIONS.into() {
                 return Err(ProofFault::Young { txid, found: confirmations });
@@ -195,6 +215,11 @@ impl PaymentProof {
                 height,
                 confirmations,
                 promise: promise(offer, by.logs, &names, chain)?,
+                renewal: Promised::of(offer).map(|promised| Renewal {
+                    promised,
+                    from: promised.from(offer, &names),
+                    tip: names.tip,
+                }),
             })
         })
     }
@@ -202,8 +227,28 @@ impl PaymentProof {
 
 impl Paid {
     /// The transaction that pays the offer and its block.
-    fn check(&self, offer: &Offer, by: &PaymentCheck, chain: &ChainAt) -> Result<(Txid, u32), ProofFault> {
+    fn check(
+        &self,
+        offer: &Offer,
+        by: &PaymentCheck,
+        names: &Names,
+        chain: &ChainAt,
+    ) -> Result<(Txid, u32), ProofFault> {
+        let block_of = |tx: &Tx| {
+            let proof = tx.proof.as_ref().map(BlockProof::from).ok_or(ProofFault::NoBlock(tx.id()))?;
+            proof.confirmations(tx.tx(), chain)?;
+            Ok((tx.id(), proof.height))
+        };
         match (self, &offer.currency) {
+            (Paid::Exchange(form), _) if offer.is_exchange() => {
+                let tx = form.read().ok_or(ProofFault::Form)?;
+                let label = offer.label.as_bytes();
+                let held = names.later.names.get(label).ok_or(ProofFault::NotTaken)?;
+                let token = names.token(label, held).ok().filter(|id| id.to_byte_array() == offer.token);
+                let mut inputs = tx.tx().input.iter();
+                let is_taken = inputs.any(|input| input.previous_output == held.first.first_coin);
+                if token.is_some() && is_taken { block_of(&tx) } else { Err(ProofFault::NotTaken) }
+            }
             (Paid::Bitcoin(form), Currency::Bitcoin) => {
                 let tx = form.read().ok_or(ProofFault::Form)?;
                 let address: Address<NetworkUnchecked> = offer.pay_to.parse().map_err(|_| ProofFault::Form)?;
@@ -214,9 +259,7 @@ impl Paid {
                 if !tx.tx().output.iter().any(pays) {
                     return Err(ProofFault::NotPaid(offer.amount));
                 }
-                let proof = tx.proof.as_ref().map(BlockProof::from).ok_or(ProofFault::NoBlock(tx.id()))?;
-                proof.confirmations(tx.tx(), chain)?;
-                Ok((tx.id(), proof.height))
+                block_of(&tx)
             }
             (Paid::Consignment(text), Currency::Asset(contract)) => {
                 let file = tempfile::NamedTempFile::new().map_err(|_| ProofFault::Form)?;

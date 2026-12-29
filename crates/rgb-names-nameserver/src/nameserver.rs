@@ -186,6 +186,8 @@ pub struct Progress {
     pub known: bool,
     /// False if the records for the zone cannot be planned, so that the zone keeps old ones.
     pub plans: bool,
+    /// The confirmations that a readable name needs here.
+    pub confirmations: Option<u8>,
 }
 
 pub struct Nameserver {
@@ -467,9 +469,10 @@ impl Nameserver {
 
     /// How far the nameserver has read the chain.
     pub fn progress(&self) -> Result<Progress, StoreError> {
+        let confirmations = self.log.as_ref().and_then(|log| log.confirmations());
         let store = self.shared.lock();
         let block = store.last()?.map(|(height, _)| height);
-        Ok(Progress { block, known: store.chain == ChainState::Known, plans: store.plans })
+        Ok(Progress { block, known: store.chain == ChainState::Known, plans: store.plans, confirmations })
     }
 
     // the tasks

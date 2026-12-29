@@ -298,8 +298,7 @@ pub struct Restore {
     /// File with the mnemonic of the wallet, which only its owner can read
     #[arg(long, value_name = "FILE")]
     seed: PathBuf,
-    /// The newest backup file; without it only names come back that the wallet bought from the registrar and never
-    /// moved
+    /// The newest backup file; without it only names come back that the wallet bought with --pay-first and never moved
     #[arg(long, value_name = "FILE", requires = "password")]
     backup: Option<PathBuf>,
     /// File with the password of the backup file in its first line, which only its owner can read

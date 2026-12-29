@@ -318,8 +318,14 @@ impl World {
 
     /// A new wallet of the program with bitcoin.
     pub fn buyer(&self, name: &str) -> Buyer {
+        self.buyer_with(name, &[])
+    }
+
+    /// A new wallet with more settings than the ones of every wallet.
+    pub fn buyer_with(&self, name: &str, more: &[&str]) -> Buyer {
         let buyer = Buyer { folder: self.folder.path().join(name), electrum: self.stack.electrs().to_owned() };
-        buyer.ok(&[vec!["create".into()], self.settings()].concat());
+        let more = more.iter().map(|word| word.to_string()).collect();
+        buyer.ok(&[vec!["create".into()], self.settings(), more].concat());
         buyer.fund(&self.stack);
         buyer
     }

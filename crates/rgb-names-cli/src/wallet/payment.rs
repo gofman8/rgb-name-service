@@ -13,8 +13,10 @@ use rgb_names_nameserver::open_source;
 use rgb_names_resolver::http::{Address, Client};
 use rgb_names_verify::log_files::LogFiles;
 use rgb_names_verify::logs::Known;
-use rgb_names_wallet::payment_proof::{CONFIRMATIONS, MAX_FILE, PaymentCheck, PaymentProof, Promise, Proved};
+use rgb_names_wallet::Way;
+use rgb_names_wallet::payment_proof::{CONFIRMATIONS, MAX_FILE, PaymentCheck, PaymentProof, Promise, Proved, Renewal};
 use rgb_names_wallet::rgb::check::{TransferCheck, asset_id};
+use rgb_names_wallet::service::{Question, Reason, Service};
 
 use super::{Folder, chain, line, now};
 use crate::Outcome;
@@ -95,6 +97,9 @@ pub struct Check {
     /// number of the root
     #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u8).range(1..))]
     confirmations: Option<u8>,
+    /// Address of the program of the registrar. The check asks it for the promised renewal, and orders nothing
+    #[arg(long, value_name = "URL")]
+    registrar: Option<Address>,
 }
 
 impl Check {
@@ -119,12 +124,39 @@ impl Check {
             confirmations: CONFIRMATIONS,
         };
         let by = PaymentCheck { source: &*source, logs: &asked.files, transfers };
-        print(&proof.check(&by, now()?)?)
+        let proved = proof.check(&by, now()?)?;
+        print(&proved)?;
+        match (&proved.renewal, self.registrar) {
+            (Some(renewal), Some(registrar)) => ask(&proved, renewal, registrar),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Asks the registrar for the price of the promised renewal and says if it keeps its promise.
+fn ask(proved: &Proved, Renewal { promised, from, tip }: &Renewal, registrar: Address) -> Outcome {
+    if from.is_none_or(|from| from > *tip) {
+        return Ok(());
+    }
+    let (offer, term) = (&proved.offer, promised.promise.term);
+    let question = Question { root: &offer.root, name: &offer.label, term };
+    let said = match Service::new(registrar).price(question, Way::Renewal) {
+        Err(why) => return line(format_args!("registrar: no clear answer: {why}")),
+        Ok(Err(why)) => Err(why),
+        Ok(Ok(amounts)) => {
+            let amount = amounts.get(&promised.currency.to_string()).and_then(|amount| amount.parse().ok());
+            amount.ok_or(Reason::from("currency".to_owned()))
+        }
+    };
+    match (promised.broken_by(&said), said) {
+        (Some(why), _) => line(format_args!("registrar: breaks its promise to renew: {why}")),
+        (None, Ok(price)) => line(format_args!("registrar: keeps its promise to renew: it asks {price}")),
+        (None, Err(why)) => line(format_args!("registrar: renews nothing at this time: it says {why}")),
     }
 }
 
 fn print(proved: &Proved) -> Outcome {
-    let Proved { offer, key, key_until, txid, height, confirmations, promise } = proved;
+    let Proved { offer, key, key_until, txid, height, confirmations, promise, renewal } = proved;
     line(format_args!(
         "promise: the registrar gives the name {} to the token {} up to height {}, for {}",
         offer.label,
@@ -159,5 +191,12 @@ fn print(proved: &Proved) -> Outcome {
             "entry: not proven: this copy of the log can be an old one, and it does not go on behind the last append \
              block {until}"
         )),
-    }
+    }?;
+    let Some(Renewal { promised, from, tip }) = renewal else { return Ok(()) };
+    let state = match from {
+        None => "does not count any more".to_owned(),
+        Some(from) if from > tip => format!("counts from height {from}, because the log allows no longer term before"),
+        Some(_) => "counts now".to_owned(),
+    };
+    line(format_args!("renewal: the registrar promises {promised}, which {state}"))
 }

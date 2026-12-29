@@ -54,9 +54,19 @@ impl Reason {
         matches!(self.0.as_str(), "log-coin" | "stopped" | "first-coin" | "open-orders")
     }
 
+    /// Another payment for the name came first.
+    pub fn is_taken(&self) -> bool {
+        self.0 == "taken"
+    }
+
     /// The registrar has not read the block with the entry of an exchange yet.
     pub fn is_early(&self) -> bool {
         self.0 == "not-written"
+    }
+
+    /// The units of the payment need more confirmations, so the same payment can be good later.
+    pub fn is_young(&self) -> bool {
+        self.0 == "young-history"
     }
 }
 
@@ -74,7 +84,8 @@ impl From<Reason> for String {
 
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.0)?;
+        f.write_str(if self.0 == "exchange" { ", so it sells names only with --pay-first" } else { "" })
     }
 }
 

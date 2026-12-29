@@ -240,6 +240,7 @@ pub fn open(folder: &Path) -> Result<(Front, Worker), ServiceError> {
             pay_blocks: limits.pay_blocks,
             largest_term: limits.largest_term,
         }),
+        promises: form.promise_renewals,
     });
     let check = TransferCheck {
         network: BitcoinNetwork::try_from(chain).map_err(|_| ServiceError::Network)?,

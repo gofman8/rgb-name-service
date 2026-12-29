@@ -513,9 +513,10 @@ async fn status(
     headers: HeaderMap,
 ) -> Result<Response, Problem> {
     app.read(peer, &headers)?;
-    let Progress { block, known, plans } = app.run(Nameserver::progress).await?;
+    let Progress { block, known, plans, confirmations } = app.run(Nameserver::progress).await?;
     let (chain, plans) = (if known { "known" } else { "unknown" }, if plans { "good" } else { "failed" });
-    Ok(axum::Json(json!({ "block": block, "chain": chain, "plans": plans })).into_response())
+    let status = json!({ "block": block, "chain": chain, "plans": plans, "confirmations": confirmations });
+    Ok(axum::Json(status).into_response())
 }
 
 async fn add_proof(

@@ -9,7 +9,7 @@ use rgb_names_verify::logs::Says;
 
 use crate::error::{WalletError, list};
 use crate::nameserver::NameserverError;
-use crate::offer::OfferFault;
+use crate::offer::{OfferFault, Promised};
 use crate::order::{Entry, LineOf};
 use crate::rgb::check::asset_id;
 use crate::service::{NoAnswer, Reason};
@@ -27,6 +27,8 @@ pub enum News {
     Waits(Wait),
     /// The work ended without the wish of the user.
     Ended(End),
+    /// The registrar does not keep a promise to renew the name, and does this instead.
+    Broken(Promised, String),
     /// The step failed. The next call tries it again.
     Failed(WalletError),
 }
@@ -103,6 +105,10 @@ pub enum Wait {
     Append(Txid),
     /// The entry of an exchange is not final yet. The wallet pays when it is, before this block.
     Written {
+        until: u32,
+    },
+    /// The units of a payment moved a short time ago. The wallet hands the same payment in again up to this block.
+    Young {
         until: u32,
     },
     /// The transaction with the payment and the token does not have the confirmation depth yet.
@@ -222,7 +228,7 @@ impl News {
             News::Waits(Wait::Transfer(transfer)) if transfer.status != TransferStatus::WaitingConfirmations => {
                 Pause::None
             }
-            News::Waits(_) | News::Ended(_) => Pause::Block,
+            News::Waits(_) | News::Ended(_) | News::Broken(..) => Pause::Block,
             News::Did(_) | News::Failed(_) => Pause::None,
         }
     }
@@ -316,6 +322,9 @@ impl fmt::Display for News {
             News::Waits(wait @ Wait::Record { .. }) => write!(f, "published: {wait}"),
             News::Waits(wait) => write!(f, "waits: {wait}"),
             News::Ended(end) => write!(f, "ended: {end}"),
+            News::Broken(promised, why) => {
+                write!(f, "the registrar broke its promise of {promised}: {why}")
+            }
             News::Failed(e) => write!(f, "tries again later: {e}"),
         }
     }
@@ -419,6 +428,11 @@ impl fmt::Display for Wait {
             Wait::Written { until } => write!(
                 f,
                 "the log has the entry, and the wallet pays when it is final, which has to come before block {until}"
+            ),
+            Wait::Young { until } => write!(
+                f,
+                "the units of the payment moved a short time ago, and the registrar takes them when they have more \
+                 confirmations, up to block {until}"
             ),
             Wait::Exchange(txid) => write!(
                 f,
