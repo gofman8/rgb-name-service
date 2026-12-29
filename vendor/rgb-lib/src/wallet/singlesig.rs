@@ -1026,7 +1026,7 @@ impl Wallet {
 
     /// The path of the fascia file of an operation that has been begun, `None` if as a dry run,
     /// which saves nothing.
-    fn begun_fascia_path(&self, begin_operation_data: &BeginOperationData) -> Option<String> {
+    pub(crate) fn begun_fascia_path(&self, begin_operation_data: &BeginOperationData) -> Option<String> {
         begin_operation_data.batch_transfer_idx.map(|_| {
             let txid = begin_operation_data.psbt.unsigned_tx.compute_txid();
             self.get_transfer_dir(&txid.to_string())
@@ -1279,6 +1279,7 @@ impl Wallet {
             Some(expiration_timestamp as i64),
             sender_transport_endpoint,
             false,
+            None,
         )?;
         self.sign_psbt_impl(&mut begin_op_data.psbt, None)?;
         let res = self.send_end_impl(&txn, &begin_op_data.psbt)?;
@@ -1379,6 +1380,7 @@ impl Wallet {
             Some(expiration_timestamp as i64),
             sender_transport_endpoint,
             dry_run,
+            None,
         )?;
         if !dry_run {
             self.update_backup_info(&txn, false)?;

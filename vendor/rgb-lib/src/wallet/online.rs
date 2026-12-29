@@ -4,10 +4,11 @@
 
 use std::sync::atomic;
 
+use super::rust_only::Exchange;
 use super::*;
 
 /// Signed TX of an outgoing transfer, saved to broadcast it once the transfer is accepted
-const SIGNED_TX_FILE: &str = "signed.tx";
+pub(crate) const SIGNED_TX_FILE: &str = "signed.tx";
 /// Signed PSBT of an outgoing transfer, saved instead of its TX by previous versions
 const SIGNED_PSBT_FILE: &str = "signed.psbt";
 /// Signed TX released to a recipient, saved to broadcast it again until the broadcast deadline
@@ -26,6 +27,10 @@ const SENDER_PROXY_ATTEMPTS: u32 = 5;
 pub(crate) const SEND_CANCELLED_FILE: &str = "send_cancelled";
 
 const MIN_FEE_RATE: u64 = 1;
+
+/// Witness of a taproot key spend: the number of its items, the length and the signature
+const FOREIGN_WITNESS: bdk_wallet::bitcoin::Weight =
+    bdk_wallet::bitcoin::Weight::from_wu_usize(66);
 
 pub(crate) const UTXO_SIZE: u32 = 1000;
 pub(crate) const UTXO_NUM: u8 = 5;
@@ -6067,10 +6072,12 @@ pub trait WalletOnline: WalletOffline {
 
     fn prepare_psbt(
         &mut self,
-        input_outpoints: HashSet<BdkOutPoint>,
+        mut input_outpoints: HashSet<BdkOutPoint>,
         witness_recipients: &Vec<(ScriptBuf, u64)>,
         fee_rate: FeeRate,
+        exchange: Option<&Exchange>,
     ) -> Result<(Psbt, Option<BtcChange>), Error> {
+        let foreign = exchange.filter(|e| input_outpoints.remove(&e.outpoint));
         let change_addr = self
             .get_output_address(KeychainKind::External)?
             .script_pubkey();
@@ -6082,6 +6089,17 @@ pub trait WalletOnline: WalletOffline {
             .manually_selected_only()
             .fee_rate(fee_rate)
             .ordering(bdk_wallet::tx_builder::TxOrdering::Untouched);
+        if let Some(exchange) = foreign {
+            let input = bdk_wallet::bitcoin::psbt::Input {
+                witness_utxo: Some(exchange.output.clone()),
+                ..Default::default()
+            };
+            builder
+                .add_foreign_utxo(exchange.outpoint, input, FOREIGN_WITNESS)
+                .map_err(|e| Error::Internal {
+                    details: e.to_string(),
+                })?;
+        }
         for (script_buf, amount_sat) in witness_recipients {
             builder.add_recipient(script_buf.clone(), BdkAmount::from_sat(*amount_sat));
         }
@@ -6123,9 +6141,15 @@ pub trait WalletOnline: WalletOffline {
         all_inputs: &mut HashSet<BdkOutPoint>,
         witness_recipients: &Vec<(ScriptBuf, u64)>,
         fee_rate: FeeRate,
+        exchange: Option<&Exchange>,
     ) -> Result<(Psbt, Option<BtcChange>), Error> {
         Ok(loop {
-            break match self.prepare_psbt(all_inputs.clone(), witness_recipients, fee_rate) {
+            break match self.prepare_psbt(
+                all_inputs.clone(),
+                witness_recipients,
+                fee_rate,
+                exchange,
+            ) {
                 Ok(res) => res,
                 Err(Error::InsufficientBitcoins { .. }) => {
                     let used_txos: Vec<Outpoint> =
@@ -7883,6 +7907,7 @@ pub trait WalletOnline: WalletOffline {
                 &mut rejected,
                 &mut reject_lists,
                 dry_run,
+                None,
             )? {
                 PrepareTransferPsbtResult::Retry => {
                     // start over from the original transfer info, with the assignments needed
@@ -7931,6 +7956,7 @@ pub trait WalletOnline: WalletOffline {
         rejected: &mut HashSet<Opout>,
         reject_lists: &mut HashMap<RejectListSource, RejectList>,
         dry_run: bool,
+        exchange: Option<&Exchange>,
     ) -> Result<PrepareTransferPsbtResult, Error> {
         // prepare BDK PSBT
         let mut all_inputs: HashSet<BdkOutPoint> = transfer_info_map
@@ -7941,12 +7967,14 @@ pub trait WalletOnline: WalletOffline {
                     .iter()
                     .map(|o| o.clone().into())
             })
+            .chain(exchange.iter().flat_map(|e| e.inputs.iter().copied()))
             .collect();
         let (mut psbt, btc_change) = self.try_prepare_psbt(
             input_unspents,
             &mut all_inputs,
             witness_recipients,
             fee_rate_checked,
+            exchange,
         )?;
         psbt.unsigned_tx.output[0].script_pubkey = ScriptBuf::new_op_return([]);
 
@@ -7972,6 +8000,15 @@ pub trait WalletOnline: WalletOffline {
 
         // a dry run saves nothing, so its PSBT cannot be used to end the operation
         let mut begin_operation_data = begin_operation_data;
+        // the wallet spends no allocation on the UTXO of the other wallet
+        if let Some(exchange) = exchange
+            && let Some(transfer_info) = begin_operation_data
+                .info_batch_transfer
+                .transfers
+                .get_mut(&exchange.asset_id)
+        {
+            transfer_info.assignments_spent.remove(&exchange.outpoint);
+        }
         if !dry_run {
             // save what is needed to end the operation to its transfer directory
             let txid = psbt
@@ -8055,6 +8092,7 @@ pub trait WalletOnline: WalletOffline {
         expiration_timestamp: Option<i64>,
         sender_transport_endpoint: Option<String>,
         dry_run: bool,
+        exchange: Option<&Exchange>,
     ) -> Result<BeginOperationData, Error> {
         if recipient_map.is_empty() || recipient_map.values().any(|v| v.is_empty()) {
             return Err(Error::InvalidRecipientMap);
@@ -8174,6 +8212,13 @@ pub trait WalletOnline: WalletOffline {
             );
         }
 
+        // the outputs of the exchange stand behind the ones of the recipients
+        witness_recipients.extend(exchange.iter().flat_map(|e| {
+            e.outputs
+                .iter()
+                .map(|o| (o.script_pubkey.clone(), o.value.to_sat()))
+        }));
+
         // the operation must expire sufficiently before every invoice, so its TX can only be
         // released while the recipients are still waiting for it (v1.0-changes-spec.md 6.1)
         if !donation
@@ -8216,13 +8261,21 @@ pub trait WalletOnline: WalletOffline {
                     };
 
                 // if no more assignments this returns an error that makes the loop stop
-                let asset_spend = self.select_rgb_inputs(
-                    asset_id.clone(),
-                    &assignments_needed,
-                    input_unspents.clone(),
-                    &mut selected,
-                    Self::max_input_allocations(&TypeOfTransition::Transfer),
-                )?;
+                let asset_spend = match exchange.filter(|e| e.asset_id == *asset_id) {
+                    // the allocation is on the UTXO of the other wallet
+                    Some(exchange) => AssetSpend {
+                        input_outpoints: vec![exchange.outpoint.into()],
+                        assignments_collected: assignments_needed.clone(),
+                        input_btc_amt: exchange.output.value.to_sat(),
+                    },
+                    None => self.select_rgb_inputs(
+                        asset_id.clone(),
+                        &assignments_needed,
+                        input_unspents.clone(),
+                        &mut selected,
+                        Self::max_input_allocations(&TypeOfTransition::Transfer),
+                    )?,
+                };
 
                 let transfer_info = InfoAssetTransfer {
                     asset_info,
@@ -8307,6 +8360,7 @@ pub trait WalletOnline: WalletOffline {
                 &mut rejected,
                 &mut reject_lists,
                 dry_run,
+                exchange,
             )? {
                 PrepareTransferPsbtResult::Retry => continue,
                 PrepareTransferPsbtResult::Success(begin_operation_data) => {

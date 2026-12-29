@@ -136,12 +136,10 @@
  
 --- a/src/database/mod.rs
 +++ b/src/database/mod.rs
-@@ -233,6 +233,28 @@
-             }
-             _ => None,
+@@ -235,6 +235,28 @@
          })
-+}
-+
+ }
+ 
 +/// The UTXOs of the failed blind receives whose accepted TX can still confirm: spending one before
 +/// would lose the allocation. The colorings go once an input of that TX is spent elsewhere.
 +fn late_receive_utxos<'a>(
@@ -162,9 +160,11 @@
 +        }
 +        _ => None,
 +    })
- }
- 
++}
++
  /// The number of unpaid blind invoices on each UTXO (see `unpaid_invoices`).
+ fn unpaid_invoice_utxos<'a>(
+     transfers: &'a [DbTransfer],
 @@ -1352,42 +1374,41 @@
              Some(transfers),
          )?;
@@ -412,6 +412,14 @@
          let res = self.post_operation(OperationType::CreateUtxos, PostData::Psbt(psbt))?;
          self.persist_and_commit(txn)?;
          info!(self.logger(), "Initiate creating UTXOs completed");
+@@ -2516,6 +2516,7 @@
+             Some(expiration_timestamp as i64),
+             Some(sender_transport_endpoint),
+             true,
++            None,
+         )?;
+         let res = self.post_operation(
+             OperationType::SendRgb,
 --- a/src/wallet/objects.rs
 +++ b/src/wallet/objects.rs
 @@ -116,6 +116,8 @@
@@ -425,16 +433,19 @@
  #[cfg(feature = "_online")]
 --- a/src/wallet/online.rs
 +++ b/src/wallet/online.rs
-@@ -1,6 +1,8 @@
- //! Online functionality.
+@@ -2,19 +2,36 @@
  //!
  //! This module defines the online wallet methods.
-+
-+use std::sync::atomic;
  
++use std::sync::atomic;
++
++use super::rust_only::Exchange;
  use super::*;
  
-@@ -10,6 +12,16 @@
+ /// Signed TX of an outgoing transfer, saved to broadcast it once the transfer is accepted
+-const SIGNED_TX_FILE: &str = "signed.tx";
++pub(crate) const SIGNED_TX_FILE: &str = "signed.tx";
+ /// Signed PSBT of an outgoing transfer, saved instead of its TX by previous versions
  const SIGNED_PSBT_FILE: &str = "signed.psbt";
  /// Signed TX released to a recipient, saved to broadcast it again until the broadcast deadline
  const RECEIVED_SIGNED_TX_FILE: &str = "rcv_signed.tx";
@@ -451,7 +462,16 @@
  /// Mark of an outgoing transfer cancelled while ending it, saved to tell so when it's ended again
  pub(crate) const SEND_CANCELLED_FILE: &str = "send_cancelled";
  
-@@ -220,12 +232,12 @@
+ const MIN_FEE_RATE: u64 = 1;
+ 
++/// Witness of a taproot key spend: the number of its items, the length and the signature
++const FOREIGN_WITNESS: bdk_wallet::bitcoin::Weight =
++    bdk_wallet::bitcoin::Weight::from_wu_usize(66);
++
+ pub(crate) const UTXO_SIZE: u32 = 1000;
+ pub(crate) const UTXO_NUM: u8 = 5;
+ 
+@@ -220,12 +237,12 @@
  /// The retention grace advertised by a sender proxy (`retention_grace_secs`), i.e. how long
  /// after an operation expiration it keeps a released signed TX available to the recipients. A
  /// proxy not advertising it is considered to grant none.
@@ -466,29 +486,27 @@
      if let Some(err) = res.error {
          return Err(map_proxy_error(err));
      }
-@@ -495,7 +507,11 @@
+@@ -495,7 +512,11 @@
          tx: BdkTransaction,
      ) -> Result<BdkTransaction, Error> {
          let tx = self.broadcast_tx(tx)?;
--
 +        self.apply_signed_tx(txn, &tx)?;
 +        Ok(tx)
 +    }
-+
+ 
 +    fn apply_signed_tx(&mut self, txn: &DbTxn, tx: &BdkTransaction) -> Result<(), Error> {
          // apply the broadcast TX into BDK directly so its outputs are immediately visible
          // (revealed change SPKs match without needing a wallet sync)
          let seen_at = now().unix_timestamp() as u64;
-@@ -523,9 +539,37 @@
+@@ -523,9 +544,37 @@
              }
          }
          // the inputs are spent now, release the reservations of the pending transfer
 -        txn.del_colored_reserved_txos_by_outpoints(&input_outpoints)?;
--
--        Ok(tx)
 +        txn.del_colored_reserved_txos_by_outpoints(&input_outpoints)
 +    }
-+
+ 
+-        Ok(tx)
 +    /// Undo [`Self::apply_signed_tx`] for a TX that can never confirm: the inputs that no other TX
 +    /// spends hold their allocations again. A sync marks its outputs as not existing.
 +    fn undo_signed_tx(&self, txn: &DbTxn, batch_transfer: &DbBatchTransfer) -> Result<(), Error> {
@@ -520,7 +538,7 @@
      }
  
      fn reserve_vanilla_txos(
-@@ -673,9 +717,11 @@
+@@ -673,9 +722,11 @@
          Ok(psbt)
      }
  
@@ -532,7 +550,7 @@
          up_to: bool,
          num: Option<u8>,
          size: Option<u32>,
-@@ -724,9 +770,11 @@
+@@ -724,9 +775,11 @@
              .get_reserved_vanilla_outpoints(txn)?
              .into_iter()
              .collect();
@@ -547,7 +565,7 @@
                  let outpoint = u.outpoint;
                  let value = u.txout.value.to_sat();
                  if reserved.contains(&outpoint) {
-@@ -738,8 +786,7 @@
+@@ -738,8 +791,7 @@
                          .expect("total UTXO value cannot exceed u64::MAX");
                      (inputs, usable_btc_amount)
                  }
@@ -557,7 +575,7 @@
          let utxo_size = size.unwrap_or(UTXO_SIZE);
          if utxo_size == 0 {
              return Err(Error::InvalidAmountZero);
-@@ -951,15 +998,14 @@
+@@ -951,15 +1003,14 @@
      }
  
      /// Clear the pending witness flag of the TXOs flagged for witness receives that are not pending
@@ -578,7 +596,7 @@
          scripts: &HashSet<ScriptBuf>,
      ) -> Result<(), Error> {
          for txo in txn.iter_pending_witness_txos()? {
-@@ -970,7 +1016,7 @@
+@@ -970,7 +1021,7 @@
                      .get_txout(outpoint.clone().into())
                      .is_some_and(|txout| scripts.contains(&txout.script_pubkey))
              };
@@ -587,7 +605,7 @@
                  continue;
              }
              let mut txo: DbTxoActMod = txo.into();
-@@ -981,27 +1027,23 @@
+@@ -981,27 +1032,23 @@
      }
  
      /// Clear the pending witness flag of the TXOs flagged for the witness receives of a batch
@@ -623,7 +641,7 @@
              }
              // a script shared with other transfers (reusable invoice or reused address) is left to
              // the pending witness reconciliation, as its other TXOs may belong to transfers that are
-@@ -1013,10 +1055,10 @@
+@@ -1013,10 +1060,10 @@
                  scripts.insert(script);
              }
          }
@@ -636,7 +654,7 @@
      }
  
      fn fail_batch_transfer(
-@@ -1026,6 +1068,10 @@
+@@ -1026,6 +1073,10 @@
      ) -> Result<DbBatchTransfer, Error> {
          self.set_hub_fail_status(batch_transfer.idx)?;
          self.clean_failed_witness_receives(txn, batch_transfer)?;
@@ -647,7 +665,7 @@
          txn.del_reserved_txos_for_batch_transfer(batch_transfer.idx)?;
          let mut updated_batch_transfer: DbBatchTransferActMod = batch_transfer.clone().into();
          updated_batch_transfer.status = ActiveValue::Set(TransferStatus::Failed);
-@@ -1517,6 +1563,7 @@
+@@ -1517,6 +1568,7 @@
              vanilla_sync_lookback: online_options.vanilla_sync_lookback,
              failed_witness_receive_grace_secs: online_options.failed_witness_receive_grace_secs,
              proxy_auth_keys,
@@ -655,7 +673,7 @@
          };
  
          Ok((online, online_data))
-@@ -1568,15 +1615,19 @@
+@@ -1568,15 +1620,19 @@
      }
  
      /// Whether one of the inputs of the TX of an outgoing transfer has been spent by another
@@ -678,7 +696,7 @@
                  && wallet_tx.tx_node.txid.to_string() != *txid
                  && wallet_tx
                      .tx_node
-@@ -1587,9 +1638,9 @@
+@@ -1587,9 +1643,9 @@
          }))
      }
  
@@ -691,7 +709,7 @@
          &self,
          batch_transfer: &DbBatchTransfer,
          transfer: &DbTransfer,
-@@ -1611,7 +1662,7 @@
+@@ -1611,7 +1667,7 @@
                  .indexer()
                  .output_spent_on_chain(&input.previous_output)?
              {
@@ -700,7 +718,7 @@
                  return Ok(self
                      .indexer()
                      .get_tx_confirmations(txid)?
-@@ -1756,9 +1807,77 @@
+@@ -1756,9 +1812,77 @@
          })
      }
  
@@ -779,7 +797,7 @@
          sender_proxy: &str,
          transfer_id: &str,
          ack: bool,
-@@ -1771,8 +1890,9 @@
+@@ -1771,8 +1895,9 @@
          let sk = ed25519_from_seed(&seed);
          let digest = Self::ack_digest(transfer_id, ack, consignment_hash);
          let sig = hex::encode(sign_ed25519(&sk, &digest));
@@ -791,7 +809,7 @@
          if let Some(err) = res.error {
              return Err(map_proxy_error(err));
          }
-@@ -1900,6 +2020,7 @@
+@@ -1900,6 +2025,7 @@
              && !mint_consignment
          {
              match self.sign_and_post_ack(
@@ -799,7 +817,7 @@
                  &data.sender_proxy,
                  &data.transfer_id,
                  false,
-@@ -1912,10 +2033,8 @@
+@@ -1912,10 +2038,8 @@
                  }
                  // the sender proxy may have no operation (e.g. donation): just fail locally
                  Err(Error::OperationNotFound) => {}
@@ -812,7 +830,7 @@
              };
          }
  
-@@ -1927,7 +2046,7 @@
+@@ -1927,7 +2051,7 @@
              let scripts = script_buf_from_recipient_id(recipient_id.to_string())?
                  .into_iter()
                  .collect();
@@ -821,7 +839,7 @@
          }
          self.delete_valid_consignment(transfer)?;
          updated_batch_transfer.status = ActiveValue::Set(TransferStatus::Failed);
-@@ -2413,7 +2532,14 @@
+@@ -2413,7 +2537,14 @@
              && donation_tx.is_none()
              && !mint_consignment
          {
@@ -837,7 +855,7 @@
              if grace < min_sender_retention_grace() {
                  warn!(
                      self.logger(),
-@@ -2459,6 +2585,7 @@
+@@ -2459,6 +2590,7 @@
              }
              ReceiveMode::Proxy(data) => {
                  let res = match self.sign_and_post_ack(
@@ -845,7 +863,7 @@
                      &data.sender_proxy,
                      &data.transfer_id,
                      true,
-@@ -2484,7 +2611,7 @@
+@@ -2484,7 +2616,7 @@
                          );
                          return Ok(Some(self.fail_batch_transfer(txn, batch_transfer)?));
                      }
@@ -854,13 +872,10 @@
                  };
                  debug!(self.logger(), "Consignment ACK response: {:?}", res);
  
-@@ -2566,6 +2693,19 @@
-             }
-         }
+@@ -2569,6 +2701,19 @@
+         Ok(Some(txn.update_batch_transfer(updated_batch_transfer)?))
+     }
  
-+        Ok(Some(txn.update_batch_transfer(updated_batch_transfer)?))
-+    }
-+
 +    /// Keep an accepted consignment whose sender proxy gave no usable answer: the ACK may have
 +    /// arrived, so the TX can come at any time. [`Self::wait_broadcast`] posts the ACK again.
 +    fn await_sender_proxy(
@@ -871,10 +886,13 @@
 +    ) -> Result<Option<DbBatchTransfer>, Error> {
 +        warn!(self.logger(), "No answer of the sender proxy: {reason}");
 +        updated_batch_transfer.status = ActiveValue::Set(TransferStatus::WaitingBroadcast);
-         Ok(Some(txn.update_batch_transfer(updated_batch_transfer)?))
-     }
- 
-@@ -3130,6 +3270,7 @@
++        Ok(Some(txn.update_batch_transfer(updated_batch_transfer)?))
++    }
++
+     /// the canonical ACK/NACK content message digest used both when signing (recipient) and
+     /// verifying (sender) an ACK (SHA-256 of `recipient_id || true|false || consignment_hash`)
+     fn ack_digest(transfer_id: &str, ack: bool, consignment_hash: &str) -> [u8; 32] {
+@@ -3130,6 +3275,7 @@
                              if let Ok(sender_proxy) = self
                                  .convert_transport_endpoint_url(&result.sender_transport_endpoint)
                                  && let Err(e) = self.sign_and_post_ack(
@@ -882,7 +900,7 @@
                                      &sender_proxy,
                                      &transfer_id,
                                      false,
-@@ -4914,11 +5055,9 @@
+@@ -4914,11 +5060,9 @@
          // don't broadcast a transfer that has expired: past its expiration the recipient is allowed
          // to fail it, so broadcasting now could complete a transfer the recipient has already given
          // up on. When every ACK came (signed) from the sender proxy, the proxy released the TX to
@@ -897,7 +915,7 @@
          let released = transfers.iter().all(|t| t.ack_signature.is_some());
          let now = now().unix_timestamp();
          if !released && batch_transfer.is_expired(now) {
-@@ -4928,62 +5067,68 @@
+@@ -4928,62 +5072,68 @@
              );
              return Ok(Some(self.fail_batch_transfer(txn, batch_transfer)?));
          }
@@ -996,7 +1014,7 @@
      }
  
      /// Settle an outgoing batch transfer whose sender proxy can no longer be relied upon to tell
-@@ -5039,7 +5184,65 @@
+@@ -5039,7 +5189,65 @@
              self.logger(),
              "TX of a transfer waiting for the counterparty found on-chain"
          );
@@ -1063,7 +1081,7 @@
      }
  
      fn provide_out_of_band_ack_impl(
-@@ -5205,28 +5408,36 @@
+@@ -5205,28 +5413,36 @@
          let confirmations = self.indexer().get_tx_confirmations(&txid)?;
          debug!(self.logger(), "Confirmations: {:?}", confirmations);
  
@@ -1117,7 +1135,7 @@
              }
          }
  
-@@ -5389,6 +5600,7 @@
+@@ -5389,6 +5605,7 @@
              TransferStatus::WaitingConfirmations => {
                  self.wait_confirmations(txn, transfer, db_data, incoming, skip_sync)
              }
@@ -1125,7 +1143,7 @@
              _ => Ok(None),
          }
      }
-@@ -5427,7 +5639,7 @@
+@@ -5427,7 +5644,7 @@
          // for until its TX is broadcast (detected by wait_confirmations, tried before this on
          // every refresh), or failed once the TX can never confirm
          if self.is_mint(batch_transfer, db_data)? {
@@ -1134,7 +1152,7 @@
                  info!(
                      self.logger(),
                      "An input of the mint TX has been spent by another confirmed transaction, \
-@@ -5488,6 +5700,7 @@
+@@ -5488,6 +5705,7 @@
              Ok(None)
          };
          let res = match self.sign_and_post_ack(
@@ -1142,7 +1160,7 @@
              &sender_proxy,
              &transfer_id,
              true,
-@@ -5510,6 +5723,16 @@
+@@ -5510,6 +5728,16 @@
                  if let Some(updated) = fail_if_past_deadline(self)? {
                      return Ok(Some(updated));
                  }
@@ -1159,7 +1177,7 @@
                  return Err(e);
              }
          };
-@@ -5521,7 +5744,8 @@
+@@ -5521,7 +5749,8 @@
          if batch_transfer.broadcast_deadline.is_none()
              && let Some(deadline) = broadcast_deadline(
                  res.expires_at.as_deref(),
@@ -1169,7 +1187,7 @@
                  batch_transfer.expiration,
              )
          {
-@@ -5575,6 +5799,11 @@
+@@ -5575,6 +5804,11 @@
          filter: Vec<RefreshFilter>,
          skip_sync: bool,
      ) -> Result<RefreshResult, Error> {
@@ -1181,7 +1199,7 @@
          // the transfers to reusable invoices are discovered as new incoming transfers waiting for
          // the counterparty
          let discover = filter.is_empty()
-@@ -5598,7 +5827,10 @@
+@@ -5598,7 +5832,10 @@
                  .batch_transfers
                  .retain(|t| batch_transfers_ids.contains(&t.idx));
          };
@@ -1193,7 +1211,162 @@
  
          let mut refresh_result = HashMap::new();
          for transfer in &db_data.batch_transfers {
-@@ -8227,7 +8459,8 @@
+@@ -5835,10 +6072,12 @@
+ 
+     fn prepare_psbt(
+         &mut self,
+-        input_outpoints: HashSet<BdkOutPoint>,
++        mut input_outpoints: HashSet<BdkOutPoint>,
+         witness_recipients: &Vec<(ScriptBuf, u64)>,
+         fee_rate: FeeRate,
++        exchange: Option<&Exchange>,
+     ) -> Result<(Psbt, Option<BtcChange>), Error> {
++        let foreign = exchange.filter(|e| input_outpoints.remove(&e.outpoint));
+         let change_addr = self
+             .get_output_address(KeychainKind::External)?
+             .script_pubkey();
+@@ -5850,6 +6089,17 @@
+             .manually_selected_only()
+             .fee_rate(fee_rate)
+             .ordering(bdk_wallet::tx_builder::TxOrdering::Untouched);
++        if let Some(exchange) = foreign {
++            let input = bdk_wallet::bitcoin::psbt::Input {
++                witness_utxo: Some(exchange.output.clone()),
++                ..Default::default()
++            };
++            builder
++                .add_foreign_utxo(exchange.outpoint, input, FOREIGN_WITNESS)
++                .map_err(|e| Error::Internal {
++                    details: e.to_string(),
++                })?;
++        }
+         for (script_buf, amount_sat) in witness_recipients {
+             builder.add_recipient(script_buf.clone(), BdkAmount::from_sat(*amount_sat));
+         }
+@@ -5891,9 +6141,15 @@
+         all_inputs: &mut HashSet<BdkOutPoint>,
+         witness_recipients: &Vec<(ScriptBuf, u64)>,
+         fee_rate: FeeRate,
++        exchange: Option<&Exchange>,
+     ) -> Result<(Psbt, Option<BtcChange>), Error> {
+         Ok(loop {
+-            break match self.prepare_psbt(all_inputs.clone(), witness_recipients, fee_rate) {
++            break match self.prepare_psbt(
++                all_inputs.clone(),
++                witness_recipients,
++                fee_rate,
++                exchange,
++            ) {
+                 Ok(res) => res,
+                 Err(Error::InsufficientBitcoins { .. }) => {
+                     let used_txos: Vec<Outpoint> =
+@@ -7651,6 +7907,7 @@
+                 &mut rejected,
+                 &mut reject_lists,
+                 dry_run,
++                None,
+             )? {
+                 PrepareTransferPsbtResult::Retry => {
+                     // start over from the original transfer info, with the assignments needed
+@@ -7699,6 +7956,7 @@
+         rejected: &mut HashSet<Opout>,
+         reject_lists: &mut HashMap<RejectListSource, RejectList>,
+         dry_run: bool,
++        exchange: Option<&Exchange>,
+     ) -> Result<PrepareTransferPsbtResult, Error> {
+         // prepare BDK PSBT
+         let mut all_inputs: HashSet<BdkOutPoint> = transfer_info_map
+@@ -7709,12 +7967,14 @@
+                     .iter()
+                     .map(|o| o.clone().into())
+             })
++            .chain(exchange.iter().flat_map(|e| e.inputs.iter().copied()))
+             .collect();
+         let (mut psbt, btc_change) = self.try_prepare_psbt(
+             input_unspents,
+             &mut all_inputs,
+             witness_recipients,
+             fee_rate_checked,
++            exchange,
+         )?;
+         psbt.unsigned_tx.output[0].script_pubkey = ScriptBuf::new_op_return([]);
+ 
+@@ -7740,6 +8000,15 @@
+ 
+         // a dry run saves nothing, so its PSBT cannot be used to end the operation
+         let mut begin_operation_data = begin_operation_data;
++        // the wallet spends no allocation on the UTXO of the other wallet
++        if let Some(exchange) = exchange
++            && let Some(transfer_info) = begin_operation_data
++                .info_batch_transfer
++                .transfers
++                .get_mut(&exchange.asset_id)
++        {
++            transfer_info.assignments_spent.remove(&exchange.outpoint);
++        }
+         if !dry_run {
+             // save what is needed to end the operation to its transfer directory
+             let txid = psbt
+@@ -7823,6 +8092,7 @@
+         expiration_timestamp: Option<i64>,
+         sender_transport_endpoint: Option<String>,
+         dry_run: bool,
++        exchange: Option<&Exchange>,
+     ) -> Result<BeginOperationData, Error> {
+         if recipient_map.is_empty() || recipient_map.values().any(|v| v.is_empty()) {
+             return Err(Error::InvalidRecipientMap);
+@@ -7942,6 +8212,13 @@
+             );
+         }
+ 
++        // the outputs of the exchange stand behind the ones of the recipients
++        witness_recipients.extend(exchange.iter().flat_map(|e| {
++            e.outputs
++                .iter()
++                .map(|o| (o.script_pubkey.clone(), o.value.to_sat()))
++        }));
++
+         // the operation must expire sufficiently before every invoice, so its TX can only be
+         // released while the recipients are still waiting for it (v1.0-changes-spec.md 6.1)
+         if !donation
+@@ -7984,13 +8261,21 @@
+                     };
+ 
+                 // if no more assignments this returns an error that makes the loop stop
+-                let asset_spend = self.select_rgb_inputs(
+-                    asset_id.clone(),
+-                    &assignments_needed,
+-                    input_unspents.clone(),
+-                    &mut selected,
+-                    Self::max_input_allocations(&TypeOfTransition::Transfer),
+-                )?;
++                let asset_spend = match exchange.filter(|e| e.asset_id == *asset_id) {
++                    // the allocation is on the UTXO of the other wallet
++                    Some(exchange) => AssetSpend {
++                        input_outpoints: vec![exchange.outpoint.into()],
++                        assignments_collected: assignments_needed.clone(),
++                        input_btc_amt: exchange.output.value.to_sat(),
++                    },
++                    None => self.select_rgb_inputs(
++                        asset_id.clone(),
++                        &assignments_needed,
++                        input_unspents.clone(),
++                        &mut selected,
++                        Self::max_input_allocations(&TypeOfTransition::Transfer),
++                    )?,
++                };
+ 
+                 let transfer_info = InfoAssetTransfer {
+                     asset_info,
+@@ -8075,6 +8360,7 @@
+                 &mut rejected,
+                 &mut reject_lists,
+                 dry_run,
++                exchange,
+             )? {
+                 PrepareTransferPsbtResult::Retry => continue,
+                 PrepareTransferPsbtResult::Success(begin_operation_data) => {
+@@ -8227,7 +8513,8 @@
                      })?;
              let sender_proxy_url =
                  self.convert_transport_endpoint_url(sender_transport_endpoint)?;
@@ -1205,7 +1378,201 @@
              let transfer_ids: Vec<String> = transfer_data.keys().cloned().collect();
 --- a/src/wallet/rust_only.rs
 +++ b/src/wallet/rust_only.rs
-@@ -510,6 +510,173 @@
+@@ -2,6 +2,8 @@
+ //!
+ //! This module defines additional utility methods that are not exposed via FFI.
+ 
++#[cfg(feature = "_online")]
++use super::online::SIGNED_TX_FILE;
+ use super::*;
+ 
+ /// RGB asset-specific information to color a transaction
+@@ -24,6 +26,22 @@
+     pub nonce: Option<u64>,
+ }
+ 
++/// The part of another wallet in a TX that moves an asset from it to this wallet against a payment.
++#[cfg(feature = "_online")]
++#[derive(Debug, Clone)]
++pub struct Exchange {
++    /// Asset that the other wallet gives, which this wallet has to know
++    pub asset_id: String,
++    /// The taproot UTXO of the other wallet with the allocation of the asset
++    pub outpoint: OutPoint,
++    /// The output at this outpoint
++    pub output: TxOut,
++    /// Vanilla UTXOs of this wallet to spend as well
++    pub inputs: Vec<OutPoint>,
++    /// Outputs to add behind the ones of the recipients
++    pub outputs: Vec<TxOut>,
++}
++
+ /// Map of contract ID and list of its beneficiaries
+ pub type AssetBeneficiariesMap = BTreeMap<ContractId, Vec<BuilderSeal<GraphSeal>>>;
+ 
+@@ -394,6 +412,161 @@
+         ))
+     }
+ 
++    /// Prepare the PSBT of an exchange: a TX that sends assets as [`send_begin`](Wallet::send_begin)
++    /// does and that also moves the asset on a UTXO of another wallet to the recipients of this
++    /// asset in the map. Every recipient is an out-of-band one.
++    ///
++    /// The signed PSBT, which lacks the signature of the other wallet, needs to be fed to the
++    /// [`send_end`](Wallet::send_end) function. [`complete_signed_tx`](Wallet::complete_signed_tx)
++    /// needs to come before the last ACK.
++    ///
++    /// <div class="warning">This method is meant for special usage and is normally not needed, use
++    /// it only if you know what you're doing</div>
++    #[cfg(feature = "_online")]
++    pub fn exchange_begin(
++        &mut self,
++        online: Online,
++        recipient_map: HashMap<String, Vec<Recipient>>,
++        exchange: Exchange,
++        fee_rate: u64,
++        min_confirmations: u8,
++        expiration_timestamp: u64,
++    ) -> Result<SendBeginResult, Error> {
++        info!(self.logger(), "Exchanging (begin)...");
++        self.check_online(online)?;
++        let txn = self.database().begin_transaction()?;
++        let begin_op_data = self.send_begin_impl(
++            &txn,
++            recipient_map,
++            false,
++            fee_rate,
++            min_confirmations,
++            Some(expiration_timestamp as i64),
++            None,
++            false,
++            Some(&exchange),
++        )?;
++        self.update_backup_info(&txn, false)?;
++        self.persist_and_commit(txn)?;
++        info!(self.logger(), "Exchange (begin) completed");
++        Ok(SendBeginResult {
++            psbt: begin_op_data.psbt.to_string(),
++            batch_transfer_idx: begin_op_data.batch_transfer_idx,
++            details: SendDetails {
++                fascia_path: self.begun_fascia_path(&begin_op_data),
++                min_confirmations,
++                entropy: begin_op_data.info_batch_transfer.entropy,
++                is_donation: false,
++            },
++        })
++    }
++
++    /// Replace the signed TX of an exchange that has been ended with the one that has the
++    /// signatures of both wallets.
++    ///
++    /// <div class="warning">This method is meant for special usage and is normally not needed, use
++    /// it only if you know what you're doing</div>
++    #[cfg(feature = "_online")]
++    pub fn complete_signed_tx(&self, signed_tx: &BdkTransaction) -> Result<(), Error> {
++        let txid = signed_tx.compute_txid().to_string();
++        let tx_file = self.get_transfer_dir(&txid).join(SIGNED_TX_FILE);
++        if !tx_file.exists() {
++            return Err(Error::UnknownTransfer { txid });
++        }
++        let tx_bytes = bdk_wallet::bitcoin::consensus::encode::serialize(signed_tx);
++        atomic_write(&tx_file, hex::encode(tx_bytes).as_bytes())?;
++        Ok(())
++    }
++
++    /// Save a TX that another wallet prepared with [`exchange_begin`](Wallet::exchange_begin) and
++    /// that has the signatures of both wallets, as the send of the asset that this wallet gives.
++    /// A refresh broadcasts it if it's missing. Saving it again returns the same batch transfer.
++    ///
++    /// <div class="warning">This method is meant for special usage and is normally not needed, use
++    /// it only if you know what you're doing</div>
++    #[cfg(feature = "_online")]
++    pub fn save_exchange(
++        &mut self,
++        online: Online,
++        signed_tx: &BdkTransaction,
++        asset_id: String,
++        min_confirmations: u8,
++    ) -> Result<i32, Error> {
++        info!(self.logger(), "Saving an exchange...");
++        self.check_online(online)?;
++        let txn = self.database().begin_transaction()?;
++        let txid = signed_tx.compute_txid().to_string();
++        let known = txn.get_batch_transfers_by_txid(&txid)?;
++        if let Some(batch_transfer) = known.into_iter().find(|bt| !bt.incoming) {
++            return Ok(batch_transfer.idx);
++        }
++
++        let mut txo_idxs = vec![];
++        for input in &signed_tx.input {
++            txo_idxs.extend(txn.get_txo(&input.previous_output.into())?.map(|t| t.idx));
++        }
++        let db_data = txn.get_db_data(false)?;
++        let asset_transfer_idxs: HashSet<i32> = db_data
++            .asset_transfers
++            .iter()
++            .filter(|at| at.asset_id.as_deref() == Some(asset_id.as_str()))
++            .map(|at| at.idx)
++            .collect();
++        let given = txn
++            .get_colorings_by_txo_idxs(txo_idxs)?
++            .into_iter()
++            .filter(|c| c.r#type != ColoringType::Input)
++            .find(|c| asset_transfer_idxs.contains(&c.asset_transfer_idx));
++        let Some(given) = given else {
++            return Err(Error::InsufficientAssignments {
++                asset_id,
++                available: AssignmentsCollection::default(),
++            });
++        };
++
++        let transfer_dir = self.get_transfer_dir(&txid);
++        create_dir_synced(&transfer_dir)?;
++        let tx_bytes = bdk_wallet::bitcoin::consensus::encode::serialize(signed_tx);
++        atomic_write(
++            &transfer_dir.join(SIGNED_TX_FILE),
++            hex::encode(tx_bytes).as_bytes(),
++        )?;
++
++        let batch_transfer_idx = txn.set_batch_transfer(DbBatchTransferActMod {
++            txid: ActiveValue::Set(Some(txid)),
++            status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
++            created_at: ActiveValue::Set(now().unix_timestamp()),
++            min_confirmations: ActiveValue::Set(min_confirmations),
++            incoming: ActiveValue::Set(false),
++            ..Default::default()
++        })?;
++        let asset_transfer_idx = txn.set_asset_transfer(DbAssetTransferActMod {
++            user_driven: ActiveValue::Set(true),
++            batch_transfer_idx: ActiveValue::Set(batch_transfer_idx),
++            asset_id: ActiveValue::Set(Some(asset_id)),
++            transition_type: ActiveValue::Set(Some(TypeOfTransition::Transfer)),
++            ..Default::default()
++        })?;
++        txn.set_coloring(DbColoringActMod {
++            txo_idx: ActiveValue::Set(given.txo_idx),
++            asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
++            r#type: ActiveValue::Set(ColoringType::Input),
++            assignment: ActiveValue::Set(given.assignment.clone()),
++            ..Default::default()
++        })?;
++        txn.set_transfer(DbTransferActMod {
++            asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
++            requested_assignment: ActiveValue::Set(Some(given.assignment)),
++            recipient_encryption: ActiveValue::Set(Encryption::Unsupported),
++            ..Default::default()
++        })?;
++        self.apply_signed_tx(&txn, signed_tx)?;
++        self.update_backup_info(&txn, false)?;
++        self.persist_and_commit(txn)?;
++        info!(self.logger(), "Save exchange completed");
++        Ok(batch_transfer_idx)
++    }
++
+     /// Consume an RGB fascia.
+     ///
+     /// <div class="warning">This method is meant for special usage and is normally not needed, use
+@@ -510,6 +683,173 @@
          Ok(())
      }
  
@@ -1456,10 +1823,20 @@
              .flat_map(|wallet_tx| {
                  wallet_tx
                      .tx_node
-@@ -1049,12 +1059,27 @@
+@@ -1016,7 +1026,7 @@
+ 
+     /// The path of the fascia file of an operation that has been begun, `None` if as a dry run,
+     /// which saves nothing.
+-    fn begun_fascia_path(&self, begin_operation_data: &BeginOperationData) -> Option<String> {
++    pub(crate) fn begun_fascia_path(&self, begin_operation_data: &BeginOperationData) -> Option<String> {
+         begin_operation_data.batch_transfer_idx.map(|_| {
+             let txid = begin_operation_data.psbt.unsigned_tx.compute_txid();
+             self.get_transfer_dir(&txid.to_string())
+@@ -1048,13 +1058,28 @@
+         size: Option<u32>,
          fee_rate: u64,
          skip_sync: bool,
-     ) -> Result<u8, Error> {
++    ) -> Result<u8, Error> {
 +        self.create_utxos_from(online, None, up_to, num, size, fee_rate, skip_sync)
 +    }
 +
@@ -1474,7 +1851,7 @@
 +        size: Option<u32>,
 +        fee_rate: u64,
 +        skip_sync: bool,
-+    ) -> Result<u8, Error> {
+     ) -> Result<u8, Error> {
          info!(self.logger(), "Creating UTXOs...");
          self.check_xprv()?;
          self.check_online(online)?;
@@ -1497,6 +1874,22 @@
          if !dry_run {
              self.update_backup_info(&txn, false)?;
          }
+@@ -1254,6 +1279,7 @@
+             Some(expiration_timestamp as i64),
+             sender_transport_endpoint,
+             false,
++            None,
+         )?;
+         self.sign_psbt_impl(&mut begin_op_data.psbt, None)?;
+         let res = self.send_end_impl(&txn, &begin_op_data.psbt)?;
+@@ -1354,6 +1380,7 @@
+             Some(expiration_timestamp as i64),
+             sender_transport_endpoint,
+             dry_run,
++            None,
+         )?;
+         if !dry_run {
+             self.update_backup_info(&txn, false)?;
 --- a/src/wallet/indexer.rs
 +++ b/src/wallet/indexer.rs
 @@ -379,6 +379,7 @@
@@ -1523,3 +1916,25 @@
                  .map_err(|e| IndexerError::from(*e)),
          }
      }
+--- a/src/wallet/offline.rs
++++ b/src/wallet/offline.rs
+@@ -2669,6 +2669,9 @@
+                 .map(|u| u.outpoint),
+         );
+         outpoints.extend(self.get_reserved_vanilla_outpoints(txn)?);
++        // an exchange spends vanilla UTXOs too
++        let reserved = self.get_reserved_colored_outpoints(txn)?;
++        outpoints.extend(reserved.into_iter().map(BdkOutPoint::from));
+         Ok(outpoints)
+     }
+ 
+--- a/src/wallet/test/address_reuse.rs
++++ b/src/wallet/test/address_reuse.rs
+@@ -448,6 +448,7 @@
+             inputs,
+             &witness_recipients,
+             FeeRate::from_sat_per_vb_u32(FEE_RATE as u32),
++            None,
+         )
+         .unwrap();
+     let outputs = &psbt.unsigned_tx.output;

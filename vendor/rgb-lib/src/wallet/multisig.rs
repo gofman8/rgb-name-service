@@ -2516,6 +2516,7 @@ impl MultisigWallet {
             Some(expiration_timestamp as i64),
             Some(sender_transport_endpoint),
             true,
+            None,
         )?;
         let res = self.post_operation(
             OperationType::SendRgb,

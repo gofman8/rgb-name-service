@@ -2669,6 +2669,9 @@ pub trait WalletOffline: WalletBackup {
                 .map(|u| u.outpoint),
         );
         outpoints.extend(self.get_reserved_vanilla_outpoints(txn)?);
+        // an exchange spends vanilla UTXOs too
+        let reserved = self.get_reserved_colored_outpoints(txn)?;
+        outpoints.extend(reserved.into_iter().map(BdkOutPoint::from));
         Ok(outpoints)
     }
 

@@ -2,6 +2,8 @@
 //!
 //! This module defines additional utility methods that are not exposed via FFI.
 
+#[cfg(feature = "_online")]
+use super::online::SIGNED_TX_FILE;
 use super::*;
 
 /// RGB asset-specific information to color a transaction
@@ -22,6 +24,22 @@ pub struct ColoringInfo {
     pub static_blinding: Option<u64>,
     /// Nonce for offchain TXs ordering
     pub nonce: Option<u64>,
+}
+
+/// The part of another wallet in a TX that moves an asset from it to this wallet against a payment.
+#[cfg(feature = "_online")]
+#[derive(Debug, Clone)]
+pub struct Exchange {
+    /// Asset that the other wallet gives, which this wallet has to know
+    pub asset_id: String,
+    /// The taproot UTXO of the other wallet with the allocation of the asset
+    pub outpoint: OutPoint,
+    /// The output at this outpoint
+    pub output: TxOut,
+    /// Vanilla UTXOs of this wallet to spend as well
+    pub inputs: Vec<OutPoint>,
+    /// Outputs to add behind the ones of the recipients
+    pub outputs: Vec<TxOut>,
 }
 
 /// Map of contract ID and list of its beneficiaries
@@ -392,6 +410,161 @@ impl Wallet {
             received_rgb_assignments.into_values().collect(),
             media_digests,
         ))
+    }
+
+    /// Prepare the PSBT of an exchange: a TX that sends assets as [`send_begin`](Wallet::send_begin)
+    /// does and that also moves the asset on a UTXO of another wallet to the recipients of this
+    /// asset in the map. Every recipient is an out-of-band one.
+    ///
+    /// The signed PSBT, which lacks the signature of the other wallet, needs to be fed to the
+    /// [`send_end`](Wallet::send_end) function. [`complete_signed_tx`](Wallet::complete_signed_tx)
+    /// needs to come before the last ACK.
+    ///
+    /// <div class="warning">This method is meant for special usage and is normally not needed, use
+    /// it only if you know what you're doing</div>
+    #[cfg(feature = "_online")]
+    pub fn exchange_begin(
+        &mut self,
+        online: Online,
+        recipient_map: HashMap<String, Vec<Recipient>>,
+        exchange: Exchange,
+        fee_rate: u64,
+        min_confirmations: u8,
+        expiration_timestamp: u64,
+    ) -> Result<SendBeginResult, Error> {
+        info!(self.logger(), "Exchanging (begin)...");
+        self.check_online(online)?;
+        let txn = self.database().begin_transaction()?;
+        let begin_op_data = self.send_begin_impl(
+            &txn,
+            recipient_map,
+            false,
+            fee_rate,
+            min_confirmations,
+            Some(expiration_timestamp as i64),
+            None,
+            false,
+            Some(&exchange),
+        )?;
+        self.update_backup_info(&txn, false)?;
+        self.persist_and_commit(txn)?;
+        info!(self.logger(), "Exchange (begin) completed");
+        Ok(SendBeginResult {
+            psbt: begin_op_data.psbt.to_string(),
+            batch_transfer_idx: begin_op_data.batch_transfer_idx,
+            details: SendDetails {
+                fascia_path: self.begun_fascia_path(&begin_op_data),
+                min_confirmations,
+                entropy: begin_op_data.info_batch_transfer.entropy,
+                is_donation: false,
+            },
+        })
+    }
+
+    /// Replace the signed TX of an exchange that has been ended with the one that has the
+    /// signatures of both wallets.
+    ///
+    /// <div class="warning">This method is meant for special usage and is normally not needed, use
+    /// it only if you know what you're doing</div>
+    #[cfg(feature = "_online")]
+    pub fn complete_signed_tx(&self, signed_tx: &BdkTransaction) -> Result<(), Error> {
+        let txid = signed_tx.compute_txid().to_string();
+        let tx_file = self.get_transfer_dir(&txid).join(SIGNED_TX_FILE);
+        if !tx_file.exists() {
+            return Err(Error::UnknownTransfer { txid });
+        }
+        let tx_bytes = bdk_wallet::bitcoin::consensus::encode::serialize(signed_tx);
+        atomic_write(&tx_file, hex::encode(tx_bytes).as_bytes())?;
+        Ok(())
+    }
+
+    /// Save a TX that another wallet prepared with [`exchange_begin`](Wallet::exchange_begin) and
+    /// that has the signatures of both wallets, as the send of the asset that this wallet gives.
+    /// A refresh broadcasts it if it's missing. Saving it again returns the same batch transfer.
+    ///
+    /// <div class="warning">This method is meant for special usage and is normally not needed, use
+    /// it only if you know what you're doing</div>
+    #[cfg(feature = "_online")]
+    pub fn save_exchange(
+        &mut self,
+        online: Online,
+        signed_tx: &BdkTransaction,
+        asset_id: String,
+        min_confirmations: u8,
+    ) -> Result<i32, Error> {
+        info!(self.logger(), "Saving an exchange...");
+        self.check_online(online)?;
+        let txn = self.database().begin_transaction()?;
+        let txid = signed_tx.compute_txid().to_string();
+        let known = txn.get_batch_transfers_by_txid(&txid)?;
+        if let Some(batch_transfer) = known.into_iter().find(|bt| !bt.incoming) {
+            return Ok(batch_transfer.idx);
+        }
+
+        let mut txo_idxs = vec![];
+        for input in &signed_tx.input {
+            txo_idxs.extend(txn.get_txo(&input.previous_output.into())?.map(|t| t.idx));
+        }
+        let db_data = txn.get_db_data(false)?;
+        let asset_transfer_idxs: HashSet<i32> = db_data
+            .asset_transfers
+            .iter()
+            .filter(|at| at.asset_id.as_deref() == Some(asset_id.as_str()))
+            .map(|at| at.idx)
+            .collect();
+        let given = txn
+            .get_colorings_by_txo_idxs(txo_idxs)?
+            .into_iter()
+            .filter(|c| c.r#type != ColoringType::Input)
+            .find(|c| asset_transfer_idxs.contains(&c.asset_transfer_idx));
+        let Some(given) = given else {
+            return Err(Error::InsufficientAssignments {
+                asset_id,
+                available: AssignmentsCollection::default(),
+            });
+        };
+
+        let transfer_dir = self.get_transfer_dir(&txid);
+        create_dir_synced(&transfer_dir)?;
+        let tx_bytes = bdk_wallet::bitcoin::consensus::encode::serialize(signed_tx);
+        atomic_write(
+            &transfer_dir.join(SIGNED_TX_FILE),
+            hex::encode(tx_bytes).as_bytes(),
+        )?;
+
+        let batch_transfer_idx = txn.set_batch_transfer(DbBatchTransferActMod {
+            txid: ActiveValue::Set(Some(txid)),
+            status: ActiveValue::Set(TransferStatus::WaitingConfirmations),
+            created_at: ActiveValue::Set(now().unix_timestamp()),
+            min_confirmations: ActiveValue::Set(min_confirmations),
+            incoming: ActiveValue::Set(false),
+            ..Default::default()
+        })?;
+        let asset_transfer_idx = txn.set_asset_transfer(DbAssetTransferActMod {
+            user_driven: ActiveValue::Set(true),
+            batch_transfer_idx: ActiveValue::Set(batch_transfer_idx),
+            asset_id: ActiveValue::Set(Some(asset_id)),
+            transition_type: ActiveValue::Set(Some(TypeOfTransition::Transfer)),
+            ..Default::default()
+        })?;
+        txn.set_coloring(DbColoringActMod {
+            txo_idx: ActiveValue::Set(given.txo_idx),
+            asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+            r#type: ActiveValue::Set(ColoringType::Input),
+            assignment: ActiveValue::Set(given.assignment.clone()),
+            ..Default::default()
+        })?;
+        txn.set_transfer(DbTransferActMod {
+            asset_transfer_idx: ActiveValue::Set(asset_transfer_idx),
+            requested_assignment: ActiveValue::Set(Some(given.assignment)),
+            recipient_encryption: ActiveValue::Set(Encryption::Unsupported),
+            ..Default::default()
+        })?;
+        self.apply_signed_tx(&txn, signed_tx)?;
+        self.update_backup_info(&txn, false)?;
+        self.persist_and_commit(txn)?;
+        info!(self.logger(), "Save exchange completed");
+        Ok(batch_transfer_idx)
     }
 
     /// Consume an RGB fascia.

@@ -448,6 +448,7 @@ fn change_found_by_position() {
             inputs,
             &witness_recipients,
             FeeRate::from_sat_per_vb_u32(FEE_RATE as u32),
+            None,
         )
         .unwrap();
     let outputs = &psbt.unsigned_tx.output;
