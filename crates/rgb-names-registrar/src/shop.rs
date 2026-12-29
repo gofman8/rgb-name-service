@@ -439,11 +439,11 @@ mod tests {
         assert_eq!(now.promise(&sale("bob"), &Currency::Asset([8; 32]), 123, &names), None);
         assert_eq!(Shop { promises: false, ..shop() }.promise(&sale("bob"), &asset, 123, &names), None);
 
-        // the shop has other prices and another unit later, and it refuses the name
+        // the shop has higher prices later
         let wish = |term| wish("alice", term, Kind::Renewal(None));
         let token = now.plan(&wish(11), &status(TIP), &Held::default()).unwrap().token;
-        let prices = [("bitcoin".to_owned(), (bitcoin, 90_000))].into();
-        let later = Shop { unit: 4, prices, refused_names: ["alice".to_owned()].into(), ..shop() };
+        let prices = [(bitcoin, 90_000), (asset, 50)].map(|price| (price.0.to_string(), price));
+        let dear = Shop { prices: prices.into(), ..shop() };
         let promises = [(asset, 20, 113), (bitcoin, 10_000, 105)]
             .map(|(currency, amount, until)| (currency, Promise { term: 11, amount, until }));
         let promised = |token, end| {
@@ -452,10 +452,16 @@ mod tests {
         };
         let ask = |shop: &Shop, term, tip| shop.price(&wish(term), &status(tip), &promised(token, 110));
         let units = |units: u64| (asset.to_string(), units.to_string());
-        let both = [("bitcoin".to_owned(), "10000".to_owned()), units(20)];
-        let kept = [105, 106, 113].map(|tip| ask(&later, 11, tip));
-        let expected = [Ok(both.into()), Ok([units(20)].into()), Ok([units(20)].into())];
+        let both = |satoshis: u64| Ok([("bitcoin".to_owned(), satoshis.to_string()), units(20)].into());
+        let kept = [105, 106, 113].map(|tip| ask(&dear, 11, tip));
+        let expected = [both(10_000), both(90_000), both(90_000)];
         equal("REQ-134", "old-price-behind-a-higher-one", &kept, &expected, format!("{kept:?}"));
+
+        // the shop refuses the name later and has another unit
+        let later = Shop { unit: 4, refused_names: ["alice".to_owned()].into(), ..dear };
+        let kept = [105, 106, 113].map(|tip| ask(&later, 11, tip));
+        let expected = [both(10_000), Ok([units(20)].into()), Ok([units(20)].into())];
+        equal("REQ-134", "old-price-of-a-refused-name", &kept, &expected, format!("{kept:?}"));
         let refused = || Err(No::RefusedName.into());
         equal("REQ-134", "not-behind-its-last-block", ask(&later, 11, 114), refused(), "refused at the height 114");
         equal("REQ-134", "not-for-another-term", ask(&later, 8, TIP), refused(), "refused for 8 blocks");
