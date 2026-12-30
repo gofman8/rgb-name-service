@@ -297,9 +297,9 @@ file: crates/rgb-names-registrar/src/exchange.rs
 area: exchange
 case: REQ-133 hidden-payment-keeps-the-name
 check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact a_hidden_payment_keeps_the_name
-file: crates/rgb-names-registrar/src/exchange.rs
--                is_spent |= node::coin(&self.desk.node, input.previous_output, false)?.is_none();
-+                is_spent |= node::coin(&self.desk.node, input.previous_output, true)?.is_none();
+file: crates/rgb-names-registrar/src/node.rs
+-    if coin(node, output, false)?.is_some() {
++    if coin(node, output, true)?.is_some() {
 
 # The registrar sells the same token again after a block that can still leave the chain.
 [one-block-ends-the-exchange]
@@ -307,8 +307,8 @@ area: exchange
 case: REQ-133 name-waits-for-the-other-transaction
 check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact a_coin_that_is_spent_twice_ends_the_exchange
 file: crates/rgb-names-registrar/src/exchange.rs
--        let is_deep = self.tip >= seen.saturating_add(self.shop.confirmations.into());
-+        let is_deep = self.tip >= seen;
+-        let is_deep = self.tip >= seen.0.saturating_add(self.shop.confirmations.into());
++        let is_deep = self.tip >= seen.0;
 
 # The registrar says no behind its signature, and its wallet still sends the transaction later.
 [no-behind-the-signature]
@@ -439,8 +439,8 @@ area: exchange
 case: REQ-136 stopped-purchase-frees-its-units
 check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact a_stopped_purchase_frees_its_units
 file: crates/rgb-names-wallet/src/wallet.rs
--        add(None, self.free_unknown_exchanges().and_then(|()| self.keep_signed()).map(|()| vec![]))?;
-+        add(None, self.keep_signed().map(|()| vec![]))?;
+-        add(None, self.free_unknown_exchanges().and_then(|()| self.keep_signed(now)).map(|()| vec![]))?;
++        add(None, self.keep_signed(now).map(|()| vec![]))?;
 
 # A buyer proves a purchase with a transaction that pays somebody else.
 [proof-of-an-exchange-without-its-price]
@@ -474,6 +474,24 @@ file: crates/rgb-names-registrar/src/exchange.rs
 area: exchange
 case: REQ-133 money-spent-elsewhere-frees-the-name
 check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact a_coin_that_is_spent_twice_ends_the_exchange
+file: crates/rgb-names-registrar/src/exchange.rs
+-        self.desk.write(Entry { goes_back: Some(SPENT_ELSEWHERE.into()), ..deal.entry.clone() })?;
++        self.desk.write(deal.entry.clone())?;
+
+# The wallet of the registrar waits for ever for the units of an exchange that has ended.
+[registrar-waits-for-lost-units]
+area: exchange
+case: REQ-133 units-spent-elsewhere-never-come
+check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact units_that_are_spent_twice
+file: crates/rgb-names-registrar/src/exchange.rs
+-        self.desk.rgb.end_exchange(&tx.compute_txid())?;
++        let _ = tx.compute_txid();
+
+# The wallet of a seller still counts a sale whose money went elsewhere.
+[dead-sale-counts-in-the-wallet]
+area: exchange
+case: REQ-137 money-spent-elsewhere-keeps-the-name
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact a_sale_ends_when_the_buyer_spends_the_money_elsewhere
 file: vendor/rgb-lib/src/wallet/online.rs
 -            self.bdk_wallet_mut().apply_evicted_txs([(txid, now)]);
 +            let _ = (txid, now);
