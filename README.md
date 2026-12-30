@@ -10,7 +10,7 @@ RGB Name Service maps a name such as `alice@names.example` to an RGB reusable in
 
 1. **Root.** The genesis of the log. It fixes the rules for ever: the form of a name, the limits of the term, the smallest number of confirmations and the first key for offers. A payer needs only its contract ID to check a name.
 2. **Log.** The right to add a line sits on one Bitcoin output. Each append spends it and puts it on the next one, so there is one log, and nobody can change, reorder or remove a line in the middle.
-3. **Sale.** The registrar signs an offer and writes the name into the log for a token that it still holds. Then one Bitcoin transaction moves the token to the buyer and the money to the registrar, so nobody can pay and get nothing. The first sale of a free name wins.
+3. **Sale.** The registrar signs an offer and writes the name into the log for a token that it still holds. Then one Bitcoin transaction moves the token to the buyer and the money to the registrar, so the money can move only together with the name. The first sale of a free name wins.
 4. **Term.** Anyone can pay the registrar for a renewal, and the offer of a sale can promise its price. After the term and a grace period the name is free again, and the registrar can sell it.
 5. **Publication.** The owner signs a `bitcoin:` URI that holds the invoice. A nameserver checks the log and the UDA, then serves the URI under its domain (BIP 353).
 6. **Without the registrar.** An owner sells a name to somebody else in the same way, with one transaction for the name and the money. If the registrar stops, each name still resolves, gets payments and can change hands until its paid term ends.

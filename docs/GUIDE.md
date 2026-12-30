@@ -413,7 +413,7 @@ grep -c "is in the network" registrar/output
 mine 2
 ```
 
-Now Anna's wallet sees the final line. It builds one transaction that moves the name to Anna and the money to the shop, and signs it. The shop signs last and sends it. So Anna cannot pay and get nothing.
+Now Anna's wallet sees the final line. It builds one transaction that moves the name to Anna and the money to the shop, and signs it. The shop signs last and sends it. So the money can move only together with the name.
 
 ```sh
 rgb-names wallet advance --wallet anna
