@@ -201,6 +201,13 @@ impl Rgb {
         self.wallet.save_exchange(online, tx, token.to_owned(), confirmations)
     }
 
+    /// The seller has the token of this exchange again, because its transaction can never count any more. The same call
+    /// again changes nothing.
+    pub fn end_exchange(&mut self, tx: &Txid) -> Result<(), Error> {
+        let online = self.online()?;
+        self.wallet.fail_exchange(online, tx.to_string())
+    }
+
     /// The transaction of an exchange that this wallet has built, with the signatures of this wallet.
     pub fn exchange_transaction(&self, sent: &Sent) -> Result<Transaction, WalletError> {
         let (Some(txid), Some(psbt)) = (sent.txid, &sent.psbt) else { return Err(WalletError::Psbt) };

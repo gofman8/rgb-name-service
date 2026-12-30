@@ -432,7 +432,10 @@ impl Worker {
 
     fn turn(&mut self) {
         let is_new = std::mem::take(&mut self.is_new);
-        for done in self.seller.turn() {
+        let steps = self.seller.turn();
+        // who reads a line finds its state at once
+        self.seller.publish();
+        for done in steps {
             let line = done.unwrap_or_else(|line| {
                 self.waits = Some(Instant::now());
                 line

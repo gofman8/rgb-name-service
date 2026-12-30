@@ -6,6 +6,7 @@ use bitcoin::consensus::encode::deserialize_hex;
 use bitcoin::{OutPoint, Transaction, TxIn, Txid};
 use common::buyer::{Begun, Buyer, Terms};
 use common::stand::{CONFIRMATIONS, PRICE, Paying, Stand, TERM, UNITS, address, script, wait};
+use rgb_lib::TransferStatus;
 use rgb_names::offer::SignedOffer;
 use rgb_names_check::{equal, holds};
 use rgb_names_wallet::rgb::check::asset_id;
@@ -83,12 +84,27 @@ fn whole(answer: &Value) -> Transaction {
 /// A block with these transactions. The program tries to send the accepted payment again that the network lost, or it
 /// ends the exchange.
 fn block_and_a_try(stand: &Stand, offer: &SignedOffer, txs: &[Transaction]) -> u32 {
-    stand.core().calls();
+    let payment = stand.entry(offer)["payment"]["txid"].as_str().unwrap().parse::<Txid>().unwrap();
+    stand.core().tried();
     let height = stand.core().mine_these(txs);
-    let is_sent = |calls: Vec<String>| calls.iter().any(|call| call == "sendrawtransaction");
-    let has_ended = || !stand.entry(offer)["goesBack"].is_null();
-    wait("the next step of the program", || (is_sent(stand.core().calls()) || has_ended()).then_some(()));
+    let is_tried = || stand.core().tried().contains(&payment);
+    wait("the next step of the program", || (is_tried() || has_ended(stand, offer)).then_some(()));
     height
+}
+
+fn has_ended(stand: &Stand, offer: &SignedOffer) -> bool {
+    !stand.entry(offer)["goesBack"].is_null()
+}
+
+/// Blocks come until the exchange has ended. The program can have begun to count behind the block of the other
+/// transaction. Gives the newest height.
+fn blocks_until_the_end(stand: &Stand, offer: &SignedOffer, confirmations: u32) -> u32 {
+    let mut blocks = 0..2 * confirmations;
+    while !has_ended(stand, offer) && blocks.next().is_some() {
+        block_and_a_try(stand, offer, &[]);
+    }
+    stand.told("the exchange has ended");
+    stand.core().height()
 }
 
 /// The program loses its last step.
@@ -373,13 +389,16 @@ fn a_hidden_payment_keeps_the_name() {
 /// transaction has its confirmations.
 #[test]
 fn a_coin_that_is_spent_twice_ends_the_exchange() {
-    let stand = stand();
+    let mut stand = stand();
     let mut buyer = Buyer::new(stand.core());
     let offer = stand.offer(&question(&stand, "alice", LARGEST));
     let begun = buyer.build(&stand, &offer);
     written(&stand, &offer);
     let sent = whole(&paid(&stand, &offer, &begun.paying));
     let thief = [buyer.spends_again(&stand, &begun, &offer)];
+    // at its start the wallet of the program finds the waiting payment
+    stand.stop();
+    stand.start();
     stand.core().mine_to(offer.offer().pay_until);
     let spend = |blocks| {
         stand.core().forget();
@@ -401,16 +420,134 @@ fn a_coin_that_is_spent_twice_ends_the_exchange() {
     wait("the payment again", || stand.core().waiting().contains(&sent).then_some(()));
     let (_, answers) = spend(CONFIRMATIONS);
     assert!(is_taken(&answers), "{answers:?}");
-    block_and_a_try(&stand, &offer, &[]);
-    stand.told("the exchange has ended");
+    blocks_until_the_end(&stand, &offer, CONFIRMATIONS);
     let mut other = Buyer::new(stand.core());
-    let next = stand.offer(&question(&stand, "alice", LARGEST));
-    let tokens = [&next, &offer].map(|offer| asset_id(&offer.offer().token));
-    let fact = format!("the next buyer gets the same token {}", tokens[0]);
-    equal("REQ-133", "money-spent-elsewhere-frees-the-name", &tokens[0], &tokens[1], fact);
+    let answer = ordered(&stand, "alice", LARGEST);
+    let next = SignedOffer::parse(answer["offer"].as_str().unwrap_or_default()).ok();
+    let [found, token] = [&next, &Some(offer)].map(|offer| Some(asset_id(&offer.as_ref()?.offer().token)));
+    let fact = format!("the next buyer gets the same token {token:?}");
+    equal("REQ-133", "money-spent-elsewhere-frees-the-name", found, token, fact);
+    let next = next.unwrap();
     let begun = other.build(&stand, &next);
     written(&stand, &next);
     sold(&stand, &mut other, &next, &begun);
+}
+
+/// The units of an ended exchange never come, and the wallet of the program waits for nothing any more.
+#[test]
+fn units_that_are_spent_twice() {
+    let (mut stand, mut payer) = Stand::with_asset_and(exchanges);
+    stand.core().mine_to(stand.core().height() + CONFIRMATIONS);
+    let mut buyer = Buyer::with_units(&stand, &mut payer, 5 * UNITS);
+    let mut order = question(&stand, "alice", TERM);
+    order["currency"] = payer.id().into();
+    let offer = stand.offer(&order);
+    let begun = buyer.build(&stand, &offer);
+    written(&stand, &offer);
+    whole(&paid(&stand, &offer, &begun.paying));
+    let thief = buyer.spends_again(&stand, &begun, &offer);
+    stand.core().mine_to(offer.offer().pay_until);
+    stand.core().forget();
+    block_and_a_try(&stand, &offer, &[thief]);
+    blocks_until_the_end(&stand, &offer, CONFIRMATIONS);
+    stand.stop();
+    let (receive, mut wallet) = (stand.entry(&offer)["receive"].as_i64().unwrap() as i32, stand.wallet());
+    let found = (wallet.receive_of(receive).unwrap().unwrap().status, wallet.units(&payer.asset()).unwrap());
+    let fact = "the wallet of the program waits for no units";
+    equal("REQ-133", "units-spent-elsewhere-never-come", found, (TransferStatus::Failed, (0, 0)), fact);
+    assert_eq!(wallet.token_output(&begun.token).unwrap(), Some(Terms::of(&stand, &offer).coin));
+}
+
+/// Three blocks come while the program looks at the payment, and the last one has the other transaction of the buyer. The
+/// name waits until this block has the confirmations.
+#[test]
+fn blocks_that_come_at_once_free_no_name() {
+    let stand = stand();
+    let mut buyer = Buyer::new(stand.core());
+    let offer = stand.offer(&question(&stand, "alice", LARGEST));
+    let begun = buyer.build(&stand, &offer);
+    written(&stand, &offer);
+    whole(&paid(&stand, &offer, &begun.paying));
+    let thief = buyer.spends_again(&stand, &begun, &offer);
+    let id = thief.compute_txid();
+    stand.core().mine_to(offer.offer().pay_until);
+    stand.core().mine_at("getmempoolentry", vec![vec![], vec![], vec![thief]]);
+    block_and_a_try(&stand, &offer, &[]);
+    let place = wait("a block with the other transaction", || stand.core().place(&id));
+    while stand.core().height() < place + CONFIRMATIONS {
+        // the answer comes behind the step of the program that has just begun
+        let (answer, height) = (ordered(&stand, "alice", LARGEST), stand.core().height());
+        let fact = format!("the other transaction has the block {place}, and at {height} the answer is {answer}");
+        holds("REQ-133", "blocks-at-once-free-no-name", answer == json!({ "no": "taken" }), fact);
+        block_and_a_try(&stand, &offer, &[]);
+    }
+    blocks_until_the_end(&stand, &offer, CONFIRMATIONS);
+    let next = stand.offer(&question(&stand, "alice", LARGEST));
+    assert_eq!(next.offer().token, offer.offer().token);
+}
+
+/// A reorganization takes the other transaction of the buyer out of its block and puts it into a later one, and the
+/// program sees only the end of it. The count starts again.
+#[test]
+fn another_chain_starts_the_count_again() {
+    // so many that the program can look twice before the count ends
+    const LONG: u32 = 2 * CONFIRMATIONS;
+    let stand = stand_with(|settings| {
+        exchanges(settings);
+        settings["sales"]["confirmations"] = LONG.into();
+    });
+    let mut buyer = Buyer::new(stand.core());
+    let offer = stand.offer(&question(&stand, "alice", LARGEST));
+    let begun = buyer.build(&stand, &offer);
+    written(&stand, &offer);
+    whole(&paid(&stand, &offer, &begun.paying));
+    let thief = buyer.spends_again(&stand, &begun, &offer);
+    stand.core().mine_to(offer.offer().pay_until);
+    stand.core().forget();
+    let first = block_and_a_try(&stand, &offer, std::slice::from_ref(&thief));
+    // the program has looked at the first block completely when it looks again
+    block_and_a_try(&stand, &offer, &[]);
+    let mut blocks = vec![vec![]; 2 * LONG as usize];
+    blocks.push(vec![thief]);
+    stand.core().replace(first, blocks);
+    let place = stand.core().height();
+    let end = blocks_until_the_end(&stand, &offer, LONG);
+    let fact = format!("the other transaction has the block {place}, and the exchange ended at {end}");
+    holds("REQ-133", "another-chain-starts-the-count-again", end >= place + LONG, fact);
+}
+
+/// The block with the other transaction of the buyer leaves the chain, and the payment gets a block after all.
+#[test]
+fn a_payment_that_counts_after_all() {
+    let stand = stand();
+    let mut buyer = Buyer::new(stand.core());
+    let offer = stand.offer(&question(&stand, "alice", LARGEST));
+    let begun = buyer.build(&stand, &offer);
+    written(&stand, &offer);
+    let sent = whole(&paid(&stand, &offer, &begun.paying));
+    let thief = buyer.spends_again(&stand, &begun, &offer);
+    stand.core().forget();
+    let height = block_and_a_try(&stand, &offer, &[thief]);
+    block_and_a_try(&stand, &offer, &[]);
+    stand.core().remove(height);
+    stand.core().forget();
+    stand.core().mine_to(height + CONFIRMATIONS);
+    wait("the payment again", || stand.core().waiting().contains(&sent).then_some(()));
+    sold(&stand, &mut buyer, &offer, &begun);
+    // the wallet of the program does not have the token any more, so the lapsed name gets a new one
+    let grace = stand.office.lab.log().read().rules().grace.first;
+    let lapse = offer.offer().end + grace + CONFIRMATIONS;
+    stand.core().mine_to(lapse);
+    // the wallet takes one step at each look at a new block
+    let is_taken = || ordered(&stand, "alice", LARGEST) == json!({ "no": "taken" });
+    let mut blocks = 0..CONFIRMATIONS;
+    while is_taken() && blocks.next().is_some() {
+        stand.core().mine();
+    }
+    let is_taken = is_taken();
+    holds("REQ-133", "payment-that-counts-after-all", !is_taken, format!("the lapsed name is taken: {is_taken}"));
+    let next = stand.offer(&question(&stand, "alice", LARGEST));
+    assert_ne!(next.offer().token, offer.offer().token);
 }
 
 /// The program holds a name only as long as its first owner has it.

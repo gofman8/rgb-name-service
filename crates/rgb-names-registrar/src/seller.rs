@@ -43,7 +43,7 @@ pub const BEHIND: &str = "the Electrum server does not have the newest block of 
 /// The answer of the seller, or the reason why it has none.
 pub type Outcome<T> = Result<T, Refusal>;
 
-/// A block that holds a transaction.
+/// The height and the hash of a block.
 type Place = (u32, BlockHash);
 
 /// The settings of a seller beside the shop.
@@ -77,7 +77,7 @@ pub struct Seller {
     /// The clients of the exchanges that wait for their payment or its block. A new start forgets them.
     pub(crate) clients: HashMap<Id, IpAddr>,
     /// The exchanges whose buyer has spent a coin elsewhere, with the newest block at the first look.
-    pub(crate) spent: HashMap<Id, u32>,
+    pub(crate) spent: HashMap<Id, Place>,
 }
 
 /// Notes an error, and the wallet asks again.

@@ -567,6 +567,28 @@ impl Wallet {
         Ok(batch_transfer_idx)
     }
 
+    /// End an exchange saved with [`save_exchange`](Wallet::save_exchange) whose TX can never
+    /// confirm, because another TX has spent an input of it: this wallet has the asset again, and a
+    /// receive with the same TX fails. A refresh doesn't end an exchange, as the caller decides when
+    /// the other TX is final.
+    ///
+    /// <div class="warning">This method is meant for special usage and is normally not needed, use
+    /// it only if you know what you're doing</div>
+    #[cfg(feature = "_online")]
+    pub fn fail_exchange(&mut self, online: Online, txid: String) -> Result<(), Error> {
+        info!(self.logger(), "Failing an exchange...");
+        self.check_online(online)?;
+        let txn = self.database().begin_transaction()?;
+        let known = txn.get_batch_transfers_by_txid(&txid)?;
+        for batch_transfer in known.iter().filter(|bt| bt.waiting()) {
+            self.fail_dead_transfer(&txn, batch_transfer)?;
+        }
+        self.update_backup_info(&txn, false)?;
+        self.persist_and_commit(txn)?;
+        info!(self.logger(), "Fail exchange completed");
+        Ok(())
+    }
+
     /// Consume an RGB fascia.
     ///
     /// <div class="warning">This method is meant for special usage and is normally not needed, use

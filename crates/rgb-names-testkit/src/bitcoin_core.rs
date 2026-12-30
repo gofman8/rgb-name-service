@@ -45,12 +45,16 @@ struct State {
     count: u32,
     /// The methods that programs called.
     calls: Vec<String>,
+    /// The transactions that programs tried to send.
+    tried: Vec<Txid>,
     /// The node takes no transaction.
     is_shut: bool,
     /// The lowest fee rate of a transaction that waits alone. 0 counts as 1 sat/vB.
     rate: u64,
     /// The chain of a node that loads its blocks.
     loads: Option<String>,
+    /// The transactions of the blocks that come just before the answer to the next call of a method.
+    comes: Option<(String, Vec<Vec<Transaction>>)>,
 }
 
 /// A node. A clone is the same node.
@@ -280,6 +284,9 @@ impl State {
 
     fn answer(&mut self, method: &str, params: &Value) -> Answer {
         self.calls.push(method.into());
+        if let Some((_, blocks)) = self.comes.take_if(|(at, _)| at == method) {
+            blocks.into_iter().for_each(|txs| _ = self.mine(vec![], txs));
+        }
         let coin = |txid: &Value, vout: &Value| {
             Some(OutPoint::new(txid.as_str()?.parse().ok()?, vout.as_u64()?.try_into().ok()?))
         };
@@ -402,6 +409,7 @@ impl State {
             }
             "sendrawtransaction" => {
                 let Some(tx) = transaction(&params[0]) else { return error(-22, "TX decode failed") };
+                self.tried.push(tx.compute_txid());
                 if self.is_shut {
                     return error(-26, "the test shut the node");
                 }
@@ -470,6 +478,11 @@ impl TestCore {
         std::mem::take(&mut self.state().calls)
     }
 
+    /// The transactions that programs tried to send since the last call.
+    pub fn tried(&self) -> Vec<Txid> {
+        std::mem::take(&mut self.state().tried)
+    }
+
     /// The next block has a transaction with these outputs, and nothing else.
     pub fn pay(&self, outputs: &[TxOut]) -> Txid {
         self.state().mine(outputs.to_vec(), vec![])
@@ -523,6 +536,11 @@ impl TestCore {
         }
     }
 
+    /// The next blocks have exactly these transactions. They come just before the answer to the next call of a method.
+    pub fn mine_at(&self, method: &str, blocks: Vec<Vec<Transaction>>) {
+        self.state().comes = Some((method.into(), blocks));
+    }
+
     /// The block at this height and every later one leave the chain. Their transactions wait again.
     pub fn remove(&self, height: u32) {
         let mut state = self.state();
@@ -534,6 +552,16 @@ impl TestCore {
         for tx in back {
             let _ = state.send(&tx);
         }
+    }
+
+    /// The same at once with blocks that come instead. The node loses every waiting transaction.
+    pub fn replace(&self, height: u32, blocks: Vec<Vec<Transaction>>) {
+        let mut state = self.state();
+        while state.height() >= height {
+            state.remove();
+        }
+        state.pool.clear();
+        blocks.into_iter().for_each(|txs| _ = state.mine(vec![], txs));
     }
 
     /// The node loses every waiting transaction.

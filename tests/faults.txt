@@ -450,3 +450,39 @@ check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact paym
 file: crates/rgb-names-wallet/src/payment_proof.rs
 -                let pays = |output: &TxOut| output.script_pubkey == script && output.value.to_sat() >= least;
 +                let pays = |output: &TxOut| output.script_pubkey == script || output.value.to_sat() >= least;
+
+# Blocks that come at once free a name whose payment can still count.
+[blocks-at-once-count-from-an-old-one]
+area: exchange
+case: REQ-133 blocks-at-once-free-no-name
+check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact blocks_that_come_at_once_free_no_name
+file: crates/rgb-names-registrar/src/exchange.rs
+-            _ => node::newest(&self.desk.node)?,
++            _ => (self.tip, self.desk.node.block_hash(self.tip.into())?),
+
+# A reorganization frees a name whose payment can still count.
+[count-goes-on-in-another-chain]
+area: exchange
+case: REQ-133 another-chain-starts-the-count-again
+check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact another_chain_starts_the_count_again
+file: crates/rgb-names-registrar/src/exchange.rs
+-            Some(seen) if node::hash_at(&self.desk.node, seen.0)? == Some(seen.1) => *seen,
++            Some(seen) => *seen,
+
+# A buyer who spends the payment elsewhere blocks the name for its whole term.
+[lost-payment-holds-the-token]
+area: exchange
+case: REQ-133 money-spent-elsewhere-frees-the-name
+check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact a_coin_that_is_spent_twice_ends_the_exchange
+file: vendor/rgb-lib/src/wallet/online.rs
+-            self.bdk_wallet_mut().apply_evicted_txs([(txid, now)]);
++            let _ = (txid, now);
+
+# The wallet of the registrar keeps a token that the buyer gets after all.
+[one-block-ends-an-exchange]
+area: exchange
+case: REQ-133 payment-that-counts-after-all
+check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact a_payment_that_counts_after_all
+file: vendor/rgb-lib/src/wallet/online.rs
+-            if !is_exchange && self.tx_inputs_spent_elsewhere(batch_transfer, true)? {
++            if self.tx_inputs_spent_elsewhere(batch_transfer, true)? {

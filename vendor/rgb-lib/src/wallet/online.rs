@@ -1083,6 +1083,21 @@ pub trait WalletOnline: WalletOffline {
         txn.update_batch_transfer(&mut updated_batch_transfer)
     }
 
+    /// Fail a transfer whose TX can never confirm. A sync may have seen the TX in the mempool: BDK
+    /// forgets it, so that its inputs are unspent again and its outputs don't exist.
+    fn fail_dead_transfer(
+        &mut self,
+        txn: &DbTxn,
+        batch_transfer: &DbBatchTransfer,
+    ) -> Result<DbBatchTransfer, Error> {
+        if let Some(txid) = &batch_transfer.txid {
+            let txid = Txid::from_str(txid).map_err(InternalError::from)?;
+            let now = now().unix_timestamp() as u64;
+            self.bdk_wallet_mut().apply_evicted_txs([(txid, now)]);
+        }
+        self.fail_batch_transfer(txn, batch_transfer)
+    }
+
     /// Revoke the stored signed TXs for an outgoing operation on the sender proxy (`ack.clean`).
     /// An operation with nothing registered on a sender proxy (legacy, or whose recipients are
     /// all out-of-band) has nothing to revoke and is reported as [`CleanAckOutcome::Revoked`].
@@ -5451,12 +5466,14 @@ pub trait WalletOnline: WalletOffline {
             && let Err(e) = self.broadcast_tx(tx)
         {
             warn!(self.logger(), "Failed to broadcast the TX again: {e}");
-            if self.tx_inputs_spent_elsewhere(batch_transfer, true)? {
+            // only the other wallet of an exchange has its fascia, and the caller ends the exchange
+            let is_exchange = !self.get_transfer_dir(&txid).join(FASCIA_FILE).exists();
+            if !is_exchange && self.tx_inputs_spent_elsewhere(batch_transfer, true)? {
                 info!(
                     self.logger(),
                     "An input of the TX has been spent by another confirmed transaction, failing the transfer"
                 );
-                return Ok(Some(self.fail_batch_transfer(txn, batch_transfer)?));
+                return Ok(Some(self.fail_dead_transfer(txn, batch_transfer)?));
             }
         }
 

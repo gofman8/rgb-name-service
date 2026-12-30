@@ -178,12 +178,20 @@ impl Seller {
             self.spent.remove(&deal.id);
             return Ok(None);
         }
-        // a new block can have come behind the last look, also one with the exchange itself
-        let seen = *self.spent.entry(deal.id).or_insert(self.tip);
-        let is_deep = self.tip >= seen.saturating_add(self.shop.confirmations.into());
+        // blocks can have come behind the last look, also one with the exchange itself
+        let seen = match self.spent.get(&deal.id) {
+            // the other transaction has no other block as long as this one is in the chain
+            Some(seen) if node::hash_at(&self.desk.node, seen.0)? == Some(seen.1) => *seen,
+            _ => node::newest(&self.desk.node)?,
+        };
+        self.spent.insert(deal.id, seen);
+        let is_deep = self.tip >= seen.0.saturating_add(self.shop.confirmations.into());
         if !is_deep || self.tip < deal.offer().pay_until {
             return Ok(None);
         }
+        // with the entry the exchange is over, so the wallet and its copy have the token before
+        self.desk.rgb.end_exchange(&tx.compute_txid())?;
+        self.desk.backup()?;
         self.desk.write(Entry { goes_back: Some(SPENT_ELSEWHERE.into()), ..deal.entry.clone() })?;
         Ok(Some(format!("the exchange has ended: {SPENT_ELSEWHERE}")))
     }
