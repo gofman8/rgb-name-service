@@ -436,9 +436,11 @@ fn failures(s: &Scenario) {
         // the connection is good, and then one call fails
         let read = |fault: Option<(&'static str, u8)>| -> Answers {
             proxy.honest();
+            // a silent call ends soon, and a good answer has time
+            let limits = if fault.is_some() { short() } else { limits() };
             let source: Box<dyn Source> = match place {
-                2 => Box::new(Electrum::connect(&address, true, Network::Regtest, short())?),
-                _ => Box::new(core_at(&format!("http://{address}"), Network::Regtest, short())),
+                2 => Box::new(Electrum::connect(&address, true, Network::Regtest, limits)?),
+                _ => Box::new(core_at(&format!("http://{address}"), Network::Regtest, limits)),
             };
             if let Some((method, fault)) = fault {
                 proxy.change(move |found, _, answer| match fault {
