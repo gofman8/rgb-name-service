@@ -102,7 +102,7 @@ impl Core {
         };
         // the node ends idle connections, also while the next call is on its way, and each call can come twice
         let answer = match ask() {
-            Err(e) if is_dropped(&e) => ask(),
+            Err(e) if cause(&e).is_some_and(is_dropped) => ask(),
             answer => answer,
         };
         let (status, response) = answer.map_err(|e| transport_error(&e))?;
@@ -137,10 +137,11 @@ fn cause(e: &ureq::Transport) -> Option<&io::Error> {
     std::error::Error::source(e).and_then(|e| e.downcast_ref())
 }
 
-/// The other side ended the connection and gave no answer.
-fn is_dropped(e: &ureq::Transport) -> bool {
-    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
-    cause(e).is_some_and(|e| matches!(e.kind(), BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof))
+/// The other side ended the connection and gave no answer. macOS then refuses a new time limit for the socket with
+/// `InvalidInput`.
+fn is_dropped(e: &io::Error) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, InvalidInput, UnexpectedEof};
+    matches!(e.kind(), BrokenPipe | ConnectionAborted | ConnectionReset | InvalidInput | UnexpectedEof)
 }
 
 fn transport_error(e: &ureq::Transport) -> SourceError {
@@ -260,11 +261,12 @@ impl Source for Core {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-    use std::net::TcpListener;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
+    use std::time::Duration;
 
     use rgb_names_testkit::server::{http, question};
 
@@ -296,6 +298,23 @@ mod tests {
             let (core, seen) = node(ended, 1);
             let answer = core.call::<u8>("name", json!([]));
             assert_eq!((answer.is_ok(), seen.load(Ordering::Relaxed)), (is_good, connections), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_reset_socket_counts_as_a_dropped_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        for wait in [Duration::ZERO, Duration::from_millis(20)] {
+            let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            socket.write_all(b"question").unwrap();
+            let (other, _) = listener.accept().unwrap();
+            // an end with unread bytes is a reset
+            other.peek(&mut [0]).unwrap();
+            drop(other);
+            thread::sleep(wait);
+            let limited = socket.set_read_timeout(Some(Duration::from_secs(5)));
+            let e = limited.and_then(|()| socket.read(&mut [0])).unwrap_err();
+            assert!(is_dropped(&e), "{e}");
         }
     }
 

@@ -170,7 +170,7 @@ fn the_wallet_needs_no_answer() {
     let mut last = 0;
     for news in next(&mut wallet) {
         if let News::Waits(Wait::Answer { until, .. }) = news {
-            last = until;
+            last = last.max(until);
         }
         asked.push(news);
     }
