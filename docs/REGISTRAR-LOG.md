@@ -2,7 +2,7 @@
 
 A registrar sells and renews readable names such as `alice`. Each sale and each renewal is a line in a public log. The log is an RGB contract: its lines stand in a file that everybody can copy and read, and Bitcoin holds only a fingerprint of each addition. So nobody can change the file afterwards. Whoever has the ID of the log can check who holds a name and until when, without the registrar.
 
-This document describes the design. The exact rules stand in [`spec/registrar-v1/RULES.md`](../spec/registrar-v1/RULES.md), the messages between the programs in [`spec/messages.md`](../spec/messages.md), and the commands in [`GUIDE.md`](GUIDE.md).
+This document describes the design. [`HOW-IT-WORKS.md`](HOW-IT-WORKS.md) shows the way of a name in six diagrams. The exact rules stand in [`spec/registrar-v1/RULES.md`](../spec/registrar-v1/RULES.md), the messages between the programs in [`spec/messages.md`](../spec/messages.md), and the commands in [`GUIDE.md`](GUIDE.md).
 
 The words come from DNS, and [`DETAILS.md`](../DETAILS.md) compares each role with its role in normal DNS.
 
@@ -195,5 +195,5 @@ A root fixes these values for ever: the rule set, the smallest number of confirm
 - An Electrum server that the user trusts can hide a spent coin or the newest blocks. An own node cannot be fooled in this way.
 - The registrar writes one line in each append. Readers accept many.
 - A reader looks at 100 waiting appends at most.
-- A log should not grow without end. A sale takes about 1.25 kB in its file, a new reader loads all of them, and one file has room for about 48,000. An Electrum server also needs longer for the last log coin with every append. The registrar links to a next log in time, for example after 5,000 appends.
+- A log should not grow without end. A sale takes about 1.25 kB in its file, a new reader loads all of them, and one file has room for about 48,000. The registrar links to a next log in time, for example after 40,000 appends. An Electrum server also needs longer for the last log coin with every append: electrs 0.12 takes some seconds after 10,000 of them, and an older version takes minutes.
 - A name has no names below it. The rules know a line that names a log for them, and no program writes or follows it.

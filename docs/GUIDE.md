@@ -2,7 +2,7 @@
 
 ## What this is
 
-A name such as `bakery@names.example` stands for an invoice. An invoice says where money goes, here an RGB asset on Bitcoin. A registrar sells such names for a time and writes each sale into a public log, which is a list that everybody can check. A nameserver shows this log and puts the invoice of each name into the DNS, the address book of the internet. Whoever pays a name needs only the name: the program finds the invoice, checks who holds the name, and pays.
+A name such as `bakery@names.example` stands for an invoice. An invoice says where money goes, here an RGB asset on Bitcoin. A registrar sells such names for a time and writes each sale into a public log, which is a list that everybody can check. A nameserver shows this log and puts the invoice of each name into the DNS, the address book of the internet. Whoever pays a name needs only the name: the program finds the invoice, checks who holds the name, and pays. [`HOW-IT-WORKS.md`](HOW-IT-WORKS.md) shows each step as a diagram.
 
 There are also free names. A free name is a public key, a long word that nobody can remember. It costs nothing, needs no registrar and never ends.
 
@@ -922,7 +922,7 @@ An address in the next table is one IPv4 address, or one IPv6 network.
 | --- | --- |
 | `--wallet` | The folder of the wallet |
 | `--network`, `--root-id` | The network, and the root of the registrar |
-| `--electrum` | The Electrum server, which shows the coins of the wallet |
+| `--electrum` | The Electrum server, which shows the coins of the wallet. Take electrs 0.12 or newer, which needs Bitcoin Core 31 or newer. With `--trust-electrum` an older version answers too slowly for a long log |
 | `--trust-electrum` | Believe this server also about names. Use it only without an own Bitcoin node |
 | `--core`, `--core-login` | The own Bitcoin node, and the file with `user:password`. It shows who holds a name |
 | `--registrar` | The address of the shop. Without it the wallet cannot buy or renew |

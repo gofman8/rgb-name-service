@@ -11,7 +11,7 @@ import check_files  # noqa: E402
 
 WORDS = ["claim address", "renewal address", "commit transaction", "commit age", "release premium", "reserved label",
          "replay", "scanblocks", "blockfilterindex"]
-LEFT_OUT = ("vendor/", "patches/", "figures/", "pdf/", "DETAILS.md", "tests/acceptance.tsv", "scripts/check_old_rules.py")
+LEFT_OUT = ("vendor/", "patches/", "pdf/", "DETAILS.md", "tests/acceptance.tsv", "scripts/check_old_rules.py")
 # the text above this heading belongs to the documents that the check leaves out
 README_PART = "## In this repository"
 
