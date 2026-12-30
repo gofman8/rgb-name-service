@@ -14,6 +14,7 @@ use rgb_names::audit_log::{
     EntryError, FirstCoin, Id, Leaf, Limits, Line, Log, LogError, Refused, Rules, RulesError, SpendError, file,
     read_entry, reader_depth, write_entry,
 };
+use rgb_names::label::check_form;
 use rgb_names::root::network;
 use rgb_names::token::{sold_token, token_genesis};
 use rgb_names_check::{equal, holds, refused};
@@ -346,6 +347,10 @@ fn the_token_of_a_sale_has_the_genesis_of_the_builder() {
     let mut count = 0;
     while count < 1_000 {
         let label: String = (0..1 + dice.below(63)).map(|_| dice.pick(&letters)).collect();
+        // a random label can have the form of an alias
+        if check_form(&label).is_err() {
+            continue;
+        }
         let (root, net) = (dice.bytes(), dice.pick(&networks));
         let [vout, time, random_number] = [dice.wide(), dice.wide(), dice.wide()];
         let mut coin = OutPoint::new(Txid::from_byte_array(dice.bytes()), vout as u32);
