@@ -84,7 +84,7 @@ In an exchange the buyer builds the transaction, and the registrar signs last:
 - All other inputs, outputs and the fee are the ones of the buyer, also the output that takes the token. Each input spends an output that has a block.
 - Beside the yes stands `"transaction": "<the transaction with all signatures>"`. The registrar has sent it, and never says no any more. The buyer checks the signatures and sends it too. A yes without a good transaction says nothing. A buyer without an answer finds the transaction in the chain.
 - After a no the offer stays open, because nobody can send the transaction without the signature of the registrar.
-- The signature of the buyer does not end by itself, so the registrar could add its own much later. A buyer that has no good yes at the last payment block spends a coin of the payment in another transaction, with a higher fee. Until that one has a block, the exchange can still come, and then the buyer has the name.
+- The signature of the buyer does not end by itself, so the registrar could add its own much later. A buyer that has no good yes at the last payment block spends a coin of the payment in another transaction, with a higher fee. Until that one has the confirmation depth, the exchange can still come, and then the buyer has the name.
 
 ### Reasons of a no
 

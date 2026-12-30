@@ -236,7 +236,7 @@ impl Wallet {
             }
             Ok::<_, WalletError>(())
         };
-        add(None, self.free_unknown_exchanges().and_then(|()| self.keep_signed()).map(|()| vec![]))?;
+        add(None, self.free_unknown_exchanges().and_then(|()| self.keep_signed(now)).map(|()| vec![]))?;
         for news in self.advance_payments(now)? {
             add(None, Ok(vec![news]))?;
         }

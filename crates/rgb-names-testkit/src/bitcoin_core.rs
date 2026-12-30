@@ -1,6 +1,7 @@
 //! A Bitcoin Core node on a made-up regtest chain, over HTTP. It checks each input with the consensus rules, the lock
 //! time, the fee, the replacement of waiting transactions and the size of their line. A check mines the blocks.
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bitcoin::absolute::LockTime;
@@ -15,6 +16,7 @@ use bitcoin::{
 };
 use serde_json::{Value, json};
 
+use crate::copy_folder;
 use crate::server::{self, Answer};
 
 mod electrum;
@@ -40,6 +42,8 @@ struct State {
     spent: Vec<Vec<(OutPoint, (TxOut, u32))>>,
     /// The waiting transactions in the order in which they came.
     pool: Vec<Transaction>,
+    /// The transactions of the blocks that left the chain, with their blocks. The index of a node still has them.
+    lost: Vec<(BlockHash, Transaction)>,
     /// The transactions outside of the chain that made the coins of [`TestCore::pay_waiting`].
     nobody: Vec<Transaction>,
     count: u32,
@@ -55,6 +59,8 @@ struct State {
     loads: Option<String>,
     /// The transactions of the blocks that come just before the answer to the next call of a method.
     comes: Option<(String, Vec<Vec<Transaction>>)>,
+    /// The folder that the next call of a method copies, and the place of the copy.
+    copies: Option<(String, PathBuf, PathBuf)>,
 }
 
 /// A node. A clone is the same node.
@@ -273,6 +279,8 @@ impl State {
 
     fn remove(&mut self) -> Vec<Transaction> {
         let block = self.blocks.pop().expect("a block");
+        let hash = block.block_hash();
+        self.lost.extend(block.txdata.iter().map(|tx| (hash, tx.clone())));
         for (coin, _) in block.txdata.iter().flat_map(outputs) {
             self.coins.remove(&coin);
         }
@@ -286,6 +294,9 @@ impl State {
         self.calls.push(method.into());
         if let Some((_, blocks)) = self.comes.take_if(|(at, _)| at == method) {
             blocks.into_iter().for_each(|txs| _ = self.mine(vec![], txs));
+        }
+        if let Some((_, from, to)) = self.copies.take_if(|(at, ..)| at == method) {
+            copy_folder(&from, &to);
         }
         let coin = |txid: &Value, vout: &Value| {
             Some(OutPoint::new(txid.as_str()?.parse().ok()?, vout.as_u64()?.try_into().ok()?))
@@ -349,7 +360,9 @@ impl State {
                 Ok(coins.iter().map(answer).collect())
             }
             "getrawtransaction" => {
-                let mut all = self.pool.iter().chain(self.blocks.iter().flat_map(|block| &block.txdata));
+                let lost = self.lost.iter().rev();
+                let all = self.pool.iter().chain(self.blocks.iter().flat_map(|block| &block.txdata));
+                let mut all = all.chain(lost.clone().map(|(_, tx)| tx));
                 let found = id(&params[0]).and_then(|id| all.find(|tx| tx.compute_txid() == id));
                 match (found, place(&params[2])) {
                     (None, _) => server::unknown_transaction(),
@@ -370,11 +383,14 @@ impl State {
                             let hash = self.blocks[at].block_hash();
                             json!({ "blockhash": hash, "confirmations": self.blocks.len() - at })
                         };
-                        Ok(self.blocks.iter().position(has_it).map_or_else(|| json!({}), block))
+                        let mut lost = lost.filter(|(_, lost)| lost == tx && !self.pool.contains(tx));
+                        let left = || Some(json!({ "blockhash": lost.next()?.0, "confirmations": 0 }));
+                        Ok(self.blocks.iter().position(has_it).map(block).or_else(left).unwrap_or_else(|| json!({})))
                     }
                     (Some(tx), _) => Ok(json!(serialize_hex(tx))),
                 }
             }
+            "getindexinfo" => Ok(json!({ "txindex": { "synced": true, "best_block_height": self.height() } })),
             "getmempoolentry" => {
                 let Some(tx) = id(&params[0]).and_then(|id| self.waiting(&id)) else {
                     return error(-5, "Transaction not in mempool");
@@ -541,6 +557,11 @@ impl TestCore {
         self.state().comes = Some((method.into(), blocks));
     }
 
+    /// The next call of a method first copies a folder, so the copy is what a program leaves that stops at this call.
+    pub fn copy_at(&self, method: &str, folder: &Path, to: &Path) {
+        self.state().copies = Some((method.into(), folder.into(), to.into()));
+    }
+
     /// The block at this height and every later one leave the chain. Their transactions wait again.
     pub fn remove(&self, height: u32) {
         let mut state = self.state();
@@ -562,6 +583,11 @@ impl TestCore {
         }
         state.pool.clear();
         blocks.into_iter().for_each(|txs| _ = state.mine(vec![], txs));
+    }
+
+    /// The node builds its index again, so it does not know the blocks that left the chain any more.
+    pub fn reindex(&self) {
+        self.state().lost.clear();
     }
 
     /// The node loses every waiting transaction.

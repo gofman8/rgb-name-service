@@ -480,7 +480,8 @@ impl Wallet {
 
     /// Save a TX that another wallet prepared with [`exchange_begin`](Wallet::exchange_begin) and
     /// that has the signatures of both wallets, as the send of the asset that this wallet gives.
-    /// A refresh broadcasts it if it's missing. Saving it again returns the same batch transfer.
+    /// A refresh broadcasts it if it's missing. Saving it again returns the same batch transfer,
+    /// unless [`fail_exchange`](Wallet::fail_exchange) has ended it.
     ///
     /// <div class="warning">This method is meant for special usage and is normally not needed, use
     /// it only if you know what you're doing</div>
@@ -497,7 +498,7 @@ impl Wallet {
         let txn = self.database().begin_transaction()?;
         let txid = signed_tx.compute_txid().to_string();
         let known = txn.get_batch_transfers_by_txid(&txid)?;
-        if let Some(batch_transfer) = known.into_iter().find(|bt| !bt.incoming) {
+        if let Some(batch_transfer) = known.into_iter().find(|bt| !bt.incoming && !bt.failed()) {
             return Ok(batch_transfer.idx);
         }
 

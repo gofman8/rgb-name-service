@@ -201,8 +201,8 @@ impl Rgb {
         self.wallet.save_exchange(online, tx, token.to_owned(), confirmations)
     }
 
-    /// The seller has the token of this exchange again, because its transaction can never count any more. The same call
-    /// again changes nothing.
+    /// The wallet has everything again that it gave in this exchange, because its transaction can never count any more.
+    /// The same call again changes nothing.
     pub fn end_exchange(&mut self, tx: &Txid) -> Result<(), Error> {
         let online = self.online()?;
         self.wallet.fail_exchange(online, tx.to_string())

@@ -119,6 +119,8 @@ pub enum Wait {
     },
     /// The wallet takes back a payment that the seller did not sign.
     Unsigned(Txid),
+    /// A confirmed transaction has spent a coin of the payment.
+    Outspent(Txid),
     /// The name works until this height, and its sale is final with the next append.
     NextAppend {
         end: u32,
@@ -441,8 +443,13 @@ impl fmt::Display for Wait {
             Wait::Seller { until } => write!(f, "the seller has time before block {until} to sign the payment"),
             Wait::Unsigned(txid) => write!(
                 f,
-                "the payment {txid} has no signature of the seller, so the wallet takes its money back. Until this has a \
-                 block the seller can still sign, and then the wallet gets the name"
+                "the payment {txid} has no signature of the seller, so the wallet takes its money back. Until this has \
+                 the confirmation depth the seller can still sign, and then the wallet gets the name"
+            ),
+            Wait::Outspent(txid) => write!(
+                f,
+                "another transaction has spent a coin of the payment {txid}. With its confirmation depth the payment is \
+                 over, and the wallet has its money again"
             ),
             Wait::NextAppend { end } => {
                 write!(f, "the name works until height {end}, and this is final with the next append")

@@ -11,7 +11,7 @@ use std::thread;
 use bitcoin::Transaction;
 use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::hex::DisplayHex;
-use common::person::{Person, confirm, give_units, spent, step, units};
+use common::person::{Person, confirm, give_units, spent, step, transaction, units};
 use common::stand::{PRICE, Stand, TERM, UNITS, ask, wait};
 use rgb_names::clock::now;
 use rgb_names::offer::{Currency, SignedOffer};
@@ -19,7 +19,9 @@ use rgb_names::spec::RULE_SET;
 use rgb_names_check::holds;
 use rgb_names_testkit::{NETWORK, TestNameserver, server};
 use rgb_names_verify::log_files::LogFiles;
+use rgb_names_wallet::rgb::sale::transaction_of;
 use rgb_names_wallet::service::NoAnswer;
+use rgb_names_wallet::transactions::Coin;
 use rgb_names_wallet::{End, Kind, News, OrderRequest, Wait, Wallet};
 use rgbstd::ContractId;
 use serde_json::{Value, json};
@@ -107,68 +109,96 @@ impl Liar {
     }
 }
 
-/// The nameservers of the buyer have the log of the registrar, with its block proofs.
-fn sync(stand: &Stand, root: ContractId, nameservers: &[TestNameserver]) {
-    let mut files = LogFiles::new(NETWORK, RULE_SET, root, 1);
-    files.add_log(&stand.office.lab.logs[0].genesis).unwrap();
-    if let Some(mut file) = stand.office.nameservers[0].file(root) {
-        for witness in file.bundles.iter_mut() {
-            let id = witness.tx.compute_txid();
-            witness.spv_proof = stand.core().place(&id).map(|height| stand.office.lab.proof(id, height));
-        }
-        files.add_part(&file).unwrap();
+/// A registrar behind a liar, two nameservers, and the wallet of a buyer with units.
+struct Shop {
+    stand: Stand,
+    root: ContractId,
+    units: Currency,
+    liar: Arc<Liar>,
+    nameservers: [TestNameserver; 2],
+    wallet: Wallet,
+    _buyer: Person,
+}
+
+impl Shop {
+    fn new(lies: &[(&'static str, Lie)]) -> Self {
+        let (stand, mut payer) = Stand::with_asset_and(|settings| {
+            settings["sales"]["exchange"] =
+                json!({ "openOrders": 4, "openOrdersPerClient": 4, "payBlocks": 20, "largestTerm": BLOCKS });
+        });
+        confirm(stand.core());
+        let (root, asset) = (stand.office.lab.logs[0].id(), payer.asset().parse::<ContractId>().unwrap());
+        let (liar, url) = Liar::start(stand.url(), lies);
+        let nameservers = [(); 2].map(|()| TestNameserver::new(LogFiles::new(NETWORK, RULE_SET, root, 1), 1_000));
+        let addresses = nameservers.iter().map(|nameserver| nameserver.address.clone()).collect();
+        let buyer = Person::new(stand.core(), root, Some(url), addresses);
+        give_units(stand.core(), &mut payer, &[&buyer], &[STOCK / 2; 2]);
+        let (units, wallet) = (Currency::Asset(asset.to_byte_array()), buyer.wallet());
+        Shop { stand, root, units, liar, nameservers, wallet, _buyer: buyer }
     }
-    nameservers.iter().for_each(|nameserver| *nameserver.files() = files.clone());
+
+    /// The nameservers of the buyer have the log of the registrar, with its block proofs.
+    fn sync(&self) {
+        let mut files = LogFiles::new(NETWORK, RULE_SET, self.root, 1);
+        let (office, core) = (&self.stand.office, self.stand.core());
+        files.add_log(&office.lab.logs[0].genesis).unwrap();
+        if let Some(mut file) = office.nameservers[0].file(self.root) {
+            for witness in file.bundles.iter_mut() {
+                let id = witness.tx.compute_txid();
+                witness.spv_proof = core.place(&id).map(|height| office.lab.proof(id, height));
+            }
+            files.add_part(&file).unwrap();
+        }
+        self.nameservers.iter().for_each(|nameserver| *nameserver.files() = files.clone());
+    }
+
+    fn order(&mut self, name: &str, currency: Currency) {
+        let request =
+            OrderRequest { name, term: BLOCKS, currency, kind: Kind::Exchange, fee_rate: Some(3), at_most: u64::MAX };
+        wait("the order", || {
+            self.sync();
+            self.wallet.order(&request, now()).ok()
+        });
+    }
+
+    /// A step of the wallet when the registrar knows the newest block.
+    fn next(&mut self) -> Vec<News> {
+        let question = json!({
+            "root": self.stand.office.lab.root(), "name": "museum", "term": BLOCKS, "currency": "bitcoin",
+            "exchange": true,
+        });
+        // the program has read the newest block when it answers an order
+        wait("the newest block", || self.stand.ask("order", &question).ok());
+        self.sync();
+        step(&mut self.wallet)
+    }
+
+    /// The registrar gets a payment for each name.
+    fn pay(&mut self) -> Vec<News> {
+        let mut asked = self.next();
+        // the registrar repeats a step by the clock, and the blocks of a test come faster
+        wait("the first entry", || self.stand.office.nameservers[0].file(self.root));
+        while self.liar.payments.lock().unwrap().len() < self.liar.lies.len() {
+            assert!(asked.len() < 200, "the wallet does not pay: {asked:?}");
+            self.stand.core().mine();
+            asked.extend(self.next());
+        }
+        asked
+    }
 }
 
 #[test]
 fn the_wallet_needs_no_answer() {
-    let (mut stand, mut payer) = Stand::with_asset_and(|settings| {
-        settings["sales"]["exchange"] =
-            json!({ "openOrders": 4, "openOrdersPerClient": 4, "payBlocks": 20, "largestTerm": BLOCKS });
-    });
-    confirm(stand.core());
-    let (root, asset) = (stand.office.lab.logs[0].id(), payer.asset().parse::<ContractId>().unwrap());
-    let in_units = Currency::Asset(asset.to_byte_array());
-    let names = [
-        ("bakery", Lie::FalseYes, Currency::Bitcoin),
-        ("flowers", Lie::Silent, in_units),
-        ("hotel", Lie::Silent, in_units),
-        ("museum", Lie::None, Currency::Bitcoin),
-    ];
-    let (liar, url) = Liar::start(stand.url(), &names.map(|(name, lie, _)| (name, lie)));
-    let served = [(); 2].map(|()| TestNameserver::new(LogFiles::new(NETWORK, RULE_SET, root, 1), 1_000));
-    let addresses = served.iter().map(|nameserver| nameserver.address.clone()).collect();
-    let ben = Person::new(stand.core(), root, Some(url), addresses);
-    give_units(stand.core(), &mut payer, &[&ben], &[STOCK / 2; 2]);
-    let mut wallet = ben.wallet();
-    let before = wallet.balance().unwrap();
-    for (name, _, currency) in names {
-        let request =
-            OrderRequest { name, term: BLOCKS, currency, kind: Kind::Exchange, fee_rate: Some(3), at_most: u64::MAX };
-        wait("the order", || {
-            sync(&stand, root, &served);
-            wallet.order(&request, now()).ok()
-        });
-    }
-
-    let question = json!({
-        "root": stand.office.lab.root(), "name": "museum", "term": BLOCKS, "currency": "bitcoin", "exchange": true,
-    });
-    let next = |wallet: &mut Wallet| {
-        // the program has read the newest block when it answers an order
-        wait("the newest block", || stand.ask("order", &question).ok());
-        sync(&stand, root, &served);
-        step(wallet)
-    };
-    let mut asked = vec![];
-    while liar.payments.lock().unwrap().len() < names.len() {
-        assert!(asked.len() < 200, "the wallet does not pay: {asked:?}");
-        asked.extend(next(&mut wallet));
-        stand.core().mine();
-    }
+    let lies = [("bakery", Lie::FalseYes), ("flowers", Lie::Silent), ("hotel", Lie::Silent), ("museum", Lie::None)];
+    let mut shop = Shop::new(&lies);
+    let before = shop.wallet.balance().unwrap();
+    let in_units = shop.units;
+    let currencies = [Currency::Bitcoin, in_units, in_units, Currency::Bitcoin];
+    lies.iter().zip(currencies).for_each(|((name, _), currency)| shop.order(name, currency));
+    let mut asked = shop.pay();
+    shop.stand.core().mine();
     let mut last = 0;
-    for news in next(&mut wallet) {
+    for news in shop.next() {
         if let News::Waits(Wait::Answer { until, .. }) = news {
             last = last.max(until);
         }
@@ -177,22 +207,25 @@ fn the_wallet_needs_no_answer() {
     let is_open = |news: &News| matches!(news, News::Waits(Wait::Answer { why: NoAnswer::Transaction(_), .. }));
     let is_doubted = asked.iter().any(is_open);
     // the payment for the museum has its confirmations before the last block of the others
-    confirm(stand.core());
-    next(&mut wallet);
-    stand.core().mine_to(last);
-    let taken = next(&mut wallet);
-    stand.stop();
+    confirm(shop.stand.core());
+    shop.next();
+    shop.stand.core().mine_to(last);
+    let taken = shop.next();
+    shop.stand.stop();
 
     // the registrar signs behind the last block of the wallet
+    let Shop { stand, liar, mut wallet, .. } = shop;
     let (core, payments) = (stand.core(), liar.payments.lock().unwrap());
     let back = core.waiting();
     let late = |name: &str| stand.wallet().sign_exchange(&payments[name], &spent(core, &payments[name])).unwrap();
     let late = ["bakery", "flowers", "hotel"].map(late);
     let refused = late.each_ref().map(|tx| core.send(tx));
     let is_refused = back.len() == 3 && refused.iter().all(Result::is_err);
-    // but a miner can take a payment that the other nodes refuse
-    core.mine_these(&late[2..]);
+    // but a miner can take a payment that the other nodes refuse, also into a chain that replaces a block
+    let height = core.mine_these(&back);
     let mut news = step(&mut wallet);
+    core.replace(height, vec![late[2..].to_vec()]);
+    news.extend(step(&mut wallet));
     for _ in 0..3 {
         confirm(core);
         news.extend(step(&mut wallet));
@@ -217,4 +250,38 @@ fn the_wallet_needs_no_answer() {
     holds("REQ-138", "silent-registrar-money-comes-back", is_good, &fact);
     let is_good = holds_name == ["hotel", "museum"] && wallet.state().sends.is_empty();
     holds("REQ-138", "late-signature-of-the-registrar-gives-the-name", is_good, &fact);
+}
+
+/// The payment has a block, and the buyer sees it. Then the block leaves the chain, and the registrar has moved the
+/// token.
+#[test]
+fn a_purchase_ends_when_the_registrar_moves_the_token() {
+    let mut shop = Shop::new(&[("bakery", Lie::None)]);
+    let before = (shop.wallet.balance().unwrap(), units(&shop.wallet));
+    shop.order("bakery", shop.units);
+    let mut early = shop.pay();
+    shop.stand.stop();
+    let height = shop.stand.core().mine();
+    early.extend(step(&mut shop.wallet));
+    let paid = units(&shop.wallet);
+
+    let Shop { stand, liar, mut wallet, .. } = shop;
+    let (core, payment) = (stand.core(), liar.payments.lock().unwrap()["bakery"].clone());
+    let token = payment.input.iter().find(|input| input.witness.is_empty()).unwrap().previous_output;
+    let token = Coin::of(&transaction(core, &token.txid).unwrap(), token.vout).unwrap();
+    let to = token.output.script_pubkey.clone();
+    let moved = transaction_of(&stand.wallet().send_on(&[token], &to, 2).unwrap().unwrap()).unwrap();
+    let txid = payment.compute_txid();
+    let had_block = core.place(&txid) == Some(height);
+    core.replace(height, vec![vec![], vec![moved]]);
+    let mut news = step(&mut wallet);
+    for _ in 0..2 {
+        confirm(core);
+        news.extend(step(&mut wallet));
+    }
+    let after = (wallet.balance().unwrap(), units(&wallet));
+    let is_back = (after.0.confirmed, after.1) == (before.0.confirmed, before.1);
+    let is_good = had_block && is_back && news.contains(&News::Ended(End::Free(txid)));
+    let fact = format!("{early:?}, units {paid:?}; {news:?}; before {before:?}, after {after:?}");
+    holds("REQ-138", "moved-token-money-comes-back", is_good, fact);
 }

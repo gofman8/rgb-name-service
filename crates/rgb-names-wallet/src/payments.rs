@@ -295,7 +295,7 @@ impl Wallet {
     }
 
     /// Takes back a payment that has no signature of the other side: another transaction spends one of its coins, and
-    /// then nobody can send it any more. The other side can still be faster until this one has a block.
+    /// then nobody can send it any more. The other side can still be faster until this one has the confirmation depth.
     pub(crate) fn end_unsigned(&mut self, tx: &Transaction, now: u64) -> Result<(), WalletError> {
         if self.state.sends.iter().any(|sent| sent.conflicts(tx)) {
             return Ok(());
@@ -316,7 +316,7 @@ impl Wallet {
 
     /// The other side can sign a payment while the wallet takes it back. If the network has it then, the wallet goes on
     /// with it.
-    pub(crate) fn keep_signed(&mut self) -> Result<(), WalletError> {
+    pub(crate) fn keep_signed(&mut self, now: u64) -> Result<(), WalletError> {
         let payments = self.orders.values().filter_map(|order| order.payment.as_ref());
         let exchanges = payments.filter(|payment| matches!(payment.paid_from, PaidFrom::Exchange(_)));
         let purchases = self.state.names.values().filter_map(|name| name.purchase.as_ref()?.exchange.as_ref());
@@ -324,7 +324,7 @@ impl Wallet {
         for tx in signed.cloned().collect::<Vec<_>>() {
             let ends = self.state.sends.iter().filter(|sent| sent.paid == 0 && sent.conflicts(&tx));
             let ends: Vec<Sent> = ends.cloned().collect();
-            if ends.is_empty() || self.whole_exchange(&tx.compute_txid())?.is_none() {
+            if ends.is_empty() || self.whole_exchange(&tx.compute_txid(), now)?.is_none() {
                 continue;
             }
             for sent in ends {

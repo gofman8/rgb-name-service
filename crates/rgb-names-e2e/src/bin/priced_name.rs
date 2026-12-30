@@ -264,13 +264,18 @@ impl World {
         let second = anna.run(&["name", "sign", text(&payments[1])]);
         self.shop.mine(CONFIRMATIONS);
         let said = [anna.advance(), ben.advance(), carl.advance()];
+        // the wallet counts from the block in which it sees the other sale for the first time
+        self.shop.mine(DEPTH - 1);
+        let ended = carl.advance();
         let after = [ben, carl].map(|buyer| self.units(buyer));
         let paid = before[0].0 - after[0].0;
         let is_right = second.is_err()
             && [!ben.name("emma").is_empty(), carl.name("emma").is_empty()] == [true; 2]
             && (paid, after[1]) == (PRICES[0], before[1])
-            && said[2].contains("so the wallet keeps its money and does not get the name");
-        let fact = format!("the second payment: {second:?}; units before {before:?} and after {after:?}; {said:?}");
+            && said[2].contains("another transaction has spent a coin of the payment")
+            && ended.contains("so the wallet keeps its money and does not get the name");
+        let fact =
+            format!("the second payment: {second:?}; units before {before:?} and after {after:?}; {said:?}, {ended}");
         holds("RUN-17", "second-buyer-pays-nothing", is_right, fact);
     }
 

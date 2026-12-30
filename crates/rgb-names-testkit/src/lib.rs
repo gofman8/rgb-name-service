@@ -32,6 +32,9 @@ pub use registrar::{Form, Next, OwnLog, Registrar, Takes, TestKeys};
 pub use source::{Asked, TestSource};
 pub use token::{Owner, SoldName, Token};
 
+use std::fs;
+use std::path::Path;
+
 use amplify::ByteArray;
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::{OutPoint, Txid, XOnlyPublicKey};
@@ -70,6 +73,15 @@ pub fn recommended_rules(depth: u8) -> Rules {
         term: Limits { first: 262_800, smallest: 52_560, largest: 525_600 },
         grace: Limits { first: 4_032, smallest: 2_016, largest: 12_960 },
         ..regtest_rules(depth)
+    }
+}
+
+/// Copies the files of a folder and of the folders in it. The place of the copy can exist already.
+pub fn copy_folder(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("a folder");
+    for entry in fs::read_dir(from).expect("a folder").map(|entry| entry.expect("a file")) {
+        let (from, to) = (entry.path(), to.join(entry.file_name()));
+        if from.is_dir() { copy_folder(&from, &to) } else { fs::copy(from, to).map(|_| ()).expect("a copy") }
     }
 }
 

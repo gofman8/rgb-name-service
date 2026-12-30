@@ -20,8 +20,9 @@ use crate::rgb::exchange::{ExchangeOrder, Price, costs};
 use crate::rgb::sale::Sent;
 use crate::service::{NoAnswer, Said};
 use crate::store::write_file;
+use crate::trade::Chance;
 use crate::transactions::Coin;
-use crate::wallet::{Wallet, whole};
+use crate::wallet::{Wallet, is_waiting, whole};
 
 /// The recipient of an invoice. The exchange with the own invoice for the token is a transfer to it.
 fn recipient(invoice: &str) -> Result<String, WalletError> {
@@ -240,9 +241,13 @@ impl Wallet {
         Ok(if height.is_some() { Ok(()) } else { Err(why) })
     }
 
-    /// The transaction of an exchange with every signature, if the network has it.
-    pub(crate) fn whole_exchange(&mut self, txid: &Txid) -> Result<Option<Transaction>, WalletError> {
-        Ok(self.source()?.transaction(txid)?.filter(is_whole))
+    /// The transaction of an exchange with every signature, if the network has it. A source also shows one whose block has
+    /// left the chain.
+    pub(crate) fn whole_exchange(&mut self, txid: &Txid, now: u64) -> Result<Option<Transaction>, WalletError> {
+        let source = self.source()?;
+        let Some(tx) = source.transaction(txid)?.filter(is_whole) else { return Ok(None) };
+        let (_, height) = at_one_tip(&*source, now, |tip| source.height(txid, tip))?;
+        Ok((height.is_some() || is_waiting(&*source, &tx)?).then_some(tx))
     }
 
     /// Takes the token of an accepted exchange, until its transaction has the confirmation depth.
@@ -261,7 +266,7 @@ impl Wallet {
         let (Some(receive), token) = (question.receive, asset_id(&offer.token)) else {
             return Err(WalletError::Psbt);
         };
-        if self.is_outspent(&payment.transaction, now)? {
+        if self.chance_of(&payment.transaction, now)? != Chance::Open {
             self.change_order(number, |order| order.answer = Some(Answer::Silence))?;
             return Ok(true);
         }
@@ -282,8 +287,8 @@ impl Wallet {
         Ok(false)
     }
 
-    /// Takes the money of an exchange back that got no yes. The registrar can sign it until this has a block, and then
-    /// the exchange counts.
+    /// Takes the money of an exchange back that got no yes. The registrar can sign it until this has the confirmation
+    /// depth, and then the exchange counts.
     pub(crate) fn watch_exchange(
         &mut self,
         number: u32,
@@ -295,7 +300,7 @@ impl Wallet {
         let txid = payment.txid;
         self.rgb.end_unsent(batch)?;
         self.check_server()?;
-        if let Some(whole) = self.whole_exchange(&txid)? {
+        if let Some(whole) = self.whole_exchange(&txid, now)? {
             self.change_order(number, |order| {
                 order.answer = Some(Answer::Yes);
                 order.payment = Some(Payment { transaction: whole, ..payment.clone() });
@@ -303,10 +308,14 @@ impl Wallet {
             news.push(News::Did(Deed::Accepted(txid)));
             return Ok(true);
         }
-        if self.is_outspent(&payment.transaction, now)? {
-            return self.end_order(number, End::Free(txid), news);
+        match self.chance_of(&payment.transaction, now)? {
+            Chance::Open => self.end_unsigned(&payment.transaction, now)?,
+            Chance::Outspent => return wait(news, Wait::Outspent(txid)),
+            Chance::Dead => {
+                self.end_dead(&txid)?;
+                return self.end_order(number, End::Free(txid), news);
+            }
         }
-        self.end_unsigned(&payment.transaction, now)?;
         wait(news, Wait::Unsigned(txid))
     }
 }

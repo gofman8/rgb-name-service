@@ -198,6 +198,10 @@ pub struct State {
     pub sends: Vec<Sent>,
     /// The refused transactions with an input that is spent or that the source does not know.
     pub gone: BTreeMap<Txid, Gone>,
+    /// The transactions that another party can have too and of which a confirmed one has spent an input, with the newest
+    /// block when the wallet first saw this.
+    #[serde(default)]
+    pub outspent: BTreeMap<Txid, Place>,
     /// The signed transfers of assets, as PSBTs, whose consignment is perhaps not at the RGB proxy yet.
     pub unsent: Vec<String>,
     /// The wallet comes from a seed or a backup file and can miss names and assets.
@@ -207,6 +211,9 @@ pub struct State {
     /// The slow nameservers, and until when the wallet asks each of them nothing, in Unix seconds.
     pub resting: BTreeMap<String, u64>,
 }
+
+/// The height and the hash of a block.
+pub type Place = (u64, BlockHash);
 
 /// What becomes of a transaction. The worst one of its inputs counts, and it is the last one here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

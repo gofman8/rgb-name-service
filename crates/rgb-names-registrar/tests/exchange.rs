@@ -516,6 +516,40 @@ fn another_chain_starts_the_count_again() {
     holds("REQ-133", "another-chain-starts-the-count-again", end >= place + LONG, fact);
 }
 
+/// The block with the coins of the buyer leaves the chain, and their transactions do not wait for a while. Nobody has
+/// spent them, so the payment can still count.
+#[test]
+fn a_coin_that_loses_its_block_is_not_spent() {
+    let stand = stand();
+    let offer = stand.offer(&question(&stand, "alice", LARGEST));
+    written(&stand, &offer);
+    // the newest block has the coins of the buyer
+    let mut buyer = Buyer::new(stand.core());
+    let begun = buyer.build(&stand, &offer);
+    let sent = whole(&paid(&stand, &offer, &begun.paying));
+    let height = stand.core().height();
+    let coins = stand.core().block(height).txdata[1..].to_vec();
+    assert!(sent.input.iter().any(|input| coins.iter().any(|tx| tx.compute_txid() == input.previous_output.txid)));
+    stand.core().replace(height, vec![vec![]]);
+    let tries = |until: u32| {
+        while stand.core().height() < until {
+            block_and_a_try(&stand, &offer, &[]);
+        }
+    };
+    let until = offer.offer().pay_until + 2 * CONFIRMATIONS;
+    tries(until);
+    // a new index does not have what the old one kept from the lost block
+    stand.core().reindex();
+    tries(until + 2 * CONFIRMATIONS);
+    let has_ended = has_ended(&stand, &offer);
+    stand.core().mine_these(&coins);
+    let has_sent = || stand.core().waiting().contains(&sent).then_some(());
+    let fact = format!("ended without a spent coin: {has_ended}");
+    holds("REQ-133", "coin-that-loses-its-block-is-not-spent", !has_ended, fact);
+    wait("the payment again", has_sent);
+    sold(&stand, &mut buyer, &offer, &begun);
+}
+
 /// The block with the other transaction of the buyer leaves the chain, and the payment gets a block after all.
 #[test]
 fn a_payment_that_counts_after_all() {

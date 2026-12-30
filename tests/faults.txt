@@ -386,7 +386,7 @@ case: REQ-138 unsigned-payment-comes-back
 check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact an_unsigned_payment_comes_back
 file: crates/rgb-names-wallet/src/market.rs
 -        self.end_unsigned(&exchange.tx, now)?;
-+        self.whole_exchange(&exchange.tx.compute_txid())?;
++        self.whole_exchange(&exchange.tx.compute_txid(), now)?;
 
 # The wallet has the name and still tells its user that the payment comes back.
 [payment-taken-back-behind-the-signature]
@@ -394,8 +394,8 @@ area: exchange
 case: REQ-138 late-signature-gives-the-name
 check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact a_late_signature_still_gives_the_name
 file: crates/rgb-names-wallet/src/payments.rs
--            if ends.is_empty() || self.whole_exchange(&tx.compute_txid())?.is_none() {
-+            if ends.is_empty() || self.whole_exchange(&tx.compute_txid())?.is_some() {
+-            if ends.is_empty() || self.whole_exchange(&tx.compute_txid(), now)?.is_none() {
++            if ends.is_empty() || self.whole_exchange(&tx.compute_txid(), now)?.is_some() {
 
 # A buyer sends one unit to the invoice first, and then the seller gives the name away without its price.
 [name-leaves-before-its-price]
@@ -495,3 +495,115 @@ check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture -
 file: crates/rgb-names-wallet/src/payments.rs
 -        self.forget(tx.compute_txid())?;
 +        let _ = tx.compute_txid();
+
+# The wallet of a seller sends a sale before rgb-lib knows it, and stops then.
+[sale-leaves-before-rgb-lib-knows-it]
+area: exchange
+case: REQ-137 stopped-seller-goes-on
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact a_seller_that_stops_goes_on
+file: crates/rgb-names-wallet/src/market.rs
+-            self.rgb.save_exchange(&sold.tx, token, self.depth_for_rgb())?;
+-            if let Err(why) = self.send_exchange(&sold.tx, now)? {
++            if let Err(why) = self.send_exchange(&sold.tx, now)? {
+
+# A seller takes a name back as soon as another transaction of the buyer has one block.
+[one-block-ends-a-sale]
+area: exchange
+case: REQ-137 money-spent-elsewhere-keeps-the-name
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact a_sale_ends_when_the_buyer_spends_the_money_elsewhere
+file: crates/rgb-names-wallet/src/trade.rs
+-            Some((height, _)) if tip.height >= self.depth(height) => Chance::Dead,
++            Some((height, _)) if tip.height >= height => Chance::Dead,
+
+# The count of a seller goes on when its first block has left the chain.
+[sale-counts-on-in-another-chain]
+area: exchange
+case: REQ-137 money-spent-elsewhere-keeps-the-name
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact a_sale_ends_when_the_buyer_spends_the_money_elsewhere
+file: crates/rgb-names-wallet/src/trade.rs
+-                    let kept = before.map(|place| is_there(&place)).transpose()? == Some(true);
++                    let kept = before.map(|place| is_there(&place)).transpose()?.is_some();
+
+# A sale that the network has refused counts as sent.
+[refused-sale-counts-as-sent]
+area: exchange
+case: REQ-137 refused-sale-keeps-the-name
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact a_refused_sale_keeps_the_name
+file: crates/rgb-names-wallet/src/market.rs
+-            let is_open = !moved.incoming && moved.status != TransferStatus::Failed;
++            let is_open = !moved.incoming;
+
+# rgb-lib does not take a sale up again that it has ended.
+[ended-sale-stays-ended]
+area: exchange
+case: REQ-137 refused-sale-keeps-the-name
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact a_refused_sale_keeps_the_name
+file: vendor/rgb-lib/src/wallet/rust_only.rs
+-        if let Some(batch_transfer) = known.into_iter().find(|bt| !bt.incoming && !bt.failed()) {
++        if let Some(batch_transfer) = known.into_iter().find(|bt| !bt.incoming) {
+
+# A purchase ends when the transaction that takes its money back has one block.
+[one-block-ends-a-purchase]
+area: exchange
+case: REQ-138 another-chain-gives-the-name
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact another_chain_still_gives_the_name
+file: crates/rgb-names-wallet/src/trade.rs
+-            Some((height, _)) if tip.height >= self.depth(height) => Chance::Dead,
++            Some((height, _)) if tip.height >= height => Chance::Dead,
+
+# A payment had a block that left the chain, and its own coins count as spent for ever.
+[dead-payment-keeps-its-units]
+area: exchange
+case: REQ-138 ended-payment-gives-the-units-back
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact an_ended_payment_gives_the_units_back_before_the_next_sync
+file: vendor/rgb-lib/src/wallet/online.rs
+-            .filter(|wallet_tx| wallet_tx.tx_node.txid.to_string() != *txid)
++            .filter(|wallet_tx| !wallet_tx.tx_node.txid.to_string().is_empty())
+
+# A purchase ends, and rgb-lib still waits for its payment.
+[ended-purchase-holds-its-units]
+area: exchange
+case: REQ-138 payment-that-lost-its-block-comes-back
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact a_purchase_ends_when_the_seller_moves_the_token
+file: crates/rgb-names-wallet/src/market.rs
+-                self.end_dead(&txid)?;
+-                return self.end_purchase(label, End::Unsigned(txid)).map(Some);
++                self.rgb.end_unsent(exchange.send)?;
++                return self.end_purchase(label, End::Unsigned(txid)).map(Some);
+
+# The index of a node still shows a payment whose block has left the chain, and the wallet takes it for a signed one.
+[lost-block-counts-as-signature]
+area: exchange
+case: REQ-138 moved-token-money-comes-back
+check: cargo test --locked -p rgb-names-registrar --test lying_registrar -- --nocapture --exact a_purchase_ends_when_the_registrar_moves_the_token
+file: crates/rgb-names-wallet/src/exchange.rs
+-        Ok((height.is_some() || is_waiting(&*source, &tx)?).then_some(tx))
++        Ok((height.is_some() || is_waiting(&*source, &tx).is_ok()).then_some(tx))
+
+# An order ends, and rgb-lib still waits for its payment.
+[ended-order-holds-its-units]
+area: exchange
+case: REQ-138 moved-token-money-comes-back
+check: cargo test --locked -p rgb-names-registrar --test lying_registrar -- --nocapture --exact a_purchase_ends_when_the_registrar_moves_the_token
+file: crates/rgb-names-wallet/src/exchange.rs
+-                self.end_dead(&txid)?;
+-                return self.end_order(number, End::Free(txid), news);
++                return self.end_order(number, End::Free(txid), news);
+
+# A coin of the buyer counts as spent when its own transaction has lost its block.
+[missing-coin-counts-as-spent]
+area: exchange
+case: REQ-133 coin-that-loses-its-block-is-not-spent
+check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact a_coin_that_loses_its_block_is_not_spent
+file: crates/rgb-names-registrar/src/exchange.rs
+-                is_spent |= node::is_spent(&self.desk.node, input.previous_output)?;
++                is_spent |= node::coin(&self.desk.node, input.previous_output, false)?.is_none();
+
+# The same if the index of the node does not have this transaction at all.
+[unknown-coin-counts-as-spent]
+area: exchange
+case: REQ-133 coin-that-loses-its-block-is-not-spent
+check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture --exact a_coin_that_loses_its_block_is_not_spent
+file: crates/rgb-names-registrar/src/node.rs
+-    Ok(!indexes.contains_key(TX_INDEX))
++    Ok(!indexes.is_empty())

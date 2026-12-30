@@ -1,4 +1,5 @@
 //! What the writer and the signers ask their Bitcoin Core node about the coins of a log.
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 
 use amplify::confinement::Confined;
@@ -8,6 +9,7 @@ use bitcoin::{Amount, Block, BlockHash, OutPoint, ScriptBuf, Transaction, TxMerk
 use rgb_names_chain::{Core, Source, SourceError};
 use rgbstd::containers::SpvProof;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::json;
 
 use crate::fees::{Rivals, Waiting};
@@ -20,8 +22,12 @@ const NO_HEIGHT: i64 = -8;
 /// The answers of Bitcoin Core for a transaction that it has.
 const IN_MEMPOOL: &str = "txn-already-in-mempool";
 const IN_CHAIN: &str = "txn-already-known";
-/// Bitcoin Core shows a transaction with the outputs that it spends.
+/// Bitcoin Core shows a transaction with its block.
+const WITH_BLOCK: u8 = 1;
+/// And with the outputs that it spends.
 const WITH_SPENT: u8 = 2;
+/// The index of transactions of Bitcoin Core.
+const TX_INDEX: &str = "txindex";
 /// The weight of a virtual byte.
 const WEIGHT: f64 = 4.0;
 /// The person or the settings limit each fee, so the node does not need to.
@@ -115,6 +121,12 @@ struct IdsForm {
 }
 
 #[derive(Deserialize)]
+struct PlaceForm {
+    /// A waiting transaction has none.
+    confirmations: Option<u32>,
+}
+
+#[derive(Deserialize)]
 struct SpendingForm {
     vin: Vec<InputForm>,
 }
@@ -159,6 +171,19 @@ pub fn coin(node: &Core, coin: OutPoint, waiting: bool) -> Result<Option<Coin>, 
         output: TxOut { value: found.value, script_pubkey: found.script_pub_key.hex },
         confirmations: found.confirmations,
     }))
+}
+
+/// True if a transaction with a block has spent the output. An output is also missing if its own transaction has lost its
+/// block. A node without an index of transactions cannot tell these two apart, and then the output counts as spent.
+pub fn is_spent(node: &Core, output: OutPoint) -> Result<bool, SourceError> {
+    if coin(node, output, false)?.is_some() {
+        return Ok(false);
+    }
+    if let Some(found) = known(node.call::<PlaceForm>("getrawtransaction", json!([output.txid, WITH_BLOCK])))? {
+        return Ok(found.confirmations.is_some_and(|confirmations| confirmations > 0));
+    }
+    let indexes: HashMap<String, IgnoredAny> = node.call("getindexinfo", json!([TX_INDEX]))?;
+    Ok(!indexes.contains_key(TX_INDEX))
 }
 
 /// The entry of a waiting transaction. None: it does not wait.

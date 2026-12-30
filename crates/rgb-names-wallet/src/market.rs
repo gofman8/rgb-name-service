@@ -20,6 +20,7 @@ use crate::rgb::Moving;
 use crate::rgb::check::{SaleInvoice, TransferCheck, asset_id};
 use crate::rgb::sale::Received;
 use crate::store::{Ask, Exchange, Invoice, Name, Purchase, Sold, hex_id};
+use crate::trade::Chance;
 use crate::transactions::gives;
 use crate::wallet::Wallet;
 
@@ -395,10 +396,13 @@ impl Wallet {
     ) -> Result<Option<TransferStatus>, WalletError> {
         let Some(sold) = &ask.sold else { return Ok(None) };
         let txid = sold.tx.compute_txid();
-        let is_it = |moved: &Moving| !moved.incoming && moved.txid.as_deref() == Some(&*txid.to_string());
+        let is_it = |moved: &Moving| {
+            let is_open = !moved.incoming && moved.status != TransferStatus::Failed;
+            is_open && moved.txid.as_deref() == Some(&*txid.to_string())
+        };
         if !self.rgb.moves_of(token)?.iter().any(is_it) {
-            // a call that was stopped can have sent it
-            if self.tip(now)?.height >= u64::from(ask.until) && self.whole_exchange(&txid)?.is_none() {
+            // nobody else has the signature of this wallet yet
+            if self.tip(now)?.height >= u64::from(ask.until) {
                 self.end_ask(label, ask)?;
                 return Err(SaleFault::Late(ask.until).into());
             }
@@ -406,7 +410,10 @@ impl Wallet {
                 self.end_ask(label, ask)?;
                 return Err(SaleFault::UsedInvoice.into());
             }
+            // rgb-lib does not open a wallet again if the network has a transaction with a coin of it that it does not know
+            self.rgb.save_exchange(&sold.tx, token, self.depth_for_rgb())?;
             if let Err(why) = self.send_exchange(&sold.tx, now)? {
+                self.rgb.end_exchange(&txid)?;
                 if ask.receive.is_some() {
                     // the invoice belongs to this payment now
                     self.end_ask(label, ask)?;
@@ -457,7 +464,9 @@ impl Wallet {
                 self.change_name(label, |name| name.ask = None)?;
                 Ok(vec![])
             }
-            Some(TransferStatus::Failed) => {
+            // until then the sale can still count, and the wallet needs the units that it brings
+            Some(TransferStatus::WaitingConfirmations) if self.chance_of(&sold.tx, now)? == Chance::Dead => {
+                self.end_dead(&txid)?;
                 self.end_ask(label, &ask)?;
                 Ok(vec![News::Ended(End::Unsold(txid))])
             }
@@ -473,12 +482,16 @@ impl Wallet {
             return Ok(None);
         };
         let txid = exchange.tx.compute_txid();
-        if self.is_outspent(&exchange.tx, now)? {
-            self.rgb.end_unsent(exchange.send)?;
-            return self.end_purchase(label, End::Unsigned(txid)).map(Some);
+        match self.chance_of(&exchange.tx, now)? {
+            Chance::Open => {}
+            Chance::Outspent => return Ok(Some(vec![News::Waits(Wait::Outspent(txid))])),
+            Chance::Dead => {
+                self.end_dead(&txid)?;
+                return self.end_purchase(label, End::Unsigned(txid)).map(Some);
+            }
         }
         if !is_whole(&exchange.tx) {
-            let Some(whole) = self.whole_exchange(&txid)? else {
+            let Some(whole) = self.whole_exchange(&txid, now)? else {
                 return self.wait_for_seller(&exchange, now).map(|news| Some(vec![news]));
             };
             exchange.tx = whole;

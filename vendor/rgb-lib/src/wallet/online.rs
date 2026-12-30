@@ -554,9 +554,11 @@ pub trait WalletOnline: WalletOffline {
             return Ok(());
         };
         let tx = self.get_signed_tx(&self.get_transfer_dir(txid))?;
+        // before the next sync BDK still counts the TX if its block has left the chain
         let spent: HashSet<BdkOutPoint> = self
             .bdk_wallet()
             .transactions()
+            .filter(|wallet_tx| wallet_tx.tx_node.txid.to_string() != *txid)
             .flat_map(|wallet_tx| wallet_tx.tx_node.tx.input.clone())
             .map(|i| i.previous_output)
             .collect();

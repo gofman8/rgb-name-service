@@ -2,16 +2,19 @@
 //! made-up chain.
 mod common;
 
+use std::path::Path;
+
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
-use bitcoin::{Transaction, Txid};
-use common::Lab;
+use bitcoin::{Transaction, TxIn, Txid};
 use common::person::{COIN, Person, confirm, give_names, give_units, spent, step, transaction, units};
-use common::stand::{Payer, address};
+use common::stand::{Payer, address, script};
+use common::{Lab, pays};
 use rgb_lib::{ConsignmentExt, FileContent};
 use rgb_names::clock::now;
 use rgb_names::offer::Currency;
 use rgb_names::root::ChainNet;
 use rgb_names::token::{Sale, sold_token};
+use rgb_names_chain::{Limits, SourceError};
 use rgb_names_check::{equal, holds};
 use rgb_names_wallet::rgb::Rgb;
 use rgb_names_wallet::rgb::exchange::{ExchangeOrder, Price};
@@ -25,6 +28,8 @@ use rgbstd::ContractId;
 
 /// The units of each buyer.
 const STOCK: u64 = 500;
+/// Two names of the seller.
+const NAMES: [&str; 2] = ["alpha", "beta"];
 /// The rest of the term of each name.
 const TERM: u32 = 90;
 
@@ -72,6 +77,34 @@ impl World {
             wallets.iter_mut().zip(&mut news).for_each(|(wallet, news)| news.extend(step(wallet)));
         }
         news
+    }
+
+    /// The buyer pays bitcoin for the first name and units for the second one. The seller has signed nothing yet.
+    fn paid(&self, seller: &mut Wallet, buyer: &mut Wallet) -> [PaymentFile; 2] {
+        [(NAMES[0], Currency::Bitcoin, 90_000), (NAMES[1], self.units(), 80)].map(|(name, currency, price)| {
+            let file = ask(seller, name, currency, price, 60);
+            buy(buyer, &file, currency).unwrap().file
+        })
+    }
+
+    /// The buyer has both names of [`World::paid`] and has paid for them, and both wallets are done.
+    fn are_sold(&self, seller: &mut Wallet, buyer: &mut Wallet) -> bool {
+        let is_sold = NAMES.iter().all(|name| holds_name(buyer, name) && !holds_name(seller, name));
+        let is_paid = units(buyer) == (STOCK - 80, STOCK - 80);
+        is_sold && is_paid && step(seller).is_empty() && step(buyer).is_empty()
+    }
+
+    /// Another transaction with the largest coin of the buyer in this payment. The wallet of the buyer is not open.
+    fn spent_elsewhere(&self, buyer: &Person, payment: &PaymentFile) -> Transaction {
+        let inputs = payment.transaction.input.iter().zip(spent(&self.lab.core, &payment.transaction));
+        // the coin of the seller has no signature yet
+        let own = inputs.filter(|(input, _)| !input.witness.is_empty());
+        let (input, output) = own.max_by_key(|(_, output)| output.value).unwrap();
+        let mut rgb = buyer.rgb();
+        let back = pays(&script(&rgb.address().unwrap()), output.value.to_sat() - 5_000);
+        let input = vec![TxIn { previous_output: input.previous_output, ..TxIn::default() }];
+        let tx = Transaction { input, output: vec![back], ..payment.transaction.clone() };
+        rgb.sign_exchange(&tx, &[output]).unwrap()
     }
 
     /// The seller signs the payment with the keys of the wallet, which does not know it.
@@ -285,9 +318,185 @@ fn a_dropped_payment_in_bitcoin_gives_the_name() {
     holds("REQ-138", "dropped-payment-in-bitcoin-gives-the-name", is_moved, format!("{news:?}"));
 }
 
-/// Until the transaction that takes the money back has a block, the seller can still sign. Then the buyer has the name.
+/// The seller has signed, and then the buyer spends the money in another transaction. The name comes back only behind the
+/// confirmation depth, counted in one chain.
 #[test]
-fn a_late_signature_still_gives_the_name() {
+fn a_sale_ends_when_the_buyer_spends_the_money_elsewhere() {
+    let world = World::new(&NAMES, 2);
+    let (ben, carla, core) = (&world.others[0], &world.others[1], &world.lab.core);
+    let mut seller = world.anna.wallet();
+    let before = (seller.balance().unwrap(), units(&seller));
+    let payments = world.paid(&mut seller, &mut ben.wallet());
+    let others = payments.each_ref().map(|payment| {
+        seller.sign_sale(payment, now()).unwrap();
+        world.spent_elsewhere(ben, payment)
+    });
+    let height = core.mine_these(&others);
+    let mut early = step(&mut seller);
+    // the same transactions one block later in another chain
+    core.replace(height, vec![vec![], others.to_vec()]);
+    early.extend(step(&mut seller));
+    let is_waiting = early.iter().all(|news| matches!(news, News::Waits(Wait::Exchange(_))));
+    core.mine();
+    let news = step(&mut seller);
+    let is_over = |payment: &PaymentFile| news.contains(&News::Ended(End::Unsold(payment.transaction.compute_txid())));
+    let is_here = payments.iter().all(is_over) && NAMES.iter().all(|name| holds_name(&mut seller, name));
+    let after = (seller.balance().unwrap(), units(&seller));
+    let fact = format!("{early:?}; {news:?}; before {before:?}, after {after:?}");
+    holds("REQ-137", "money-spent-elsewhere-keeps-the-name", is_waiting && is_here && after == before, fact);
+
+    // somebody else can buy the names
+    let mut buyer = carla.wallet();
+    for payment in world.paid(&mut seller, &mut buyer) {
+        seller.sign_sale(&payment, now()).unwrap();
+    }
+    let news = world.settle([&mut seller, &mut buyer]);
+    assert!(world.are_sold(&mut seller, &mut buyer), "{news:?}");
+}
+
+/// The sale has a block, and the buyer sees it. Then the block leaves the chain, and the seller has moved the tokens.
+#[test]
+fn a_purchase_ends_when_the_seller_moves_the_token() {
+    let world = World::new(&NAMES, 1);
+    let core = &world.lab.core;
+    let (mut seller, mut buyer) = (world.anna.wallet(), world.others[0].wallet());
+    let before = (buyer.balance().unwrap(), units(&buyer));
+    let payments = world.paid(&mut seller, &mut buyer);
+    payments.iter().for_each(|payment| _ = seller.sign_sale(payment, now()).unwrap());
+    drop(seller);
+    let height = core.mine();
+    let mut early = step(&mut buyer);
+    early.extend(step(&mut buyer));
+    let paid = units(&buyer);
+    let rgb = world.anna.rgb();
+    let moved = payments.each_ref().map(|payment| {
+        let first = payment.transaction.input.iter().position(|input| input.witness.is_empty()).unwrap();
+        let token = payment.transaction.input[first].previous_output;
+        let token = Coin::of(&transaction(core, &token.txid).unwrap(), token.vout).unwrap();
+        let to = token.output.script_pubkey.clone();
+        transaction_of(&rgb.send_on(&[token], &to, 2).unwrap().unwrap()).unwrap()
+    });
+    core.replace(height, vec![vec![], moved.to_vec()]);
+    let [news] = world.settle([&mut buyer]);
+    let is_over =
+        |payment: &PaymentFile| news.contains(&News::Ended(End::Unsigned(payment.transaction.compute_txid())));
+    let after = (buyer.balance().unwrap(), units(&buyer));
+    let is_back = payments.iter().all(is_over) && (after.0.confirmed, after.1) == (before.0.confirmed, before.1);
+    let fact = format!("{early:?}, units {paid:?}; {news:?}; before {before:?}, after {after:?}");
+    holds("REQ-138", "payment-that-lost-its-block-comes-back", is_back, fact);
+}
+
+/// The block of the sale has left the chain, and rgb-lib has not looked at the chain again.
+#[test]
+fn an_ended_payment_gives_the_units_back_before_the_next_sync() {
+    let world = World::new(&NAMES, 1);
+    let (ben, core, asset) = (&world.others[0], &world.lab.core, world.payer.asset());
+    let mut seller = world.anna.wallet();
+    let [_, payment] = world.paid(&mut seller, &mut ben.wallet());
+    seller.sign_sale(&payment, now()).unwrap();
+    let height = core.mine();
+    step(&mut ben.wallet());
+    let mut rgb = ben.rgb();
+    rgb.follow().unwrap();
+    let paid = rgb.units(&asset).unwrap();
+    core.replace(height, vec![vec![]]);
+    rgb.end_exchange(&payment.transaction.compute_txid()).unwrap();
+    let after = rgb.units(&asset).unwrap();
+    let is_back = paid.0 < STOCK && after == (STOCK, STOCK);
+    holds("REQ-138", "ended-payment-gives-the-units-back", is_back, format!("{paid:?}, then {after:?}"));
+}
+
+/// The other transaction of the buyer loses its block, and the sale gets one. So the seller needs the units too.
+#[test]
+fn a_sale_can_count_after_all() {
+    let world = World::new(&NAMES, 1);
+    let (ben, core) = (&world.others[0], &world.lab.core);
+    let mut seller = world.anna.wallet();
+    let payments = world.paid(&mut seller, &mut ben.wallet());
+    let others = payments.each_ref().map(|payment| {
+        seller.sign_sale(payment, now()).unwrap();
+        world.spent_elsewhere(ben, payment)
+    });
+    let signed = core.waiting();
+    let height = core.mine_these(&others);
+    let early = step(&mut seller);
+    core.replace(height, vec![signed]);
+    let mut buyer = ben.wallet();
+    let news = world.settle([&mut seller, &mut buyer]);
+    let (is_sold, got) = (world.are_sold(&mut seller, &mut buyer), (seller.balance().unwrap(), units(&seller)));
+    let fact = format!("{early:?}; {news:?}; the seller has {got:?}");
+    holds("REQ-137", "sale-that-counts-after-all", is_sold && got.1 == (80, 80), fact);
+}
+
+/// The wallet of the seller stops each time at the moment when it sends a signature.
+fn stopped(case: &str, is_lost: bool) {
+    let world = World::new(&NAMES, 1);
+    let mut buyer = world.others[0].wallet();
+    let payments = world.paid(&mut world.anna.wallet(), &mut buyer);
+    let (mut path, copies) = (world.anna.path(), tempfile::tempdir().unwrap());
+    let open = |path: &Path| Wallet::open(path, Limits::default()).unwrap();
+    let mut sent = vec![];
+    for (name, payment) in NAMES.iter().zip(&payments) {
+        let old = std::mem::replace(&mut path, copies.path().join(name));
+        world.lab.core.copy_at("sendrawtransaction", &old, &path);
+        sent.push(open(&old).sign_sale(payment, now()));
+        if sent.iter().any(Result::is_err) {
+            return holds("REQ-137", case, false, format!("{sent:?}"));
+        }
+    }
+    if is_lost {
+        world.lab.core.forget();
+    }
+    let mut seller = open(&path);
+    let news = world.settle([&mut seller, &mut buyer]);
+    let is_well = !news.iter().flatten().any(|news| matches!(news, News::Failed(_)));
+    let is_sold = is_well && world.are_sold(&mut seller, &mut buyer);
+    holds("REQ-137", case, is_sold, format!("sold: {is_sold}, units: {:?}; {news:?}", units(&seller)));
+}
+
+#[test]
+fn a_seller_that_stops_goes_on() {
+    stopped("stopped-seller-goes-on", false);
+}
+
+#[test]
+fn a_seller_that_stops_sends_a_lost_sale_again() {
+    stopped("stopped-seller-sends-again", true);
+}
+
+/// A payment in bitcoin counts again when the network takes it. The invoice for units belongs to the refused payment.
+#[test]
+fn a_refused_sale_keeps_the_name() {
+    let world = World::new(&NAMES, 1);
+    let core = &world.lab.core;
+    let (mut seller, mut buyer) = (world.anna.wallet(), world.others[0].wallet());
+    let before = (seller.balance().unwrap(), units(&seller));
+    let payments = world.paid(&mut seller, &mut buyer);
+    core.shut(true);
+    // the first payment comes twice
+    let refused = [0, 0, 1].map(|n: usize| seller.sign_sale(&payments[n], now()));
+    let is_refused = |sent: &_| matches!(sent, Err(WalletError::Source(SourceError::Refused { .. })));
+    let is_here = refused.iter().all(is_refused) && NAMES.iter().all(|name| holds_name(&mut seller, name));
+    let after = (seller.balance().unwrap(), units(&seller));
+    core.shut(false);
+    let again = payments.each_ref().map(|payment| seller.sign_sale(payment, now()));
+    let is_right = again[0].is_ok() && again[1] == Err(SaleFault::NoPrice.into());
+    // the buyer takes the units back and pays the next file
+    buyer.give_up(NAMES[1]).unwrap();
+    let back = world.settle([&mut seller, &mut buyer]);
+    let file = ask(&mut seller, NAMES[1], world.units(), 80, 60);
+    let next = buy(&mut buyer, &file, world.units()).and_then(|paid| seller.sign_sale(&paid.file, now()));
+    let news = world.settle([&mut seller, &mut buyer]);
+    let is_sold = world.are_sold(&mut seller, &mut buyer);
+    let fact = format!(
+        "{refused:?}; before {before:?}, after {after:?}; again: {again:?}; {back:?}; {next:?}; {news:?}; sold: {is_sold}"
+    );
+    holds("REQ-137", "refused-sale-keeps-the-name", is_here && after == before && is_right && is_sold, fact);
+}
+
+/// Until the transaction that takes the money back has the confirmation depth, the seller can still sign. Then the buyer
+/// has the name.
+fn signed_late(case: &str, in_another_chain: bool) {
     let world = World::new(&["alpha", "beta"], 1);
     let (mut seller, mut buyer) = (world.anna.wallet(), world.others[0].wallet());
     let core = &world.lab.core;
@@ -302,8 +511,15 @@ fn a_late_signature_still_gives_the_name() {
     let taken = step(&mut buyer);
     assert_eq!(core.waiting().len(), 2, "{taken:?}");
     let late: Vec<_> = open.iter().map(|paid| world.signed_late(&paid.file)).collect();
-    core.mine_these(&late);
-    let mut news = step(&mut buyer);
+    let mut news = vec![];
+    if in_another_chain {
+        let height = core.mine_these(&core.waiting());
+        news = step(&mut buyer);
+        core.replace(height, vec![late]);
+    } else {
+        core.mine_these(&late);
+    }
+    news.extend(step(&mut buyer));
     for _ in 0..3 {
         confirm(core);
         news.extend(step(&mut buyer));
@@ -314,7 +530,17 @@ fn a_late_signature_still_gives_the_name() {
     // the wallet forgets that it took the payments back
     let is_quiet = news.iter().all(|news| !matches!(news, News::Failed(_) | News::Ended(_)));
     let fact = format!("{before:?}, {after:?}, units {:?}; {taken:?}; {news:?}", units(&buyer));
-    holds("REQ-138", "late-signature-gives-the-name", is_moved && is_paid && is_quiet, fact);
+    holds("REQ-138", case, is_moved && is_paid && is_quiet, fact);
+}
+
+#[test]
+fn a_late_signature_still_gives_the_name() {
+    signed_late("late-signature-gives-the-name", false);
+}
+
+#[test]
+fn another_chain_still_gives_the_name() {
+    signed_late("another-chain-gives-the-name", true);
 }
 
 #[test]

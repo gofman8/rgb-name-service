@@ -171,7 +171,7 @@ impl Seller {
         let mut is_spent = false;
         if !self.send_exchange(&tx)? {
             for input in &tx.input {
-                is_spent |= node::coin(&self.desk.node, input.previous_output, false)?.is_none();
+                is_spent |= node::is_spent(&self.desk.node, input.previous_output)?;
             }
         }
         if !is_spent {

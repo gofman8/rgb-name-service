@@ -275,6 +275,9 @@ fn refused_payments(w: &mut World, carol: &Buyer) {
     holds("REQ-71", "no-leaves-all-units-free", is_nowhere() && after == before && spender.is_some(), fact);
     w.blocks(1);
     let output = carol.advance();
+    assert!(output.contains(&format!("another transaction has spent a coin of the payment {txid}")), "{output}");
+    w.blocks(u64::from(DEPTH) - 1);
+    let output = carol.advance();
     assert!(output.contains("another transaction spent a coin of the refused payment"), "{output}");
     w.issuer.refresh();
 

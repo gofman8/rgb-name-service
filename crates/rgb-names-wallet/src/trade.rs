@@ -1,8 +1,8 @@
 //! The sale of a name between two holders: the buyer makes an invoice for exactly the token of the name, and the seller sends the token.
-use bitcoin::Transaction;
+use bitcoin::{Transaction, Txid};
 use rgb_lib::wallet::Invoice as RgbInvoice;
 use rgb_lib::{Assignment, ReceiveAmountPolicy, TransferStatus};
-use rgb_names_chain::{OutputState, at_one_tip};
+use rgb_names_chain::{OutputState, SourceError, Tip, at_one_tip};
 use rgb_names_verify::check;
 use rgb_names_verify::logs::Says;
 
@@ -10,8 +10,19 @@ use crate::assets::{INVOICE_MARGIN, LEAST_TIME, Payment, SentAsset};
 use crate::error::WalletError;
 use crate::report::{Deed, End, News, Wait};
 use crate::rgb::{Moving, ReceiveOrder, SPARE_VALUE, Target};
-use crate::store::{Invoice, Purchase, Record};
+use crate::store::{Invoice, Place, Purchase, Record};
 use crate::wallet::Wallet;
+
+/// What the chain says about a transaction that it does not have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Chance {
+    /// It can confirm.
+    Open,
+    /// A confirmed transaction has spent an input of it. Another chain can still bring it.
+    Outspent,
+    /// The same up to the confirmation depth, so it never counts.
+    Dead,
+}
 
 /// An invoice for the token of a name, with what the log says about the name now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,8 +167,9 @@ impl Wallet {
         let ended = payment.as_ref().is_some_and(|payment| !payment.is_open());
         if let (Some(payment), Some(txid)) = (payment.as_ref().filter(|_| ended && !arrived), &accepted)
             && let Some(tx) = payment.received_transaction()
-            && self.is_outspent(&tx, now)?
+            && self.chance_of(&tx, now)? == Chance::Dead
         {
+            self.end_dead(&tx.compute_txid())?;
             return self.end_purchase(label, End::Outspent(txid.clone()));
         }
         match payment.as_ref().map(|payment| payment.status) {
@@ -214,21 +226,56 @@ impl Wallet {
         Ok(transfers.into_iter().find(|transfer| transfer.batch == purchase.receive))
     }
 
-    /// True if the transaction can never confirm, because a confirmed one spends one of its inputs.
-    pub(crate) fn is_outspent(&mut self, tx: &Transaction, now: u64) -> Result<bool, WalletError> {
+    /// Looks if a confirmed transaction spends an input of this one, which another party can have too. The count of its
+    /// blocks starts again if the first one has left the chain.
+    pub(crate) fn chance_of(&mut self, tx: &Transaction, now: u64) -> Result<Chance, WalletError> {
+        let txid = tx.compute_txid();
+        let before = self.state.outspent.get(&txid).copied();
+        let (tip, since) = self.outspent_since(tx, before, now)?;
+        if since != before {
+            self.change(|state| {
+                state.outspent.remove(&txid);
+                state.outspent.extend(since.map(|since| (txid, since)));
+            })?;
+        }
+        Ok(match since {
+            None => Chance::Open,
+            Some((height, _)) if tip.height >= self.depth(height) => Chance::Dead,
+            Some(_) => Chance::Outspent,
+        })
+    }
+
+    /// The wallet has everything again that it gave in a transaction, because this one can never count any more.
+    pub(crate) fn end_dead(&mut self, txid: &Txid) -> Result<(), WalletError> {
+        self.rgb.end_exchange(txid)?;
+        self.change(|state| _ = state.outspent.remove(txid))
+    }
+
+    /// The newest block, and the first one at which the wallet saw that a confirmed transaction spends an input of this
+    /// one. `before` is the answer of the last call.
+    fn outspent_since(
+        &mut self,
+        tx: &Transaction,
+        before: Option<Place>,
+        now: u64,
+    ) -> Result<(Tip, Option<Place>), WalletError> {
         let source = self.source()?;
-        let (_, outspent) = at_one_tip(&*source, now, |tip| {
+        at_one_tip(&*source, now, |tip| {
+            let is_there = |(height, hash): &Place| {
+                let header = if *height > tip.height { None } else { source.header(*height, tip)? };
+                Ok::<_, SourceError>(header.is_some_and(|header| header.block_hash() == *hash))
+            };
             if source.height(&tx.compute_txid(), tip)?.is_some() {
-                return Ok(false);
+                return Ok(None);
             }
             for input in &tx.input {
                 if matches!(source.output(&input.previous_output, tip)?, OutputState::Spent(_)) {
-                    return Ok(true);
+                    let kept = before.map(|place| is_there(&place)).transpose()? == Some(true);
+                    return Ok(before.filter(|_| kept).or(Some((tip.height, tip.hash))));
                 }
             }
-            Ok::<_, WalletError>(false)
-        })?;
-        Ok(outspent)
+            Ok::<_, WalletError>(None)
+        })
     }
 
     pub(crate) fn end_purchase(&mut self, label: &str, end: End) -> Result<Vec<News>, WalletError> {

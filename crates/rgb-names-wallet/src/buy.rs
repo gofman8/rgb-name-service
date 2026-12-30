@@ -27,6 +27,7 @@ use crate::rgb::check::{SaleInvoice, asset_id};
 use crate::rgb::sale::{PaymentOrder, transaction_of};
 use crate::service::{NoAnswer, Ordered, Question, Reason, Refund, Said, Service};
 use crate::store::{Settings, read_file, read_json, write_file, write_json};
+use crate::trade::Chance;
 use crate::transactions::{ASSET_VALUE, BuildError};
 use crate::wallet::{ONLY_OWNER, Wallet, is_waiting, whole};
 
@@ -923,8 +924,13 @@ impl Wallet {
         let height = self.rgb.height_of(txid)?;
         self.change_order(number, |order| order.sent_anyway = height)?;
         let Some(height) = height else {
-            if self.is_outspent(&payment.transaction, now)? {
-                return self.end_order(number, End::Free(txid), news);
+            match self.chance_of(&payment.transaction, now)? {
+                Chance::Open => {}
+                Chance::Outspent => return wait(news, Wait::Outspent(txid)),
+                Chance::Dead => {
+                    self.end_dead(&txid)?;
+                    return self.end_order(number, End::Free(txid), news);
+                }
             }
             // not every source shows what waits
             let is_waiting = is_waiting(&*self.source()?, &payment.transaction).unwrap_or(false);

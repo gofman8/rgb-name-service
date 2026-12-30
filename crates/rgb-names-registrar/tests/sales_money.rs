@@ -3,7 +3,6 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -13,6 +12,7 @@ use common::pays;
 use common::stand::{CONFIRMATIONS, PRICE, Part, Payer, Stand, TERM, UNITS, address, ask, script, wait};
 use rgb_names::offer::SignedOffer;
 use rgb_names_testkit::bitcoin_core::TestCore;
+use rgb_names_testkit::copy_folder;
 use rgb_names_wallet::rgb::check::SaleInvoice;
 use serde_json::{Value, json};
 
@@ -23,18 +23,6 @@ fn asset_sale(stand: &Stand, name: &str, payer: &mut Payer) -> SignedOffer {
     let mut order = stand.sale(name, &payer.invoice());
     order["currency"] = payer.id().into();
     stand.offer(&order)
-}
-
-fn copy(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap().map(Result::unwrap) {
-        let to = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy(&entry.path(), &to);
-        } else {
-            fs::copy(entry.path(), to).unwrap();
-        }
-    }
 }
 
 /// The questions to the Electrum server since the last call.
@@ -50,7 +38,7 @@ fn change_at_an_offer(stand: &mut Stand) -> (SignedOffer, Transaction) {
     let offer = stand.offer(&stand.sale("alice", &address(1)));
     stand.stop();
     stand.fund(1_000_000);
-    copy(&stand.office.folder.join("wallet"), &stand.office.lab.path("old"));
+    copy_folder(&stand.office.folder.join("wallet"), &stand.office.lab.path("old"));
     stand.change(|settings| {
         settings["sales"]["assets"] = payer.sold();
     });
@@ -81,7 +69,7 @@ fn a_wallet_from_an_older_backup_gives_back_none_of_its_own() {
     stand.stop();
     let own = own.into();
     fs::remove_dir_all(stand.office.folder.join("wallet")).unwrap();
-    copy(&stand.office.lab.path("old"), &stand.office.folder.join("wallet"));
+    copy_folder(&stand.office.lab.path("old"), &stand.office.folder.join("wallet"));
     stand.change(|settings| settings["sales"]["assets"] = json!([]));
     stand.start();
     assert_eq!(stand.pay(&offer, &own), json!({ "no": "amount" }));
@@ -128,7 +116,7 @@ fn a_payment_too_small_for_a_refund_costs_nothing_more() {
 fn a_refund_needs_only_its_payment() {
     const OFFERS: usize = 60;
     let mut stand = Stand::new(|_| {});
-    copy(&stand.office.folder.join("wallet"), &stand.office.lab.path("old"));
+    copy_folder(&stand.office.folder.join("wallet"), &stand.office.lab.path("old"));
     stand.start();
     let mut order = stand.sale("name", &address(1));
     for n in 0..OFFERS {
@@ -152,7 +140,7 @@ fn a_refund_needs_only_its_payment() {
     assert_eq!(refund.output, [pays(&script(&address(1)), PRICE - 1 - fee)]);
     stand.stop();
     fs::remove_dir_all(stand.office.folder.join("wallet")).unwrap();
-    copy(&stand.office.lab.path("old"), &stand.office.folder.join("wallet"));
+    copy_folder(&stand.office.lab.path("old"), &stand.office.folder.join("wallet"));
     stand.start();
     stand.confirm(&later);
     assert_eq!(stand.refund(&second, &later).input[0].previous_output.txid, later.txid());
