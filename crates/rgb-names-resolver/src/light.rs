@@ -56,7 +56,7 @@ impl From<io::Error> for ResolveError {
     }
 }
 
-/// The payment instruction of a name, as the DNS gives it. It shows nothing about the root and the holder of the name.
+/// The payment instruction of a name. It shows nothing about the root and the holder of the name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
     pub input: Input,
@@ -65,7 +65,8 @@ pub struct Answer {
     /// Unix seconds. From then on a program asks again.
     pub cache_until: u64,
     /// The signed records from the root down to the record, one after another in their wire format as in RFC 9102.
-    pub proof: Vec<u8>,
+    /// None: nobody asked the DNS.
+    pub proof: Option<Vec<u8>>,
 }
 
 /// A recursive DNS server and the root keys that the user trusts.
@@ -119,7 +120,7 @@ impl Resolver {
         if let Some(expiry) = found.invoice.expiry {
             cache_until = cache_until.min(expiry.try_into().unwrap_or(0));
         }
-        Ok(Answer { input, uri: found.uri, invoice: found.invoice, cache_until, proof })
+        Ok(Answer { input, uri: found.uri, invoice: found.invoice, cache_until, proof: Some(proof) })
     }
 
     /// The records of the proof, which nobody has checked, and the lowest TTL that the server gives for them.

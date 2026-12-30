@@ -36,7 +36,7 @@ impl TestPayer {
     /// Checks a name of the zone of one nameserver with the logs and the proof that another one, or the same, gives.
     pub fn full(&self, name: &str, zone: &NameserverProgram, from: &NameserverProgram) -> Result<FullAnswer, String> {
         let entry = Entry { root: Some(self.root.to_byte_array()), nameservers: vec![from.address()] };
-        let full = Full::new(self.resolver.clone(), Domains::One(entry));
+        let full = Full::new(Domains::One(entry)).with_dns(self.resolver.clone());
         let open = || -> Result<Box<dyn Source>, SourceError> {
             Ok(Box::new(core_at(&self.node, Network::Regtest, Limits::default())))
         };

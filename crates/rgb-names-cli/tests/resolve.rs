@@ -202,8 +202,29 @@ fn the_output_says_what_was_checked_and_whom_it_trusts() {
     assert!(field(&output, "nameserver without a good answer").starts_with(silent), "{output}");
 
     let output = resolve(&zone, &at, &["--nameserver", &nameserver.address]).unwrap();
-    let by_key = format!("{dns} and the record; the key in the alias signed this invoice");
+    let by_key = format!("{dns}, the record; the key in the alias signed this invoice");
     assert_eq!(says(&output), [&uri, &by_key, "nobody else", "none"]);
+
+    // the same checks without a DNS server
+    zone.queries();
+    let node = node_with(&name.registrar.chain);
+    let alone = |name: &str, more: &[&str]| run(&[&["resolve", name, "--network", "regtest"], more].concat());
+    let source = ["--core", &node, "--core-login", &login];
+    let of_name = alone("alice@names.example", &[&by_arguments[..], &source].concat()).unwrap();
+    let of_key = alone(&at, &["--nameserver", &nameserver.address]).unwrap();
+    for (output, checked) in [(&of_name, &whole), (&of_key, &by_key)] {
+        let expected = [&*uri, checked.strip_prefix(&format!("{dns}, ")).unwrap()];
+        assert_eq!([field(output, "URI"), field(output, "checked")], expected);
+        let found = [field(output, "mode"), field(output, "DNSSEC proof")];
+        assert_eq!(found, ["full without the DNS", "none, nobody asked the DNS"]);
+    }
+    let error = alone("alice@names.example", &[]).unwrap_err();
+    assert!(error.contains("--root-id or --full") && error.contains("--server"), "{error}");
+    for more in [&["--show-proof"][..], &["--anchor", &zone.anchor]] {
+        let error = alone("alice@names.example", &[&by_arguments[..], more].concat()).unwrap_err();
+        assert!(error.contains("--server <IP:PORT>"), "{error}");
+    }
+    assert_eq!(zone.queries(), Vec::<String>::new());
 
     // another root, no source, and a source without the full mode
     let error = full(&name, &["--root-id", &"ab".repeat(32), "--nameserver", &nameserver.address]).unwrap_err();
@@ -300,6 +321,7 @@ fn a_payer_takes_the_root_and_the_source_from_the_wallet() {
     let nameserver = TestNameserver::new(name.registrar.log_files(), MAX_PART);
     nameserver.set_proof(&Proof { texts, ..name.proof() });
     let (zone, free) = (TestZone::new(now()), FreeName::new(7));
+    nameserver.set_proof(&free.proof(&[free.record(1, expires, &uri)]));
     let free = format!("{}@names.example", free.alias);
     ["alice@names.example", "bob@names.example", &free].iter().for_each(|name| zone.set(name, &uri));
 
@@ -311,7 +333,10 @@ fn a_payer_takes_the_root_and_the_source_from_the_wallet() {
     let (root, other) = (hex(name.registrar.root().to_byte_array()), hex([0xab; 32]));
     let servers = ["--electrum", "127.0.0.1:1", "--core", &node, "--core-login", &login];
     let settings = ["--network", "regtest", "--root-id", &root, "--nameserver", &nameserver.address];
-    run(&[&["wallet", "create", "--wallet", &wallet], &settings[..], &servers].concat()).unwrap();
+    let create = |wallet: &str, more: &[&str]| {
+        run(&[&["wallet", "create", "--wallet", wallet], &settings[..], &servers, more].concat())
+    };
+    create(&wallet, &["--domain", "Names.Example"]).unwrap();
     let pay = |name: &str, more: &[&str]| {
         let server = zone.address.to_string();
         let first = ["pay", name, "--server", &server, "--anchor", &zone.anchor, "--wallet", &wallet];
@@ -342,4 +367,39 @@ fn a_payer_takes_the_root_and_the_source_from_the_wallet() {
     assert!(error.contains("serves another root than abab"), "{error}");
     let error = pay("alice@names.example", &["--light", "--root-id", &root]).1;
     assert!(error.contains("cannot be used with"), "{error}");
+
+    // without a DNS server the root of the wallet counts only for the domain that its user named
+    zone.set("alice@names.example", &marked_uri("other", None));
+    zone.set("alice@other.example", &uri);
+    let (without, error) = (path("wallet-without-domain"), create(&path("wrong"), &["--domain", "a..b"]).unwrap_err());
+    assert!(error.contains("the domain is not valid"), "{error}");
+    create(&without, &[]).unwrap();
+    assert!(pay("alice@names.example", &[]).1.contains("pay to neither"));
+    zone.queries();
+    nameserver.requests();
+    let alone = |wallet: &str, name: &str, more: &[&str]| {
+        let first = ["pay", name, "--wallet", wallet, "--asset", "a", "--amount", "1"];
+        let (output, error) = outputs(&[&first, more].concat());
+        (output, error.unwrap(), nameserver.requests().len())
+    };
+    let (output, _, requests) = alone(&wallet, "alice@names.example", &[]);
+    assert!(field(&output, "mode").starts_with("full without the DNS, with the root of the wallet"), "{output}");
+    assert!(output.contains("asset: a") && requests > 0);
+    assert_eq!(field(&output, "URI"), uri);
+    let answers = [(&wallet, "alice@other.example"), (&without, "alice@names.example")]
+        .map(|(wallet, name)| alone(wallet, name, &[]));
+    let is_refused = |(output, error, requests): &(String, String, usize)| {
+        output.is_empty() && error.contains("another registrar can have sold the same name") && *requests == 0
+    };
+    let fact = format!("for a domain that the wallet does not know: {}", answers[0].1.trim_end());
+    equal("REQ-140", "root-of-the-wallet-only-for-its-domain", answers.each_ref().map(is_refused), [true; 2], fact);
+    // the user names the root of the other domain, and a free name needs only the nameservers of the wallet
+    let by_root = ["--root-id", &root, "--nameserver", &nameserver.address];
+    for (name, more) in [("alice@other.example", &by_root[..]), (&free, &[])] {
+        let (output, ..) = alone(&wallet, name, more);
+        assert_eq!([field(&output, "mode"), field(&output, "asset")], ["full without the DNS", "a"], "{name}");
+    }
+    let error = alone(&wallet, "alice@names.example", &["--light"]).1;
+    assert!(error.contains("--server <IP:PORT>"), "{error}");
+    assert_eq!(zone.queries(), Vec::<String>::new());
 }

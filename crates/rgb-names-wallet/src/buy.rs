@@ -1008,6 +1008,7 @@ pub(crate) mod tests {
             let nameservers = [(); 2].map(|_| TestNameserver::new(files_of(published), 100).address);
             let settings = Settings {
                 confirmation_depth: None,
+                domains: vec![],
                 root_id: registrar.root().to_byte_array(),
                 network: ChainNet::BitcoinRegtest,
                 electrum: "127.0.0.1:1".into(),

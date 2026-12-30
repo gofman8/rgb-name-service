@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::stack::{PASSWORD, USER, wait};
 use crate::test_dns::{DOMAINS, TestDns};
 use crate::test_service::{Buyer, World};
-use crate::{DnsProxy, program};
+use crate::{DnsProxy, DnsReply, program};
 
 const TIME_LIMIT: Duration = Duration::from_secs(60);
 
@@ -86,10 +86,10 @@ impl NameZone {
         });
     }
 
-    /// A new wallet of the program with bitcoin, which sends its records to the nameserver.
+    /// A new wallet of the program with bitcoin. It sends its records to the nameserver and knows the domain.
     pub fn wallet(&self, world: &World, name: &str) -> Buyer {
         let buyer = Buyer { folder: world.folder.path().join(name), electrum: world.stack.electrs().to_owned() };
-        let nameserver = ["--nameserver".to_owned(), self.nameserver.to_string()];
+        let nameserver = ["--nameserver", &self.nameserver.to_string(), "--domain", self.domain].map(str::to_owned);
         buyer.ok(&[vec!["create".to_owned()], world.settings(), nameserver.to_vec()].concat());
         buyer.fund(&world.stack);
         buyer
@@ -131,6 +131,21 @@ impl NameZone {
         let (server, anchor) = (self.recursive.address().to_string(), self.dns.anchor.to_string());
         let first = [command, &self.name(name), "--server", &server, "--anchor", &anchor];
         program::run(&[&first, more].concat())
+    }
+
+    /// The same for a payer who names no DNS server.
+    pub fn ask_no_dns(&self, command: &str, name: &str, more: &[&str]) -> Result<String, String> {
+        program::run(&[&[command, &self.name(name)], more].concat())
+    }
+
+    /// The recursive server ends each connection without an answer from now on, and its count starts again.
+    pub fn break_dns(&self) {
+        self.recursive.change(|_, _| DnsReply::Cut(vec![]));
+    }
+
+    /// The questions to the recursive server since then.
+    pub fn questions(&self) -> usize {
+        self.recursive.count().1
     }
 }
 

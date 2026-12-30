@@ -144,7 +144,7 @@ This design uses the words of DNS where the roles are close. The table names eac
 | Mirror | Copies a nameserver, and gives the same answers and proofs | A secondary nameserver | A wallet does not have to trust it either |
 | Owner | Holds the name as a token on a Bitcoin output of its own | The registrant, who holds a domain through an account at the registrar | The owner moves or sells the name without the registrar. If the key is lost, no support desk can help |
 | Owner's wallet | Signs the record of the name | The DNS editor on the web page of the registrar or of the DNS host | The record carries the signature of the owner, and neither the registrar nor a nameserver can change it |
-| Payer's wallet | Looks up the name, checks it and pays | The resolver, and the browser that asks it | In the light mode it trusts DNSSEC, as in normal DNS. In the full mode it checks the log, the token and the signature of the owner |
+| Payer's wallet | Looks up the name, checks it and pays | The resolver, and the browser that asks it | In the light mode it trusts DNSSEC, as in normal DNS. In the full mode it checks the log, the token and the signature of the owner, and needs no DNS |
 | Record | A `bitcoin:` URI with an invoice, in a TXT record | An A, CNAME or MX record | It says where money goes, not where a server is. It ends with its invoice, so the wallet renews it |
 | Term and grace period | Counted in blocks; the rules fix what happens after the end | The registration period, and the days after it in which only the old owner can renew | Every wallet computes the same end from the log. Nobody can end a name earlier once its line is final |
 

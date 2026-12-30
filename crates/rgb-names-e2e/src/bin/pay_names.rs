@@ -23,6 +23,9 @@ struct Scenario {
     payer: Buyer,
 }
 
+/// How a payer asks for a name.
+type Ask = fn(&NameZone, &str, &str, &[&str]) -> Result<String, String>;
+
 /// The settled units of the asset. A wallet does not know the asset before the first payment.
 fn units(wallet: &Buyer, asset: &str) -> u64 {
     if wallet.ok(&["assets"]).lines().any(|line| line.starts_with(asset)) { wallet.units(asset).0 } else { 0 }
@@ -30,13 +33,13 @@ fn units(wallet: &Buyer, asset: &str) -> u64 {
 
 impl Scenario {
     /// Pays the name and reports what arrived. Gives what the program printed.
-    fn paid(&mut self, case: &str, name: &str, amount: u64, mode: &[&str]) -> String {
+    fn paid(&mut self, (id, case): (&str, &str), ask: Ask, name: &str, amount: u64, mode: &[&str]) -> String {
         let Scenario { world, zone, shop, payer } = self;
         let (asset, amount_text) = (world.asset.clone(), amount.to_string());
         let payer_folder = payer.folder.to_str().expect("a path in UTF-8");
         let payment = ["--asset", &asset, "--amount", &amount_text, "--wallet", payer_folder, "--fee-rate", "2"];
         let before = units(shop, &asset);
-        let printed = zone.ask("pay", name, &[&payment, mode].concat()).expect("a payment");
+        let printed = ask(zone, "pay", name, &[&payment, mode].concat()).expect("a payment");
         let txid: Txid = field(&printed, "transaction").and_then(|text| text.parse().ok()).expect("a transaction");
         // nothing is in the network before the receiver has accepted the transfer
         assert!(!world.stack.mempool().contains(&txid));
@@ -53,7 +56,7 @@ impl Scenario {
             zone.name(name)
         );
         let found = (sent, of, world.stack.confirmations(&txid), after);
-        equal("RUN-11", case, found, (&*amount_text, &*asset, 1, before + amount), fact);
+        equal(id, case, found, (&*amount_text, &*asset, 1, before + amount), fact);
         printed
     }
 }
@@ -72,10 +75,10 @@ fn main() {
     let [free, record] = [&*alias, LABEL].map(|name| zone.record(&shop, name).1);
     let mut s = Scenario { world, zone, shop, payer };
 
-    let printed = s.paid("paid-free-name", &alias, 6, &[]);
+    let printed = s.paid(("RUN-11", "paid-free-name"), NameZone::ask, &alias, 6, &[]);
     assert_eq!([field(&printed, "mode"), field(&printed, "URI")], [Some("light"), Some(uri(&free))]);
 
-    let printed = s.paid("paid-after-dns-check", LABEL, 3, &["--light"]);
+    let printed = s.paid(("RUN-11", "paid-after-dns-check"), NameZone::ask, LABEL, 3, &["--light"]);
     assert_eq!([field(&printed, "mode"), field(&printed, "URI")], [Some("light"), Some(uri(&record))]);
 
     // the payer has the root ID in a local file, and an own node
@@ -85,7 +88,7 @@ fn main() {
     fs::write(&login, format!("{USER}:{PASSWORD}")).expect("a file");
     let node = s.world.stack.core_url().to_owned();
     let mode = ["--full", &file, "--core", &node, "--core-login", &login];
-    let printed = s.paid("paid-after-full-check", LABEL, 5, &mode);
+    let printed = s.paid(("RUN-11", "paid-after-full-check"), NameZone::ask, LABEL, 5, &mode);
     assert_eq!([field(&printed, "mode"), field(&printed, "URI")], [Some("full"), Some(uri(&record))]);
     assert!(field(&printed, "trust").is_some_and(|trust| trust.starts_with("only your own node")), "{printed}");
 
@@ -126,9 +129,19 @@ fn main() {
     equal("REQ-132", "payer-waits-for-the-own-depth", found, [true, false, true], fact);
 
     // without an argument the root, the nameservers and the node of the wallet count
-    let printed = s.paid("second-payment-on-same-record", LABEL, 4, &[]);
+    let printed = s.paid(("RUN-11", "second-payment-on-same-record"), NameZone::ask, LABEL, 4, &[]);
     assert!(field(&printed, "mode").is_some_and(|mode| mode.starts_with("full, with the root of the wallet")));
     assert_eq!(field(&printed, "URI"), Some(uri(&record)));
     let texts = s.zone.proof(LABEL).texts;
     assert!(texts.contains(&record.encode()), "{texts:?}");
+
+    // the DNS of the domain gives no answer any more, which stops only a payer who asks it
+    s.zone.break_dns();
+    let error = s.zone.ask("resolve", LABEL, &[&["--network", "regtest"], &mode[..]].concat()).expect_err("no answer");
+    assert!(error.contains("DNS server") && s.zone.questions() > 0, "{error}");
+    s.zone.break_dns();
+    let printed = s.paid(("REQ-140", "paid-while-the-dns-is-broken"), NameZone::ask_no_dns, LABEL, 2, &[]);
+    let mode = field(&printed, "mode").unwrap_or_default();
+    assert!(mode.starts_with("full without the DNS, with the root of the wallet"), "{printed}");
+    assert_eq!((field(&printed, "URI"), s.zone.questions()), (Some(uri(&record)), 0));
 }

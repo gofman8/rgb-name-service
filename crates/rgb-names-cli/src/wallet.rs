@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bitcoin::{BlockHash, Txid};
 use clap::{Args, Subcommand};
+use rgb_names::input::read_domain;
 use rgb_names::offer::Currency;
 use rgb_names::root::ChainNet;
 use rgb_names_chain::Limits;
@@ -247,6 +248,10 @@ struct NewWallet {
     /// records only; repeat it for each nameserver. A payment to a registrar needs the logs from two nameservers
     #[arg(long = "nameserver", value_name = "URL|FOLDER")]
     nameservers: Vec<String>,
+    /// Domain whose names are from this registrar, so that a payment to them needs no DNS server; repeat it for each
+    /// domain. Take it from the registrar, as the root
+    #[arg(long = "domain", value_name = "DOMAIN", value_parser = read_domain)]
+    domains: Vec<String>,
     /// Confirmations that an entry of the log needs before it counts for you. Without it 6, and on regtest the smallest
     /// number of the root
     #[arg(long, value_name = "NUMBER", value_parser = clap::value_parser!(u8).range(1..))]
@@ -267,6 +272,7 @@ impl NewWallet {
             chains: self.chains.into_iter().collect(),
             rgb_proxy: self.rgb_proxy,
             nameservers: self.nameservers.iter().map(|text| nameservers::address(text)).collect::<Result<_, _>>()?,
+            domains: self.domains,
             confirmation_depth: self.confirmations,
         };
         Ok((self.folder, settings))

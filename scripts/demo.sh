@@ -370,11 +370,11 @@ later 'The terms are on their way into the log. Both signers have signed them, a
   'cat registrar/output' 'is in the network'
 
 title '3. Anna and Ben buy names'
-step 'Anna, Ben and Carla each make a wallet. It knows the root, and so it can check what the registrar says.' \
+step 'Anna, Ben and Carla each make a wallet. It knows the root and its domain, and so it can check a name itself.' \
   'for person in anna ben carla; do
   rgb-names wallet create --wallet "$person" --network regtest --root-id "$ROOT_ID" --electrum "$ELECTRUM" \
     --core "$NODE" --core-login login --registrar "http://$REGISTRAR" --rgb-proxy "$RGB_PROXY" \
-    --nameserver "http://$NAMESERVER_1" --nameserver "http://$NAMESERVER_2"
+    --nameserver "http://$NAMESERVER_1" --nameserver "http://$NAMESERVER_2" --domain names.example
 done' 'created the wallet in carla'
 step 'Each wallet gets five coins of 60000 satoshis.' \
   'for person in anna ben carla; do
@@ -430,9 +430,9 @@ step 'Anna publishes the name with an invoice of the own wallet.' \
   'rgb-names wallet record publish bakery --wallet anna' 'published the record'
 later 'Everybody finds this invoice now with a DNS server. This needs no wallet.' \
   'rgb-names resolve bakery@names.example --network regtest --server "$DNS" --anchor "$DNS_ROOT"' 'invoice: '
-step 'Carla pays 10 test dollars to the name. The wallet first checks in the log that Anna holds the name.' \
-  'rgb-names pay bakery@names.example --asset "$ASSET" --amount 10 --fee-rate 2 --wallet carla \
-  --server "$DNS" --anchor "$DNS_ROOT"' 'the payment is on its way'
+step 'Carla pays 10 test dollars to the name. The wallet checks in the log who holds the name, and asks no DNS.' \
+  'rgb-names pay bakery@names.example --asset "$ASSET" --amount 10 --fee-rate 2 --wallet carla' \
+  'the payment is on its way'
 arrive() {
   later 'The wallet of Anna accepts the payment.' 'rgb-names wallet advance --wallet anna' 'the incoming transfer'
   later 'Then the wallet of Carla sends it to the Bitcoin network.' 'rgb-names wallet advance --wallet carla' \
@@ -467,8 +467,8 @@ step 'The program of the registrar and both signers stop.' \
   'kill "$REGISTRAR_PROCESS" "$SIGNER_1_PROCESS" "$SIGNER_2_PROCESS"'
 wait "$REGISTRAR_PROCESS" "$SIGNER_1_PROCESS" "$SIGNER_2_PROCESS" 2>/dev/null || true
 step 'Carla pays the bakery again. Nobody needs the registrar for this.' \
-  'rgb-names pay bakery@names.example --asset "$ASSET" --amount 10 --fee-rate 2 --wallet carla \
-  --server "$DNS" --anchor "$DNS_ROOT"' 'the payment is on its way'
+  'rgb-names pay bakery@names.example --asset "$ASSET" --amount 10 --fee-rate 2 --wallet carla' \
+  'the payment is on its way'
 arrive 60 80
 balance="$(sed -n 's/.*settled \([0-9]*\),.*/\1/p' result)"
 step 'Anna sells the bakery to Ben for 20000 satoshis. The wallet of Anna writes a file with the name and the price.' \
@@ -505,7 +505,7 @@ step 'Everybody can check this file, for example a judge. It shows what the regi
   'entry: stands in the log'
 
 title '8. A name ends'
-later 'The full check of a name shows its last block.' \
+later 'The full check of a name shows its last block. With a DNS server it also compares the invoice in the DNS.' \
   'rgb-names resolve bakery@names.example --network regtest --server "$DNS" --anchor "$DNS_ROOT" \
   --root-id "$ROOT_ID" --nameserver "http://$NAMESERVER_1" --nameserver "http://$NAMESERVER_2" \
   --core "$NODE" --core-login login | tee answer' 'end of the name: block'
@@ -513,8 +513,8 @@ step 'The demo makes the blocks until then, and one more.' \
   'END="$(sed -n "s/^end of the name: block \([0-9]*\);.*/\1/p" answer)"
 mine "$((END + 1 - $(bitcoin-cli getblockcount)))"'
 refused 'Nobody can pay the name by mistake any more.' \
-  'rgb-names pay bakery@names.example --asset "$ASSET" --amount 10 --fee-rate 2 --wallet carla \
-  --server "$DNS" --anchor "$DNS_ROOT"' 'the term of the name has ended'
+  'rgb-names pay bakery@names.example --asset "$ASSET" --amount 10 --fee-rate 2 --wallet carla' \
+  'the term of the name has ended'
 step 'Ben sees it too. In the next 8 blocks only a renewal can save the name, and then everybody can buy it.' \
   'rgb-names wallet status --wallet ben' 'bakery: ended, '
 

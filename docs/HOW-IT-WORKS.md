@@ -133,7 +133,7 @@ sequenceDiagram
     participant B as Bitcoin
     participant D as names.example<br/>(DNS and web)
 
-    Note over C,D: Start: Carla knows the name. The wallet knows the ID of the log (root ID),<br/>which came from the registrar and not from the DNS
+    Note over C,D: Start: Carla knows the name. The wallet knows the ID of the log (root ID) and its domain,<br/>which came from the registrar and not from the DNS
 
     opt the wallet knows no nameserver
         C->>D: GET /.well-known/rgb-names.json
@@ -154,16 +154,18 @@ sequenceDiagram
     B-->>C: unspent
     C->>C: 5 Token: its history starts in the log<br/>and ends at this unspent output<br/>6 Record: the key of this output<br/>has signed the invoice
 
-    Note over C,D: Does the DNS give the same invoice?
-    C->>D: TXT bakery.user._bitcoin-payment.names.example?
-    D-->>C: "bitcoin:?rgb=…" with DNSSEC
-    C->>C: compare two texts: the signed invoice<br/>and the invoice from the DNS.<br/>Not the same: STOP
+    opt Carla names a DNS server (--server)
+        C->>D: TXT bakery.user._bitcoin-payment.names.example?
+        D-->>C: "bitcoin:?rgb=…" with DNSSEC
+        C->>C: compare two texts: the signed invoice<br/>and the invoice from the DNS.<br/>Not the same: STOP
+    end
 
     Note over C,D: End: all good, go on with diagram 4. If one check fails, nobody is paid
 ```
 
 - **The checks form a chain.** The log names a token (4). The history of this token ends at one Bitcoin output (5). The key of this output has signed the invoice (6). So the invoice comes from the owner, no matter who has delivered it.
-- **The last step compares two texts, letter by letter.** Both are an invoice of the form `bitcoin:?rgb=…`. One is the invoice that Anna has signed (6), the other one stands in the DNS for wallets that know only BIP 353. They have to be the same, because a nameserver has copied the signed invoice into the DNS (diagram 2). If they differ, the wallet pays neither of the two. The DNS can be up to five minutes behind, somebody can have changed it, or the domain belongs to another registrar than the one that the wallet knows.
+- **This needs no DNS.** If Carla names a DNS server too, the wallet also compares two texts, letter by letter. Both are an invoice of the form `bitcoin:?rgb=…`. One is the invoice that Anna has signed (6), the other one stands in the DNS for wallets that know only BIP 353. A nameserver has copied it there (diagram 2), so they have to be the same. If they differ, the wallet pays neither of the two. The DNS can be up to five minutes behind, somebody can have changed it, or the domain belongs to another registrar than the one that the wallet knows.
+- **The domain says which registrar Carla means**, because another registrar can have sold a `bakery` too. So without a DNS server the wallet pays only names of a domain that Carla has given it together with the ID of the log.
 - **From the domain the wallet takes only an address.** The ID of the log has to come from somewhere else, because the owner of the domain could name another log.
 - **`--light` leaves out all but the question to the DNS.** Then Carla trusts the owner of the domain. Every wallet that knows only BIP 353 does the same.
 
@@ -172,9 +174,9 @@ sequenceDiagram
 | A nameserver shows an own invoice | Check 6: the signature is not from the key of the output |
 | A nameserver shows the former owner after a sale | Check 5: the output of the former owner is spent |
 | A nameserver invents a move of the token | Check 5: each move needs a Bitcoin transaction with enough confirmations, and RGB has to accept it |
-| The owner of the domain puts an own invoice into the DNS | The comparison: it is not the invoice that the owner of the name has signed |
+| The owner of the domain puts an own invoice into the DNS | The wallet pays only the signed invoice. If it asks the DNS, the comparison stops the payment |
 
-Two things remain possible. A nameserver can show an older invoice of the same owner that is still good. And nobody is paid if no nameserver gives good proofs, or if the DNS is silent or gives another invoice. So the owner of the domain can stop a payment, but cannot lead it to somebody else.
+Two things remain possible. A nameserver can show an older invoice of the same owner that is still good. And nobody is paid if no nameserver gives good proofs. For a payer who asks the DNS, the owner of the domain can stop a payment too, but cannot lead it to somebody else.
 
 ## 4. Carla pays Anna
 
@@ -296,5 +298,5 @@ sequenceDiagram
 | Can somebody pay and get no name? | Not in the diagrams 1 and 6, where the name and the money move in one transaction. In diagram 5 the registrar can break its word |
 | Can the registrar take a name back? | No. It can refuse a sale or a renewal, and it sets its prices |
 | Can a nameserver cheat a payer? | Not with the full check. It can be silent, or show an older invoice of the same owner that is still good |
-| What does the domain decide? | Where to ask. It can also stop a payment, but not lead it to somebody else. With `--light` a payer trusts it for the whole answer |
+| What does the owner of the domain decide? | Nothing, if the wallet knows a nameserver and asks no DNS. With `--server` this owner can stop a payment, but not lead it to somebody else. With `--light` a payer trusts this owner for the whole answer |
 | What if the registrar stops? | The diagrams 2, 3, 4 and 6 work without it, until the paid term ends |

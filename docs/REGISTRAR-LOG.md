@@ -120,6 +120,8 @@ In the **full mode** it has the root ID in a local file and trusts neither the d
 5. **Token.** The history of the token leads to an unspent output with enough confirmations.
 6. **Record.** The owner of this output signed the payment instructions, and they are valid now.
 
+This needs no DNS. If Carla names a DNS server too, the program compares the invoice in the DNS with the signed one, and pays neither if they differ. Without a DNS server only Carla can say that the domain belongs to this root, because another registrar can have sold a `bakery` too. So the wallet keeps the domain beside the root ID.
+
 A copy of the log can come from anybody. It can be too short, and then the program has to notice it. So it asks Bitcoin if the last log coin of the copy is still unspent when the answer depends on it. If a check cannot be made, the answer is "unknown" or "not proven", and nobody is paid.
 
 ## 7. What the registrar can and cannot do

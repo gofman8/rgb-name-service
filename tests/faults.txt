@@ -227,8 +227,17 @@ area: resolver
 case: REQ-126 wrong-dns-record-detected
 check: cargo test --locked -p rgb-names-resolver --test full -- --nocapture --exact a_right_answer_and_a_wrong_record_in_the_zone
 file: crates/rgb-names-resolver/src/full.rs
--        if *signed != answer.uri {
-+        if signed.is_empty() {
+-            Some(Answer { uri: dns, cache_until, .. }) if *uri != dns => {
++            Some(Answer { uri: dns, cache_until, .. }) if uri.is_empty() => {
+
+# Without the DNS the wallet takes a name of another registrar for one of its own.
+[root-of-the-wallet-for-every-domain]
+area: resolver
+case: REQ-140 root-of-the-wallet-only-for-its-domain
+check: cargo test --locked -p rgb-names-cli --test resolve -- --nocapture --exact a_payer_takes_the_root_and_the_source_from_the_wallet
+file: crates/rgb-names-cli/src/resolve.rs
+-            Name::Label(_) if self.server.is_none() && !is_own => return Err(other_domain(&input).into()),
++            Name::Label(_) if self.server.is_none() && settings.domains.is_empty() => return Err(other_domain(&input).into()),
 
 # The wallet pays for a name while its source of Bitcoin data is old.
 [payment-with-an-unknown-answer]

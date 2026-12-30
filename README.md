@@ -30,7 +30,7 @@ sequenceDiagram
     A->>N: signed invoice
     N->>B: check log<br/>and token
     C->>N: bakery@names.example?
-    N-->>C: invoice over DNS,<br/>log and token
+    N-->>C: signed invoice,<br/>log and token
     C->>B: check log and token
     C->>A: pay the invoice
 ```

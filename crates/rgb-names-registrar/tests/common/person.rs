@@ -47,6 +47,7 @@ impl Person {
             chains: BTreeMap::new(),
             rgb_proxy: None,
             nameservers,
+            domains: vec![],
             confirmation_depth: None,
         };
         let person = Person { folder, electrum };

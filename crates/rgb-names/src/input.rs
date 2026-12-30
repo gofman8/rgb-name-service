@@ -78,6 +78,11 @@ fn is_domain(domain: &str) -> bool {
     })
 }
 
+/// Reads a domain alone and gives it in lower case.
+pub fn read_domain(text: &str) -> Result<String, InputError> {
+    read(&format!("a@{text}")).map(|input| input.domain)
+}
+
 pub fn read(text: &str) -> Result<Input, InputError> {
     let (name, domain) = text.strip_prefix('₿').unwrap_or(text).split_once('@').ok_or(InputError::Form)?;
     let name = read_name(name)?;

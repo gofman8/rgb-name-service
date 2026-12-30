@@ -20,7 +20,7 @@ pub struct Pay {
     query: Query,
     /// Check only the signatures of the DNS, and not who holds the name. Without it a readable name is checked with the
     /// root, the nameservers and the source of the wallet, if no argument names others
-    #[arg(long, conflicts_with = "full_mode")]
+    #[arg(long, requires = "server", conflicts_with = "full_mode")]
     light: bool,
     #[command(flatten)]
     folder: Folder,
@@ -40,7 +40,7 @@ impl Pay {
         query.check_name()?;
         // the wallet is free for its other work while the servers answer
         let settings = folder.open()?.settings().clone();
-        let query = if light { query } else { query.with_wallet(&settings, folder.path().join(LOGS)) };
+        let query = if light { query } else { query.with_wallet(&settings, folder.path().join(LOGS))? };
         let invoice = query.answer(settings.network)?.invoice;
         if matches!(invoice.amount, Some(InvoiceState::Data(_))) {
             return Err("the invoice is for an asset that exists once and not for an amount".into());

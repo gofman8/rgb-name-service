@@ -1,5 +1,5 @@
-//! The full mode: the user has the root ID, gets the logs and the proof of the name from nameservers, checks them with
-//! an own source of Bitcoin data and compares the record that counts with the answer of the DNS.
+//! The full mode: the user has the root ID, gets the logs and the proof of the name from nameservers and checks them
+//! with an own source of Bitcoin data. If the user asks the DNS too, its answer has to be the record that counts.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
@@ -179,7 +179,7 @@ impl Domains {
         let mut domains = BTreeMap::new();
         for (text, entry) in form.domains {
             // the domain of a name goes through the same rules
-            let Ok(Input { domain, .. }) = input::read(&format!("a@{text}")) else {
+            let Ok(domain) = input::read_domain(&text) else {
                 return Err(FileError::Domain(text));
             };
             let root = entry.root.map(|id| <[u8; 32]>::from_hex(&id)).transpose();
@@ -219,7 +219,7 @@ impl Checked {
     }
 }
 
-/// The payment instruction that the DNS and the holder of the name give.
+/// The payment instruction of the holder of the name. The DNS gives the same one, if the user asked it.
 #[derive(Clone, Debug)]
 pub struct FullAnswer {
     /// `cache_until` also ends with the record and its delegation.
@@ -240,8 +240,8 @@ pub fn live_until(selected: &Selected) -> u64 {
 /// The full mode for the roots that one user knows.
 #[derive(Clone, Debug)]
 pub struct Full {
-    resolver: Resolver,
     domains: Domains,
+    dns: Option<Resolver>,
     client: Client,
     logs: Option<PathBuf>,
     /// The confirmation depth that the user wants.
@@ -256,8 +256,13 @@ struct Given {
 }
 
 impl Full {
-    pub fn new(resolver: Resolver, domains: Domains) -> Self {
-        Full { resolver, domains, client: Client::default().answers_in(ANSWER_LIMIT), logs: None, depth: None }
+    pub fn new(domains: Domains) -> Self {
+        Full { domains, dns: None, client: Client::default().answers_in(ANSWER_LIMIT), logs: None, depth: None }
+    }
+
+    /// Also asks the DNS, and gives no answer if it has another payment instruction than the holder of the name.
+    pub fn with_dns(self, resolver: Resolver) -> Self {
+        Full { dns: Some(resolver), ..self }
     }
 
     /// Uses this client for the questions to a nameserver.
@@ -275,8 +280,8 @@ impl Full {
         Full { logs: Some(folder), ..self }
     }
 
-    /// Reads `name@domain` as [`Resolver::resolve`] does. Then it checks the name with the data of the nameservers, and
-    /// the answer of the DNS has to be the URI of the record that counts.
+    /// Reads `name@domain` as [`Resolver::resolve`] does. Then it checks the name with the data of the nameservers. If
+    /// it asks the DNS, the answer has to be the URI of the record that counts.
     ///
     /// A readable name needs a root ID and a source. A free name needs neither.
     pub fn resolve(
@@ -292,18 +297,20 @@ impl Full {
             Name::Alias(_) => self.free(&input, network, &clock)?,
             Name::Label(_) => self.readable(&input, network, source, &clock)?,
         };
-        let mut answer = self.resolver.answer(input, network, &clock)?;
-        // the DNS can take longer than the rest of the time of an invoice
+        let dns = self.dns.as_ref().map(|resolver| resolver.answer(input.clone(), network, &clock)).transpose()?;
+        // the servers can take longer than the rest of the time of an invoice
         let end = live_until(checked.selected());
         if clock() >= end {
             return Err(FullError::Ended);
         }
-        let signed = &checked.selected().uri;
-        if *signed != answer.uri {
-            let (dns, signed) = (answer.uri, signed.clone());
-            return Err(FullError::OtherUri { dns, signed, ask_again: answer.cache_until });
-        }
-        answer.cache_until = answer.cache_until.min(end);
+        let Selected { uri, invoice, .. } = checked.selected();
+        let answer = match dns {
+            Some(Answer { uri: dns, cache_until, .. }) if *uri != dns => {
+                return Err(FullError::OtherUri { dns, signed: uri.clone(), ask_again: cache_until });
+            }
+            Some(dns) => Answer { cache_until: dns.cache_until.min(end), ..dns },
+            None => Answer { input, uri: uri.clone(), invoice: invoice.clone(), cache_until: end, proof: None },
+        };
         Ok(FullAnswer { answer, root, checked, faults })
     }
 

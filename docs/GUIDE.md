@@ -346,13 +346,13 @@ A mirror is a nameserver that copies another one. The other one must have `"list
 
 ## Buy a name
 
-Each person has a wallet, which is a folder. It knows the root, the shop and two nameservers. With your own wallet you run this command once and write your folder in the place of `"$person"`.
+Each person has a wallet, which is a folder. It knows the root, the shop, its domain and two nameservers. With your own wallet you run this command once and write your folder in the place of `"$person"`.
 
 ```sh
 for person in anna ben carla; do
   rgb-names wallet create --wallet "$person" --network regtest --root-id "$ROOT_ID" --electrum "$ELECTRUM" \
     --core "$NODE" --core-login login --registrar "http://$REGISTRAR" --rgb-proxy "$RGB_PROXY" \
-    --nameserver "http://$NAMESERVER_1" --nameserver "http://$NAMESERVER_2"
+    --nameserver "http://$NAMESERVER_1" --nameserver "http://$NAMESERVER_2" --domain names.example
 done
 ```
 
@@ -491,8 +491,7 @@ rgb-names wallet record publish "$FREE_NAME" --wallet anna
 Carla pays with the name, the asset and the amount. The amount counts in the smallest unit of the asset.
 
 ```sh
-rgb-names pay bakery@names.example --asset "$ASSET" --amount 10 --fee-rate 2 --wallet carla \
-  --server "$DNS" --anchor "$DNS_ROOT"
+rgb-names pay bakery@names.example --asset "$ASSET" --amount 10 --fee-rate 2 --wallet carla
 ```
 
 **Start this command only once for each payment.** Each start pays again.
@@ -510,16 +509,21 @@ If your wallet says `nothing is paid yet`, it had no small coin for the rest of 
 | | Light check | Full check |
 | --- | --- | --- |
 | When | `rgb-names resolve`, or `rgb-names pay` with `--light` | `rgb-names pay` with the root of your wallet, or both commands with `--root-id` or `--full` |
-| It checks | The signatures of the DNS | Also the log: who holds the name, until when, and that this holder has signed the invoice |
+| It checks | The signatures of the DNS | The log: who holds the name, until when, and that this holder has signed the invoice |
+| It asks the DNS | Always. `--server` names the DNS server | Only if you name one with `--server` |
 | You trust | The owner of the domain, who can show any invoice | Only your own Bitcoin node |
 
-For a name of another registrar the program needs its root and its nameservers. They can stand in a file, which `--full` names:
+The full check needs no DNS, because it finds out itself which invoice the holder has signed. With `--server` and `--anchor`, as in the question to the DNS above, it also compares this invoice with the one in the DNS, and pays neither if they differ. This shows a wrong DNS, but then the owner of the domain can also stop your payment.
+
+**The domain says which registrar you mean**, because another registrar can have sold a `bakery` too. So without a DNS server your wallet pays only names of the domains that you gave it with `--domain`. For a name of another registrar the program needs its root and its nameservers. They can stand in a file, which `--full` names:
 
 ```json
 { "domains": { "names.example": { "root": "<64 digits>", "nameservers": ["https://nameserver.example"] } } }
 ```
 
-Take the root from the registrar, and not from the DNS or from a nameserver. On the internet leave `--anchor` out, and the key of the public DNS counts. The full check of a name needs an own Bitcoin node with `--core` and `--core-login`, or an Electrum server that you trust with `--electrum` and `--trust-electrum`.
+Take the root and the domain from the registrar, and not from the DNS or from a nameserver. On the internet leave `--anchor` out, and the key of the public DNS counts. The full check of a name needs an own Bitcoin node with `--core` and `--core-login`, or an Electrum server that you trust with `--electrum` and `--trust-electrum`.
+
+A free name needs neither a root nor a node. The name itself is the public key, and with it the program checks the signature of the invoice.
 
 ## Renew a name
 
@@ -928,6 +932,7 @@ An address in the next table is one IPv4 address, or one IPv6 network.
 | `--registrar` | The address of the shop. Without it the wallet cannot buy or renew |
 | `--rgb-proxy` | The mailbox for assets. Without it the wallet cannot send or get one |
 | `--nameserver` | A nameserver. Repeat it for each one. A purchase needs two |
+| `--domain` | A domain whose names are from this registrar. Repeat it for each one. The wallet pays such a name without a DNS server |
 | `--chain` | A server of another chain, for an asset that is locked there |
 | `--confirmations` | A line of the log counts for this wallet after so many blocks. Without it 6, and on a test chain the smallest number of the rules. `rgb-names resolve`, `rgb-names pay` and `rgb-names wallet payment check` take it too |
 | `--seed` | A file with 12 words. Without it `wallet create` makes new ones |

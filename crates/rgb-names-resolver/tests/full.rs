@@ -81,9 +81,7 @@ impl Payer {
     }
 
     fn full(&self, root: [u8; 32], nameservers: &[&TestNameserver]) -> Full {
-        let addresses = nameservers.iter().map(|nameserver| nameserver.address.parse().unwrap()).collect();
-        Full::new(self.resolver(), Domains::One(Entry { root: Some(root), nameservers: addresses }))
-            .with_client(Client::new(Duration::from_secs(5)))
+        without_dns(root, nameservers).with_dns(self.resolver())
     }
 
     fn ask(&self, full: &Full, name: &str, chain: &TestChain) -> Result<FullAnswer, FullError> {
@@ -103,6 +101,12 @@ impl Payer {
         };
         full.resolve(name, false, NETWORK, Some(&open), clock)
     }
+}
+
+/// The full mode of a payer who names no DNS server.
+fn without_dns(root: [u8; 32], nameservers: &[&TestNameserver]) -> Full {
+    let nameservers = nameservers.iter().map(|nameserver| nameserver.address.parse().unwrap()).collect();
+    Full::new(Domains::One(Entry { root: Some(root), nameservers })).with_client(Client::new(Duration::from_secs(5)))
 }
 
 /// The holder of a readable name, as `transaction:output`.
@@ -166,6 +170,36 @@ fn a_right_answer_and_a_wrong_record_in_the_zone() {
 }
 
 #[test]
+fn a_payer_who_asks_no_dns() {
+    let mut name = alice(21);
+    let before = nameserver(&name);
+    name.move_to(Owner::new(22));
+    let (good, stranger) = (nameserver(&name), TestNameserver::new(name.registrar.log_files(), MAX_PART));
+    let own_invoice = name.statement(9, Body::Record { uri: marked_uri("stranger", None) });
+    stranger.set_proof(&Proof { texts: vec![Owner::new(31).sign(own_invoice).encode()], ..name.proof() });
+    let (root, uri, chain) = (root_of(&name), uri_of(&name), &name.registrar.chain);
+    let payer = Payer::new(ALICE, &marked_uri("other", None));
+    let ask = |nameserver| payer.ask(&without_dns(root, &[nameserver]), ALICE, chain);
+
+    // the zone has another invoice or none, which only a payer who asks the DNS sees
+    assert!(matches!(payer.ask(&payer.full(root, &[&good]), ALICE, chain), Err(FullError::OtherUri { .. })));
+    payer.zone.queries();
+    let beside_false = ask(&good).unwrap();
+    payer.zone.remove(ALICE);
+    let beside_none = ask(&good).unwrap();
+    let (answers, asked) = ([&beside_false, &beside_none].map(|found| found.answer.uri.clone()), payer.zone.queries());
+    let fact = format!("twice the URI that {} signed, and {} questions to the DNS", holder(&beside_none), asked.len());
+    equal("REQ-140", "full-check-without-the-dns", (answers, asked), ([uri.clone(), uri], vec![]), fact);
+    assert_eq!((beside_none.answer.proof, holder(&beside_false)), (None, name.token.coin.to_string()));
+
+    // the nameserver has an invoice that somebody else signed, or the log and the proof of the former holder
+    let refusal = ask(&stranger);
+    assert!(matches!(&refusal, Err(FullError::Refused { refusal, .. }) if refusal.check == check::RECORD));
+    refused("REQ-140", "false-nameserver-refused-without-the-dns", refusal, "no record");
+    assert_eq!(word(&ask(&before).unwrap_err()), "not proven");
+}
+
+#[test]
 fn the_local_file_says_which_root_counts() {
     let name = alice(21);
     let (nameserver, uri) = (nameserver(&name), uri_of(&name));
@@ -177,7 +211,7 @@ fn the_local_file_says_which_root_counts() {
     let without_root = json!({ "nameservers": [nameserver.address] });
     let domains = json!({ "domains": { "names.example": entry, "free.example": without_root } });
     fs::write(&file, domains.to_string()).unwrap();
-    let full = Full::new(payer.resolver(), Domains::read(&file).unwrap());
+    let full = Full::new(Domains::read(&file).unwrap()).with_dns(payer.resolver());
     let ask = |name: &str, chain| payer.ask(&full, name, chain);
 
     let found = ask(ALICE, &name.registrar.chain).unwrap();
@@ -371,7 +405,7 @@ fn nameservers_without_an_answer() {
     let ask = |addresses: &[&str]| {
         let nameservers = addresses.iter().map(|address| address.parse::<Address>().unwrap()).collect();
         let entry = Entry { root: Some(root_of(&name)), nameservers };
-        let full = Full::new(payer.resolver(), Domains::One(entry));
+        let full = Full::new(Domains::One(entry)).with_dns(payer.resolver());
         payer.ask(&full.with_client(Client::new(Duration::from_millis(300))), ALICE, chain)
     };
     let error = ask(&[&addresses[0], &addresses[1]]).unwrap_err();
@@ -467,8 +501,12 @@ fn a_free_name_asks_nobody_for_bitcoin_or_rgb_data() {
     equal("REQ-128", "no-bitcoin-or-rgb-request", (opened, requests), expected, fact);
     // it also needs neither of them
     let without_root = Domains::One(Entry { root: None, nameservers: vec![served.address.parse().unwrap()] });
-    let full = Full::new(payer.resolver(), without_root);
-    assert_eq!(full.resolve(&free_at, false, NETWORK, None, || NOW).unwrap().answer.uri, uri);
+    let alone = Full::new(without_root);
+    let ask = |full: &Full| full.resolve(&free_at, false, NETWORK, None, || NOW).unwrap().answer.uri;
+    assert_eq!(ask(&alone.clone().with_dns(payer.resolver())), uri);
+    payer.zone.queries();
+    let fact = "without a DNS server and a root the nameserver gives the URI that the name key signed";
+    equal("REQ-140", "free-name-without-the-dns", (ask(&alone), payer.zone.queries()), (uri, vec![]), fact);
 }
 
 #[test]
@@ -486,6 +524,9 @@ fn wrong_answers_for_a_free_name() {
     let good = name.proof(&[name.record(1, NOW + 1_000, &dns)]);
     let json = |proof: &Proof| proof.to_json().unwrap().into_bytes();
     assert_eq!(run(json(&good), NOW).unwrap().answer.cache_until, NOW + 300);
+    // without the DNS the record alone says how long the answer counts
+    let alone = payer.ask(&without_dns([1; 32], &[&served]), &at, &chain).unwrap();
+    assert_eq!(alone.answer.cache_until, NOW + 1_000);
     // a proof with another root or another name counts as no proof
     let other = FreeName::new(8);
     for wrong in [Proof { root: [1; 32], ..good.clone() }, other.proof(&[other.record(1, NOW + 1_000, &dns)])] {
@@ -513,14 +554,15 @@ fn a_record_that_ends_during_the_check() {
         let payer = Payer::new(&at, dns);
         let served = without_logs();
         served.set_proof(&name.proof(&texts));
-        let full = payer.full([1; 32], &[&served]);
-        // the first look at the clock is for the record, and the second one for the DNS
-        let run = |last: u64| {
-            let looks = Cell::new(0);
-            let clock = || if looks.replace(looks.get() + 1) < 2 { NOW + 9 } else { last };
-            payer.ask_at(&full, &at, &TestChain::new(START), clock)
-        };
-        assert_eq!(run(NOW + 9).unwrap().answer.cache_until, NOW + 10, "{texts:?}");
-        assert!(matches!(run(NOW + 10), Err(FullError::Ended)), "{texts:?}");
+        // the first look at the clock is for the record, and the next one for the DNS if somebody asks it
+        for (full, before) in [(payer.full([1; 32], &[&served]), 2), (without_dns([1; 32], &[&served]), 1)] {
+            let run = |last: u64| {
+                let looks = Cell::new(0);
+                let clock = || if looks.replace(looks.get() + 1) < before { NOW + 9 } else { last };
+                payer.ask_at(&full, &at, &TestChain::new(START), clock)
+            };
+            assert_eq!(run(NOW + 9).unwrap().answer.cache_until, NOW + 10, "{texts:?}");
+            assert!(matches!(run(NOW + 10), Err(FullError::Ended)), "{texts:?}");
+        }
     }
 }

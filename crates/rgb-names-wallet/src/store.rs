@@ -132,6 +132,9 @@ pub struct Settings {
     /// The nameservers of the records of this wallet, as [`crate::nameserver::open`] takes them. Those with the address
     /// of an interface also give the logs.
     pub nameservers: Vec<String>,
+    /// The domains whose names are from this registrar, as the user knows them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
     /// The confirmation depth that the user wants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_depth: Option<u8>,

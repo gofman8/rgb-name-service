@@ -262,7 +262,7 @@ fn secure_answers(test: &Test, alice: &str, other: &str) {
         // the proof shows the same without a server
         let answer = test.resolve(name).unwrap();
         let anchors = [test.dns.anchor.clone()];
-        let again = proof::check(&answer.proof, &answer.input, &anchors, REGTEST, now()).unwrap();
+        let again = proof::check(signed(&answer), &answer.input, &anchors, REGTEST, now()).unwrap();
         assert_eq!((again.uri, again.invoice), (answer.uri, answer.invoice));
     }
 }
@@ -349,11 +349,16 @@ fn signature_ends(test: &Test) {
     assert_eq!([at(until - ZONE_TTL - 1), at(until - 5), at(until)], [Ok(until - 1), Ok(until), Ok(until)]);
 }
 
+/// The signed records of an answer.
+fn signed(answer: &Answer) -> &[u8] {
+    answer.proof.as_deref().unwrap()
+}
+
 /// The first and the last second in which every signature for the name is valid.
 fn signed_time(test: &Test, name: &str) -> (u64, u64) {
     let answer = test.resolve(name).unwrap();
     let proved =
-        proof::check(&answer.proof, &answer.input, std::slice::from_ref(&test.dns.anchor), REGTEST, now()).unwrap();
+        proof::check(signed(&answer), &answer.input, std::slice::from_ref(&test.dns.anchor), REGTEST, now()).unwrap();
     (proved.valid_from, proved.valid_until)
 }
 
@@ -489,7 +494,7 @@ fn changed_bytes(test: &Test, answer: &Answer, seed: u64) -> Outcomes {
         let mut random = StdRng::seed_from_u64(seed.wrapping_add(thread as u64));
         let mut outcomes = Outcomes::default();
         for _ in 0..SAMPLES / THREADS {
-            let mut proof = answer.proof.clone();
+            let mut proof = signed(answer).to_vec();
             let place = random.random_range(0..proof.len());
             proof[place] ^= random.random_range(1..=u8::MAX);
             outcomes.count(&answer.uri, || {
@@ -597,9 +602,9 @@ fn other_names(test: &Test, alice: &str) {
     };
     let name = instead("bob.user._bitcoin-payment.names");
     let domain = instead("alice.user._bitcoin-payment.other");
-    let (proof, anchors) = (test.resolve("bob@names.example").unwrap().proof, [test.dns.anchor.clone()]);
+    let (of_bob, anchors) = (test.resolve("bob@names.example").unwrap(), [test.dns.anchor.clone()]);
     let check = |name| {
-        let proved = proof::check(&proof, &input::read(name).unwrap(), &anchors, REGTEST, now());
+        let proved = proof::check(signed(&of_bob), &input::read(name).unwrap(), &anchors, REGTEST, now());
         proved.map(|proved| proved.uri).map_err(|e| e.to_string())
     };
     let other = || refusal(ProofError::OtherName);
@@ -636,7 +641,7 @@ fn records_that_are_no_instruction(test: &Test) {
     key.extend([0xff; 64]);
     let head = [&[0, 0, 48, 0, 1, 0, 0, 0, 60, 0][..], &[key.len() as u8]].concat();
     let anchors = [test.dns.anchor.clone()];
-    let weak = proof::check(&[answer.proof, head, key].concat(), &answer.input, &anchors, REGTEST, now());
+    let weak = proof::check(&[signed(&answer), &head, &key].concat(), &answer.input, &anchors, REGTEST, now());
     assert_eq!(weak, Err(ProofError::WeakKey));
 
     let silent = test.resolver.clone().with_limit(Duration::from_millis(300));

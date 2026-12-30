@@ -462,6 +462,7 @@ mod tests {
         let one = one.to_str().expect("a path in UTF-8").to_owned();
         let mut settings = Settings {
             confirmation_depth: None,
+            domains: vec![],
             root_id: root,
             network: REGTEST,
             electrum: "127.0.0.1:1".into(),
