@@ -233,12 +233,16 @@ impl Wallet {
 
     /// Forgets every version of a transaction that can never confirm, so that rgb-lib counts none of them.
     fn evict(&mut self, sent: &Sent) -> Result<(), WalletError> {
-        for txid in sent.versions() {
-            if self.rgb.transaction(&txid).is_some() {
-                self.rgb.evict(txid)?;
-            }
-        }
+        sent.versions().try_for_each(|txid| self.forget(txid))?;
         self.change(|state| _ = state.gone.remove(&sent.txid()))
+    }
+
+    /// rgb-lib counts the transaction only if its server shows it again.
+    fn forget(&mut self, txid: Txid) -> Result<(), WalletError> {
+        if self.rgb.transaction(&txid).is_some() {
+            self.rgb.evict(txid)?;
+        }
+        Ok(())
     }
 
     /// The chain tip at which a transaction of this height has the confirmation depth.
@@ -296,6 +300,8 @@ impl Wallet {
         if self.state.sends.iter().any(|sent| sent.conflicts(tx)) {
             return Ok(());
         }
+        // rgb-lib can still count a payment that the network has dropped, and then its coins are no coins
+        self.forget(tx.compute_txid())?;
         let is_input = |coin: &Coin| tx.input.iter().any(|input| input.previous_output == coin.outpoint);
         let own = self.free_coins()?.into_iter().filter(is_input);
         let Some(coin) = own.max_by_key(|coin| coin.output.value) else { return Ok(()) };

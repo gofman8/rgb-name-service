@@ -18,7 +18,8 @@ use rgb_names_wallet::rgb::exchange::{ExchangeOrder, Price};
 use rgb_names_wallet::rgb::sale::{PaymentOrder, transaction_of};
 use rgb_names_wallet::transactions::Coin;
 use rgb_names_wallet::{
-    AskRequest, BuyRequest, Deed, End, NamePayment, News, PaymentFile, SaleFault, SaleFile, Wait, Wallet, WalletError,
+    AskRequest, BuyRequest, Deed, End, Money, NamePayment, News, PaymentFile, SaleFault, SaleFile, Wait, Wallet,
+    WalletError,
 };
 use rgbstd::ContractId;
 
@@ -244,6 +245,44 @@ fn an_unsigned_payment_comes_back() {
     let news = world.settle([&mut seller, &mut buyer]);
     let is_moved = ["alpha", "beta"].map(|name| holds_name(&mut buyer, name) && !holds_name(&mut seller, name));
     assert_eq!((is_moved, units(&buyer)), ([true; 2], (STOCK - 80, STOCK - 80)), "{news:?}");
+}
+
+/// The seller signs in time, rgb-lib counts the payment, and then the network drops it. Gives the money before.
+fn dropped(world: &World, buyer: &mut Wallet, currency: Currency, price: u64) -> (Money, (u64, u64)) {
+    let core = &world.lab.core;
+    let before = (buyer.balance().unwrap(), units(buyer));
+    let file = ask(&mut world.anna.wallet(), "alpha", currency, price, 5);
+    let paid = buy(buyer, &file, currency).unwrap();
+    core.send(&world.signed_late(&paid.file)).unwrap();
+    assert_ne!(buyer.balance().unwrap().coloured, before.0.coloured);
+    core.forget();
+    core.mine_to(paid.until);
+    before
+}
+
+#[test]
+fn a_dropped_payment_in_units_comes_back() {
+    let world = World::new(&["alpha"], 1);
+    let mut buyer = world.others[0].wallet();
+    let before = dropped(&world, &mut buyer, world.units(), 80);
+    let taken = step(&mut buyer);
+    let fees: u64 = world.lab.core.waiting().iter().map(|tx| world.lab.core.fee(&tx.compute_txid()).unwrap().0).sum();
+    let [news] = world.settle([&mut buyer]);
+    let after = (buyer.balance().unwrap(), units(&buyer));
+    let is_back = fees > 0 && after.0.confirmed + fees == before.0.confirmed && after.1 == before.1;
+    let fact = format!("{taken:?}; {news:?}; {before:?}, fees {fees}, {after:?}");
+    holds("REQ-138", "dropped-payment-in-units-comes-back", is_back, fact);
+}
+
+/// The wallet knows a payment in bitcoin with every signature, and sends it again.
+#[test]
+fn a_dropped_payment_in_bitcoin_gives_the_name() {
+    let world = World::new(&["alpha"], 1);
+    let mut buyer = world.others[0].wallet();
+    dropped(&world, &mut buyer, Currency::Bitcoin, 90_000);
+    let [news] = world.settle([&mut buyer]);
+    let is_moved = holds_name(&mut buyer, "alpha") && buyer.state().sends.is_empty();
+    holds("REQ-138", "dropped-payment-in-bitcoin-gives-the-name", is_moved, format!("{news:?}"));
 }
 
 /// Until the transaction that takes the money back has a block, the seller can still sign. Then the buyer has the name.

@@ -486,3 +486,12 @@ check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture
 file: vendor/rgb-lib/src/wallet/online.rs
 -            if !is_exchange && self.tx_inputs_spent_elsewhere(batch_transfer, true)? {
 +            if self.tx_inputs_spent_elsewhere(batch_transfer, true)? {
+
+# The coins of a payment that the network has dropped stay blocked for ever.
+[dropped-payment-keeps-its-coins]
+area: exchange
+case: REQ-138 dropped-payment-in-units-comes-back
+check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact a_dropped_payment_in_units_comes_back
+file: crates/rgb-names-wallet/src/payments.rs
+-        self.forget(tx.compute_txid())?;
++        let _ = tx.compute_txid();
