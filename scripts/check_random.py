@@ -94,6 +94,8 @@ ERRORS = [
     ("8.3", "a link has no limit from the link before it", "links + 1, min(most, link.confirmations)",
      "links + 1, link.confirmations"),
     ("8.3", "a next log can have other rules", ' or following.rules != copy.logs[data["root"]].rules', ""),
+    ("8.3", "a next log can follow another log", " or following.name != log.id",
+     " or following.name != log.id and links > len(copy.logs)"),
     ("9", "a name is free in its last grace block", "self.names[label][2] < height", "self.names[label][2] <= height"),
     ("9", "a sale can end at its own height", 'line["end"] > self.height\n', 'line["end"] >= self.height\n'),
     ("9", "a sale has no maximum term", 'end = min(line["end"], self.height + self.term)\n            self',

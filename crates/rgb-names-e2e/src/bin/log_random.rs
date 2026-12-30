@@ -223,7 +223,12 @@ fn main() {
     let player = |n: usize| {
         let keys = |log: usize| test_keys(((n + log) % KEYS) as u8);
         let mut registrar = TestRegistrar::new(&stack, regtest_rules(DEPTH), keys(0));
-        let next = (1..=1 + dice.below(2) as usize).map(|log| registrar.next_log(&stack, keys(log))).collect();
+        let mut before = registrar.root();
+        let next = (1..=1 + dice.below(2) as usize).map(|log| {
+            before = registrar.next_log_behind(before, &stack, keys(log));
+            before
+        });
+        let next = next.collect();
         Player { registrar, next, is_stuck: false, last: None, txs: vec![] }
     };
     let mut players: Vec<_> = (0..REGISTRARS).map(player).collect();

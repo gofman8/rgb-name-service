@@ -520,6 +520,11 @@ impl TestCore {
         self.state.lock().expect("no panic")
     }
 
+    /// The time of the block at this height.
+    pub fn time(&self, height: u32) -> u32 {
+        START + height * SPACING
+    }
+
     pub fn height(&self) -> u32 {
         self.state().height()
     }

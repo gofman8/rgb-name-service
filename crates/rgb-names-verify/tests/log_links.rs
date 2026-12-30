@@ -13,8 +13,8 @@ use rgb_names_check::{equal, holds};
 use rgb_names_testkit::{
     Files, Form, NETWORK, Registrar, Takes, TestKeys, entry, first_coin, hash, regtest_rules, renewal, sale, word,
 };
-use rgbstd::Operation;
 use rgbstd::containers::SpvProof;
+use rgbstd::{ContractId, Operation};
 
 const START: u32 = 1_000;
 const END: u32 = START + 40;
@@ -277,10 +277,12 @@ fn the_next_log_has_the_same_rules_and_is_new() {
     let ends = |mut registrar: Registrar| {
         let now = sell_carol(&mut registrar);
         let later = [END, END + 1].map(|height| word(registrar.says_at(height, "bob")));
-        assert_eq!((registrar.names().log, registrar.names().coin), (None, None));
-        (now, later)
+        let names = registrar.names();
+        // a reader and the programs that only follow the links stop at the same log
+        (now, later, names.log.or(names.coin.map(|_| registrar.root())), registrar.log_files().chain().len())
     };
-    let expected = (found(1, 2, ["1", "2", "not proven", "not proven"]), ["2", "not proven"].map(str::to_owned));
+    let words = ["2", "not proven"].map(str::to_owned);
+    let expected = (found(1, 2, ["1", "2", "not proven", "not proven"]), words, None, 1);
     let changes: [fn(&mut Rules); 3] = [
         |rules| rules.grace = Limits { first: 9, ..rules.grace },
         |rules| rules.smallest_depth = 3,
@@ -295,6 +297,23 @@ fn the_next_log_has_the_same_rules_and_is_new() {
     });
     let fact = "with another grace period, depth or offer key: bob is held until 1040, and carol is not proven";
     equal("REQ-41", "other-rules-end-the-list", found_all, [(); 3].map(|()| expected.clone()), fact);
+
+    // a first log with the same rules, and a log that was made to follow another log
+    let other_place = [None, Some(ContractId::from([7; 32]))].map(|before| {
+        let mut registrar = registrar();
+        let next = registrar.new_log_behind(before, &{ registrar.rules });
+        let tx = registrar.write_link(next, Takes::Right, &Form::default());
+        registrar.mine(&tx);
+        ends(registrar)
+    });
+    let fact = "with the name of a first log, or the ID of a third log: carol is not proven";
+    equal(
+        "REQ-41",
+        "log-with-another-log-before-it-ends-the-list",
+        other_place,
+        [(); 2].map(|()| expected.clone()),
+        fact,
+    );
 
     let mut own = registrar();
     let itself = own.log().clone();

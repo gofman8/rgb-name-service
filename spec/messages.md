@@ -93,7 +93,7 @@ A renewal can stand in one transaction with its payment. This transaction is the
 
 - Input 0 spends the last log coin. No other input belongs to the registrar. Each other one spends a Taproot output without a script. This output has a block, and no waiting transaction spends it.
 - `keys` shows that these outputs have no script. With a hidden script the payer could make the transaction larger behind the signatures of the log.
-- Output 0 has the fingerprint of the operation, whose only line is the one of the offer. Output 1 pays exactly the satoshis of the last log coin to the log address.
+- Output 0 has the fingerprint of the operation, whose only line is the one of the offer. The operation has no random value: its nonce is the number of the append in this log, as section 2.1 of the rules counts it, and its blinding is 0. Output 1 pays exactly the satoshis of the last log coin to the log address.
 - One output behind them pays the registrar at `pay-to`: exactly the amount of the offer in bitcoin, or its units of the asset.
 - All other inputs, outputs and the whole fee are the ones of the payer. The lock time is a block that the registrar has.
 - While another line of the registrar waits for its append, the answer is 503, and the payer asks again.
@@ -166,7 +166,7 @@ A part of a log is a file with the genesis and the operations behind a transacti
 | `GET /v1/names/{name}` | JSON: `root`, `name`, `consignment`, `texts`. `consignment` is `null` for a token that never moved |
 | `POST /v1/names/{name}` | The body is the same JSON. The nameserver runs the six checks. 200, 422 `refused` with the number of the first check that fails in `check`, 409 `not-kept` if it keeps other texts, 413, 429, or 503 `unknown` if a check has no result now |
 
-- `others` holds the transactions that spent a log coin and that no file of the log shows.
+- `others` holds the transactions that spent a log coin and that no file of these `logs` shows.
 - A refusal is JSON with `error`, a word of the table, and `reason`, a text for a person.
 - A hash of `merkle` has 64 hexadecimal digits in the order of the double SHA-256 hash, from the leaf to the root.
 - A client asks behind the last transaction of its copy up to which each one has the confirmation depth by a good block proof, cuts its copy there and adds what comes. 1,000 transactions mean that there can be more.

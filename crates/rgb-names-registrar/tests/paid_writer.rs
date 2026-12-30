@@ -215,7 +215,7 @@ fn an_append_that_is_not_the_one_of_the_offer() {
     let long = alice(&office, office.lab.core.height() + 1 + 55 + 1);
     let cut = append_with(&mut office, long.clone(), coin);
     let plain = office.lab.append(&[entry(std::slice::from_ref(&line))], &[], FEE);
-    let other = OneLog::new(&office.lab.core, TestKeys::new([61, 62, 63], [64, 65, 66]), &rules(2), [VALUE; 2]);
+    let other = OneLog::new(&office.lab.core, None, TestKeys::new([61, 62, 63], [64, 65, 66]), &rules(2), [VALUE; 2]);
     let link = office.lab.log().keys.public().link_address();
     let part = |change: &dyn Fn(&mut Transaction)| {
         let mut new = good.clone();

@@ -625,8 +625,10 @@ rgb-names-registrar addresses --network regtest --daily "$NEW_DAILY" "$DAILY_2" 
 ```bash
 rgb-names-registrar new-log --network regtest --rules "$RULES" --payment "$NEW_PAYMENT" --node "$NODE" \
   --node-login login --daily "$NEW_DAILY" "$DAILY_2" "$DAILY_3" --offline "$OFFLINE_1" "$OFFLINE_2" "$OFFLINE_3" \
-  --folder registrar --out log-2.rgb
+  --folder registrar --after "$ROOT_ID" --out log-2.rgb
 ```
+
+`--after` names the log that ends. For the first repair this is the root. For a later one it is the ID of the present log, which `rgb-names-registrar look --folder registrar` shows.
 
 4. Now end the old log with a link, a last line that names the new log. The shop writes the request into a file:
 
@@ -668,7 +670,7 @@ Make a new one, and start a new log with the other two and the new one. This cha
 ```bash
 rgb-names-registrar new-log --network regtest --rules "$RULES" --payment "$NEW_PAYMENT" --node "$NODE" \
   --node-login login --daily "$DAILY_1" "$DAILY_2" "$DAILY_3" --offline "$OFFLINE_1" "$OFFLINE_2" "$NEW_OFFLINE" \
-  --folder registrar --new-offline-keys --out log-2.rgb
+  --folder registrar --after "$ROOT_ID" --new-offline-keys --out log-2.rgb
 rgb-names-registrar offline --folder offline-1 --request request.json --new-offline-keys
 ```
 

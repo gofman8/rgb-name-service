@@ -1,5 +1,6 @@
 //! The six checks of a readable name on a made-up chain.
 use bitcoin::Network;
+use bitcoin::hex::DisplayHex;
 use rgb_names::audit_log::file;
 use rgb_names::label::LabelError;
 use rgb_names::root::RootError;
@@ -7,7 +8,7 @@ use rgb_names::select::{NoAnswer, Refused};
 use rgb_names::text::{RecordKey, Signed, Signer, Statement, TextError};
 use rgb_names_chain::SourceError;
 use rgb_names_check::{equal, holds, refused};
-use rgb_names_testkit::registrar::key_pair;
+use rgb_names_testkit::registrar::{Takes, key_pair};
 use rgb_names_testkit::token::{NOW, pay};
 use rgb_names_testkit::{Asked, NETWORK, Owner, RULE_SET, Registrar, SoldName, TestSource, entry, regtest_rules, sale};
 use rgb_names_verify::logs::{Copy, Says};
@@ -110,6 +111,16 @@ fn each_check_fails_alone_with_its_number() {
     assert_eq!(signet, root(RootError::OtherNetwork { found: NETWORK, expected: ChainNet::BitcoinSignet }));
     let rule_set = found(of_logs(&|logs| logs.rule_set = &[0x12; 32]));
     assert_eq!(rule_set, root(RootError::RuleSet { found: RULE_SET, expected: [0x12; 32] }));
+
+    // the copy holds the log behind the link, and somebody shows it as the root
+    let mut linked = moved();
+    linked.registrar.link(Takes::Right);
+    let (first, next) = (linked.registrar.root(), linked.registrar.log().id());
+    let refusal_of_next = linked.with_logs(|logs| {
+        let proof = Proof { root: next.to_byte_array(), ..linked.proof() };
+        verify(&source, &Logs { root: next, ..*logs }, &proof, NOW).unwrap_err()
+    });
+    assert_eq!(found(refusal_of_next), root(RootError::NextLog(first.to_byte_array().to_lower_hex_string())));
 
     let label = |fault: LabelError| (check::LABEL, Reason::Label(fault), None);
     let punycode = refusal(Proof { name: "xn--a".into(), ..good.clone() });

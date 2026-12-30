@@ -68,6 +68,8 @@ pub enum RootError {
     Schema,
     #[error("RGB validation refuses the genesis: {0}")]
     Validation(String),
+    #[error("the log has the name {0}, so it follows another log and is no root")]
+    NextLog(String),
     #[error("the root names the rule set {}, and this software implements {}", hex(.found), hex(.expected))]
     RuleSet { found: [u8; 32], expected: [u8; 32] },
     #[error("RGB cannot issue the root: {0}")]

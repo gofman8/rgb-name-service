@@ -111,13 +111,13 @@ fn node_form(node: &Node) -> NodeForm {
 }
 
 /// A log on the two outputs of one payment, in the journal of the registrar.
-fn new_log(stack: &Stack, folder: &Path, keys: &TestKeys) -> ContractId {
+fn new_log(stack: &Stack, folder: &Path, before: Option<ContractId>, keys: &TestKeys) -> ContractId {
     let public = keys.public();
     let payment = stack.pay_all(&[(&public.log_address(), LOG_COIN), (&public.link_address(), LINK_COIN)]);
     stack.mine(DEPTH.into());
     let coins = coins(&stack.core(), &public, DEPTH, payment.compute_txid(), now()).expect("the coins of a log");
     let rules = Rules { rule_set: RULE_SET, ..regtest_rules(DEPTH) };
-    let genesis = genesis(NETWORK, &rules, &public, &coins).expect("the genesis of a log");
+    let genesis = genesis(NETWORK, &rules, before, &public, &coins).expect("the genesis of a log");
     let log = OwnLog::new(genesis, public, &coins, payment);
     fs::create_dir_all(folder).expect("a folder");
     add_log(folder, &log, true).expect("the journal takes the log");
@@ -138,7 +138,7 @@ fn start_signer(folder: &Path, form: &SignerForm) {
 impl Test {
     fn new() -> Self {
         let (stack, folder, keys) = (Stack::from_env(), tempfile::tempdir().expect("a folder"), test_keys(0));
-        let root = new_log(&stack, &folder.path().join("registrar"), &keys);
+        let root = new_log(&stack, &folder.path().join("registrar"), None, &keys);
         stack.wait_same_tip();
         let signers = DAILY.map(|key| {
             let listen = SocketAddr::from((Ipv4Addr::LOCALHOST, stack.port()));
@@ -286,7 +286,7 @@ fn refused_by_a_node(test: &mut Test) {
 /// Two waiting appends of a thief with daily keys give way to the link, and the next log comes with it.
 fn link(test: &mut Test) {
     let folder = test.folder.path().join("registrar");
-    let next = new_log(&test.stack, &folder, &test_keys(1));
+    let next = new_log(&test.stack, &folder, Some(test.root), &test_keys(1));
     test.mine(1);
     let before = test.logs(test.root);
     let mut files = test.files();

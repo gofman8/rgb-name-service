@@ -13,13 +13,13 @@ use rgbstd::rgbcore::seals::txout::{TxPtr, Witness};
 use rgbstd::validation::{ValidationConfig, Validator};
 use rgbstd::vm::OrdOpRef;
 use rgbstd::{
-    AssignmentType, Assignments, ChainNet, ContractId, ExposedSeal, Genesis, GenesisSeal, GraphSeal, OpId, Operation,
-    Opout, Transition,
+    AssignmentType, Assignments, ChainNet, ContractId, ExposedSeal, Genesis, GenesisSeal, GlobalStateType, GraphSeal,
+    OpId, Operation, Opout, Transition,
 };
 
 use super::rules::{Rules, RulesError};
 use super::schema::{ADDRESS, APPEND, APPEND_RIGHT, AUDIT_LOG, ENTRY, LINK, LINK_RIGHT, MOVE, NEXT_LOG};
-use super::{FORMAT, Id, schema};
+use super::{FORMAT, Id, log_name, schema};
 
 /// Bytes that hold the length in front of the content of a value.
 const LENGTH_OF_FORMAT: usize = 1;
@@ -236,6 +236,21 @@ fn outpoint(seal: &GenesisSeal) -> OutPoint {
     OutPoint::new(seal.txid, seal.vout.into_u32())
 }
 
+/// The first value of a state, without the length in front of it.
+fn content(genesis: &Genesis, ty: GlobalStateType, length: usize) -> Option<Vec<u8>> {
+    let value = genesis.globals.get(&ty).and_then(|values| values.iter().next());
+    value.and_then(|value| value.as_unconfined().get(length..)).map(<[u8]>::to_vec)
+}
+
+fn text(name: &[u8]) -> String {
+    String::from_utf8_lossy(name).into_owned()
+}
+
+/// The state `name` of a genesis. None: it has none.
+pub fn name_of(genesis: &Genesis) -> Option<String> {
+    content(genesis, schema::NAME, LENGTH_OF_FORMAT).map(|name| text(&name))
+}
+
 impl Log {
     /// Checks the genesis of a log. Its rules have to name the rule set with the hash `rule_set`.
     pub fn new(network: ChainNet, rule_set: &Id, genesis: &Genesis) -> Result<Self, LogError> {
@@ -253,9 +268,7 @@ impl Log {
         Validator::<FilteredContractState<UnfilteredContractState>, _>::start(&file, &AUDIT_LOG, context, &config)
             .map_err(|e| LogError::Genesis(e.to_string()))?;
         let field = |ty, length: usize| {
-            let value = genesis.globals.get(&ty).and_then(|values| values.iter().next());
-            let content = value.and_then(|value| value.as_unconfined().get(length..));
-            content.map(<[u8]>::to_vec).ok_or_else(|| LogError::Genesis("a state is missing".into()))
+            content(genesis, ty, length).ok_or_else(|| LogError::Genesis("a state is missing".into()))
         };
         let (name, format) = (field(schema::NAME, LENGTH_OF_FORMAT)?, field(schema::FORMAT, LENGTH_OF_FORMAT)?);
         let (rules, address) = (field(schema::RULES, LENGTH_OF_BYTES)?, field(ADDRESS, LENGTH_OF_BYTES)?);
@@ -268,7 +281,7 @@ impl Log {
         Ok(Log {
             id,
             network,
-            name: String::from_utf8_lossy(&name).into_owned(),
+            name: text(&name),
             rules: Rules::read(&rules, rule_set)?,
             fixed: [format, rules],
             address: ScriptBuf::from_bytes(address),
@@ -369,9 +382,19 @@ impl Log {
         self.network
     }
 
-    /// The state `name`, which no rule reads.
+    /// The state `name`.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The genesis says that no log stands before this one. Only such a log can be a root.
+    pub fn is_first(&self) -> bool {
+        self.name == log_name(None)
+    }
+
+    /// The genesis says that this log follows the log `before`. Only a link of that log can lead to it.
+    pub fn follows(&self, before: ContractId) -> bool {
+        self.name == log_name(Some(before))
     }
 
     pub fn rules(&self) -> &Rules {
@@ -381,6 +404,12 @@ impl Log {
     /// The script of the log address.
     pub fn address(&self) -> &ScriptBuf {
         &self.address
+    }
+
+    /// A reader goes on in the log `next`: the link of this log names it, it was made to follow this log, and it has the
+    /// rules of the root.
+    pub fn leads_to(&self, next: &Log, root: &Log) -> bool {
+        self.link().is_some_and(|link| link.next_log == next.id()) && next.follows(self.id()) && next.has_rules_of(root)
     }
 
     /// Both logs have the same format and the same rules, byte for byte.

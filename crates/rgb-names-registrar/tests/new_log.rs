@@ -4,9 +4,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use bitcoin::block::Header;
+use bitcoin::consensus::encode::serialize_hex;
+use bitcoin::constants::genesis_block;
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::secp256k1::{Keypair, Secp256k1};
-use bitcoin::{Amount, BlockHash, OutPoint, ScriptBuf, Txid};
+use bitcoin::{Amount, BlockHash, Network, OutPoint, ScriptBuf, Txid};
 use rgb_names::audit_log::Log;
 use rgb_names::audit_log::{Limits, LogError, LogKeys, Rules, file};
 use rgb_names::spec::RULE_SET;
@@ -18,6 +21,7 @@ use tempfile::TempDir;
 
 const TIP: u64 = 200;
 const OFFER_KEY: u8 = 7;
+const PAID_AT: u32 = 1_790_000_000;
 
 /// The standard output of the program, or its error.
 fn answer(output: Output) -> Result<String, String> {
@@ -69,6 +73,11 @@ fn txid() -> Txid {
     Txid::from_byte_array(hash(1))
 }
 
+/// The block of the payment.
+fn header(_height: u64) -> Header {
+    Header { time: PAID_AT, ..genesis_block(Network::Regtest).header }
+}
+
 impl Payment {
     fn new(outputs: Vec<Paid>) -> Self {
         Self::on("regtest", outputs)
@@ -90,6 +99,8 @@ impl Payment {
                     })
                 }))
             }
+            "getblockhash" => Ok(json!(header(params[0].as_u64().unwrap()).block_hash())),
+            "getblockheader" => Ok(json!(serialize_hex(&header(0)))),
             // a node without an index of transactions
             _ => Err(json!({ "code": -5, "message": "No such mempool transaction. Use -txindex" })),
         });
@@ -113,10 +124,15 @@ impl Payment {
 
     /// Runs the command and gives its output and the file.
     fn log(&self, rules: &str, out: &str) -> Result<(String, Vec<u8>), String> {
+        self.command(rules, out, &[])
+    }
+
+    fn command(&self, rules: &str, out: &str, more: &[&str]) -> Result<(String, Vec<u8>), String> {
         let out = self.path(out);
         let mut args = words(&format!("new-log --rules {rules} --payment {} --node {}", txid(), self.node));
         args.extend(words(&format!("--node-login {} --out {out}", self.path("login"))));
         args.extend(key_words("regtest"));
+        args.extend(more.iter().map(|word| word.to_string()));
         let answer = run(&args);
         assert_eq!(answer.is_ok(), Path::new(&out).exists(), "{}: a refused log leaves no file", self.chain);
         answer.map(|text| (text, fs::read(out).unwrap()))
@@ -140,14 +156,27 @@ fn a_log_has_the_rules_and_the_coins_of_its_payment() {
         let (text, bytes) = payment.log(&field, "log").unwrap();
         let log = file::load(&bytes, file::MAX_FILE).unwrap();
         assert!(log.bundles.is_empty());
+        let fact = "the time of the block with both coins, and not the time of the computer";
+        equal("REQ-63", "creation-time-of-the-block", log.genesis.timestamp, PAID_AT.into(), fact);
         let log = Log::new(NETWORK, &RULE_SET, &log.genesis).unwrap();
         let id = log.id().to_byte_array().to_lower_hex_string();
+        assert!(log.is_first());
         let coins = [2, 1].map(|vout| OutPoint { txid: txid(), vout });
         assert_eq!((log.last(0).1, log.link_coin()), (Some(coins[0]), Some(coins[1])));
         assert_eq!(*log.address(), keys().log_address());
         let [first, second] = coins.map(|coin| format!("{coin} with 100000 sat"));
         assert_eq!(text, format!("contract ID: {id}\nlog coin: {first}\nlink coin: {second}\n"));
         equal("REQ-06", case, *log.rules(), rules, format!("the program made the root {id}"));
+
+        // the same payment for a next log gives another log, with the ID of the log before it
+        let next = payment.command(&field, "next", &["--after", &id]).unwrap().1;
+        let next = file::load(&next, file::MAX_FILE).unwrap().genesis;
+        let next = Log::new(NETWORK, &RULE_SET, &next).unwrap();
+        assert_ne!(next.id(), log.id());
+        let found = (next.follows(log.id()), next.is_first());
+        equal("REQ-63", "next-log-names-the-log-before", found, (true, false), format!("a next log behind {id}"));
+        let bad = payment.command(&field, "bad", &["--after", &id[1..]]);
+        assert!(bad.unwrap_err().contains("--after is no contract ID"));
 
         // the same input again, and never over an old file
         assert_eq!(payment.log(&field, "again").unwrap(), (text, bytes.clone()));

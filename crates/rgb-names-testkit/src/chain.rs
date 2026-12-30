@@ -85,6 +85,11 @@ impl TestChain {
         TestChain { fault: Some(fault), ..self.clone() }
     }
 
+    /// The time of the newest block.
+    pub fn time(&self) -> u32 {
+        self.header_at(self.height()).time
+    }
+
     pub fn height(&self) -> u32 {
         self.tip
     }

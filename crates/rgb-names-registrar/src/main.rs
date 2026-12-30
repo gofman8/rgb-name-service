@@ -21,7 +21,9 @@ use rgb_names_registrar::numbers::Numbers;
 use rgb_names_registrar::offline::{Made, RequestForm, SignaturesForm};
 use rgb_names_registrar::sales::NoSales;
 use rgb_names_registrar::service_http::Limits;
-use rgb_names_registrar::settings::{RegistrarForm, SettingsError, SignerForm, connect, network_of, read, read_secret};
+use rgb_names_registrar::settings::{
+    RegistrarForm, SETTINGS, SettingsError, SignerForm, connect, network_of, read, read_secret, root_of,
+};
 use rgb_names_registrar::signer::Signer;
 use rgb_names_registrar::writer::{Writer, add_log};
 use rgb_names_registrar::{lines, offline, service, service_http, signer_http};
@@ -69,7 +71,7 @@ enum Command {
     Terms(Terms),
     /// Write the request that puts the link right on another coin
     Move(MakeRequest),
-    /// Write the request that ends this log and goes on in the newest one that lies ready
+    /// Write the request that ends this log and goes on in the newest one that was made to follow it
     Link(MakeLink),
     /// Show a request in words, and sign it with an offline key after a yes
     Offline(Offline),
@@ -254,6 +256,9 @@ struct NewLog {
     /// The rules field in hexadecimal digits
     #[arg(long, value_name = "HEX")]
     rules: String,
+    /// The contract ID of the log that this one can follow, for a next log. Without it the log is a first one, a root
+    #[arg(long, value_name = "ID")]
+    after: Option<String>,
     /// The transaction that pays the log address and the link address, the link address at least as much
     #[arg(long, value_name = "TXID")]
     payment: Txid,
@@ -266,7 +271,8 @@ struct NewLog {
     /// The new file of the log
     #[arg(long, value_name = "FILE")]
     out: PathBuf,
-    /// The folder of the registrar. The first log is its root, and each later one lies ready for a link
+    /// The folder of the registrar. The first log is its root, and each later one lies ready for a link of
+    /// the log that `--after` names
     #[arg(long, value_name = "DIR")]
     folder: Option<PathBuf>,
     /// The next log gets other offline keys, for example after the loss of one
@@ -323,15 +329,33 @@ impl NewLog {
     fn run(&self) -> Outcome {
         let field = Vec::from_hex(&self.rules).map_err(|_| "the rules field is not in hexadecimal digits")?;
         let rules = Rules::read(&field, &RULE_SET)?;
+        let before = self.after.as_deref().map(root_of).transpose();
+        let before = before.map_err(|_| "--after is no contract ID with 64 hexadecimal digits")?;
         let (keys, network) = (self.keys.read()?, self.keys.network);
         let node = bitcoin_network(network).ok_or("there is no such network")?;
         let node = core(&self.node, &self.node_login, node)?;
         let coins = coins(&node, &keys, reader_depth(network, None).max(rules.smallest_depth), self.payment, now())?;
-        let genesis = genesis(network, &rules, &keys, &coins)?;
+        let genesis = genesis(network, &rules, before, &keys, &coins)?;
+        let own = match &self.folder {
+            Some(folder) => {
+                let payment = node.transaction(&self.payment)?.ok_or("the node does not have the payment")?;
+                Some((folder, OwnLog::new(genesis.clone(), keys, &coins, payment)))
+            }
+            None => None,
+        };
+        // a look finds out if a link has ended the log before this one
+        if let Some((folder, _)) = own.as_ref().filter(|(folder, _)| before.is_some() && folder.join(SETTINGS).exists())
+        {
+            let look = Writer::open(folder).and_then(|mut writer| writer.explain());
+            look.map_err(|e| format!("the look at the log before it with the node and the copy of {SETTINGS}: {e}"))?;
+        }
         write_new(&self.out, &file::save(&file::assemble(&genesis, vec![])?)?)?;
-        if let Some(folder) = &self.folder {
-            let payment = node.transaction(&self.payment)?.ok_or("the node does not have the payment")?;
-            add_log(folder, &OwnLog::new(genesis.clone(), keys, &coins, payment), self.new_offline_keys)?;
+        if let Some((folder, log)) = own
+            && let Err(e) = add_log(folder, &log, self.new_offline_keys)
+        {
+            // the same command has to work after a correction
+            fs::remove_file(&self.out)?;
+            return Err(e.into());
         }
         let mut out = std::io::stdout().lock();
         writeln!(out, "contract ID: {}", genesis.contract_id().to_byte_array().as_hex())?;

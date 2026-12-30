@@ -97,6 +97,9 @@ impl Show {
         let log = Log::new(network, &RULE_SET, genesis)?;
         let found = log.id().to_byte_array();
         self.expected.check_id(found)?;
+        if !log.is_first() {
+            return Err(RootError::NextLog(log.name().into()).into());
+        }
         let rules = log.rules();
         let address = bitcoin_network(network).and_then(|network| Address::from_script(log.address(), network).ok());
         let blocks = |limits: &Limits| {
@@ -107,6 +110,7 @@ impl Show {
             field("root", "names of a registrar"),
             field("contract ID", found.as_hex()),
             network_field(network),
+            field("created", UnixTime(genesis.timestamp.into())),
             field("name", log.name()),
             field("format", FORMAT),
             field("log address", address.map_or_else(|| "no address".into(), |address| address.to_string())),

@@ -7,9 +7,9 @@ case: REQ-04 changed-genesis-refused
 check: cargo test --locked -p rgb-names-verify --test log_list -- --nocapture --exact a_verifier_takes_only_the_root_that_it_was_given
 file: crates/rgb-names-verify/src/logs.rs
 -    let first = copy.logs.get(&root).ok_or(ReadError::NoRoot)?;
--    if first.id() != root || first.network() != net || first.rules().rule_set != *rule_set {
+-    if first.id() != root || first.network() != net || first.rules().rule_set != *rule_set || !first.is_first() {
 +    let first = copy.logs.get(&root).or(copy.logs.values().next()).ok_or(ReadError::NoRoot)?;
-+    if first.network() != net || first.rules().rule_set != *rule_set {
++    if first.network() != net || first.rules().rule_set != *rule_set || !first.is_first() {
 
 # A name can look like the ASCII form of a name with other letters.
 [punycode-is-a-label]
@@ -980,3 +980,119 @@ check: cargo test --locked -p rgb-names-registrar --test paid_seller -- --nocapt
 file: crates/rgb-names-registrar/src/seller.rs
 -            return is_deep(*height);
 +            return is_deep(*height) && false;
+
+# A thief shows the next log as a root, and every sold name looks free.
+[next-log-is-a-root]
+area: check 1
+case: REQ-04 next-log-as-root-refused
+check: cargo test --locked -p rgb-names-verify --test log_list -- --nocapture --exact a_verifier_takes_only_the_root_that_it_was_given
+file: crates/rgb-names-verify/src/logs.rs
+-    if first.id() != root || first.network() != net || first.rules().rule_set != *rule_set || !first.is_first() {
++    if first.id() != root || first.network() != net || first.rules().rule_set != *rule_set {
+
+# A link leads to a log that was made for another place.
+[any-log-behind-a-link]
+area: link
+case: REQ-41 log-with-another-log-before-it-ends-the-list
+check: cargo test --locked -p rgb-names-verify --test log_links -- --nocapture --exact the_next_log_has_the_same_rules_and_is_new
+file: crates/rgb-names-verify/src/logs.rs
+-            let next = self.logs.get(&link.next_log).filter(|next| log.leads_to(next, root));
++            let next = self.logs.get(&link.next_log).filter(|next| next.has_rules_of(root));
+
+# RGB programs show the lines of a log in a random order.
+[appends-without-a-number]
+area: reader of the log
+case: REQ-14 rgb-programs-show-the-same-order
+check: cargo test --locked -p rgb-names-verify --test log_rules -- --nocapture --exact lines_apply_in_the_order_of_the_log
+file: crates/rgb-names/src/audit_log/writer.rs
+-        .set_nonce(if kind == APPEND { rights.number } else { FIXED.into() });
++        .set_nonce(FIXED.into());
+
+# An RGB program that only carries the link right along ends the log.
+[link-right-links-by-default]
+area: reader of the log
+case: REQ-01 default-operations-ok
+check: cargo test --locked -p rgb-names --test audit_log -- --nocapture --exact a_root_is_a_contract_with_two_rights_and_three_operations
+file: crates/rgb-names/src/audit_log/schema.rs
+-        owned_types: map([(APPEND_RIGHT, right("append", APPEND)), (LINK_RIGHT, right("link", MOVE))]),
++        owned_types: map([(APPEND_RIGHT, right("append", APPEND)), (LINK_RIGHT, right("link", LINK))]),
+
+# The offline keys sign a link to a log that no reader follows.
+[offline-keys-sign-for-another-place]
+area: offline program
+case: REQ-96 next-log-behind-another-log-refused
+check: cargo test --locked -p rgb-names-registrar --test offline -- --nocapture --exact the_offline_program_refuses_everything_else
+file: crates/rgb-names-registrar/src/offline.rs
+-    if !next.follows(log.id()) {
++    if next.id() == log.id() {
+
+# The folder keeps a next log that no link can lead to.
+[folder-takes-any-log]
+area: registrar program
+case: REQ-63 log-without-a-place-refused
+check: cargo test --locked -p rgb-names-registrar --test offline -- --nocapture --exact the_next_log_has_the_keys_of_the_text
+file: crates/rgb-names-registrar/src/writer.rs
+-    } else if !(journal.logs.is_empty() && log.follows(None)) {
++    } else if journal.logs.is_empty() && !log.follows(None) {
+
+# A folder begins with a next log, whose root nobody knows.
+[folder-begins-with-a-next-log]
+area: registrar program
+case: REQ-63 next-log-in-an-empty-folder-refused
+check: cargo test --locked -p rgb-names-registrar --test offline -- --nocapture --exact the_next_log_has_the_keys_of_the_text
+file: crates/rgb-names-registrar/src/writer.rs
+-    } else if !(journal.logs.is_empty() && log.follows(None)) {
++    } else if !journal.logs.is_empty() {
+
+# The registrar keeps a next log ready that no link can lead to any more.
+[folder-takes-a-log-behind-an-ended-one]
+area: registrar program
+case: REQ-63 log-behind-an-ended-log-refused
+check: cargo test --locked -p rgb-names-registrar --test offline -- --nocapture --exact a_next_log_with_new_offline_keys
+file: crates/rgb-names-registrar/src/writer.rs
+-        if journal.newest(before.id(), &[LINK]).any(|link| journal.places.contains_key(&link.id())) {
++        if journal.newest(before.id(), &[]).any(|link| journal.places.contains_key(&link.id())) {
+
+# The corrected command fails, because the file of the refused log is in the way.
+[refused-log-leaves-a-file]
+area: registrar program
+case: REQ-63 refused-log-leaves-no-file
+check: cargo test --locked -p rgb-names-registrar --test offline -- --nocapture --exact the_next_log_has_the_keys_of_the_text
+file: crates/rgb-names-registrar/src/main.rs
+-            fs::remove_file(&self.out)?;
+
+# A command shows a next log as the root of a registrar.
+[next-log-shown-as-a-root]
+area: check 1
+case: REQ-04 next-log-not-shown-as-root
+check: cargo test --locked -p rgb-names-cli --test root -- --nocapture --exact a_next_log_is_no_root
+file: crates/rgb-names-cli/src/root.rs
+-        if !log.is_first() {
++        if log.name().is_empty() {
+
+# The programs go on in a log that no reader follows.
+[programs-go-on-in-another-log]
+area: link
+case: REQ-41 log-with-another-log-before-it-ends-the-list
+check: cargo test --locked -p rgb-names-verify --test log_links -- --nocapture --exact the_next_log_has_the_same_rules_and_is_new
+file: crates/rgb-names-verify/src/log_files.rs
+-            self.log(log.link()?.next_log).filter(|next| root.is_some_and(|root| log.leads_to(next, root)))
++            self.log(log.link()?.next_log).filter(|next| root.is_some_and(|root| next.has_rules_of(root)))
+
+# Every log says that it began in 1970.
+[creation-time-of-1970]
+area: registrar program
+case: REQ-63 creation-time-of-the-block
+check: cargo test --locked -p rgb-names-registrar --test new_log -- --nocapture --exact a_log_has_the_rules_and_the_coins_of_its_payment
+file: crates/rgb-names-registrar/src/new_log.rs
+-    Ok(writer::genesis(network, rules, before, &keys.log_address(), log, link, coins.time.into())?)
++    Ok(writer::genesis(network, rules, before, &keys.log_address(), log, link, 0)?)
+
+# A nameserver keeps the payment that ended a log to itself.
+[nameserver-hides-a-payment-of-a-further-log]
+area: nameserver
+case: REQ-41 payment-in-an-unread-log-shown
+check: cargo test --locked -p rgb-names-nameserver --lib -- --nocapture --exact logs::tests::a_log_that_no_reader_follows_hides_no_payment
+file: crates/rgb-names-nameserver/src/logs/state.rs
+-            others: self.beside(&chain).map(OtherForm::from).collect(),
++            others: self.files.copy().others.iter().map(OtherForm::from).collect(),

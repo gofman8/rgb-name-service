@@ -92,7 +92,13 @@ fn a_dropped_append_goes_back() {
     office.lab.core.mine();
     assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
     office.sync();
-    let next = OneLog::new(&office.lab.core, TestKeys::new([61, 62, 63], [64, 65, 66]), &rules(DEPTH), [VALUE; 2]);
+    let next = OneLog::new(
+        &office.lab.core,
+        Some(office.lab.log().id()),
+        TestKeys::new([61, 62, 63], [64, 65, 66]),
+        &rules(DEPTH),
+        [VALUE; 2],
+    );
     let theft = office.drop_newest(&next);
     office.lab.core.send(&theft).unwrap();
     office.lab.core.mine();
@@ -126,7 +132,9 @@ fn a_dropped_append_with_its_payment_goes_back() {
     let height = office.lab.core.mine();
     assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
     office.sync();
-    let next = OneLog::new(&office.lab.core, TestKeys::new([61, 62, 63], [64, 65, 66]), &rules(DEPTH), [VALUE; 2]);
+    let before = Some(office.lab.log().id());
+    let next =
+        OneLog::new(&office.lab.core, before, TestKeys::new([61, 62, 63], [64, 65, 66]), &rules(DEPTH), [VALUE; 2]);
     office.lab.core.send(&office.drop_newest(&next)).unwrap();
     office.lab.core.mine();
     for _ in 1..DEPTH {

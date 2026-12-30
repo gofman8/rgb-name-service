@@ -25,17 +25,19 @@ use super::schema::{
     APPEND, APPEND_RIGHT, AUDIT_LOG, FixedRules, LINK, LINK_RIGHT, LogAddress, LogEntry, LogFormat, LogId, LogName,
     MOVE,
 };
-use super::{FORMAT, NAME};
+use super::{FORMAT, log_name};
 
 /// The lock time counts, and an ordinary node takes a replacement with a higher fee.
 pub const SEQUENCE: Sequence = Sequence::ENABLE_RBF_NO_LOCKTIME;
 /// The output that takes the money of the coins, and a right if the operation gives one.
 const OWN_OUTPUT: u32 = 1;
-/// The nonce, the timestamp and each blinding: no value is random.
+/// The nonce of a link and of a move, and each blinding: no value is random.
 const FIXED: u8 = 0;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum WriteError {
+    #[error("the append right and the link right need two coins")]
+    OneCoin,
     #[error("the log has no append right that a new append can spend")]
     NoAppendRight,
     #[error("the log has no link right")]
@@ -54,26 +56,32 @@ fn rgb(e: impl std::fmt::Display) -> WriteError {
     WriteError::Rgb(e.to_string())
 }
 
-/// The genesis of a log: `log_coin` holds the first append right, `link_coin` the link right.
+/// The genesis of a log: `log_coin` holds the first append right, `link_coin` the link right. `before` is the log whose
+/// link can lead to it, or none for a root. `time` is the creation time in Unix seconds that RGB programs show.
 pub fn genesis(
     network: ChainNet,
     rules: &Rules,
+    before: Option<ContractId>,
     address: &ScriptBuf,
     log_coin: OutPoint,
     link_coin: OutPoint,
+    time: i64,
 ) -> Result<Genesis, WriteError> {
+    if log_coin == link_coin {
+        return Err(WriteError::OneCoin);
+    }
     let seal =
         |coin: OutPoint| BuilderSeal::Revealed(GenesisSeal::with_blinding(coin.txid, coin.vout, u64::from(FIXED)));
     let field = |bytes: Vec<u8>| Confined::try_from(bytes).map_err(rgb);
     let (rules_field, address) = (FixedRules(field(rules.write())?), LogAddress(field(address.to_bytes())?));
     let contract = ContractBuilder::with(Identity::default(), AUDIT_LOG.clone(), network)
-        .add_global_state("name", LogName::new(NAME))
+        .add_global_state("name", LogName::new(log_name(before)).ok_or_else(|| rgb("the name of the log"))?)
         .and_then(|b| b.add_global_state("format", LogFormat::new(FORMAT)))
         .and_then(|b| b.add_global_state("rules", rules_field))
         .and_then(|b| b.add_global_state("address", address))
         .and_then(|b| b.add_rights("append", seal(log_coin)))
         .and_then(|b| b.add_rights("link", seal(link_coin)))
-        .and_then(|b| b.issue_contract_raw(FIXED.into()))
+        .and_then(|b| b.issue_contract_raw(time))
         .map_err(rgb)?;
     let genesis = contract.into_consignment().genesis;
     Log::new(network, &rules.rule_set, &genesis)?;
@@ -99,24 +107,28 @@ pub enum Step<'a> {
 pub struct Rights {
     pub append: Option<Opout>,
     pub link: Option<Opout>,
+    /// The number of the next append of this log, counted from 0. It is the nonce of this append, so RGB programs that
+    /// sort by it show the entries in their order.
+    pub number: u64,
 }
 
 impl Rights {
     /// The rights behind the last operation of a log.
     pub fn of(log: &Log) -> Self {
         let right = |ty| log.right(ty).map(|(right, _)| right);
-        Rights { append: right(APPEND_RIGHT), link: right(LINK_RIGHT) }
+        Rights { append: right(APPEND_RIGHT), link: right(LINK_RIGHT), number: log.appends().len() as u64 }
     }
 
     /// The rights behind this operation.
     pub fn after(&self, operation: &Transition) -> Self {
         let new = |ty| Some(Opout::new(operation.id(), ty, 0));
         match operation.transition_type {
-            APPEND => Rights { append: new(APPEND_RIGHT), ..*self },
+            APPEND => Rights { append: new(APPEND_RIGHT), number: self.number + 1, ..*self },
             MOVE => Rights { link: new(LINK_RIGHT), ..*self },
             LINK => Rights {
                 append: self.append.filter(|right| operation.inputs.iter().all(|input| input != right)),
                 link: None,
+                ..*self
             },
             _ => *self,
         }
@@ -135,7 +147,7 @@ pub fn operation(contract: ContractId, rights: &Rights, step: &Step) -> Result<T
     let blinding = u64::from(FIXED);
     let own = GraphSeal::with_blinded_vout(OWN_OUTPUT, blinding);
     let mut builder = TransitionBuilder::with(contract, AUDIT_LOG.schema().clone(), kind, AUDIT_LOG.types().clone())
-        .set_nonce(FIXED.into());
+        .set_nonce(if kind == APPEND { rights.number } else { FIXED.into() });
     match step {
         Step::Append(entries) => {
             builder = builder.add_input(append_right?, AllocatedState::Void).map_err(rgb)?;

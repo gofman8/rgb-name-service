@@ -6,7 +6,7 @@ use rgb_names::audit_log::schema::ENTRY;
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_testkit::forge::put_state;
 use rgb_names_testkit::{
-    Files, Form, Next, OwnLog, Registrar, TestChain, TestKeys, entry, public_key, regtest_rules, sale, word,
+    Files, Form, Next, OwnLog, Registrar, Takes, TestChain, TestKeys, entry, public_key, regtest_rules, sale, word,
 };
 use rgb_names_verify::logs::ReadError;
 use rgbstd::containers::WitnessBundle;
@@ -55,7 +55,7 @@ fn a_verifier_takes_only_the_root_that_it_was_given() {
     rules.offer_key = public_key(9);
     let coin = own.genesis.contract_id();
     let first_coins = good.copy().logs[&coin].last(0).1.unwrap();
-    let changed = OwnLog::new(&rules, TestKeys::default(), first_coins, own.link_coin).genesis;
+    let changed = OwnLog::new(&rules, None, TestKeys::default(), first_coins, own.link_coin, 0).genesis;
     assert_ne!(changed.contract_id(), good.root);
     let mut files = good.clone();
     files.logs[0].genesis = changed.clone();
@@ -64,8 +64,13 @@ fn a_verifier_takes_only_the_root_that_it_was_given() {
     // it is a root of its own, and RGB refuses the operations of the other one in it
     files.root = changed.contract_id();
     assert_eq!(files.read(None, &registrar.chain).unwrap().all, 0);
-    let other = Files { logs: vec![registrar.new_log(&{ registrar.rules }).file(&registrar.chain)], ..good };
+    let logs = vec![registrar.new_log_behind(None, &{ registrar.rules }).file(&registrar.chain)];
+    let other = Files { logs, ..good };
     refused("REQ-04", "log-of-another-root-refused", other.read(None, &registrar.chain), reason);
+    // a next log is good behind its link, and alone it would call every sold name free
+    registrar.link(Takes::Right);
+    let next = Files { root: registrar.log().id(), ..registrar.files() };
+    refused("REQ-04", "next-log-as-root-refused", next.read(None, &registrar.chain), reason);
 }
 
 #[test]

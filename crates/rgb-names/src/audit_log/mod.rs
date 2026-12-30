@@ -1,6 +1,10 @@
 //! The public log of a registrar: its schema, its entries, and the rules that read them. No question to the chain.
 //!
 //! `Log` checks the operations of one file, `State` applies the entries, and `writer` makes the operations.
+use amplify::ByteArray;
+use bitcoin::hex::DisplayHex;
+use rgbstd::ContractId;
+
 pub mod address;
 pub mod entry;
 pub mod file;
@@ -22,8 +26,14 @@ pub type Id = [u8; 32];
 /// The state `format` of every log of names.
 pub const FORMAT: &str = "rgb-names/1";
 
-/// The state `name` of every log of names. No rule reads it.
+/// The state `name` of a first log of names. Only such a log can be a root.
 pub const NAME: &str = "names";
+
+/// The state `name` of a log: `names` for a first one, else the contract ID of the log before it in 64 hexadecimal
+/// digits. So nobody takes a next log for a root, and only a link of the log before it leads to it.
+pub fn log_name(before: Option<ContractId>) -> String {
+    before.map_or_else(|| NAME.into(), |id| id.to_byte_array().to_lower_hex_string())
+}
 
 /// Reads fields from the front of the bytes. None: the bytes end too early.
 struct Fields<'a>(&'a [u8]);

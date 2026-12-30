@@ -7,10 +7,10 @@ use rgb_names::audit_log::schema::FORMAT;
 use rgb_names::audit_log::{Limits, Rules, file};
 use rgb_names::root::{ChainNet, FreeRoot, MAX_FILE};
 use rgb_names::spec::{FREE_RULE_SET, RULE_SET};
-use rgb_names_check::equal;
+use rgb_names_check::{equal, refused as case};
 use rgb_names_testkit::forge::put_state;
 use rgb_names_testkit::{NETWORK, OwnLog, TestKeys, hash, public_key, recommended_rules};
-use rgbstd::{Genesis, Operation};
+use rgbstd::{ContractId, Genesis, Operation};
 use tempfile::TempDir;
 
 /// The standard output of the program, or its error.
@@ -43,9 +43,13 @@ fn rules() -> Rules {
 }
 
 fn genesis(rules: &Rules) -> Genesis {
+    genesis_behind(None, rules)
+}
+
+fn genesis_behind(before: Option<ContractId>, rules: &Rules) -> Genesis {
     use bitcoin::hashes::Hash;
     let coin = |n: u64, vout| bitcoin::OutPoint { txid: bitcoin::Txid::from_byte_array(hash(n)), vout };
-    OwnLog::new(rules, TestKeys::new([1, 2, 3], [4, 5, 6]), coin(1, 4), coin(2, 5)).genesis
+    OwnLog::new(rules, before, TestKeys::new([1, 2, 3], [4, 5, 6]), coin(1, 4), coin(2, 5), 1_700_000_000).genesis
 }
 
 fn log_file(genesis: &Genesis) -> Vec<u8> {
@@ -71,6 +75,7 @@ fn the_program_prints_every_field_of_a_root_from_its_file() {
         "root: names of a registrar".into(),
         format!("contract ID: {}", id_of(&genesis)),
         "network: regtest".into(),
+        "created: 1700000000 (2023-11-14 22:13:20 UTC)".into(),
         "name: names".into(),
         "format: rgb-names/1".into(),
         format!("log address: {on_regtest}"),
@@ -103,6 +108,16 @@ fn a_file_of_another_root_is_refused() {
     genesis.chain_net = NETWORK;
     put_state(&mut genesis.globals, FORMAT, 1, b"rgb-names/2");
     refused(show(&folder, &log_file(&genesis), &[]), "the format of the log is not rgb-names/1");
+}
+
+#[test]
+fn a_next_log_is_no_root() {
+    let folder = TempDir::new().unwrap();
+    let first = genesis(&rules()).contract_id();
+    let next = genesis_behind(Some(first), &rules());
+    let shown = show(&folder, &log_file(&next), &["--root-id", &id_of(&next), "--network", "regtest"]);
+    let reason = "so it follows another log and is no root";
+    case("REQ-04", "next-log-not-shown-as-root", shown, reason);
 }
 
 #[test]

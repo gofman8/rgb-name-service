@@ -7,8 +7,9 @@ use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
 use bitcoin::consensus::encode;
 use bitcoin::{Amount, BlockHash, OutPoint, Transaction, TxOut, Txid};
 use rgb_names::audit_log::file::{self, FileError, MAX_FILE};
+use rgb_names::audit_log::log::name_of;
 use rgb_names::audit_log::schema::{APPEND, ENTRY};
-use rgb_names::audit_log::{Id, Line, LogKeys, Tx, read_entry};
+use rgb_names::audit_log::{Id, Line, LogKeys, Tx, log_name, read_entry};
 use rgb_names_resolver::http::Address;
 use rgb_names_verify::log_files::OtherForm;
 use rgbstd::containers::{SpvProof, WitnessBundle};
@@ -243,6 +244,11 @@ impl OwnLog {
 
     pub fn id(&self) -> ContractId {
         self.genesis.contract_id()
+    }
+
+    /// The log was made to follow the log `before`, or as a first one.
+    pub fn follows(&self, before: Option<ContractId>) -> bool {
+        name_of(&self.genesis).is_some_and(|name| name == log_name(before))
     }
 }
 
@@ -513,7 +519,7 @@ mod tests {
         let mut journal = Journal::open(folder.path(), None).unwrap();
         let address = TestKeys::new([1, 2, 3], [4, 5, 6]).public().log_address();
         let coins = [0, 1].map(|vout| OutPoint::new(Txid::from_raw_hash(*OutPoint::null().txid.as_raw_hash()), vout));
-        let genesis = genesis(NETWORK, &regtest_rules(2), &address, coins[0], coins[1]).unwrap();
+        let genesis = genesis(NETWORK, &regtest_rules(2), None, &address, coins[0], coins[1], 0).unwrap();
         let log = Log::new(NETWORK, &regtest_rules(2).rule_set, &genesis).unwrap();
         let witness = append(&log, &[entry(&[sale("a", 1, 9)])], &[], Amount::from_sat(1_000), 5).unwrap();
         let mut built = Built { genesis, witness, spent: vec![], origin: None, height: 5, behind: None };
@@ -538,7 +544,7 @@ mod tests {
         let output = |value, script_pubkey| TxOut { value: Amount::from_sat(value), script_pubkey };
         let (last, payer) = (output(1_000, TestKeys::default().public().log_address()), TestPayer::new(7));
         let [coin, link, money] = [0, 1, 2].map(|vout| OutPoint { vout, ..OutPoint::null() });
-        let genesis = genesis(NETWORK, &regtest_rules(2), &last.script_pubkey, coin, link).unwrap();
+        let genesis = genesis(NETWORK, &regtest_rules(2), None, &last.script_pubkey, coin, link, 0).unwrap();
         let log = Log::new(NETWORK, &regtest_rules(2).rule_set, &genesis).unwrap();
         let (money, change) = ((money, output(900, payer.script())), [300, 500].map(|n| output(n, payer.script())));
         let paid = |end| {

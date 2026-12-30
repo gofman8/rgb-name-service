@@ -403,18 +403,26 @@ impl<W: Write> Play<'_, W> {
     }
 
     /// Another log: one that can follow, or one with a genesis that ends the list.
-    fn new_log(&mut self, can_follow: bool) -> ContractId {
+    fn new_log(&mut self, before: ContractId, can_follow: bool) -> ContractId {
         if self.dice.one_in(2) {
             let byte = 10 + 6 * self.dice.below(30) as u8;
             self.registrar.keys = TestKeys::new([byte, byte + 1, byte + 2], [byte + 3, byte + 4, byte + 5]);
         }
         let rules = self.registrar.rules;
-        let kind = if can_follow { 9 } else { self.dice.below(4) };
-        let mut log = self.registrar.new_log(&match kind {
-            0 => Rules { rule_set: [0x12; 32], ..rules },
-            1 => Rules { term: Limits { first: rules.term.first + 1, ..rules.term }, ..rules },
-            _ => rules,
-        });
+        let kind = if can_follow { 9 } else { self.dice.below(6) };
+        let before = match kind {
+            4 => None,
+            5 => Some(self.dice.pick(&self.registrar.logs).id()).filter(|other| *other != before),
+            _ => Some(before),
+        };
+        let mut log = self.registrar.new_log_behind(
+            before,
+            &match kind {
+                0 => Rules { rule_set: [0x12; 32], ..rules },
+                1 => Rules { term: Limits { first: rules.term.first + 1, ..rules.term }, ..rules },
+                _ => rules,
+            },
+        );
         match kind {
             2 => put_state(&mut log.genesis.globals, FORMAT, 1, b"rgb-names/2"),
             3 => log.genesis.chain_net = ChainNet::BitcoinSignet,
@@ -628,7 +636,7 @@ impl<W: Write> Play<'_, W> {
             0..3 => {
                 // the transaction holds an operation of another log
                 let can_follow = self.dice.one_in(3);
-                let log = self.new_log(can_follow);
+                let log = self.new_log(self.live, can_follow);
                 let log = self.log(log);
                 let (operation, coins) = (log.operation(&Step::Move(None)), [log.link_coin, coin]);
                 self.counts.add("payment with an operation of another log");
@@ -695,7 +703,7 @@ impl<W: Write> Play<'_, W> {
         if own.rights.append.is_none() || own.right_coin != own.log_coin {
             return;
         }
-        let next = self.new_log(true);
+        let next = self.new_log(log, true);
         let link = own.operation(&Step::Link { next, takes_append_right: true });
         let to = self.log(next).keys.public().link_address();
         let tx = self.commit(vec![link], &[own.link_coin, own.right_coin], &to, &Form::default());
@@ -737,7 +745,7 @@ impl<W: Write> Play<'_, W> {
         let next = match self.dice.below(4) {
             0 if !can_follow => ContractId::from_byte_array(self.dice.bytes()),
             1 if !can_follow => self.dice.pick(&self.registrar.logs).id(),
-            _ => self.new_log(can_follow),
+            _ => self.new_log(self.live, can_follow),
         };
         let is_new = self.registrar.logs.last().is_some_and(|log| log.id() == next) && next != self.live;
         if is_new && self.dice.one_in(4) {

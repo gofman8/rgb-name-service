@@ -1,4 +1,6 @@
 //! The log of a registrar as an RGB contract, its rules field, its entries, its tokens and its addresses.
+use std::str::FromStr;
+
 use amplify::ByteArray;
 use amplify::confinement::Confined;
 use bitcoin::absolute::LockTime;
@@ -8,8 +10,12 @@ use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::secp256k1::{Message, Secp256k1};
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid, Witness};
-use rgb_names::audit_log::schema::{APPEND, APPEND_RIGHT, AUDIT_LOG, FORMAT, LINK, LINK_RIGHT, MOVE, RULES};
-use rgb_names::audit_log::writer::{self, Step, WriteError};
+use rgb_names::audit_log::entry::MAX_ENTRY;
+use rgb_names::audit_log::log::name_of;
+use rgb_names::audit_log::schema::{
+    APPEND, APPEND_RIGHT, AUDIT_LOG, FORMAT, LINK, LINK_RIGHT, MOVE, RULES, definition,
+};
+use rgb_names::audit_log::writer::{self, Rights, Step, WriteError};
 use rgb_names::audit_log::{
     EntryError, FirstCoin, Id, Leaf, Limits, Line, Log, LogError, Refused, Rules, RulesError, SpendError, file,
     read_entry, reader_depth, write_entry,
@@ -19,10 +25,10 @@ use rgb_names::root::network;
 use rgb_names::token::{sold_token, token_genesis};
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_testkit::forge::put_state;
-use rgb_names_testkit::registrar::{Form, Next, Registrar, TestKeys, key_pair};
+use rgb_names_testkit::registrar::{Form, Next, OwnLog, Registrar, TestKeys, key_pair};
 use rgb_names_testkit::{Dice, NETWORK, OFFER_KEY, RULE_SET, Takes, entry, recommended_rules, regtest_rules, sale};
 use rgbstd::containers::WitnessBundle;
-use rgbstd::validation::ValidationConfig;
+use rgbstd::validation::{SchemaDefinition, ValidationConfig};
 use rgbstd::{Assignments, ChainNet, Genesis, GlobalState, Operation, Transition, TypedAssigns};
 use serde_json::Value;
 
@@ -63,6 +69,68 @@ fn a_root_is_a_contract_with_two_rights_and_three_operations() {
     let operations: Vec<_> = schema.transitions.iter().map(|(ty, op)| (*ty, op.name.to_string())).collect();
     let expected = [(APPEND, "append"), (LINK, "link"), (MOVE, "move")].map(|(ty, name)| (ty, name.to_owned()));
     equal("REQ-01", "three-operations", operations, expected.to_vec(), "append, link and move");
+    let default = |right| schema.default_transition_for_assignment(&right);
+    let fact = "append for the append right, and move for the link right, which survives without a next log";
+    equal("REQ-01", "default-operations-ok", [APPEND_RIGHT, LINK_RIGHT].map(default), [APPEND, MOVE], fact);
+}
+
+/// Another RGB program has only the file: it checks a log with it as with the schema of the software.
+#[test]
+fn the_file_of_the_schema_checks_a_log() {
+    let text = include_str!("../../../spec/registrar-v1/AuditLog.rgba");
+    let schema = SchemaDefinition::from_str(text).unwrap();
+    assert_eq!(schema, definition());
+    let rules = schema.verify().unwrap();
+    let mut registrar = registrar();
+    registrar.append(&[entry(&[sale("alice", 1, 150)])]);
+    let config = ValidationConfig { chain_net: NETWORK, ..Default::default() };
+    let file = registrar.log().file(&registrar.chain);
+    let warnings = file.validate(&rules, &registrar.chain, &config).map(|valid| valid.split().1.warnings.len());
+    let fact = "RGB validation takes a log with an append by the published file alone";
+    equal("REQ-01", "schema-file-ok", warnings.map_err(|e| format!("{e:?}")), Ok(0), fact);
+}
+
+/// RGB counts the two bytes with the length of an entry into its largest state.
+#[test]
+fn the_largest_entry_fits_into_a_state() {
+    let mut registrar = registrar();
+    let (id, rights) = (registrar.log().id(), registrar.log().rights);
+    let append = |length| writer::operation(id, &rights, &Step::Append(&[vec![9; length]]));
+    let largest = append(MAX_ENTRY).map(|_| {
+        registrar.append(&[vec![9; MAX_ENTRY]]);
+        let read = Log::read(NETWORK, &RULE_SET, &registrar.log().file(&registrar.chain)).unwrap();
+        (validate(&registrar), read.appends()[0].entries[0].len())
+    });
+    let largest = largest.map_err(|e| e.to_string());
+    equal("REQ-02", "largest-entry-ok", largest, Ok((Ok(0), 65_533)), "RGB takes an entry of 65533 bytes");
+    refused("REQ-02", "larger-entry-refused", append(MAX_ENTRY + 1), "RGB cannot make the operation");
+}
+
+/// The creation time and the number of each append are in the contract, for programs that know nothing of names.
+#[test]
+fn a_log_says_when_it_began_and_counts_its_appends() {
+    let mut registrar = registrar();
+    let began = registrar.chain.time();
+    for n in 0..3 {
+        registrar.append(&[entry(&[sale("alice", n, 150)])]);
+        let tx = registrar.write_move(None, &Form::default());
+        registrar.mine(&tx);
+    }
+    registrar.link(Takes::Right);
+    registrar.append(&[entry(&[sale("bob", 9, 150)])]);
+    let numbers = |log: &OwnLog| {
+        let known = log.bundles.iter().flat_map(|witness| &witness.bundle.known_transitions);
+        let appends = known.filter(|known| known.transition.transition_type == APPEND);
+        appends.map(|known| known.transition.nonce).collect::<Vec<_>>()
+    };
+    assert_eq!(registrar.logs.iter().map(numbers).collect::<Vec<_>>(), [vec![0, 1, 2], vec![0]]);
+    assert_eq!(registrar.logs[0].genesis.timestamp, i64::from(began));
+    assert!(registrar.logs[1].genesis.timestamp > i64::from(began));
+    // a program that reads its own log again goes on with the same number
+    let read = Log::read(NETWORK, &RULE_SET, &registrar.logs[0].file(&registrar.chain)).unwrap();
+    assert_eq!(Rights::of(&read).number, 3);
+    let names = registrar.logs.iter().map(|log| name_of(&log.genesis).unwrap()).collect::<Vec<_>>();
+    assert_eq!(names, ["names".to_owned(), registrar.root().to_byte_array().to_lower_hex_string()]);
 }
 
 #[test]
@@ -517,9 +585,10 @@ fn the_writer_refuses_what_a_log_cannot_take() {
     assert_eq!(writer::link(&log, log.id(), false, &[], &to, value).unwrap_err(), WriteError::NoLinkRight);
 
     let bad = Rules { smallest_depth: 0, ..regtest_rules(2) };
-    let coin = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
-    let refusal = writer::genesis(NETWORK, &bad, &to, coin, coin).unwrap_err();
-    assert_eq!(refusal, WriteError::Log(LogError::Rules(RulesError::Depth)));
+    let [one, two] = [0, 1].map(|vout| OutPoint::new(Txid::from_byte_array([7; 32]), vout));
+    let genesis = |rules: &Rules, coin| writer::genesis(NETWORK, rules, None, &to, one, coin, 0);
+    assert_eq!(genesis(&bad, two).unwrap_err(), WriteError::Log(LogError::Rules(RulesError::Depth)));
+    refused("REQ-01", "one-coin-for-both-rights-refused", genesis(&regtest_rules(2), one), "need two coins");
 }
 
 #[test]

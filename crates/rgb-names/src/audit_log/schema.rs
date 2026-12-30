@@ -51,8 +51,9 @@ pub struct LogName(#[strict_type(dumb = dumb_name())] RString<AsciiPrintable, As
 impl StrictSerialize for LogName {}
 impl StrictDeserialize for LogName {}
 impl LogName {
-    pub fn new(name: &'static str) -> Self {
-        LogName(RString::from(name))
+    /// None: the name is empty, longer than 64 characters or not in printable ASCII characters.
+    pub fn new(name: String) -> Option<Self> {
+        RString::try_from(name).ok().map(LogName)
     }
 }
 
@@ -128,7 +129,8 @@ fn map<K: Ord + Copy + std::hash::Hash, V>(items: impl IntoIterator<Item = (K, V
     TinyOrdMap::try_from_iter(items).expect("a schema has few items")
 }
 
-fn definition() -> SchemaDefinition {
+/// The schema with its types, as other RGB programs import it. `spec/registrar-v1/AuditLog.rgba` is its text.
+pub fn definition() -> SchemaDefinition {
     let types = types();
     let global = |name: &'static str, ty: &'static str, many: bool| GlobalDetails {
         global_state_schema: match many {
@@ -159,7 +161,7 @@ fn definition() -> SchemaDefinition {
             (ENTRY, global("entry", "AuditLog.LogEntry", true)),
             (NEXT_LOG, global("nextLog", "AuditLog.LogId", false)),
         ]),
-        owned_types: map([(APPEND_RIGHT, right("append", APPEND)), (LINK_RIGHT, right("link", LINK))]),
+        owned_types: map([(APPEND_RIGHT, right("append", APPEND)), (LINK_RIGHT, right("link", MOVE))]),
         genesis: GenesisSchema {
             metadata: none!(),
             globals: map([(NAME, Once), (FORMAT, Once), (RULES, Once), (ADDRESS, Once)]),
@@ -203,6 +205,6 @@ mod tests {
     #[test]
     fn the_schema_has_the_id_of_the_rules() {
         let id: String = AUDIT_LOG.schema_id().to_byte_array().iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(id, "a4eb4d1de42a718945b7d032c8812bf79db74d636a469c778554e3d20141a744");
+        assert_eq!(id, "599cfdbe2c19929c29be387ca51863fce7099d91d3d8066b82e1d2242ee21ee4");
     }
 }

@@ -1,6 +1,6 @@
 //! The logs of a root, read with a source of Bitcoin data: root ID, copy and chain in, the state of the names out.
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
 
@@ -65,7 +65,7 @@ impl Copy {
 /// Why a read gives no state of the names.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ReadError {
-    #[error("the copy does not hold a log of the network and the rule set with the root ID")]
+    #[error("the copy does not hold a first log of the network and the rule set with the root ID")]
     NoRoot,
     #[error(transparent)]
     Source(#[from] SourceError),
@@ -242,7 +242,7 @@ impl<'a> Reader<'a> {
     fn list(&self, root: &'a Log) -> List<'a> {
         let depth = u32::from(self.depth);
         let mut list = List { appends: vec![], waiting: &[], end: None, is_open: false, links: 0, settled: 0 };
-        let (mut log, mut least, mut seen) = (root, u32::MAX, HashSet::from([root.id()]));
+        let (mut log, mut least) = (root, u32::MAX);
         loop {
             let before = list.appends.len();
             for (append, confirmations) in self.in_chain(log) {
@@ -270,8 +270,9 @@ impl<'a> Reader<'a> {
             if least >= depth {
                 list.settled = list.appends.len();
             }
-            let next = self.logs.get(&link.next_log).filter(|next| next.has_rules_of(root));
-            match next.filter(|next| seen.insert(next.id())) {
+            let next = self.logs.get(&link.next_log).filter(|next| log.leads_to(next, root));
+            // each next log holds the ID of the log before it, so no log comes twice
+            match next {
                 Some(next) => log = next,
                 None => return list,
             }
@@ -350,7 +351,7 @@ pub fn read(
     chain: &impl Chain,
 ) -> Result<Names, ReadError> {
     let first = copy.logs.get(&root).ok_or(ReadError::NoRoot)?;
-    if first.id() != root || first.network() != net || first.rules().rule_set != *rule_set {
+    if first.id() != root || first.network() != net || first.rules().rule_set != *rule_set || !first.is_first() {
         return Err(ReadError::NoRoot);
     }
     let rules = *first.rules();

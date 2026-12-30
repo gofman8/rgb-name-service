@@ -104,7 +104,7 @@ The folders:
 
 - [`DETAILS.md`](DETAILS.md): the full tables, the comparisons, the open decisions and the sources.
 - `docs/`: [`HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md) follows one name through six diagrams, from the purchase to the sale to somebody else. [`GUIDE.md`](docs/GUIDE.md) shows how to run each program and what to do if something goes wrong. [`REGISTRAR-LOG.md`](docs/REGISTRAR-LOG.md) describes the design in full: the parts, a sale, the keys and what happens on a bad day.
-- `spec/`: the exact rules. [`registrar-v1/RULES.md`](spec/registrar-v1/RULES.md) has those of the names from a registrar, and [`free-v1/RULES.md`](spec/free-v1/RULES.md) those of free names and of all records, each with test vectors beside it. [`messages.md`](spec/messages.md) has the messages between the programs. `regtest.json` has the numbers of a log for tests, and `recommended.json` those for a real one.
+- `spec/`: the exact rules. [`registrar-v1/RULES.md`](spec/registrar-v1/RULES.md) has those of the names from a registrar, and [`free-v1/RULES.md`](spec/free-v1/RULES.md) those of free names and of all records, each with test vectors beside it. `registrar-v1/AuditLog.rgba` is the type of the log contract for other RGB programs. [`messages.md`](spec/messages.md) has the messages between the programs. `regtest.json` has the numbers of a log for tests, and `recommended.json` those for a real one.
 - `model/`: a second reader of the public log in Python. It follows the same rules without the code of the Rust programs, and its answers must be the same.
 - `crates/`: the Rust workspace.
   - `rgb-names-cli` is the program `rgb-names` for owners of names, payers and nameservers, and `rgb-names-registrar` is the program of a registrar.

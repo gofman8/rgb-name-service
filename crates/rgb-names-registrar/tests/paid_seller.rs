@@ -307,7 +307,8 @@ fn an_append_that_the_program_refuses() {
     assert_eq!(stand.answer(&sale, &paying(&stand, &of_sale)), Ok(json!({ "no": "append" })));
     let whole = paying(&stand, &good);
     let part_of_another = Paying { append: paying(&stand, &with_change(low)).append, ..whole.clone() };
-    let another_log = OneLog::new(stand.core(), TestKeys::new([61, 62, 63], [64, 65, 66]), &rules(DEPTH), [VALUE; 2]);
+    let another_log =
+        OneLog::new(stand.core(), None, TestKeys::new([61, 62, 63], [64, 65, 66]), &rules(DEPTH), [VALUE; 2]);
     let of_another_log = Paying { append: Some(another_log.part(&good)), ..whole.clone() };
     for wrong in [part_of_another, of_another_log, Paying { append: Some(vec![]), ..whole.clone() }] {
         assert_eq!(stand.answer(&offer, &wrong), Ok(json!({ "no": "append" })));
@@ -536,7 +537,8 @@ fn a_line_that_never_counts() {
 /// The link gets the depth of the log.
 fn drop_newest(stand: &mut Stand) {
     stand.office.sync();
-    let next = OneLog::new(stand.core(), TestKeys::new([61, 62, 63], [64, 65, 66]), &rules(DEPTH), [VALUE; 2]);
+    let before = Some(stand.office.lab.log().id());
+    let next = OneLog::new(stand.core(), before, TestKeys::new([61, 62, 63], [64, 65, 66]), &rules(DEPTH), [VALUE; 2]);
     let link = stand.office.drop_newest(&next);
     stand.core().mine_these(&[link]);
     stand.core().mine_to(stand.core().height() + u32::from(DEPTH) - 1);

@@ -18,8 +18,10 @@ use rgb_names::audit_log::writer::{append, genesis, link, move_link};
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_registrar::offline::{RequestForm, check};
 use rgb_names_registrar::writer::Step;
+use rgb_names_resolver::logs::id_text;
 use rgb_names_testkit::{Dice, NETWORK, TestKeys, entry, public_key, sale};
 use rgb_names_verify::log_files::OtherForm;
+use rgbstd::ContractId;
 use rgbstd::containers::WitnessBundle;
 
 /// The first bytes of the daily keys of the next log.
@@ -248,13 +250,22 @@ fn the_offline_program_refuses_everything_else() {
     let result = desk.try_form("other-move", &form(&office, &moved, None, &[link_coin]));
     refused("REQ-96", "other-transaction-refused", result, "not the one that this program builds");
 
-    let one = |keys: TestKeys, depth: u8| OneLog::new(&office.lab.core, keys, &rules(depth), NEXT_VALUES);
+    let one = |keys: TestKeys, depth: u8| {
+        OneLog::new(&office.lab.core, Some(office.lab.log().id()), keys, &rules(depth), NEXT_VALUES)
+    };
     let new_keys = || TestKeys::new([17, 18, 19], OFFLINE);
     let other_rules = one(new_keys(), DEPTH + 1);
     let bad = to_next(&other_rules, &other_rules.read().address().clone());
     refused("REQ-96", "next-log-with-other-rules-refused", desk.try_form("rules", &bad), "has other rules");
     let same_rules = one(new_keys(), DEPTH);
     desk.try_form("same-rules", &to_next(&same_rules, &same_rules.read().address().clone())).unwrap();
+    let other_places = [None, Some(ContractId::from([7; 32]))];
+    for (n, before) in other_places.into_iter().enumerate() {
+        let other = OneLog::new(&office.lab.core, before, new_keys(), &rules(DEPTH), NEXT_VALUES);
+        let bad = to_next(&other, &other.read().address().clone());
+        let result = desk.try_form(&format!("place-{n}"), &bad);
+        refused("REQ-96", "next-log-behind-another-log-refused", result, "made to follow another log than this one");
+    }
 
     let same_address = one(TestKeys::new(DAILY, OFFLINE), DEPTH);
     // the writer itself refuses to build this one
@@ -315,7 +326,8 @@ fn the_next_log_has_the_keys_of_the_text() {
         let witness = link(&log, next.id(), true, &coins[1..], next.read().address(), value).unwrap();
         form(&office, &witness, Some(next), &coins)
     };
-    let one = |keys: TestKeys| OneLog::new(&office.lab.core, keys, &rules(DEPTH), NEXT_VALUES);
+    let one =
+        |keys: TestKeys| OneLog::new(&office.lab.core, Some(office.lab.log().id()), keys, &rules(DEPTH), NEXT_VALUES);
     const THIEF: [u8; 3] = [91, 92, 93];
     let refusal = |name: &str, form: &RequestForm| desk.try_form(name, form).unwrap_err();
 
@@ -325,7 +337,7 @@ fn the_next_log_has_the_keys_of_the_text() {
     let outputs = [pays(&address, VALUE), pays(&thief.public().link_address(), 4 * VALUE)];
     let payment = office.lab.core.pay(&outputs);
     let [first, second] = [0, 1].map(|vout| OutPoint::new(payment, vout));
-    let genesis = genesis(NETWORK, &rules(DEPTH), &address, first, second).unwrap();
+    let genesis = genesis(NETWORK, &rules(DEPTH), Some(log.id()), &address, first, second, 0).unwrap();
     let bad = to(&OneLog { genesis, keys, bundles: vec![] });
     assert!(refusal("link-coin", &bad).contains("the link coin of the next log is not at its address"));
 
@@ -342,6 +354,23 @@ fn the_next_log_has_the_keys_of_the_text() {
     office.lab.core.mine();
     assert!(office.try_new_log(&stolen, &[]).unwrap_err().contains("has other offline keys than the one before"));
 
+    // the journal takes a next log only behind a log that it has, and one first log
+    let next = OneLog::new(&office.lab.core, Some(log.id()), TestKeys::new(NEXT, OFFLINE), &rules(DEPTH), NEXT_VALUES);
+    office.lab.core.mine();
+    let empty = office.lab.path("empty");
+    fs::create_dir(&empty).unwrap();
+    let result = office.try_new_log_in(&empty, &next, &[]);
+    refused("REQ-63", "next-log-in-an-empty-folder-refused", result, "a first log needs an empty folder");
+    for before in [None, Some(ContractId::from([7; 32]))] {
+        let other = OneLog::new(&office.lab.core, before, TestKeys::new(NEXT, OFFLINE), &rules(DEPTH), NEXT_VALUES);
+        office.lab.core.mine();
+        let result = office.try_new_log(&other, &[]);
+        let (is_refused, file) = (result.is_err(), office.lab.path(&format!("{}.rgb", id_text(other.id()))));
+        refused("REQ-63", "log-without-a-place-refused", result, "a next log needs `--after` with the ID of a log of");
+        let fact = format!("the folder refuses the log: {is_refused}, the file is there: {}", file.exists());
+        holds("REQ-63", "refused-log-leaves-no-file", !(is_refused && file.exists()), fact);
+    }
+
     // the daily keys can be new ones, so the person has to read them
     let new = one(TestKeys::new(THIEF, OFFLINE));
     let path = desk.try_form("daily-keys", &to(&new)).unwrap();
@@ -357,13 +386,17 @@ fn a_next_log_with_new_offline_keys() {
     let office = Office::usual();
     let desk = Desk::new(&office);
     write(&office, 11);
-    let log = |office: &Office, daily: [u8; 3], more: &[&str]| {
-        let log = OneLog::new(&office.lab.core, TestKeys::new(daily, NEW), &rules(DEPTH), [VALUE, 16 * VALUE]);
+    let log = |office: &Office, before: ContractId, daily: [u8; 3], more: &[&str]| {
+        let log =
+            OneLog::new(&office.lab.core, Some(before), TestKeys::new(daily, NEW), &rules(DEPTH), [VALUE, 16 * VALUE]);
         office.lab.core.mine();
         office.try_new_log(&log, more).map(|_| log)
     };
-    assert!(log(&office, NEXT, &[]).err().unwrap().contains("nobody asked for new ones"));
-    let next = log(&office, NEXT, ASKED).unwrap();
+    let root = office.lab.log().id();
+    let useless = log(&office, root, [61, 62, 63], ASKED).unwrap();
+    // the offline keys of the log before it count, and not the ones of another log that lies ready
+    assert!(log(&office, root, NEXT, &[]).err().unwrap().contains("nobody asked for new ones"));
+    let next = log(&office, root, NEXT, ASKED).unwrap();
     let path = desk.file("link");
     office.run("link", &["--out", &path]).unwrap();
     assert!(desk.show(&path, OFFLINE[1]).unwrap_err().contains("nobody asked for new ones"));
@@ -376,16 +409,52 @@ fn a_next_log_with_new_offline_keys() {
     assert!(desk.show(&path, NEW[1]).unwrap_err().contains("offline"));
     let [first, second] = [OFFLINE[0], OFFLINE[1]].map(|key| desk.sign(&path, key).unwrap());
     office.run("finish", &["--request", &path, "--signatures", &first, &second]).unwrap();
-    office.lab.core.mine();
+    // the command looks at the chain itself, and nobody has looked since the link was sent
+    let result = log(&office, root, [71, 72, 73], ASKED).map(|_| "taken");
+    refused("REQ-63", "log-behind-an-ended-log-refused", result, "so no other log can follow it");
 
     // the log after it has the same offline keys as the next one, so nobody has to ask again
-    log(&office, [61, 62, 63], &[]).unwrap();
     let (desk, path) = (Desk { more: &[], ..desk }, format!("{path}-2"));
+    // the other log that lies ready was made to follow the first one, and no link can lead to it any more
+    let refusal = office.run("link", &["--out", &path]).unwrap_err();
+    assert!(refusal.contains(&format!("new-log --after {}", id_text(next.id()))), "{refusal}");
+    // the same payment makes the right one
+    let (read, time) = (useless.read(), useless.genesis.timestamp);
+    let [first, second] = [read.append_coin().unwrap(), read.link_coin().unwrap()];
+    let genesis = genesis(NETWORK, read.rules(), Some(next.id()), read.address(), first, second, time).unwrap();
+    office.new_log(&OneLog { genesis, ..useless });
     office.run("link", &["--out", &path]).unwrap();
     assert!(desk.show(&path, NEW[2]).unwrap().contains("offline keys are the same as now"));
     assert!(desk.show(&path, OFFLINE[1]).unwrap_err().contains("offline"));
     let [first, second] = [NEW[1], NEW[2]].map(|key| desk.sign(&path, key).unwrap());
     office.run("finish", &["--request", &path, "--signatures", &first, &second]).unwrap();
+}
+
+/// The command that makes a next log looks at the chain itself.
+#[test]
+fn a_link_that_has_left_the_chain_ends_no_log() {
+    let office = Office::usual();
+    let desk = Desk::new(&office);
+    write(&office, 11);
+    office.next_log(NEXT, NEXT_VALUES);
+    let one = |daily| {
+        let (before, keys) = (Some(office.lab.log().id()), TestKeys::new(daily, OFFLINE));
+        let log = OneLog::new(&office.lab.core, before, keys, &rules(DEPTH), NEXT_VALUES);
+        office.lab.core.mine();
+        log
+    };
+    let (early, later) = (one([61, 62, 63]), one([71, 72, 73]));
+    let height = office.lab.core.height();
+    desk.carry(&office, "link", "link").1.unwrap();
+    assert_eq!(office.try_new_log(&early, &[]).map(|_| ()), Ok(()), "the link has no block yet");
+    office.lab.core.mine();
+    assert!(office.try_new_log(&later, &[]).unwrap_err().contains("a link has ended the log"));
+    office.lab.core.remove(height + 1);
+    office.lab.core.forget();
+    (0..2).for_each(|_| _ = office.lab.core.mine());
+    let result = office.try_new_log(&later, &[]).map(|_| "taken");
+    let fact = "a new next log behind the first one, after a reorganization without the link";
+    equal("REQ-63", "log-behind-a-link-without-a-block-ok", result, Ok("taken"), fact);
 }
 
 /// The person says yes to one transaction, and not to what stands in the file by then.
@@ -435,7 +504,13 @@ fn a_link_to_an_unknown_log() {
     let desk = Desk::new(&office);
     write(&office, 11);
     office.sync();
-    let next = OneLog::new(&office.lab.core, TestKeys::new(NEXT, OFFLINE), &rules(DEPTH), NEXT_VALUES);
+    let next = OneLog::new(
+        &office.lab.core,
+        Some(office.lab.log().id()),
+        TestKeys::new(NEXT, OFFLINE),
+        &rules(DEPTH),
+        NEXT_VALUES,
+    );
     office.lab.core.mine();
     let log = office.lab.log().read();
     let coins = [log.link_coin().unwrap(), log.append_coin().unwrap()];

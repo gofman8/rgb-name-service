@@ -1,13 +1,15 @@
-//! Writes the manifests of both rule sets and the hashes of `src/spec.rs` from the files of `spec/`.
+//! Writes the file of the log schema, the manifests of both rule sets and the hashes of `src/spec.rs` from the files of `spec/`.
 use std::error::Error;
 use std::fs;
 use std::path::Path;
 
 use bitcoin::hashes::{Hash, sha256};
+use rgb_names::audit_log::schema;
 use rgb_names::root::{Header, NETWORKS, free_root_file, layout};
 
 const FREE: [&str; 3] = ["RULES.md", "aliases.json", "records.json"];
-const REGISTRAR: [&str; 5] = ["RULES.md", "entries.json", "tokens.json", "worked-cases.json", "../free-v1/MANIFEST"];
+const REGISTRAR: [&str; 6] =
+    ["RULES.md", "AuditLog.rgba", "entries.json", "tokens.json", "worked-cases.json", "../free-v1/MANIFEST"];
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -33,6 +35,7 @@ fn put(text: &mut String, place: &str, hash: &str) -> Result<(), String> {
 fn main() -> Result<(), Box<dyn Error>> {
     let package = Path::new(env!("CARGO_MANIFEST_DIR"));
     let spec = package.join("../../spec");
+    fs::write(spec.join("registrar-v1/AuditLog.rgba"), schema::definition().to_string())?;
     // the manifest of the registrar names the free one
     let free_rule_set = manifest(&spec.join("free-v1"), &FREE)?;
     let rule_set = manifest(&spec.join("registrar-v1"), &REGISTRAR)?;

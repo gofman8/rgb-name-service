@@ -16,6 +16,8 @@ use serde_json::json;
 use crate::stack::{Node, Stack};
 
 /// The coins of a new log. The link coin never holds less than the log coin.
+/// The creation time of each log.
+const TIME: i64 = 1_800_000_000;
 const LOG_COIN: Amount = Amount::from_sat(2_000_000);
 const LINK_COIN: Amount = Amount::from_sat(3_000_000);
 /// The fee of each transaction.
@@ -53,18 +55,23 @@ pub fn paid(stack: &Stack, script: &ScriptBuf, value: Amount) -> (OutPoint, TxOu
 }
 
 /// Pays the two addresses of a new log and mines until both coins have the confirmation depth.
-fn new_log(stack: &Stack, rules: &Rules, keys: &LogKeys) -> (Genesis, [(OutPoint, TxOut); 2]) {
+fn new_log(
+    stack: &Stack,
+    rules: &Rules,
+    before: Option<ContractId>,
+    keys: &LogKeys,
+) -> (Genesis, [(OutPoint, TxOut); 2]) {
     let address = keys.log_address();
     let coins = [paid(stack, &address, LOG_COIN), paid(stack, &keys.link_address(), LINK_COIN)];
     stack.mine(rules.smallest_depth.into());
-    let genesis = writer::genesis(NETWORK, rules, &address, coins[0].0, coins[1].0);
+    let genesis = writer::genesis(NETWORK, rules, before, &address, coins[0].0, coins[1].0, TIME);
     (genesis.expect("the rules field of a root"), coins)
 }
 
 impl TestRegistrar {
     /// A registrar with one log without an append. The contract ID of this log is the root ID.
     pub fn new(stack: &Stack, rules: Rules, keys: TestKeys) -> Self {
-        let (genesis, coins) = new_log(stack, &rules, &keys.public());
+        let (genesis, coins) = new_log(stack, &rules, None, &keys.public());
         let log = genesis.contract_id();
         let files = LogFiles::new(NETWORK, rules.rule_set, log, 1);
         let (no_keys, no_coins, blocks) = Default::default();
@@ -73,9 +80,14 @@ impl TestRegistrar {
         registrar
     }
 
-    /// Makes a log with the same rules and these keys. It waits for a link that names it.
+    /// Makes a log with the same rules and these keys that can follow the last log. It waits for a link that names it.
     pub fn next_log(&mut self, stack: &Stack, keys: TestKeys) -> ContractId {
-        let (genesis, coins) = new_log(stack, &self.rules, &keys.public());
+        self.next_log_behind(self.log, stack, keys)
+    }
+
+    /// The same for a log that can follow the log `before`.
+    pub fn next_log_behind(&mut self, before: ContractId, stack: &Stack, keys: TestKeys) -> ContractId {
+        let (genesis, coins) = new_log(stack, &self.rules, Some(before), &keys.public());
         self.add_log(&genesis, coins, keys)
     }
 

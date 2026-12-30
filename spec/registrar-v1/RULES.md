@@ -1,6 +1,6 @@
 # Names from a registrar with a public log: rules, version 1
 
-This file, the vector files beside it and the rules of `../free-v1` are the rule set of a root for readable names. A root commits to the hash of this rule set, and a verifier that implements it refuses every other hash.
+This file, the schema file `AuditLog.rgba`, the vector files beside it and the rules of `../free-v1` are the rule set of a root for readable names. A root commits to the hash of this rule set, and a verifier that implements it refuses every other hash.
 
 A registrar sells and renews readable names. Each sale and each renewal is a line in a public log, which is an RGB contract. This file says how a program reads the log: which token has a name, until when, and what the answer for a name is. It does not say how a buyer pays or how the registrar works.
 
@@ -18,21 +18,21 @@ Numbers are decimal. `||` joins bytes. SHA-256 is written as `SHA256`. Heights a
 
 ### 2.1 The schema
 
-A log is an RGB contract of the schema `AuditLog` with the schema ID `a4eb4d1de42a718945b7d032c8812bf79db74d636a469c778554e3d20141a744`. It has two rights without a value and three operations.
+A log is an RGB contract of the schema `AuditLog` with the schema ID `599cfdbe2c19929c29be387ca51863fce7099d91d3d8066b82e1d2242ee21ee4`. It has two rights without a value and three operations. The file `AuditLog.rgba` beside this one holds the whole schema with its types, in the text form that RGB programs import.
 
 | Global state | Number | Type | Content |
 | --- | --- | --- | --- |
 | `name` | 200 | `LogName` | 1 to 64 printable ASCII characters |
 | `format` | 201 | `LogFormat` | 1 to 64 printable ASCII characters |
 | `rules` | 202 | `FixedRules` | bytes: the rules field of section 3 |
-| `entry` | 203 | `LogEntry` | 1 to 65,535 bytes: section 6 |
+| `entry` | 203 | `LogEntry` | 1 to 65,533 bytes: section 6 |
 | `nextLog` | 204 | `LogId` | 32 bytes: a contract ID |
 | `address` | 205 | `LogAddress` | bytes: the script of the log address |
 
-| Right | Number |
-| --- | --- |
-| `append` | 5000 |
-| `link` | 5001 |
+| Right | Number | Default operation |
+| --- | --- | --- |
+| `append` | 5000 | `append` |
+| `link` | 5001 | `move` |
 
 | Operation | Number | Spends | Gives | State |
 | --- | --- | --- | --- | --- |
@@ -41,7 +41,11 @@ A log is an RGB contract of the schema `AuditLog` with the schema ID `a4eb4d1de4
 | `link` | 6001 | the link right, and the append right or not | nothing | one `nextLog` |
 | `move` | 6002 | the link right | the link right once | none |
 
-The type library is `AuditLog` and uses only the library `Std`. `FixedRules` and `LogAddress` have 0 to 65,535 bytes. The default assignment of the schema is `append`. In the encoded state a length stands before the content: 1 byte for `name` and `format`, 2 bytes for `rules`, `entry` and `address`. It is not part of the content.
+The type library is `AuditLog` and uses only the library `Std`. The types `FixedRules` and `LogAddress` allow 0 to 65,535 bytes, and `LogEntry` allows 1 to 65,535. The default assignment of the schema is `append`. In the encoded state a length stands before the content: 1 byte for `name` and `format`, 2 bytes for `rules`, `entry` and `address`. It is not part of the content. RGB allows 65,535 bytes for a state with its length, so the content of these three has 65,533 at most.
+
+An RGB program that knows nothing of names uses the default operation for a right that it only carries to a new output. With `move` the link right survives this. The append right does not, because RGB refuses an `append` without an entry.
+
+A registrar gives each append its number in its log as the nonce: 0 for the first one, and one more for each further one. RGB programs that sort by the nonce then show the entries in the order of the log. The creation time of a genesis is the time of the block that holds its two coins. No rule reads the nonce or the creation time.
 
 RGB guarantees that a right is spent once, that nobody changes an operation, and that each operation follows the one whose right it spends. RGB does not know what an entry means, and it accepts a file that leaves out the newest operations. The rules below say what a file proves.
 
@@ -51,7 +55,7 @@ RGB guarantees that a right is spent once, that nobody changes an operation, and
 - **Log coin.** The output that holds the append right. The genesis names the first log coin. If it hides this output, there is no first log coin. Behind an append it is output 1 of the transaction of this append.
 - **Link coin.** The output that holds the link right.
 - **Looks like an append.** A transaction looks like an append if it spends the last log coin and its output 1 pays the log address, whatever else it holds. Any other transaction is never an append.
-- **Copy.** What a reader has: files of logs with block proofs, and other transactions with block proofs. All of it can come from anybody. The first file of a log counts, and a further file with the same contract ID gives nothing. A file whose genesis does not satisfy section 2.3, apart from the root ID, gives nothing.
+- **Copy.** What a reader has: files of logs with block proofs, and other transactions with block proofs. All of it can come from anybody. The first file of a log counts, and a further file with the same contract ID gives nothing. A file whose genesis does not satisfy points 1 to 4 of section 2.3, apart from the root ID, gives nothing.
 - **Transactions of a copy.** Those that RGB accepts in each of its logs, also in a log that no link names, and the other transactions. A transaction that RGB refuses belongs to the copy only if it also stands among the other transactions, and then only with the block proof that it has there. A block proof belongs to the copy if its transaction does.
 - **Newest block.** The newest block of the source of Bitcoin data that the reader trusts. All questions of one answer belong to one newest block.
 
@@ -63,8 +67,9 @@ The root is the genesis of the first log. Its contract ID is the root ID. A read
 2. The network of the genesis is the given network.
 3. The format is `rgb-names/1`.
 4. The rules field follows section 3, and its rule-set hash is the hash that the reader expects. A reader takes the expected hash as an argument. For a real root it is the hash of section 13.
+5. The state `name` is `names`.
 
-The state `name` of a log of names is `names`. A reader does not check it.
+A next log has another name (section 8.3). So nobody can give a next log as a root, with names that look free although an earlier log has sold them.
 
 ## 3. The rules field
 
@@ -193,7 +198,7 @@ Any other link changes nothing. Its log goes on, and the appends behind it count
 
 ### 8.3 Behind a link
 
-- The next log is the log of the copy with the contract ID that the link names. It is not the first log and no log to which an earlier link of this list led. RGB validation accepts its genesis, on the same network, and its states `format` and `rules` equal those of the first log byte for byte. Its log address can be another one. If one of these fails, or if the copy does not hold the next log, the list ends here, and there is no last log coin.
+- The next log is the log of the copy with the contract ID that the link names. RGB validation accepts its genesis, on the same network, and its states `format` and `rules` equal those of the first log byte for byte. Its state `name` is the contract ID of the log whose link names it, in 64 hexadecimal digits, so no log comes twice. Its log address can be another one. If one of these fails, or if the copy does not hold the next log, the list ends here, and there is no last log coin.
 - Else the list goes on with the appends of the next log. Heights, terms, tokens, settings and the offer key go on as in one log. The token of every sale names the root ID, which is the ID of the first log.
 - The appends behind the link have at most the confirmations of the link, of each move before it and, in case 3, of the wrong payment.
 
@@ -304,7 +309,7 @@ If the first coin does not exist, or was spent without a move of the token, no o
 
 ## 13. Rule-set hash
 
-The manifest is a text with one line for each of these files, in this order: `RULES.md`, `entries.json`, `tokens.json`, `worked-cases.json`, `../free-v1/MANIFEST`. Each line has the SHA-256 hash of the bytes of the file as 64 hexadecimal digits in lower case, two spaces, the name of the file and a line feed. The rule-set hash is the `SHA256` of the manifest.
+The manifest is a text with one line for each of these files, in this order: `RULES.md`, `AuditLog.rgba`, `entries.json`, `tokens.json`, `worked-cases.json`, `../free-v1/MANIFEST`. Each line has the SHA-256 hash of the bytes of the file as 64 hexadecimal digits in lower case, two spaces, the name of the file and a line feed. The rule-set hash is the `SHA256` of the manifest.
 
 The vector files stand in the manifest, so they cannot hold its hash. Their rules fields name a made-up rule-set hash, 32 times the byte 11 in hexadecimal digits, and a reader that checks them gets this one as the expected hash.
 

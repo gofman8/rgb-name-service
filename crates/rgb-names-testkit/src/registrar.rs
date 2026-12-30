@@ -123,9 +123,18 @@ pub struct OwnLog {
 }
 
 impl OwnLog {
-    pub fn new(rules: &Rules, keys: TestKeys, log_coin: OutPoint, link_coin: OutPoint) -> Self {
+    /// A log that can follow the log `before`, or a first one.
+    pub fn new(
+        rules: &Rules,
+        before: Option<ContractId>,
+        keys: TestKeys,
+        log_coin: OutPoint,
+        link_coin: OutPoint,
+        time: u32,
+    ) -> Self {
         let address = keys.public().log_address();
-        let genesis = writer::genesis(NETWORK, rules, &address, log_coin, link_coin).expect("good rules");
+        let genesis = writer::genesis(NETWORK, rules, before, &address, log_coin, link_coin, time.into());
+        let genesis = genesis.expect("good rules");
         Self::of(genesis, keys, log_coin, link_coin)
     }
 
@@ -133,7 +142,7 @@ impl OwnLog {
     pub fn of(genesis: Genesis, keys: TestKeys, log_coin: OutPoint, link_coin: OutPoint) -> Self {
         let id = genesis.contract_id();
         let right = |ty| Some(Opout::new(genesis.id(), ty, 0));
-        let rights = Rights { append: right(APPEND_RIGHT), link: right(LINK_RIGHT) };
+        let rights = Rights { append: right(APPEND_RIGHT), link: right(LINK_RIGHT), number: 0 };
         OwnLog { id, genesis, keys, bundles: vec![], rights, right_coin: log_coin, log_coin, link_coin }
     }
 
@@ -223,7 +232,7 @@ impl Registrar {
             outputs: HashMap::new(),
             secp: Secp256k1::new(),
         };
-        let first = registrar.new_log(&rules);
+        let first = registrar.new_log_behind(None, &rules);
         registrar.logs.push(first);
         registrar
     }
@@ -255,11 +264,17 @@ impl Registrar {
         self.coin(self.log().keys.public().link_address())
     }
 
-    /// A log with the newest keys on two new coins. It is no log of the registrar yet.
+    /// A log with the newest keys on two new coins that can follow the last log. It is no log of the registrar yet.
     pub fn new_log(&mut self, rules: &Rules) -> OwnLog {
+        self.new_log_behind(Some(self.log().id()), rules)
+    }
+
+    /// The same for a log that can follow the log `before`, or for a first one.
+    pub fn new_log_behind(&mut self, before: Option<ContractId>, rules: &Rules) -> OwnLog {
         let keys = self.keys.public();
         let (log_coin, link_coin) = (self.coin(keys.log_address()), self.coin(keys.link_address()));
-        OwnLog::new(rules, self.keys, log_coin, link_coin)
+        let time = self.chain.time();
+        OwnLog::new(rules, before, self.keys, log_coin, link_coin, time)
     }
 
     /// One transaction with these operations of one log or more. Each log takes its operations. The transaction does

@@ -314,7 +314,7 @@ impl TestShop {
         let home = folder.path().join("registrar");
         fs::create_dir_all(&home).expect("a folder");
         secret_file(home.join("login"), &format!("{USER}:{PASSWORD}"));
-        let root = new_log(&stack, folder.path(), 0, LINK_COIN);
+        let root = new_log(&stack, folder.path(), None, 0, LINK_COIN);
         stack.wait_same_tip();
 
         let servers = Servers::of(&stack);
@@ -490,7 +490,7 @@ impl TestShop {
 
     /// A next log with keys of its own lies ready for a link.
     pub fn next_log(&self, log: u8) -> ContractId {
-        let id = new_log(&self.stack, self.folder.path(), log, NEXT_LINK_COIN);
+        let id = new_log(&self.stack, self.folder.path(), Some(self.root), log, NEXT_LINK_COIN);
         self.settle();
         id
     }
@@ -635,7 +635,7 @@ fn keys_of(log: u8) -> TestKeys {
 }
 
 /// Pays the two addresses of a new log and lets the real program write it for the registrar.
-fn new_log(stack: &Stack, folder: &Path, log: u8, link_coin: u64) -> ContractId {
+fn new_log(stack: &Stack, folder: &Path, before: Option<ContractId>, log: u8, link_coin: u64) -> ContractId {
     let numbers = concat!(env!("CARGO_MANIFEST_DIR"), "/../../spec/regtest.json");
     let key = public_key(OFFER_KEY).to_string();
     let rules = run(&["rules", "--numbers", numbers, "--offer-key", &key]).expect("the rules field");
@@ -657,6 +657,8 @@ fn new_log(stack: &Stack, folder: &Path, log: u8, link_coin: u64) -> ContractId 
     words.extend(["--payment", payment.as_str().expect("an ID"), "--node", stack.core_url()]);
     words.extend(["--node-login", text(&login), "--out", text(&out), "--folder", text(&home)]);
     words.extend(keys);
+    let before = before.map(id_text);
+    words.extend(before.iter().flat_map(|id| ["--after", id]));
     let printed = run(&words).expect("a new log");
     root_of(program::field(&printed, "contract ID").expect("an ID")).expect("an ID")
 }

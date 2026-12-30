@@ -7,7 +7,7 @@ use rgb_names::audit_log::{Id, Log, Refused, Tx, file};
 use rgb_names::root::network_name;
 use rgb_names_chain::block_proof;
 use rgb_names_resolver::logs::{MAX_PART, RootForm, TipForm, id_text};
-use rgb_names_verify::log_files::{LogFiles, LogFilesError, OtherForm};
+use rgb_names_verify::log_files::{LogFiles, LogFilesError, OtherForm, most_others};
 use rgbstd::containers::{SpvProof, Transfer, WitnessBundle};
 use rgbstd::{ChainNet, ContractId, Genesis, Operation, Opout};
 
@@ -319,17 +319,31 @@ impl State {
     /// The coins whose spending decides about the end of a log: of the last append in the chain, of each append behind
     /// it, and of each transaction that looks like an append and that no log shows.
     fn log_coins(&self) -> HashSet<OutPoint> {
-        let (mut found, others) = (HashSet::new(), &self.files.copy().others);
-        for log in self.files.copy().logs.values() {
-            let mut txs = log.txs().iter().rev();
-            let has_proof = |tx| txs.find(|other: &&Tx| other.id() == tx).is_some_and(|tx| tx.proof.is_some());
-            let appends = log.appends();
-            let first = appends.iter().map(|append| append.tx).rev().position(has_proof);
-            let first = first.map_or(0, |behind| appends.len() - behind);
-            found.extend((first..=appends.len()).filter_map(|count| log.last(count).1));
-            found.extend(others.iter().filter(|other| other.pays(log.address())).map(|tx| OutPoint::new(tx.id(), 1)));
-        }
-        found
+        self.files.copy().logs.values().flat_map(|log| self.coins_of(log)).collect()
+    }
+
+    fn coins_of(&self, log: &Log) -> Vec<OutPoint> {
+        let mut txs = log.txs().iter().rev();
+        let has_proof = |tx| txs.find(|other: &&Tx| other.id() == tx).is_some_and(|tx| tx.proof.is_some());
+        let appends = log.appends();
+        let first = appends.iter().map(|append| append.tx).rev().position(has_proof);
+        let first = first.map_or(0, |behind| appends.len() - behind);
+        let alike = self.files.copy().others.iter().filter(|other| other.pays(log.address()));
+        let coins = (first..=appends.len()).filter_map(|count| log.last(count).1);
+        coins.chain(alike.map(|tx| OutPoint::new(tx.id(), 1))).collect()
+    }
+
+    /// The transactions that a client needs beside the logs in which a reader goes on: those that no log shows, and those
+    /// in a block that spent a log coin of these logs and that only a further log shows.
+    fn beside(&self, chain: &[ContractId]) -> impl Iterator<Item = &Tx> {
+        let copy = self.files.copy();
+        let (read, further): (Vec<_>, Vec<_>) = copy.logs.values().partition(|log| chain.contains(&log.id()));
+        let coins: HashSet<_> =
+            if further.is_empty() { HashSet::new() } else { read.iter().flat_map(|log| self.coins_of(log)).collect() };
+        let shown = move |tx: &Tx| read.iter().any(|log| log.txs().iter().any(|other| other.id() == tx.id()));
+        let ends_a_log = move |tx: &&Tx| tx.inputs().any(|coin| coins.contains(&coin));
+        let hidden = further.into_iter().flat_map(Log::txs).filter(|tx| tx.proof.is_some());
+        most_others(copy.others.iter().chain(hidden.filter(ends_a_log).filter(move |tx| !shown(tx))))
     }
 
     /// The transactions whose operations the nameserver has without a block proof.
@@ -476,12 +490,12 @@ impl State {
 
     /// The answer about the root. None: the nameserver has read no block yet.
     pub fn root_form(&self) -> Option<RootForm> {
-        let (height, hash) = self.last()?;
+        let ((height, hash), chain) = (self.last()?, self.files.chain());
         Some(RootForm {
             root: id_text(self.files.root()),
             network: network_name(self.files.network())?.into(),
-            logs: self.files.chain().into_iter().map(id_text).collect(),
-            others: self.files.copy().others.iter().map(OtherForm::from).collect(),
+            others: self.beside(&chain).map(OtherForm::from).collect(),
+            logs: chain.into_iter().map(id_text).collect(),
             tip: TipForm { height, hash: hash.to_string() },
         })
     }

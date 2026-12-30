@@ -59,7 +59,7 @@ impl Thief {
         let (address, link) = (keys.public().log_address(), keys.public().link_address());
         let coins = [paid(stack, &address, NEXT_COINS[0]).0, paid(stack, &link, NEXT_COINS[1]).0];
         office.mine(DEPTH);
-        let genesis = genesis(NETWORK, &rules, &address, coins[0], coins[1]).expect("a log");
+        let genesis = genesis(NETWORK, &rules, Some(office.root), &address, coins[0], coins[1], 0).expect("a log");
         let log = files.add_log(&genesis).expect("a log with the rules of the root");
         Thief { files, log, keys }
     }

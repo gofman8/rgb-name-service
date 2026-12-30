@@ -89,8 +89,12 @@ pub enum OfflineError {
     OtherKeys,
     #[error("the file of the next log is missing")]
     NoNextLog,
+    #[error("no next log lies ready behind this one: make it with `new-log --after {0}`")]
+    NothingReady(String),
     #[error("the next log has other rules than this one")]
     OtherRules,
+    #[error("the next log was made to follow another log than this one")]
+    OtherLogBefore,
     #[error("the next log has the same log address")]
     SameAddress,
     #[error("the money goes to another address than the one of the next log")]
@@ -259,8 +263,9 @@ impl Writer {
     /// The form of a new link follows from the last log coin.
     fn new_link(&self, view: &View) -> Result<LinkParts, OfflineError> {
         let used = self.network.files.chain();
-        let next = self.network.journal.logs.iter().rfind(|log| !used.contains(&log.id()));
-        let next = next.ok_or(OfflineError::NoNextLog)?.clone();
+        let fits = |log: &&OwnLog| !used.contains(&log.id()) && log.follows(Some(view.log));
+        let next = self.network.journal.logs.iter().rfind(fits);
+        let next = next.ok_or_else(|| OfflineError::NothingReady(id_text(view.log)))?.clone();
         let first = self.network.log(view.log)?.coins[0].0;
         let last = view.last.map_or(first, |last| OutPoint::new(last, 1));
         let (takes_append_right, coins) = match view.end {
@@ -512,6 +517,9 @@ fn check_link(
     }
     if !next.has_rules_of(log) {
         return Err(OfflineError::OtherRules);
+    }
+    if !next.follows(log.id()) {
+        return Err(OfflineError::OtherLogBefore);
     }
     if next.address() == log.address() {
         return Err(OfflineError::SameAddress);

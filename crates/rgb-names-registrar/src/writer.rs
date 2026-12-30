@@ -79,6 +79,10 @@ pub enum WriterError {
     NoRefill(OutPoint),
     #[error("the next log has other offline keys than the one before, and nobody asked for new ones")]
     OtherOfflineKeys,
+    #[error("a first log needs an empty folder, and a next log needs `--after` with the ID of a log of the folder")]
+    OtherLogBefore,
+    #[error("a link has ended the log {0}, so no other log can follow it: `look` shows the present log")]
+    Linked(String),
     #[error("{0} is the last log coin itself")]
     LogCoin(OutPoint),
     #[error("{0} is the money of the log before this one, which the next append spends without a refill")]
@@ -1082,13 +1086,22 @@ impl From<Carried> for Step {
 }
 
 /// Writes a log of the registrar into the journal of a folder. The first one is the root, and each other one lies ready
-/// for a link. A log with other offline keys needs a person who wants them.
+/// for a link of the log that it follows. A log with other offline keys than that one needs a person who wants them.
 pub fn add_log(folder: &Path, log: &OwnLog, wants_new_offline_keys: bool) -> Result<(), WriterError> {
     let _held = hold(folder)?;
     let mut journal = Journal::open(folder, None)?;
-    let is_same = journal.logs.last().is_none_or(|before| has_same_offline_keys(&before.keys, &log.keys));
-    if !is_same && !wants_new_offline_keys {
-        return Err(WriterError::OtherOfflineKeys);
+    if journal.log(log.id()).is_some() {
+        return Ok(());
     }
-    if journal.log(log.id()).is_none() { Ok(journal.add_log(log)?) } else { Ok(()) }
+    if let Some(before) = journal.logs.iter().find(|before| log.follows(Some(before.id()))) {
+        if !has_same_offline_keys(&before.keys, &log.keys) && !wants_new_offline_keys {
+            return Err(WriterError::OtherOfflineKeys);
+        }
+        if journal.newest(before.id(), &[LINK]).any(|link| journal.places.contains_key(&link.id())) {
+            return Err(WriterError::Linked(id_text(before.id())));
+        }
+    } else if !(journal.logs.is_empty() && log.follows(None)) {
+        return Err(WriterError::OtherLogBefore);
+    }
+    Ok(journal.add_log(log)?)
 }

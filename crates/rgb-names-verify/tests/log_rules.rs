@@ -200,21 +200,28 @@ fn lines_apply_in_the_order_of_the_log() {
     by_line.append(&[entry(&[sale("alice", 3, END), sale("alice", 1, END)]), keys]);
     equal("REQ-14", "order-by-line", result(&by_line), (3, 4), "the first sale and the last key of an entry");
 
-    let mut other_orders = 0;
-    for n in 0..20 {
-        let sales = [10 + n, 50 + n].map(|token| entry(&[sale("alice", token, END)]));
-        let mut registrar = registrar();
-        for sale in &sales {
-            registrar.append(std::slice::from_ref(sale));
-        }
-        assert_eq!(result(&registrar).0, 10 + n);
-        let list = list_of_rgb(&registrar);
-        let is_other = list.iter().eq(sales.iter().rev());
-        assert!(is_other || list == sales);
-        other_orders += u32::from(is_other);
+    let mut long = registrar();
+    let entries: Vec<_> = (0..12).map(|n| [vec![200, n, 0], vec![200, n, 1]]).collect();
+    entries.iter().for_each(|entries| _ = long.append(entries));
+    let fact = "24 entries of 12 appends stand in the list of the RGB library as in the log";
+    equal("REQ-14", "rgb-programs-show-the-same-order", list_of_rgb(&long), entries.concat(), fact);
+
+    // a registrar can number its appends in another way
+    let sales = [1, 2].map(|token| entry(&[sale("alice", token, END)]));
+    let mut other = registrar();
+    for (sale, number) in sales.iter().zip([1, 0]) {
+        other.log_mut().rights.number = number;
+        other.append(std::slice::from_ref(sale));
     }
-    let fact = format!("the first sale has the name in 20 logs, and {other_orders} times the list has it last");
-    holds("REQ-14", "state-list-of-rgb-not-used", (1..20).contains(&other_orders), fact);
+    let found = (result(&other).0, list_of_rgb(&other));
+    let expected = (1, vec![sales[1].clone(), sales[0].clone()]);
+    equal(
+        "REQ-14",
+        "state-list-of-rgb-not-used",
+        found,
+        expected,
+        "the first sale has the name, and the list has it last",
+    );
 }
 
 #[test]

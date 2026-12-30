@@ -134,6 +134,9 @@ fn first_log(maker: &Maker) -> Transaction {
 
     let (text, bytes) = maker.log(&good, stack, "first").expect("a log at the confirmation depth");
     let genesis = file::load(&bytes, file::MAX_FILE).expect("the file of a log").genesis;
+    let paid = stack.rpc("getrawtransaction", json!([good.compute_txid(), 1]));
+    let fact = "the time of the block that Bitcoin Core gives for the payment";
+    equal("REQ-63", "creation-time-of-the-block", Some(genesis.timestamp), paid["blocktime"].as_i64(), fact);
     let made = Log::new(NETWORK, &RULE_SET, &genesis).expect("a log of this rule set");
     let id = made.id();
     let mut files = LogFiles::new(NETWORK, RULE_SET, id, 1);

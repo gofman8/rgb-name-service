@@ -110,6 +110,15 @@ pub struct LogFiles {
     copy: Copy,
 }
 
+/// The first of these transactions, as many as a copy takes beside its logs.
+pub fn most_others<'a>(txs: impl Iterator<Item = &'a Tx>) -> impl Iterator<Item = &'a Tx> {
+    let mut bytes = 0;
+    txs.take(MOST_OTHERS).take_while(move |tx| {
+        bytes += tx.tx().total_size();
+        bytes <= BYTES_OF_OTHERS
+    })
+}
+
 impl LogFiles {
     /// The logs of the root with this contract ID. There is no log yet, also not the first one. `depth` is the
     /// confirmation depth that the reader wants. The root can ask for a larger one.
@@ -148,19 +157,18 @@ impl LogFiles {
         MAX_FILE.saturating_sub(self.sizes.get(&log).and_then(|sizes| sizes.last()).copied().unwrap_or_default())
     }
 
-    /// The logs from the root on, each one behind the link that names it. A log that no link names is left out.
+    /// The logs from the root on that a reader follows: each one behind the link that names it, made to follow the log
+    /// before it, and with the rules of the root.
     pub fn chain(&self) -> Vec<ContractId> {
-        let mut found = vec![];
-        let mut next = Some(self.root);
-        while let Some(log) = next.filter(|id| !found.contains(id)).and_then(|id| self.log(id)) {
-            found.push(log.id());
-            next = log.link().map(|link| link.next_log);
-        }
-        found
+        let root = self.log(self.root);
+        let next = |log: &&Log| {
+            self.log(log.link()?.next_log).filter(|next| root.is_some_and(|root| log.leads_to(next, root)))
+        };
+        std::iter::successors(root, next).map(Log::id).collect()
     }
 
     /// The first transactions of each log that have the confirmation depth and that no reorganization has moved, and no
-    /// log that no link names. A program does not ask for them again.
+    /// log that a reader does not follow. A program does not ask for them again.
     pub fn settled(&self, chain: &impl Chain) -> Result<Self, SourceError> {
         let mut found = LogFiles::new(self.network, self.rule_set, self.root, self.copy.depth);
         if let Some(root) = self.log(self.root) {

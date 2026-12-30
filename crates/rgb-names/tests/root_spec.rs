@@ -11,7 +11,8 @@ use rgb_names_check::equal;
 
 /// The files that the last section of each `RULES.md` names, in its order.
 const FREE: [&str; 3] = ["RULES.md", "aliases.json", "records.json"];
-const REGISTRAR: [&str; 5] = ["RULES.md", "entries.json", "tokens.json", "worked-cases.json", "../free-v1/MANIFEST"];
+const REGISTRAR: [&str; 6] =
+    ["RULES.md", "AuditLog.rgba", "entries.json", "tokens.json", "worked-cases.json", "../free-v1/MANIFEST"];
 const WRITE: &str = "run: cargo run -p rgb-names --example rule_set";
 
 /// The files of `spec/` in memory, by their path.
@@ -104,7 +105,7 @@ fn a_change_of_the_registrar_rules_leaves_the_free_roots() {
         ids(&registrar).join(" "),
         ids(&free).join(" ")
     );
-    let expected = (vec![(true, false, 0); 4], vec![(true, true, 5); 3]);
+    let expected = (vec![(true, false, 0); 5], vec![(true, true, 5); 3]);
     equal("REQ-55", "free-root-has-its-own-rules", (registrar, free), expected, fact);
 }
 

@@ -17,7 +17,7 @@ from itertools import takewhile
 from pathlib import Path
 
 SPEC = Path(__file__).resolve().parent.parent / "spec" / "registrar-v1"
-FORMAT = "rgb-names/1"
+NAME, FORMAT = "names", "rgb-names/1"
 NULL_COIN = {"txid": "00" * 32, "vout": 0xFFFFFFFF}
 FIELD_PRIME = 2**256 - 2**32 - 977
 MOST_HEIGHTS, MOST_WAITING = 1000, 100  # section 11.4
@@ -28,7 +28,7 @@ LINES = {b"\1": ("sale", ("label", "coin", "time", "random", "end")), b"\2": ("r
 # inputs: (transaction ID, output number); lock: the lock time if it counts by section 5.2, else None
 Tx = namedtuple("Tx", "id size inputs scripts lock")
 Append = namedtuple("Append", "id tx entries")
-Log = namedtuple("Log", "id genesis rules address coin bundles")
+Log = namedtuple("Log", "id name genesis rules address coin bundles")
 Bundle = namedtuple("Bundle", "accepted tx proof operations")
 Link = namedtuple("Link", "next_log drops_append confirmations")
 
@@ -305,6 +305,8 @@ class Copy:
         if root is None:
             raise ValueError("the copy does not hold the log of the root")
         self.rules = check_genesis(root, data)
+        if root["name"] != NAME:  # section 2.3, point 5
+            raise ValueError(f"the log of the root has the name {root['name']!r}, not {NAME!r}")
         self.depth = max(data["depth"], self.rules["smallestDepth"])  # section 3
         for log in data["logs"]:
             if log["id"] in seen:  # only the first file of a log counts
@@ -317,8 +319,8 @@ class Copy:
             # Section 7.2: what RGB refuses is left out, so its transaction and its proof are not read.
             bundles = [Bundle(bundle["accepted"], read_tx(bundle["tx"]) if bundle["accepted"] else None,
                               bundle["proof"], bundle["operations"]) for bundle in log["bundles"]]
-            self.logs[log["id"]] = Log(log["id"], log["genesis"], log["rules"], bytes.fromhex(log["address"]),
-                                       read_coin(log["appendCoin"]), bundles)
+            self.logs[log["id"]] = Log(log["id"], log["name"], log["genesis"], log["rules"],
+                                       bytes.fromhex(log["address"]), read_coin(log["appendCoin"]), bundles)
             proofs += [(bundle.tx, bundle.proof) for bundle in bundles if bundle.accepted]
         proofs += [(read_tx(other["tx"]), other["proof"]) for other in data["others"]]
         self.transactions = {tx.id: tx for tx, _ in proofs}
@@ -411,7 +413,7 @@ def find_link(log, last, copy):
 
 def read(data, labels):
     copy = Copy(data)
-    log, led_to, links, most, listed = copy.logs[data["root"]], {data["root"]}, 0, copy.chain["height"] + 1, []
+    log, links, most, listed = copy.logs[data["root"]], 0, copy.chain["height"] + 1, []
     while True:
         appends, waiting = read_appends(log, copy.standing)
         link = find_link(log, appends[-1] if appends else None, copy)
@@ -422,11 +424,10 @@ def read(data, labels):
             break
         links, most = links + 1, min(most, link.confirmations)
         following = copy.logs.get(link.next_log)
-        if following is None or following.id in led_to or following.rules != copy.logs[data["root"]].rules:
+        if following is None or following.name != log.id or following.rules != copy.logs[data["root"]].rules:
             log, appends, waiting = None, [], []  # section 8.3: the list has ended
             break
         log = following
-        led_to.add(log.id)
 
     # Section 11.1: a link has decided about the last append of an earlier log already.
     coin = None if log is None else (appends[-1].tx.id, 1) if appends else log.coin
@@ -534,6 +535,15 @@ def refusal(data):
         return str(error)
 
 
+def no_root(copy, log):
+    """Why the reader does not take this log of a copy as the root."""
+    try:
+        read({**copy, "root": log}, [])
+    except ValueError as error:
+        return str(error)
+    return None
+
+
 def check_vectors():
     vectors = json.loads((SPEC / "entries.json").read_text())
     tokens = json.loads((SPEC / "tokens.json").read_text())["tokens"]
@@ -552,11 +562,15 @@ def check_vectors():
         "entries without effect": [(item["why"], read_entry(data(item["hex"])) == []) for item in vectors["noEffect"]],
         "form of the token values": [(token["label"], token_form_is_right(token)) for token in tokens]}
     if (SPEC / "worked-cases.json").exists():
-        groups["worked cases"] = []
+        groups["worked cases"], groups["next logs, no root"] = [], []
         for case in json.loads((SPEC / "worked-cases.json").read_text())["cases"]:
             measured, found = read_case(case)
             print(f"{case['name']}: {json.dumps(measured)}")
             groups["worked cases"].append((f"{case['name']} {found}", not found))
+            for log in case["copy"]["logs"]:
+                if log["id"] != case["copy"]["root"]:
+                    refused = no_root(case["copy"], log["id"])
+                    groups["next logs, no root"].append((f"{case['name']} {refused}", "has the name" in str(refused)))
     else:
         print("worked cases: no file worked-cases.json")
     wrong = []

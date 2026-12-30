@@ -1,7 +1,7 @@
 //! The registrar of a check: its folder, two signer programs, two nameservers, and a seller that keeps everything in
 //! memory.
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bitcoin::absolute::LockTime;
 use bitcoin::hex::DisplayHex;
@@ -116,7 +116,7 @@ impl Office {
     pub fn new(values: [u64; 2]) -> Self {
         let mut lab = Lab::new(100, DEPTH);
         let keys = TestKeys::new(DAILY, super::OFFLINE);
-        lab.logs = vec![OneLog::new(&lab.core, keys, &super::rules(DEPTH), values)];
+        lab.logs = vec![OneLog::new(&lab.core, None, keys, &super::rules(DEPTH), values)];
         lab.core.mine();
         let root = lab.logs[0].id();
         let nameserver = || Uploads::new(LogFiles::new(NETWORK, RULE_SET, root, 1));
@@ -141,26 +141,35 @@ impl Office {
     }
 
     pub fn try_new_log(&self, log: &OneLog, more: &[&str]) -> Result<String, String> {
+        self.try_new_log_in(&self.folder, log, more)
+    }
+
+    pub fn try_new_log_in(&self, folder: &Path, log: &OneLog, more: &[&str]) -> Result<String, String> {
         let (public, read) = (log.keys.public(), log.read());
         let key_words = |keys: [bitcoin::XOnlyPublicKey; 3]| keys.map(|key| key.to_string());
         let (daily, offline) = (key_words(public.daily), key_words(public.offline));
         let rules = read.rules().write().to_lower_hex_string();
         let payment = read.append_coin().unwrap().txid.to_string();
         let out = self.lab.path(&format!("{}.rgb", super::id_text(log.id())));
-        let (login, out, folder) = (self.folder.join("login"), out.to_str().unwrap().to_owned(), self.folder.to_str());
+        let (login, out, folder) = (self.folder.join("login"), out.to_str().unwrap().to_owned(), folder.to_str());
         let mut words = vec!["new-log", "--network", "regtest", "--rules", &rules, "--payment", &payment];
         words.extend(["--node", &self.lab.core.url, "--node-login", login.to_str().unwrap(), "--out", &out]);
         words.extend(["--folder", folder.unwrap(), "--daily"]);
         words.extend(daily.iter().map(String::as_str));
         words.push("--offline");
         words.extend(offline.iter().map(String::as_str));
+        // a next log has the contract ID of the log before it as its name
+        if !read.is_first() {
+            words.extend(["--after", read.name()]);
+        }
         words.extend(more);
         run(&words)
     }
 
     /// A next log with other daily keys that lies ready.
     pub fn next_log(&self, daily: [u8; 3], values: [u64; 2]) -> OneLog {
-        let log = OneLog::new(&self.lab.core, TestKeys::new(daily, super::OFFLINE), &super::rules(DEPTH), values);
+        let (before, keys) = (self.lab.log().id(), TestKeys::new(daily, super::OFFLINE));
+        let log = OneLog::new(&self.lab.core, Some(before), keys, &super::rules(DEPTH), values);
         self.lab.core.mine();
         self.new_log(&log);
         log

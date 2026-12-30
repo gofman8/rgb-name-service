@@ -8,7 +8,7 @@ use amplify::ByteArray;
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::{OutPoint, Transaction, Txid};
 use rgb_names::audit_log::schema::{
-    ADDRESS, APPEND, APPEND_RIGHT, ENTRY, FORMAT, LINK, LINK_RIGHT, MOVE, NEXT_LOG, RULES,
+    ADDRESS, APPEND, APPEND_RIGHT, ENTRY, FORMAT, LINK, LINK_RIGHT, MOVE, NAME, NEXT_LOG, RULES,
 };
 use rgb_names::audit_log::{FirstCoin, Line, Log, LogError, read_entry};
 use rgb_names::root::network_name;
@@ -152,6 +152,7 @@ fn log(file: &Transfer, id: OpId, verdicts: &[bool]) -> Value {
         "id": hex(&id.to_byte_array()),
         "network": network_name(genesis.chain_net),
         "genesis": id.to_string(),
+        "name": String::from_utf8_lossy(field(NAME, SHORT)),
         "format": String::from_utf8_lossy(field(FORMAT, SHORT)),
         "rules": hex(field(RULES, LONG)),
         "address": hex(field(ADDRESS, LONG)),

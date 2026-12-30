@@ -87,7 +87,10 @@ fn check_root(logs: &Logs, found: [u8; 32]) -> Result<(), RootError> {
         return Err(RootError::OtherNetwork { found: log.network(), expected: logs.network });
     }
     let (found, expected) = (log.rules().rule_set, *logs.rule_set);
-    if found == expected { Ok(()) } else { Err(RootError::RuleSet { found, expected }) }
+    if found != expected {
+        return Err(RootError::RuleSet { found, expected });
+    }
+    if log.is_first() { Ok(()) } else { Err(RootError::NextLog(log.name().into())) }
 }
 
 fn holder_at(source: &dyn Source, chain: &ChainAt, logs: &Logs, proof: &Proof) -> Result<Holder, Refusal> {

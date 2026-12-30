@@ -5,11 +5,13 @@ use rgb_names::audit_log::schema::APPEND_RIGHT;
 use rgb_names::audit_log::writer::Step;
 use rgb_names::audit_log::{Line, Log, Rules, file};
 use rgb_names::token::token_genesis;
+use rgb_names_chain::chain::ChainAt;
+use rgb_names_check::equal;
 use rgb_names_resolver::logs::MAX_PART;
 use rgb_names_testkit::node::TestNode;
 use rgb_names_testkit::registrar::Form;
 use rgb_names_testkit::{
-    Dice, NETWORK, Next, OwnLog, RULE_SET, Registrar, Takes, TestNameserver, TestPayer, entry, first_coin,
+    Dice, NETWORK, Next, OwnLog, RULE_SET, Registrar, Takes, TestKeys, TestNameserver, TestPayer, entry, first_coin,
     regtest_rules, sale,
 };
 use rgb_names_verify::log_files::MOST_OTHERS;
@@ -528,6 +530,62 @@ fn a_wrong_payment_a_link_and_the_next_log() {
 
 fn id_text(log: ContractId) -> String {
     rgb_names_resolver::logs::id_text(log)
+}
+
+/// The first append of a next log is the wrong payment that ended the log before it, and no reader goes on in this next
+/// log: it was made as a first one, or a second link of the log before it leads to another one.
+#[test]
+fn a_log_that_no_reader_follows_hides_no_payment() {
+    for has_second_link in [false, true] {
+        let mut bench = Bench::new();
+        bench.append("alice");
+        let (first, old) = (bench.registrar.log().clone(), bench.registrar.clone());
+        // the next log has another address, so its append does not look like one of the first log
+        bench.registrar.keys = TestKeys::new([11, 12, 13], [14, 15, 16]);
+        let next = bench.registrar.new_log_behind(has_second_link.then(|| first.id()), &regtest_rules(DEPTH));
+        assert_ne!(first.address(), next.address());
+        bench.node.fund(&[next.log_coin, next.link_coin]);
+        let mut link = bench.registrar.write_link(next.clone(), Takes::Nothing, &Form::default());
+        assert_eq!(bench.offer(&last(&bench.registrar.logs[0].clone())).unwrap(), 1);
+        assert_eq!(bench.offer(&part_from(&next, 0)).unwrap(), 0);
+        let form = Form { inputs: vec![first.log_coin], ..Form::default() };
+        let wrong = bench.registrar.write(&[entry(&[sale("carol", 9, START + 50)])], &form);
+        assert_eq!(bench.offer(&last(bench.registrar.log())).unwrap(), 1);
+        let mut logs = vec![id_text(first.id())];
+        if has_second_link {
+            let registrar = std::mem::replace(&mut bench.registrar, old);
+            bench.registrar.chain = registrar.chain;
+            bench.registrar.keys = TestKeys::new([21, 22, 23], [14, 15, 16]);
+            let second = bench.new_log(&regtest_rules(DEPTH));
+            link = bench.registrar.write_link(second.clone(), Takes::Nothing, &Form::default());
+            assert_eq!(bench.offer(&last(&bench.registrar.logs[0].clone())).unwrap(), 1);
+            assert_eq!(bench.offer(&part_from(&second, 0)).unwrap(), 0);
+            logs.push(id_text(second.id()));
+        }
+        for block in [&[&link, &wrong][..], &[], &[]] {
+            bench.mine(block);
+        }
+        let root = bench.follower.root().unwrap();
+        // what a client gets
+        let mut files = LogFiles::new(NETWORK, RULE_SET, first.id(), DEPTH);
+        for log in bench.follower.files().chain() {
+            files.add_part(&bench.follower.part(log, None).unwrap()).unwrap();
+        }
+        root.others.iter().for_each(|other| files.add_other(other.read().unwrap()).unwrap());
+        let others: Vec<_> = files.copy().others.iter().map(Tx::id).collect();
+        let core = bench.follower.node.open().unwrap();
+        let read = |chain: &ChainAt| {
+            Ok::<_, SourceError>(
+                read(NETWORK, first.id(), &RULE_SET, files.copy(), None, &Known::default(), chain).unwrap(),
+            )
+        };
+        let says = at_newest_block(&core, NOW, read).unwrap().says(b"alice").to_string();
+        let expected = (logs, vec![wrong.compute_txid()], "held".to_owned());
+        let fact =
+            format!("the next log has another log before it: {}, a second link: {has_second_link}", !has_second_link);
+        equal("REQ-41", "payment-in-an-unread-log-shown", (root.logs, others, says), expected, fact);
+        bench.assert_same_after_a_restart();
+    }
 }
 
 #[test]

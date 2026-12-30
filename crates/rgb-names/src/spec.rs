@@ -3,7 +3,7 @@
 use rgbstd::ChainNet;
 
 /// The rule set of a root for readable names: SHA-256 of `spec/registrar-v1/MANIFEST`.
-pub const RULE_SET: [u8; 32] = hex32("6f820ba288753af6f26f926bb0b8b85c34e1b8d7e5de3bf39f6395cd8dd5f33e");
+pub const RULE_SET: [u8; 32] = hex32("24e43f276ac900e61f4fb5039573d8124f93f4f4364bcdf4c362a1fddf72b3ad");
 
 /// The rule set of the free root and of all records: SHA-256 of `spec/free-v1/MANIFEST`.
 pub const FREE_RULE_SET: [u8; 32] = hex32("a58d4afd3c8c3af70229205a757f75586a014734a838e9371013287566e5d492");

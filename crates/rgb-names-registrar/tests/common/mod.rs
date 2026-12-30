@@ -84,13 +84,15 @@ pub struct OneLog {
 }
 
 impl OneLog {
-    /// A log on two new coins of the node.
-    pub fn new(core: &TestCore, keys: TestKeys, rules: &Rules, values: [u64; 2]) -> Self {
+    /// A log on two new coins of the node that can follow the log `before`, or a first one.
+    pub fn new(core: &TestCore, before: Option<ContractId>, keys: TestKeys, rules: &Rules, values: [u64; 2]) -> Self {
         let public = keys.public();
         let (log, link) = (public.log_address(), public.link_address());
         let payment = core.pay(&[pays(&log, values[0]), pays(&link, values[1])]);
         let [log_coin, link_coin] = [0, 1].map(|vout| OutPoint::new(payment, vout));
-        let genesis = writer::genesis(NETWORK, rules, &log, log_coin, link_coin).unwrap();
+        // the coins stand in the newest block
+        let time = core.time(core.height()).into();
+        let genesis = writer::genesis(NETWORK, rules, before, &log, log_coin, link_coin, time).unwrap();
         OneLog { genesis, keys, bundles: vec![] }
     }
 
@@ -127,7 +129,7 @@ impl Lab {
     /// A log without an append on a chain with this height.
     pub fn new(height: u32, depth: u8) -> Self {
         let core = TestCore::new(height - 1);
-        let log = OneLog::new(&core, TestKeys::new(DAILY, OFFLINE), &rules(depth), [VALUE, VALUE]);
+        let log = OneLog::new(&core, None, TestKeys::new(DAILY, OFFLINE), &rules(depth), [VALUE, VALUE]);
         Lab { folder: tempfile::tempdir().unwrap(), core, logs: vec![log], signers: vec![] }
     }
 

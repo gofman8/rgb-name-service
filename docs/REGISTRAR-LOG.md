@@ -27,6 +27,10 @@ The log is one RGB contract. It holds two rights, each on an own Bitcoin output:
 - **The append right** stands on the log coin. An append spends the log coin, adds one line and puts the right on the next log coin. So the appends form one chain, and there is only one next line.
 - **The link right** stands on the link coin. It can end the log and name a next one, for a repair.
 
+The next log holds the ID of the log before it. So nobody can show it as a root, where sold names would look free, and only a link of the log before it leads to it.
+
+Other RGB programs can check a log too. The file [`AuditLog.rgba`](../spec/registrar-v1/AuditLog.rgba) holds the type of the contract. Such a program shows when the log began and its lines in their order. It does not know what a line means, and it does not notice when the newest lines are missing.
+
 RGB makes sure that a right is spent once and that nobody changes a line. The rules of the root say what a line means:
 
 | Line | What it says |
@@ -209,7 +213,7 @@ A root fixes these values for ever: the rule set, the smallest number of confirm
 3. Send one payment with two outputs: one to the log address, one to the link address with at least as much.
 4. Wait for 6 confirmations and run `rgb-names-registrar new-log`. It prints the root ID. The same input gives the same ID on every computer.
 5. Copy the file of the log to two nameservers, and publish the root ID in several places. Payers in the full mode need nothing else.
-6. Prepare the next log in the same way, with new daily keys, and keep it ready. A repair cannot wait for it.
+6. Prepare the next log in the same way, with new daily keys and `--after` with the ID of the present log, and keep it ready. A repair cannot wait for it. It fits only behind this log, so prepare another one after each link.
 
 ## 13. Limits
 

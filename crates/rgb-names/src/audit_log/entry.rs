@@ -7,7 +7,7 @@ use super::{Fields, Id};
 pub use crate::token::Sale as FirstCoin;
 
 /// The most bytes of an entry.
-pub const MAX_ENTRY: usize = 65_535;
+pub const MAX_ENTRY: usize = 65_533;
 
 /// The entry of an append that only makes the append before it final. It has no line.
 pub const NO_LINE: [u8; 1] = [SALE];

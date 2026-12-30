@@ -6,7 +6,7 @@ use rgb_names::audit_log::writer::{self, WriteError};
 use rgb_names::audit_log::{LogKeys, Rules};
 use rgb_names::root::{ChainNet, bitcoin_network};
 use rgb_names_chain::{OutputState, Source, SourceError, Tip, Unspent, at_one_tip};
-use rgbstd::Genesis;
+use rgbstd::{ContractId, Genesis};
 
 /// The first outputs of the payment, among which the coins have to stand.
 const OUTPUTS: u32 = 100;
@@ -36,6 +36,8 @@ pub enum NewLogError {
     TwoCoins(Coin),
     #[error("the {coin} coin has {found} confirmations, and the rules field asks for {needed}")]
     Young { coin: Coin, found: u64, needed: u8 },
+    #[error("the node does not show the block of the payment")]
+    NoBlock,
     #[error("the link coin holds {link}, less than the log coin with {log}")]
     SmallLinkCoin { link: Amount, log: Amount },
     #[error(transparent)]
@@ -61,6 +63,8 @@ pub fn address(script: &ScriptBuf, network: ChainNet) -> Result<Address, NewLogE
 pub struct Coins {
     pub log: Unspent,
     pub link: Unspent,
+    /// The time of their block in Unix seconds.
+    pub time: u32,
 }
 
 /// Finds both coins among the outputs of the payment and checks their confirmations and their values. `now` is the clock
@@ -80,7 +84,8 @@ pub fn coins(source: &dyn Source, keys: &LogKeys, depth: u8, payment: Txid, now:
         }
         let log = coin(Coin::Log, &outputs, &keys.log_address(), depth, tip)?;
         let link = coin(Coin::Link, &outputs, &keys.link_address(), depth, tip)?;
-        Ok::<_, NewLogError>(Coins { log, link })
+        let time = source.header(log.height, tip)?.ok_or(NewLogError::NoBlock)?.time;
+        Ok::<_, NewLogError>(Coins { log, link, time })
     })?;
     let (link, log) = (coins.link.output.value, coins.log.output.value);
     if link < log {
@@ -102,7 +107,15 @@ fn coin(name: Coin, outputs: &[Unspent], script: &ScriptBuf, depth: u8, tip: &Ti
     Ok(coin.clone())
 }
 
-/// The genesis of the log on these coins.
-pub fn genesis(network: ChainNet, rules: &Rules, keys: &LogKeys, coins: &Coins) -> Result<Genesis, NewLogError> {
-    Ok(writer::genesis(network, rules, &keys.log_address(), coins.log.outpoint, coins.link.outpoint)?)
+/// The genesis of the log on these coins. `before` is the log that it can follow, or none for a root. Its creation time
+/// is the time of the block with the payment, so it does not depend on the clock of the computer.
+pub fn genesis(
+    network: ChainNet,
+    rules: &Rules,
+    before: Option<ContractId>,
+    keys: &LogKeys,
+    coins: &Coins,
+) -> Result<Genesis, NewLogError> {
+    let (log, link) = (coins.log.outpoint, coins.link.outpoint);
+    Ok(writer::genesis(network, rules, before, &keys.log_address(), log, link, coins.time.into())?)
 }

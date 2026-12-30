@@ -172,7 +172,7 @@ impl<'a> TestOffice<'a> {
         let rules = program::registrar(&["rules", "--numbers", numbers, "--offer-key", &key]).expect("a rules field");
         fs::create_dir(folder.path().join("registrar")).expect("a folder");
         secret_file(folder.path().join("registrar").join(LOGIN), &format!("{USER}:{PASSWORD}"));
-        let root = new_log(stack, folder.path(), &rules, 0, coins);
+        let root = new_log(stack, folder.path(), None, &rules, 0, coins);
         for key in OFFLINE {
             let form = OfflineForm {
                 confirmation_depth: None,
@@ -213,7 +213,7 @@ impl<'a> TestOffice<'a> {
 
     /// Makes the next log with this number and daily keys of its own. It waits for a link.
     pub fn next_log(&self, number: u8, coins: [Amount; 2]) -> ContractId {
-        let log = new_log(self.stack, self.folder.path(), &self.rules, number, coins);
+        let log = new_log(self.stack, self.folder.path(), Some(self.log), &self.rules, number, coins);
         self.settle();
         log
     }
@@ -496,7 +496,14 @@ fn node_form(node: &Node) -> NodeForm {
 }
 
 /// The registrar program makes a log from one payment to the two addresses that it prints.
-fn new_log(stack: &Stack, folder: &Path, rules: &str, number: u8, coins: [Amount; 2]) -> ContractId {
+fn new_log(
+    stack: &Stack,
+    folder: &Path,
+    before: Option<ContractId>,
+    rules: &str,
+    number: u8,
+    coins: [Amount; 2],
+) -> ContractId {
     let keys = keys_of(number).public();
     let words = |name: &str, keys: [bitcoin::XOnlyPublicKey; 3]| {
         [vec![name.to_owned()], keys.map(|key| key.to_string()).to_vec()].concat()
@@ -513,6 +520,8 @@ fn new_log(stack: &Stack, folder: &Path, rules: &str, number: u8, coins: [Amount
     let login = registrar.join(LOGIN);
     let command = ["new-log", "--rules", rules, "--payment", &payment, "--node", stack.core_url()];
     let files = ["--node-login", text(&login), "--out", text(&out), "--folder", text(&registrar)];
-    let made = run(&[&command[..], &files].concat()).expect("a new log");
+    let before = before.map(id);
+    let after = before.iter().flat_map(|id| ["--after", id]).collect::<Vec<_>>();
+    let made = run(&[&command[..], &files, &after].concat()).expect("a new log");
     root_of(program::field(&made, "contract ID").expect("a contract ID")).expect("a contract ID")
 }

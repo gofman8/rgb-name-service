@@ -134,6 +134,7 @@ fn a_foreign_link_raises_an_alarm() {
     let output = office.lab.output(coin);
     let next = common::OneLog::new(
         &office.lab.core,
+        Some(office.lab.log().id()),
         rgb_names_testkit::TestKeys::new([61, 62, 63], [64, 65, 66]),
         &common::rules(common::office::DEPTH),
         [VALUE; 2],
