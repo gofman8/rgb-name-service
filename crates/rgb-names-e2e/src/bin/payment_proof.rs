@@ -201,7 +201,9 @@ fn missing_entry(w: &mut World, bob: &Buyer) {
     let is_good = unknown.starts_with("entry: not proven: ");
     holds("REQ-105", "old-log-does-not-prove-a-missing-entry", is_good, format!("at block {}: {unknown}", until + 1));
 
+    // nobody can drop the first one of these two any more
     w.write(&[sale("britta", 2, w.newest() + 40)]);
+    w.write(&[sale("birte", 4, w.newest() + 40)]);
     w.blocks(DEPTH.into());
     let behind = save_log(w, "log-behind-the-block");
     w.write(&[sale("bianca", 3, w.newest() + 40)]);

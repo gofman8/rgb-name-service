@@ -108,12 +108,13 @@ impl TransferCheck {
         contract: &[u8; 32],
         script: &Script,
         amount: u64,
-    ) -> Result<(Option<Txid>, Vec<String>), Error> {
+    ) -> Result<(Option<Transaction>, Vec<String>), Error> {
         let checked = self.validate(file, contract, None, BundleFilter::Terminals)?;
         let content = Transfer::load_file(file).map_err(|e| Error::IO { details: e.to_string() })?;
-        let paid = content.bundles.iter().find(|bundle| units(&checked, &bundle.tx, script) == amount);
+        let mut txs = content.bundles.iter().map(|bundle| &bundle.tx);
+        let paid = txs.find(|tx| units(&checked, tx, script) == amount).cloned();
         let young = checked.warnings.iter().flat_map(young_history).collect();
-        Ok((paid.map(|bundle| bundle.tx.compute_txid()), young))
+        Ok((paid, young))
     }
 
     fn validate(

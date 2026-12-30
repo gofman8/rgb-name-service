@@ -306,6 +306,26 @@ impl fmt::Display for Says {
     }
 }
 
+/// An append behind which the names are as wanted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reached {
+    pub append: Txid,
+    /// Its height `r`.
+    pub height: u32,
+    pub is: Place,
+}
+
+/// Where an append stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// In the list, with the confirmation depth.
+    Deep,
+    /// Only in the longer list.
+    Later,
+    /// It is the last append of the copy. Something spent its log coin, and the copy does not show if a link dropped it.
+    Undecided,
+}
+
 /// The names of one root at one newest block.
 #[derive(Clone, Debug)]
 pub struct Names {
@@ -335,6 +355,10 @@ pub struct Names {
     pub all: usize,
     pub links: usize,
     settled: usize,
+    /// The appends of the longer list without the confirmation depth.
+    behind: Vec<Txid>,
+    /// The last append, if no list has it because something spent its log coin.
+    lost: Option<Txid>,
     /// The only name that the read looked at.
     only: Option<Vec<u8>>,
 }
@@ -397,11 +421,16 @@ pub fn read(
 
     let now = deep_state(&list.appends);
     let mut state = now.clone();
-    list.appends.iter().skip(now.appends).for_each(|(append, _)| apply(&mut state, append));
+    let mut behind = vec![];
+    let mut go_on = |state: &mut State, append: &Append| {
+        apply(state, append);
+        behind.push(append.tx);
+    };
+    list.appends.iter().skip(now.appends).for_each(|(append, _)| go_on(&mut state, append));
     let keys = state.keys.clone();
     if waiting > 0 {
-        lost.iter().for_each(|(append, _)| apply(&mut state, append));
-        list.waiting.iter().take(waiting).for_each(|append| apply(&mut state, append));
+        lost.iter().for_each(|(append, _)| go_on(&mut state, append));
+        list.waiting.iter().take(waiting).for_each(|append| go_on(&mut state, append));
     }
     Ok(Names {
         net,
@@ -420,6 +449,8 @@ pub fn read(
         all: list.appends.len(),
         links: list.links,
         settled: list.settled,
+        behind,
+        lost: lost.filter(|_| waiting == 0).map(|(append, _)| append.tx),
         only: only.map(<[u8]>::to_vec),
     })
 }
@@ -458,6 +489,34 @@ impl Names {
     /// The contract ID of the token that has the name.
     pub fn token(&self, label: &[u8], held: &Held) -> Result<ContractId, TokenError> {
         token_id(self.net, self.root, label, &held.first)
+    }
+
+    /// The first append of the list behind which the names are right. `is_right` gets the names behind an append and its
+    /// transaction. The copy and the chain are those of this read.
+    pub fn first_append(
+        &self,
+        copy: &Copy,
+        chain: &impl Chain,
+        is_right: impl Fn(&State, Txid) -> bool,
+    ) -> Result<Option<Reached>, ReadError> {
+        let first = copy.logs.get(&self.root).ok_or(ReadError::NoRoot)?;
+        let (list, known) = (Reader::new(copy, first, chain)?.list(first), Known::default());
+        let token = |label: &[u8], first: &FirstCoin| known.token(self.net, self.root, label, first);
+        let all = || list.appends.iter().map(|(append, _)| *append).chain(list.waiting);
+        let later = |append: &&Append| self.behind.contains(&append.tx) || self.lost == Some(append.tx);
+        let mut state = State::new(&self.rules);
+        for append in all().take(self.deep).chain(all().skip(self.deep).filter(later)) {
+            state.apply(append, &self.rules, None, &token);
+            if is_right(&state, append.tx) {
+                let is = match state.appends <= self.deep {
+                    true => Place::Deep,
+                    false if self.lost == Some(append.tx) => Place::Undecided,
+                    false => Place::Later,
+                };
+                return Ok(Some(Reached { append: append.tx, height: state.height, is }));
+            }
+        }
+        Ok(None)
     }
 
     /// No link can take back the term that `now` gives this name: another append or a link stands behind its newest

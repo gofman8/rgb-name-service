@@ -1088,6 +1088,24 @@ file: crates/rgb-names-registrar/src/new_log.rs
 -    Ok(writer::genesis(network, rules, before, &keys.log_address(), log, link, coins.time.into())?)
 +    Ok(writer::genesis(network, rules, before, &keys.log_address(), log, link, 0)?)
 
+# A registrar that was late shows the buyer an entry with a low lock time as one in time.
+[late-entry-looks-in-time]
+area: promise to renew
+case: REQ-105 late-entry-stays-late
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact payment_proof::tests::a_late_entry_stays_late
+file: crates/rgb-names-verify/src/logs.rs
+-                return Ok(Some(Reached { append: append.tx, height: state.height, is }));
++                return Ok(Some(Reached { append: append.tx, height: append.lock.map_or(0, |lock| lock + 1), is }));
+
+# A copy without the newest block proof makes an honest registrar look like one that broke its promise.
+[gap-in-a-copy-shows-a-missing-entry]
+area: promise to renew
+case: REQ-105 copy-with-a-gap-shows-no-missing-entry
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact payment_proof::tests::a_copy_that_lacks_something_shows_no_missing_entry
+file: crates/rgb-names-verify/src/logs.rs
+-        for append in all().take(self.deep).chain(all().skip(self.deep).filter(later)) {
++        for append in all().take(self.deep).chain(all().skip(self.deep).filter(later).take(0)) {
+
 # A nameserver keeps the payment that ended a log to itself.
 [nameserver-hides-a-payment-of-a-further-log]
 area: nameserver
@@ -1096,3 +1114,12 @@ check: cargo test --locked -p rgb-names-nameserver --lib -- --nocapture --exact 
 file: crates/rgb-names-nameserver/src/logs/state.rs
 -            others: self.beside(&chain).map(OtherForm::from).collect(),
 +            others: self.files.copy().others.iter().map(OtherForm::from).collect(),
+
+# A registrar keeps the money of a dropped renewal and shows the renewal of another payer.
+[another-append-keeps-the-promise]
+area: promise to renew
+case: REQ-105 renewal-of-another-payer-does-not-count
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact payment_proof::tests::only_the_append_with_the_payment_counts
+file: crates/rgb-names-wallet/src/payment_proof.rs
+-        let is_own = inside != Inside::Yes || append == payment.id();
++        let is_own = inside != Inside::Unclear || append == payment.id();
