@@ -1,6 +1,6 @@
 # Details
 
-Reference material behind the concept note: the rules for sales and renewals, the checks that make a name valid, the rules for wallets, the full tables and lists, the comparisons with normal DNS, ENS, Spaces, BRC-20 and Runes, the root for free names, open decisions, prior art and sources.
+Reference material for [RGB Name Service](README.md): the rules for sales and renewals, the checks that make a name valid, the rules for wallets, the full tables and lists, the comparisons with normal DNS, ENS, Spaces, BRC-20 and Runes, the root for free names, open decisions, prior art and sources.
 
 The exact rules stand in [`spec/registrar-v1/RULES.md`](spec/registrar-v1/RULES.md) and [`spec/free-v1/RULES.md`](spec/free-v1/RULES.md). [`docs/REGISTRAR-LOG.md`](docs/REGISTRAR-LOG.md) describes the work of the registrar, its keys and the bad days. The words come from DNS: a registrar sells names, and a nameserver answers for them. The section Comparison with normal DNS explains each role.
 

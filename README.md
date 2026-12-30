@@ -1,12 +1,12 @@
-# RGB Name Service: concept note
-
-2026-12-30
+# RGB Name Service
 
 With RGB Name Service a wallet pays a name such as `bakery@names.example` instead of a long RGB invoice.
 
 - **Name.** A registrar sells it for a paid term, for an RGB asset or for bitcoin. The owner holds it as a token (an RGB UDA) in a wallet.
 - **Public log.** The registrar writes each sale and each renewal into it. The log is an RGB contract: its lines stand in a file that everybody can copy, and Bitcoin holds only a fingerprint of each addition. Whoever has the ID of the log can check who holds a name and until when, without the registrar.
 - **Invoice.** The owner signs it, and can change it without a Bitcoin transaction. A nameserver checks the log and the token, and serves the invoice over DNS (BIP 353).
+
+The software runs on Bitcoin regtest only, so not with real money yet. A [demo](README.md#in-this-repository) shows it at work.
 
 ## How it works
 
@@ -90,7 +90,7 @@ Verifier rules, the full tables, open decisions and sources: [Details](DETAILS.m
 
 ## In this repository
 
-The software of the design above: the rules, the programs of the registrar, the owners, the payers and the nameservers, and a demo. It runs on Bitcoin regtest only and has no external audit.
+The rules, the programs of the registrar, the owners, the payers and the nameservers, the tests, and a demo.
 
 To see it work, start the demo. It needs Docker, Rust, Python 3, `openssl` and `xxd`:
 
@@ -102,8 +102,7 @@ It runs a registrar, two nameservers and three wallets on a test chain of its ow
 
 The folders:
 
-- `README.md`: the concept note. It prints on two pages; `pdf/` holds the A4 and Letter prints.
-- [`DETAILS.md`](DETAILS.md): the rules, the tables, the comparisons, the open decisions and the sources behind the concept note.
+- [`DETAILS.md`](DETAILS.md): the full tables, the comparisons, the open decisions and the sources.
 - `docs/`: [`HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md) follows one name through six diagrams, from the purchase to the sale to somebody else. [`GUIDE.md`](docs/GUIDE.md) shows how to run each program and what to do if something goes wrong. [`REGISTRAR-LOG.md`](docs/REGISTRAR-LOG.md) describes the design in full: the parts, a sale, the keys and what happens on a bad day.
 - `spec/`: the exact rules. [`registrar-v1/RULES.md`](spec/registrar-v1/RULES.md) has those of the names from a registrar, and [`free-v1/RULES.md`](spec/free-v1/RULES.md) those of free names and of all records, each with test vectors beside it. [`messages.md`](spec/messages.md) has the messages between the programs. `regtest.json` has the numbers of a log for tests, and `recommended.json` those for a real one.
 - `model/`: a second reader of the public log in Python. It follows the same rules without the code of the Rust programs, and its answers must be the same.
@@ -113,4 +112,5 @@ The folders:
   - `rgb-names-wallet` buys, renews and passes on names, holds their tokens with rgb-lib and signs their records. `rgb-names-resolver` finds and checks the record of a name for a payer. `rgb-names-nameserver` keeps logs and records and serves them over DNS and HTTP, also as a mirror.
   - `rgb-names-testkit` has a made-up chain for the tests, `rgb-names-e2e` the regtest scenarios, and `rgb-names-check` prints the lines of the acceptance cases.
 - `vendor/`: the released crates rgb-lib 0.3.0-beta.9 (MIT) and dnssec-prover 0.6.11 (MIT or Apache-2.0), each with one added patch. `patches/` holds these patches.
+- `pdf/`: this page above "In this repository" on two pages, in A4 and Letter, and the details.
 - `tests/`: the acceptance list, the commands that check it and the regtest services. `scripts/`: the programs that run them, and the demo. `python3 -I scripts/accept.py --here` runs every check in the checkout, and `.github/` lets GitHub Actions run them after each push.
