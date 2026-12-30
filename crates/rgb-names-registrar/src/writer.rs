@@ -1,31 +1,34 @@
 //! Writes one line after the other into the log, each one into an append of its own. The journal holds an append before
 //! anybody else gets it, so a stop at any place gives the same transaction at the next step.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use bitcoin::absolute::LockTime;
 use bitcoin::secp256k1::schnorr::Signature;
-use bitcoin::{Amount, OutPoint, Txid};
-use rgb_names::audit_log::file::FileError;
+use bitcoin::transaction::Version;
+use bitcoin::{Amount, OutPoint, TxOut, Txid};
+use rgb_names::audit_log::file::{self, FileError};
 use rgb_names::audit_log::schema::{APPEND, LINK};
-use rgb_names::audit_log::writer::{WriteError, append};
+use rgb_names::audit_log::writer::{SEQUENCE, WriteError, append, append_bundle};
 use rgb_names::audit_log::{Id, Line, NO_LINE, read_entry, reader_depth, write_entry};
-use rgb_names_chain::SourceError;
+use rgb_names_chain::{Source, SourceError};
 use rgb_names_resolver::logs::id_text;
 use rgb_names_verify::log_files::{LogFilesError, replace};
 use rgb_names_verify::logs::Names;
 use rgbstd::ContractId;
+use rgbstd::containers::WitnessBundle;
 
 use crate::effect;
 use crate::fees::{self, DUST, MAX_WAITING, REFILL, Waiting};
-use crate::journal::{Built, Entry, Journal, JournalError, Origin, OwnLog};
-use crate::keys::{KeyError, Way, complete, has_same_offline_keys, signed_size};
+use crate::journal::{Built, Entry, Journal, JournalError, Origin, OwnLog, holds_payment, read_part};
+use crate::keys::{KeyError, complete, has_same_offline_keys, signed_size};
 use crate::lines::{LineError, orders};
 use crate::nameservers::{Missing, Nameservers};
 use crate::network::{End, Fate, Network, NetworkError, View, is_deep};
-use crate::node;
+use crate::node::{self, LONG_LINE};
 use crate::sales::{Append, Begun, Board, LogState, Paid, Sales, SalesError, Status};
 use crate::settings::{Addresses, LogForm, NAMESERVERS, RegistrarForm, SettingsError, network_of, root_of};
 use crate::signer::{NOT_ALLOWED, Request};
@@ -39,6 +42,10 @@ const REFILLS: &str = "refills";
 const RESERVE: usize = 1 << 20;
 /// More bytes than the append of one line takes in the file of a log.
 const APPEND_IN_FILE: usize = 2_048;
+/// The bytes that the signers of the log add to an append.
+const LOG_WITNESS: usize = 304;
+/// So many blocks an append of a payer waits for a server that does not take it.
+const PATIENCE: u32 = 2;
 /// What the program says about such a log.
 pub(crate) const FULL: &str = "the log is full: a person has to link it to a next log";
 
@@ -87,6 +94,8 @@ pub enum Step {
     Sent { tx: Txid, fee: u64 },
     /// The line gets no append, and the payment goes back.
     GaveBack { offer: Id, reason: String },
+    /// The append with the payment of this offer gives way, and nothing was paid.
+    GaveWay { offer: Id, reason: String },
     /// The line of a person gets no append.
     Dropped { reason: String },
     /// There is nothing to do.
@@ -102,7 +111,7 @@ pub enum Step {
 impl Step {
     /// The next step can have something to do at once.
     pub fn goes_on(&self) -> bool {
-        matches!(self, Step::Sent { .. } | Step::GaveBack { .. } | Step::Dropped { .. })
+        matches!(self, Step::Sent { .. } | Step::GaveBack { .. } | Step::GaveWay { .. } | Step::Dropped { .. })
     }
 }
 
@@ -111,6 +120,7 @@ impl fmt::Display for Step {
         match self {
             Step::Sent { tx, fee } => write!(f, "the transaction {tx} is in the network with a fee of {fee} sat"),
             Step::GaveBack { reason, .. } => write!(f, "a payment goes back: {reason}"),
+            Step::GaveWay { reason, .. } => write!(f, "a renewal ends, and nothing was paid for it: {reason}"),
             Step::Dropped { reason } => write!(f, "a line of a person is not in the log: {reason}"),
             Step::Nothing => f.write_str("nothing to do"),
             Step::Waits(why) => write!(f, "waits: {why}"),
@@ -127,6 +137,11 @@ pub(crate) fn hold(folder: &Path) -> Result<File, WriterError> {
     held.map_err(|e| WriterError::File(path, e))
 }
 
+/// The append of a payer takes no more room in the file of a log than the program keeps for one.
+pub(crate) fn has_usual_size(witness: &WitnessBundle) -> bool {
+    file::size(witness).saturating_add(LOG_WITNESS) <= APPEND_IN_FILE
+}
+
 /// The writer of the log of one registrar.
 pub struct Writer {
     pub(crate) folder: PathBuf,
@@ -137,6 +152,8 @@ pub struct Writer {
     board: Board,
     /// The bytes of a full log that stay free for links and moves of the link right.
     pub reserve: usize,
+    /// The appends of payers that stand still, and since which block.
+    stuck: BTreeMap<Txid, u32>,
 }
 
 impl Writer {
@@ -157,6 +174,7 @@ impl Writer {
             addresses,
             board: Board::default(),
             reserve: RESERVE,
+            stuck: BTreeMap::new(),
         })
     }
 
@@ -190,13 +208,26 @@ impl Writer {
         self.look().map(|_| ())
     }
 
+    /// True if the append of a payer can be the next one of the log, by the same checks as in the next step.
+    pub(crate) fn takes(&mut self, offer: Id, line: &Line, part: &[u8]) -> Result<bool, WriterError> {
+        let _held = hold(&self.folder)?;
+        let (view, names) = self.look()?;
+        let End::Open { coin, value } = view.end else { return Ok(false) };
+        Ok(!matches!(self.ready(&view, &names, (coin, value), (offer, line), part)?, Ready::Bad(_)))
+    }
+
     /// Reads the log and shows it on the board.
     pub(crate) fn look(&mut self) -> Result<(View, Names), WriterError> {
         let status = |network: &mut Self| {
             let (view, names) = network.network.look()?;
             let (state, can_pay) = (network.state(&view, &names), network.can_pay(&view)?);
-            let offers = network.offers(view.last);
-            Ok::<_, WriterError>((Status { names: Some(names.clone()), state, can_pay, offers }, (view, names)))
+            let (offers, overtaken) = (network.offers(view.last), network.overtaken());
+            let has_begun = |coin| network.network.journal.versions(coin).next().is_some();
+            let is_busy = matches!(view.end, End::Open { coin, .. } if has_begun(coin))
+                || network.has_waiting_line(&names, view.tip);
+            let names_of_all = Some(names.clone());
+            let status = Status { names: names_of_all, state, can_pay, is_busy, offers, overtaken };
+            Ok::<_, WriterError>((status, (view, names)))
         };
         match status(self) {
             Ok((status, found)) => {
@@ -209,6 +240,16 @@ impl Writer {
                 Err(e)
             }
         }
+    }
+
+    /// True if the next append has a line that no payment waits for: a lost one, or one of a person.
+    fn has_waiting_line(&self, names: &Names, tip: u32) -> bool {
+        let is_next = |(origin, line)| match origin {
+            Origin::Offer(_) => effect::check(names, &effect::again(names, line, tip), tip).is_ok(),
+            _ => true,
+        };
+        // a file that is no order stops the writer until a person has looked at it
+        orders(&self.folder).map_or(true, |orders| !orders.is_empty()) || self.lost_lines().into_iter().any(is_next)
     }
 
     fn state(&self, view: &View, names: &Names) -> LogState {
@@ -238,6 +279,9 @@ impl Writer {
         for built in &journal.operations {
             let Some(Origin::Offer(offer)) = built.origin else { continue };
             let id = built.id();
+            if journal.void.contains(&id) && !there.contains(&id) {
+                continue;
+            }
             let found = offers.get(&offer).is_some_and(|begun| there.contains(&begun.tx));
             if !found || there.contains(&id) {
                 let block = journal.places.get(&id).map(|place| place.height());
@@ -245,6 +289,23 @@ impl Writer {
             }
         }
         offers
+    }
+
+    /// The offers whose append gave way, with the height of the block in which another one has its log coin.
+    fn overtaken(&self) -> HashMap<Id, u32> {
+        let journal = &self.network.journal;
+        if journal.void.is_empty() {
+            return HashMap::new();
+        }
+        let block = |built: &Built| journal.places.get(&built.id()).map(|place| place.height());
+        let taken = journal.operations.iter().filter_map(|built| Some((built.first_input(), block(built)?)));
+        let taken: HashMap<_, _> = taken.collect();
+        let gave_way = |built: &&Built| journal.void.contains(&built.id()) && block(built).is_none();
+        let gone = journal.operations.iter().filter(gave_way).filter_map(|built| match built.origin {
+            Some(Origin::Offer(offer)) => Some((offer, *taken.get(&built.first_input())?)),
+            _ => None,
+        });
+        gone.collect()
     }
 
     /// The appends that the log coin and the refills can still pay behind the one that has begun, and for which the file
@@ -276,11 +337,25 @@ impl Writer {
         // a payment whose append has not begun in time goes back, also in ALARM
         if let Some(late) = paid.iter().find(|paid| view.tip >= paid.append_until) {
             let reason = format!("the last append block {} has come", late.append_until);
-            return self.give_back(late.offer, reason, sales);
+            return match late.ready {
+                Some(_) => self.give_way(late.offer, None, reason, sales),
+                None => self.give_back(late.offer, reason, sales),
+            };
         }
+        let ready = paid.iter().find_map(|paid| Some((paid, paid.ready.as_deref()?)));
         let state = self.board.status().state.clone();
+        if let Some((offer, tx)) = self.lost_payment(&view, &state) {
+            let reason = match &state {
+                LogState::Ended(why) => format!("the log has ended: {why}"),
+                _ => "another transaction has taken its log coin".into(),
+            };
+            return self.give_way(offer, Some(tx), reason, sales);
+        }
         if let LogState::Ended(why) = state {
-            return self.end(&names, &paid, why, sales);
+            return match ready {
+                Some((paid, _)) => self.give_way(paid.offer, None, format!("the log has ended: {why}"), sales),
+                None => self.end(&names, &paid, why, sales),
+            };
         }
         if let Some(lost) = view.lost
             && let Some(step) = self.send_again(&view, lost, sales)?
@@ -295,6 +370,18 @@ impl Writer {
         };
         if self.network.journal.versions(coin).next().is_some() {
             return self.carry_on(&view, coin, sales);
+        }
+        // only the present log coin fits to it, so no other line comes first
+        if let Some((paid, part)) = ready {
+            return match self.ready(&view, &names, (coin, value), (paid.offer, &paid.line), part)? {
+                Ready::Good(built) => self.begin_ready(&view, *built, sales),
+                // with a low fee the appends in front of it could wait for ever
+                Ready::Waits(why) => Ok(match self.raise(&view, sales)? {
+                    Step::Nothing => Step::Waits(why),
+                    step => step,
+                }),
+                Ready::Bad(why) => self.give_way(paid.offer, None, why, sales),
+            };
         }
         match self.next_line(&view, &names, &paid, sales)? {
             Next::Line(line, origin) => self.begin(&view, coin, value, Some(&line), origin, sales),
@@ -375,6 +462,163 @@ impl Writer {
         Ok(Step::GaveBack { offer, reason })
     }
 
+    /// The seller ends the offer, and then the journal frees the log coin for another append.
+    fn give_way(
+        &mut self,
+        offer: Id,
+        tx: Option<Txid>,
+        reason: String,
+        sales: &mut dyn Sales,
+    ) -> Result<Step, WriterError> {
+        sales.void(&offer, &reason)?;
+        if let Some(tx) = tx {
+            self.network.journal.add(Entry::Void { tx })?;
+        }
+        Ok(Step::GaveWay { offer, reason })
+    }
+
+    /// Looks if the append that a payer built can stand behind the last one. The journal gets nothing bad, because every
+    /// later step reads it.
+    fn ready(
+        &self,
+        view: &View,
+        names: &Names,
+        (coin, value): (OutPoint, Amount),
+        (offer, line): (Id, &Line),
+        part: &[u8],
+    ) -> Result<Ready, WriterError> {
+        let bad = |why: &str| Ok(Ready::Bad(why.into()));
+        let own = self.network.log(view.log)?;
+        let Some((genesis, mut witness)) = read_part(part).filter(|(genesis, _)| *genesis == own.genesis) else {
+            return bad("its file does not belong to the log");
+        };
+        // the chain gives the proof, and the signers give the witness of the log coin
+        witness.spv_proof = None;
+        witness.tx.input.iter_mut().take(1).for_each(|input| input.witness.clear());
+        let tx = &witness.tx;
+        let Some((first, others)) = tx.input.split_first().filter(|(first, _)| first.previous_output == coin) else {
+            return bad("another append has taken its log coin");
+        };
+        if self.room(view.log) == 0 || !has_usual_size(&witness) {
+            return bad("the file of the log has no room for it");
+        }
+        let LockTime::Blocks(lock) = tx.lock_time else { return bad("its lock time is not a height") };
+        let next = TxOut { value, script_pubkey: own.keys.log_address() };
+        let log = self.network.files.log(view.log).ok_or_else(|| NetworkError::NoLog(id_text(view.log)))?;
+        let entry = write_entry(std::slice::from_ref(line)).map_err(LineError::from)?;
+        let is_own = tx.version == Version::TWO && first.sequence == SEQUENCE && tx.output.get(1) == Some(&next);
+        if !is_own || !holds_payment(tx) || append_bundle(log, &entry).ok().as_ref() != Some(&witness.bundle) {
+            return bad("it is not the append of the offer");
+        }
+        if let Err(e) = effect::check(names, line, lock.to_consensus_u32()) {
+            return bad(&e.to_string());
+        }
+        if let Err(e) = log.accepts(&witness) {
+            return bad(&format!("RGB refuses it: {e}"));
+        }
+        // no signature holds a script outside of the witness, so with one the payer could change the transaction ID
+        let is_firm = first.script_sig.is_empty()
+            && others.iter().all(|input| input.script_sig.is_empty() && !input.witness.is_empty());
+        if !is_firm {
+            return bad("an input has no signature in its witness alone");
+        }
+        let mut spent = vec![next.clone()];
+        let mut seen = HashSet::from([coin]);
+        for coin in others.iter().map(|input| input.previous_output) {
+            let found = node::coin(&self.network.node, coin, false)?.map(|found| found.output);
+            let found = found.filter(|output| seen.insert(coin) && output.script_pubkey != next.script_pubkey);
+            let Some(found) = found else { return bad("a coin of the payer is spent, has no block or is not its own") };
+            spent.push(found);
+        }
+        // the last place stays free for an append that can pay for all of them
+        if self.waiting(coin)?.count.saturating_add(1) >= MAX_WAITING {
+            return Ok(Ready::Waits(format!("{MAX_WAITING} appends wait for a block")));
+        }
+        let origin = Some(Origin::Offer(offer));
+        Ok(Ready::Good(Box::new(Built { genesis, witness, spent, origin, height: view.tip, behind: None })))
+    }
+
+    fn begin_ready(&mut self, view: &View, built: Built, sales: &mut dyn Sales) -> Result<Step, WriterError> {
+        self.network.journal.add_built(&built)?;
+        self.carry_ready(view, &built, sales)
+    }
+
+    /// Carries an append that a payer built. It gives way to the next line if it is hopeless, and for a server that does not
+    /// take it now it waits some blocks.
+    fn carry_ready(&mut self, view: &View, built: &Built, sales: &mut dyn Sales) -> Result<Step, WriterError> {
+        let id = built.id();
+        let (why, is_refused) = match self.carry(view, id, sales)? {
+            Carried::Refused(why) => (why, true),
+            Carried::Done(Step::Waits(why)) => (why, false),
+            Carried::Done(step) => {
+                self.stuck.remove(&id);
+                return Ok(step);
+            }
+        };
+        let is_late = self.is_late(id, view.tip);
+        match built.origin {
+            Some(Origin::Offer(offer)) if is_late || self.is_hopeless(id, is_refused)? => {
+                self.give_way(offer, Some(id), why, sales)
+            }
+            _ => Ok(Step::Waits(why)),
+        }
+    }
+
+    /// True if the append of a payer has stood still for some blocks: since it began, or since the network lost it.
+    fn is_late(&mut self, tx: Txid, tip: u32) -> bool {
+        let journal = &self.network.journal;
+        let begun = journal.operation(&tx).filter(|_| !journal.answered.values().any(|sent| *sent == tx));
+        let begun = begun.map_or(tip, |built| built.height);
+        tip >= self.stuck.entry(tx).or_insert(begun).saturating_add(PATIENCE)
+    }
+
+    /// True if no later question makes the append of a payer good. A signed one has the own node as its judge. One
+    /// without the signatures of the log ends with a coin of the payer, or with a signer that refuses it. A payer that sends
+    /// one of the coins elsewhere ends both.
+    fn is_hopeless(&self, tx: Txid, is_refused: bool) -> Result<bool, WriterError> {
+        let (built, node) = (self.operation(tx)?, &self.network.node);
+        if built.is_signed() {
+            if node::refusal(node, built.tx())?.is_some_and(|reason| reason != LONG_LINE) {
+                return Ok(true);
+            }
+        } else if is_refused && self.waiting(built.first_input())?.count == 0 {
+            // the node of a signer gets a log coin without a block some seconds after the own one
+            return Ok(true);
+        }
+        for coin in built.tx().input.iter().skip(1).map(|input| input.previous_output) {
+            let is_spent = !built.is_signed() && node::coin(node, coin, false)?.is_none();
+            if is_spent || node.spender(&coin)?.is_some_and(|other| other != tx) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// An append of a payer that has begun, and that cannot come into the network any more: something else has spent its
+    /// log coin. As long as the log is not open, nobody knows this, so then it waits some blocks.
+    fn lost_payment(&mut self, view: &View, state: &LogState) -> Option<(Id, Txid)> {
+        let (journal, there) = (&self.network.journal, self.in_network());
+        let is_on = |tx: &Txid, coin| {
+            !journal.void.contains(tx) && journal.operation(tx).is_some_and(|built| built.first_input() == coin)
+        };
+        // None: nobody knows it yet
+        let is_lost = |tx: Txid| match view.end {
+            _ if matches!(state, LogState::Ended(_)) => Some(true),
+            // the lost appends in front of it go into the network again, and then it does
+            End::Open { coin, .. } => Some(!journal.line(Some(tx)).iter().any(|tx| is_on(tx, coin))),
+            _ => None,
+        };
+        let is_begun = |id: &Txid| !journal.void.contains(id) && !there.contains(id);
+        let begun = journal.operations.iter().filter(|built| built.holds_payment() && is_begun(&built.id()));
+        let begun = begun.filter_map(|built| match built.origin {
+            Some(own @ Origin::Offer(offer)) if !journal.closed.contains(&own) => Some((offer, built.id())),
+            _ => None,
+        });
+        let found: Vec<_> = begun.map(|(offer, tx)| (offer, tx, is_lost(tx))).collect();
+        let mut found = found.into_iter().filter(|(_, tx, lost)| lost.unwrap_or_else(|| self.is_late(*tx, view.tip)));
+        found.next().map(|(offer, tx, _)| (offer, tx))
+    }
+
     /// The log has ended: each payment goes back whose line does not count and never will.
     fn end(&mut self, names: &Names, paid: &[Paid], why: String, sales: &mut dyn Sales) -> Result<Step, WriterError> {
         let mut missing = None;
@@ -394,6 +638,8 @@ impl Writer {
         let journal = &self.network.journal;
         let counted: HashSet<_> = self.network.appends().iter().take(names.all).map(|append| append.tx).collect();
         let offers = |built: &Built| match built.origin {
+            // without a block its payment does not exist
+            Some(Origin::Offer(_)) if built.holds_payment() && !journal.places.contains_key(&built.id()) => None,
             Some(Origin::Offer(offer)) => Some(offer),
             _ => None,
         };
@@ -470,10 +716,11 @@ impl Writer {
     }
 
     /// The lines whose appends are in the journal and not in the network, in their order. No version of them stands on
-    /// the last log coin.
+    /// the last log coin. A line whose append held its payment is not paid any more.
     fn lost_lines(&self) -> Vec<(Origin, Line)> {
         let (journal, there) = (&self.network.journal, self.in_network());
-        let appends = || journal.operations.iter().filter(|built| built.kind() == Some(APPEND));
+        let is_append = |built: &&Built| built.kind() == Some(APPEND) && !built.holds_payment();
+        let appends = || journal.operations.iter().filter(is_append);
         let stands = appends().filter(|built| there.contains(&built.id())).filter_map(|built| built.origin);
         let mut seen: HashSet<_> = stands.collect();
         let is_lost = |origin: &Origin| !journal.closed.contains(origin) && seen.insert(*origin);
@@ -623,10 +870,16 @@ impl Writer {
         fs::create_dir_all(&folder).and_then(|()| replace(&path, b"")).map_err(|e| WriterError::File(path, e))
     }
 
-    /// Replaces the newest append if the waiting line pays too little. Only output 1 gets lower.
+    /// Replaces the newest append if the waiting line pays too little. Only output 1 gets lower. Only a payer can change an
+    /// append with a payment, so behind such ones a new append without a line pays for the line.
     fn raise(&mut self, view: &View, sales: &mut dyn Sales) -> Result<Step, WriterError> {
-        let Some(last) = view.last else { return Ok(Step::Nothing) };
-        let Some(entry) = node::entry(&self.network.node, last)? else { return Ok(Step::Nothing) };
+        let journal = &self.network.journal;
+        let mut own = view.last.and_then(|last| journal.operation(&last));
+        while let Some(built) = own.filter(|built| built.holds_payment()) {
+            own = journal.operation(&built.first_input().txid);
+        }
+        let Some(old) = own.cloned() else { return Ok(Step::Nothing) };
+        let Some(entry) = node::entry(&self.network.node, old.id())? else { return Ok(Step::Nothing) };
         let before = Waiting {
             count: entry.line.count.saturating_sub(1),
             size: entry.line.size.saturating_sub(entry.size),
@@ -636,8 +889,15 @@ impl Writer {
         if needed <= entry.fee {
             return Ok(Step::Nothing);
         }
-        let old = self.operation(last)?.clone();
-        self.carry_version(view, &old, entry.size, needed, sales)
+        if view.last == Some(old.id()) {
+            return self.carry_version(view, &old, entry.size, needed, sales);
+        }
+        match view.end {
+            End::Open { coin, value } if self.waiting(coin)?.count < MAX_WAITING => {
+                self.begin(view, coin, value, None, Origin::Next, sales)
+            }
+            _ => Ok(Step::Nothing),
+        }
     }
 
     /// Carries on the append of the journal on this coin, which is not in the network. A signed one stays as it is as long
@@ -647,6 +907,9 @@ impl Writer {
         let Some(best) = versions.max_by_key(|built| (built.is_signed(), built.fee())).cloned() else {
             return Ok(Step::Nothing);
         };
+        if best.holds_payment() {
+            return self.carry_ready(view, &best, sales);
+        }
         let size = signed_size(best.tx(), &best.spent, &self.network.log(view.log)?.keys.link_address());
         let needed = self.waiting(coin)?.fee(size, self.form.fee_rate);
         if best.is_signed() {
@@ -715,7 +978,7 @@ impl Writer {
             };
             let (built, keys) = (self.operation(tx)?, &self.network.log(view.log)?.keys);
             let pair = signatures.each_ref().map(|own| &own[..]);
-            match complete(keys, built.tx(), &built.spent, Way::Daily, pair) {
+            match complete(keys, built.tx(), &built.spent, built.way(), pair) {
                 Ok(signed) => self.network.journal.add_signed(&signed)?,
                 Err(e) => return Ok(Carried::Refused(format!("the signers have other keys: {e}"))),
             }
@@ -786,6 +1049,13 @@ impl Writer {
             Err(e) => Err(e.into()),
         }
     }
+}
+
+/// What a step does about an append that a payer built.
+enum Ready {
+    Good(Box<Built>),
+    Waits(String),
+    Bad(String),
 }
 
 /// What a step does about the next line.

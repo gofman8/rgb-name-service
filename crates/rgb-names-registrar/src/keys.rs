@@ -5,19 +5,13 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use bitcoin::hex::{DisplayHex, FromHex};
+use bitcoin::policy::get_virtual_tx_size;
 use bitcoin::secp256k1::rand::thread_rng;
 use bitcoin::secp256k1::schnorr::Signature;
 use bitcoin::secp256k1::{Keypair, Secp256k1};
 use bitcoin::{ScriptBuf, Transaction, TxOut, Witness, XOnlyPublicKey};
-use rgb_names::audit_log::{Leaf, LogKeys, SpendError};
+use rgb_names::audit_log::{DAILY_WITNESS, Leaf, LogKeys, NODE, SpendError};
 use rgb_names::offer::{Offer, OfferError, SignedOffer};
-
-/// The bytes of the script of each leaf.
-const SCRIPT: usize = 104;
-/// The bytes of a control block at the link address, whose tree has one leaf, and at the log address with two leaves.
-const CONTROL: usize = 33;
-const NODE: usize = 32;
-const SIGNATURE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KeyError {
@@ -76,7 +70,7 @@ impl OwnKey {
         offer.sign(&self.0)
     }
 
-    /// One signature for each input in their order. `spent` are the outputs that the inputs spend.
+    /// One signature for each input that the keys spend, in their order. `spent` are the outputs of all inputs.
     pub fn sign(
         &self,
         keys: &LogKeys,
@@ -85,6 +79,9 @@ impl OwnKey {
         way: Way,
     ) -> Result<Vec<Signature>, KeyError> {
         let secp = Secp256k1::signing_only();
+        if spent.len() != tx.input.len() {
+            return Err(KeyError::Outputs);
+        }
         let sign = |(input, leaf)| {
             let hash = keys.signature_hash(tx, spent, input, leaf)?;
             Ok(secp.sign_schnorr_no_aux_rand(&hash, &self.0))
@@ -98,23 +95,26 @@ impl OwnKey {
 pub enum Way {
     /// The daily keys sign an append.
     Daily,
+    /// The daily keys sign input 0 of an append that holds its payment. The payer signs the other ones.
+    Paid,
     /// The offline keys sign a link or a move.
     Offline,
 }
 
-/// The script that spends each output.
+/// The script that spends each output that the keys spend.
 fn leaves(keys: &LogKeys, spent: &[TxOut], way: Way) -> Result<Vec<Leaf>, KeyError> {
     let (log, link) = (keys.log_address(), keys.link_address());
+    let own = if way == Way::Paid { spent.len().min(1) } else { spent.len() };
     let leaf = |(n, output): (usize, &TxOut)| match way {
-        Way::Daily if output.script_pubkey == log => Ok(Leaf::Daily),
+        Way::Daily | Way::Paid if output.script_pubkey == log => Ok(Leaf::Daily),
         Way::Offline if output.script_pubkey == log => Ok(Leaf::Offline),
         Way::Offline if output.script_pubkey == link => Ok(Leaf::Link),
         _ => Err(KeyError::OtherAddress(n)),
     };
-    spent.iter().enumerate().map(leaf).collect()
+    spent[..own].iter().enumerate().map(leaf).collect()
 }
 
-/// Puts the signatures of two programs into the transaction. Each program gives one for each input.
+/// Puts the signatures of two programs into the transaction. Each program gives one for each input that the keys spend.
 pub fn complete(
     keys: &LogKeys,
     tx: &Transaction,
@@ -134,13 +134,27 @@ pub fn complete(
     Ok(signed)
 }
 
+/// The virtual size of an append that holds its payment as a node counts it, with the signatures of the log. The payer has
+/// signed the others. A node counts some outputs for more than their bytes.
+pub fn paid_size(tx: &Transaction) -> u64 {
+    let mut signed = tx.clone();
+    let own = DAILY_WITNESS.map(|length| vec![0; length]);
+    signed.input.iter_mut().take(1).for_each(|input| input.witness = Witness::from_slice(&own));
+    // no input spends a script with a signature operation that counts
+    let operations = signed.total_sigop_cost(|_| None);
+    get_virtual_tx_size(signed.weight().to_wu() as i64, operations as i64) as u64
+}
+
 /// The virtual size of a transaction with its signatures. `link` is the link address.
 pub fn signed_size(tx: &Transaction, spent: &[TxOut], link: &ScriptBuf) -> u64 {
     let mut signed = tx.clone();
     for (input, output) in signed.input.iter_mut().zip(spent) {
-        let control = if output.script_pubkey == *link { CONTROL } else { CONTROL + NODE };
-        let parts = [SIGNATURE, SIGNATURE, 0, SCRIPT, control].map(|length| vec![0; length]);
-        input.witness = Witness::from_slice(&parts);
+        let mut parts = DAILY_WITNESS;
+        if output.script_pubkey == *link {
+            // the tree of the link address has one leaf
+            parts[4] -= NODE;
+        }
+        input.witness = Witness::from_slice(&parts.map(|length| vec![0; length]));
     }
     signed.vsize() as u64
 }
@@ -151,7 +165,7 @@ mod tests {
     use bitcoin::hashes::Hash;
     use bitcoin::transaction::Version;
     use bitcoin::{Amount, OutPoint, TxIn, Txid};
-    use rgb_names_testkit::TestKeys;
+    use rgb_names_testkit::{TestKeys, TestPayer};
 
     use super::*;
 
@@ -193,6 +207,27 @@ mod tests {
                 assert_eq!(refused, Err(SpendError::Signatures(count).into()));
             }
         }
+    }
+
+    /// The payer has signed before, and the keys of the log sign input 0 alone.
+    #[test]
+    fn an_append_with_its_payment_needs_one_signature_of_each_key() {
+        let keys = TestKeys::default().public();
+        let own = |byte: u8| OwnKey::read(&format!("{byte:02x}").repeat(32)).unwrap();
+        let payer = TestPayer::new(7);
+        let scripts = [keys.log_address(), payer.script(), payer.script()];
+        let spent = scripts.map(|script_pubkey| TxOut { value: Amount::from_sat(5_000), script_pubkey });
+        let mut tx = transaction(&spent, keys.log_address());
+        tx.output.push(spent[1].clone());
+        payer.sign(&mut tx, &spent);
+        let [one, two] = [1, 2].map(|byte| own(byte).sign(&keys, &tx, &spent, Way::Paid).unwrap());
+        assert_eq!([one.len(), two.len()], [1, 1]);
+        let signed = complete(&keys, &tx, &spent, Way::Paid, [&one, &two]).unwrap();
+        assert_eq!((signed.input[1..].to_vec(), signed.input[0].witness.len()), (tx.input[1..].to_vec(), 5));
+        assert_eq!([paid_size(&tx), paid_size(&signed)], [signed.vsize() as u64; 2]);
+        assert_eq!(own(1).sign(&keys, &tx, &spent, Way::Daily), Err(KeyError::OtherAddress(1)));
+        let turned: Vec<_> = spent.into_iter().rev().collect();
+        assert_eq!(own(1).sign(&keys, &tx, &turned, Way::Paid), Err(KeyError::OtherAddress(0)));
     }
 
     #[test]

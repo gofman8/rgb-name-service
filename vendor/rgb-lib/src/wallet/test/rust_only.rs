@@ -806,6 +806,97 @@ fn accept_transfer_consignment_reject_list() {
     assert_eq!(assignments, vec![Assignment::Fungible(AMOUNT)]);
 }
 
+/// An exchange in which the other wallet gives operations of a contract that this wallet doesn't
+/// know: the TX spends the UTXO of the other wallet first, commits to these operations as well and
+/// has their output before the one of the recipient.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn exchange_begin_operations_success() {
+    initialize();
+
+    let amount: u64 = 66;
+    let amount_sat: u64 = 1000;
+    let height = 100;
+
+    // wallets
+    let mut party = get_funded_party!();
+    let mut other_party = get_funded_party!();
+
+    // the asset that this wallet pays with and the contract that it doesn't know
+    let asset = party.issue_asset_nia(Some(&[AMOUNT]));
+    let other_asset = other_party.issue_asset_nia(None);
+    let contract_id = ContractId::from_str(&other_asset.asset_id).unwrap();
+    let bundle_id = BundleId::from([7; 32]);
+    let unspent = other_party.list_unspents_vanilla(None).remove(0);
+    let receive_data = other_party.witness_receive_result(vec![], None).unwrap();
+
+    let recipient_map = HashMap::from([(
+        asset.asset_id.clone(),
+        vec![Recipient {
+            assignment: Assignment::Fungible(amount),
+            recipient_id: receive_data.recipient_id.clone(),
+            public_key: None,
+            expiration_timestamp: None,
+            encryption: Encryption::Optional,
+            witness_data: Some(WitnessData {
+                amount_sat,
+                blinding: None,
+            }),
+            transport_endpoints: vec![],
+        }],
+    )]);
+    let exchange = Exchange {
+        given: Given::Operations {
+            contract_id,
+            bundle_id,
+            output: unspent.txout.clone(),
+            height,
+        },
+        outpoint: unspent.outpoint,
+        output: unspent.txout.clone(),
+        witness_weight: 66,
+        inputs: vec![],
+        outputs: vec![],
+    };
+    let begun = party
+        .wallet
+        .exchange_begin(
+            party.online,
+            recipient_map,
+            exchange,
+            FEE_RATE,
+            MIN_CONFIRMATIONS,
+            default_send_expiration(),
+        )
+        .unwrap();
+    let tx = Psbt::from_str(&begun.psbt).unwrap().unsigned_tx;
+
+    // the UTXO of the other wallet is the first input, and every input lets the lock time count
+    assert!(tx.input.len() > 1);
+    assert_eq!(tx.input[0].previous_output, unspent.outpoint);
+    let sequence = bdk_wallet::bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME;
+    assert!(tx.input.iter().all(|i| i.sequence == sequence));
+    assert_eq!(tx.lock_time.to_consensus_u32(), height);
+
+    // the TX commits to the operations of the unknown contract
+    let proof = party
+        .wallet
+        .exchange_proof(&tx.compute_txid().to_string(), contract_id)
+        .unwrap();
+    let commitment = proof
+        .convolve(contract_id.into(), bundle_id.into())
+        .unwrap();
+    assert_eq!(
+        tx.output[0].script_pubkey,
+        ScriptBuf::new_op_return(commitment.to_byte_array())
+    );
+
+    // their output comes before the one of the recipient
+    assert_eq!(tx.output[1], unspent.txout);
+    assert_eq!(tx.output[2].value.to_sat(), amount_sat);
+}
+
 #[cfg(feature = "electrum")]
 #[test]
 #[parallel]

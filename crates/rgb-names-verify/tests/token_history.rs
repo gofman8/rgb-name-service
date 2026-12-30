@@ -55,7 +55,7 @@ fn of_genesis(genesis: &Genesis) -> Transfer {
 /// One transaction with these operations. The chain takes it, and it gets the confirmation depth.
 fn mine(name: &mut SoldName, operations: Vec<Transition>, coins: &[OutPoint], to: &ScriptBuf) -> Vec<WitnessBundle> {
     let output = TxOut { value: bitcoin::Amount::from_sat(1_000), script_pubkey: to.clone() };
-    let bundles = writer::transaction(operations, coins, output, LockTime::ZERO).unwrap();
+    let bundles = writer::transaction(operations, coins, vec![output], LockTime::ZERO).unwrap();
     name.registrar.mine(&bundles[0].tx);
     name.settle();
     bundles

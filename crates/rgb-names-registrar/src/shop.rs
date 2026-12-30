@@ -59,6 +59,12 @@ pub enum No {
     LowFee,
     #[error("coin")]
     Coin,
+    #[error("log-moved")]
+    LogMoved,
+    #[error("append")]
+    Append,
+    #[error("void")]
+    Void,
     #[error("consignment")]
     Consignment,
     #[error("young-history")]

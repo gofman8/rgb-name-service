@@ -1,5 +1,6 @@
-//! A Bitcoin Core node on a made-up regtest chain, over HTTP. It checks each input with the consensus rules, the lock
-//! time, the fee, the replacement of waiting transactions and the size of their line. A check mines the blocks.
+//! A Bitcoin Core node on a made-up regtest chain, over HTTP. It checks the smallest outputs, the lock time, the fee, the
+//! replacement of waiting transactions, the size of their line, and at last each input with the consensus rules. A check
+//! mines the blocks.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -29,6 +30,8 @@ const SPACING: u32 = 600;
 const BITS: u32 = 0x207f_ffff;
 /// The most waiting transactions of a cluster.
 const CLUSTER: usize = 64;
+/// The estimate of a fee in satoshis for 1,000 virtual bytes, if the node does not ask for more.
+const ESTIMATE: u64 = 2_000;
 /// The script that everybody can spend: `OP_TRUE`.
 const OPEN: u8 = 0x51;
 
@@ -53,6 +56,8 @@ struct State {
     tried: Vec<Txid>,
     /// The node takes no transaction.
     is_shut: bool,
+    /// Why the node says no to each question about a transaction.
+    refuses: Option<&'static str>,
     /// The lowest fee rate of a transaction that waits alone. 0 counts as 1 sat/vB.
     rate: u64,
     /// The chain of a node that loads its blocks.
@@ -166,6 +171,11 @@ impl State {
         found
     }
 
+    /// The estimate of a fee in satoshis for 1,000 virtual bytes. It is never below what the node asks for.
+    fn estimate(&self) -> u64 {
+        ESTIMATE.max(self.rate * 1_000)
+    }
+
     /// The chunks of the line with this transaction: a child with a higher rate pays for what is in front of it.
     fn chunks(&self, tx: &Transaction) -> Vec<(u64, u64)> {
         let mut line = self.before(tx);
@@ -185,6 +195,25 @@ impl State {
         chunks
     }
 
+    /// The number of the waiting transactions that hang together with this one, itself counted.
+    fn cluster(&self, tx: &Transaction, gone: &[Transaction]) -> usize {
+        let mut rest: Vec<_> = self.pool.iter().filter(|other| *other != tx && !gone.contains(other)).collect();
+        let mut found = vec![tx];
+        let mut at = 0;
+        while let Some(one) = found.get(at).copied() {
+            let id = one.compute_txid();
+            let parents: Vec<_> = inputs(one).map(|coin| coin.txid).collect();
+            let is_linked = |other: &&Transaction| {
+                parents.contains(&other.compute_txid()) || inputs(other).any(|coin| coin.txid == id)
+            };
+            let (linked, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(is_linked);
+            found.extend(linked);
+            rest = others;
+            at += 1;
+        }
+        found.len()
+    }
+
     fn is_final(&self, tx: &Transaction) -> bool {
         let open = tx.input.iter().any(|input| input.sequence.enables_absolute_lock_time());
         !open
@@ -197,11 +226,15 @@ impl State {
     /// The waiting transactions that this one replaces, or why it does not come in.
     fn check(&self, tx: &Transaction) -> Result<Vec<Txid>, String> {
         let id = tx.compute_txid();
-        if self.waiting(&id).is_some() {
-            return Err("txn-already-in-mempool".into());
+        if let Some(other) = self.waiting(&id) {
+            let is_same = other.compute_wtxid() == tx.compute_wtxid();
+            return Err(if is_same { "txn-already-in-mempool" } else { "txn-same-nonwitness-data-in-mempool" }.into());
         }
         if outputs(tx).iter().any(|(coin, _)| self.coins.contains_key(coin)) {
             return Err("txn-already-known".into());
+        }
+        if tx.output.iter().any(|output| output.value < output.script_pubkey.minimal_non_dust()) {
+            return Err("dust".into());
         }
         if !self.is_final(tx) {
             return Err("non-final".into());
@@ -211,9 +244,6 @@ impl State {
         let spent =
             inputs(tx).map(|coin| self.output(&coin).filter(|_| !gone.iter().any(|tx| tx.compute_txid() == coin.txid)));
         let spent = spent.collect::<Option<Vec<_>>>().ok_or("missing-inputs")?;
-        if !is_spent(tx, &spent) {
-            return Err("mempool-script-verify-flag-failed".into());
-        }
         let (fee, size) = (self.fee(tx), tx.vsize() as u64);
         let left: u64 = spent.iter().map(|output| output.value.to_sat()).sum();
         if left < tx.output.iter().map(|output| output.value.to_sat()).sum() {
@@ -232,8 +262,11 @@ impl State {
         if pays_less(&self.chunks_of(&self.before(tx)), &lines.into_values().flatten().collect::<Vec<_>>()) {
             return Err("replacement-failed".into());
         }
-        if self.before(tx).len() > CLUSTER {
+        if self.cluster(tx, &gone) > CLUSTER {
             return Err("too-large-cluster".into());
+        }
+        if !is_spent(tx, &spent) {
+            return Err("mempool-script-verify-flag-failed (a script or a signature)".into());
         }
         Ok(fees.into_keys().collect())
     }
@@ -390,6 +423,7 @@ impl State {
                     (Some(tx), _) => Ok(json!(serialize_hex(tx))),
                 }
             }
+            "estimatesmartfee" => Ok(json!({ "feerate": btc(self.estimate()), "blocks": 2 })),
             "getindexinfo" => Ok(json!({ "txindex": { "synced": true, "best_block_height": self.height() } })),
             "getmempoolentry" => {
                 let Some(tx) = id(&params[0]).and_then(|id| self.waiting(&id)) else {
@@ -418,7 +452,8 @@ impl State {
                 let fees = json!({ "base": btc(self.fee(&tx)) });
                 let mut answer =
                     json!({ "txid": tx.compute_txid(), "allowed": true, "vsize": tx.vsize(), "fees": fees });
-                if let Err(reason) = self.check(&tx) {
+                let refusal = self.refuses.map(str::to_owned).or_else(|| self.check(&tx).err());
+                if let Some(reason) = refusal {
                     (answer["allowed"], answer["reject-reason"]) = (json!(false), json!(reason));
                 }
                 Ok(json!([answer]))
@@ -429,11 +464,16 @@ impl State {
                 if self.is_shut {
                     return error(-26, "the test shut the node");
                 }
+                // the third value of the call is the most that a transaction can burn, and without it nothing
+                let most = params[2].as_f64().unwrap_or_default();
+                if tx.output.iter().any(|output| output.script_pubkey.is_op_return() && output.value.to_btc() > most) {
+                    return error(-25, "Unspendable output exceeds maximum configured by user (maxburnamount)");
+                }
                 match self.send(&tx) {
                     Err(reason) if reason == "txn-already-known" => {
                         error(-27, "Transaction outputs already in utxo set")
                     }
-                    Err(reason) if reason != "txn-already-in-mempool" => error(-26, &reason),
+                    Err(reason) if !reason.ends_with("-in-mempool") => error(-26, &reason),
                     _ => Ok(json!(tx.compute_txid())),
                 }
             }
@@ -598,6 +638,11 @@ impl TestCore {
     /// The node takes no transaction from a program as long as it is shut.
     pub fn shut(&self, is_shut: bool) {
         self.state().is_shut = is_shut;
+    }
+
+    /// The node answers each question about a transaction with this refusal, but it takes them all the same.
+    pub fn refuse(&self, reason: Option<&'static str>) {
+        self.state().refuses = reason;
     }
 
     /// The node takes no new transaction below this fee rate in sat/vB.

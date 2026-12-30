@@ -38,7 +38,7 @@ sequenceDiagram
 1. **Root.** The genesis of the log. It fixes the rules for ever: the form of a name, the limits of the term, the smallest number of confirmations and the first key for offers. A payer needs only its contract ID to check a name.
 2. **Log.** The right to add a line sits on one Bitcoin output. Each append spends it and puts it on the next one, so there is one log, and nobody can change, reorder or remove a line in the middle.
 3. **Sale.** First the registrar writes the line, for a token that it still holds. Then one Bitcoin transaction moves the token and the money, so the money can move only together with the name. If the log holds two sales of one name, only the first one counts.
-4. **Term.** Anyone can pay the registrar for a renewal, and the offer of a sale can promise its price. After the term and a grace period the name is free again, and the registrar can sell it.
+4. **Term.** Anyone can pay for a renewal: the new line and the money stand in one Bitcoin transaction. The offer of a sale can promise the price. After the term and a grace period the name is free again, and the registrar can sell it.
 5. **Publication.** The owner signs a `bitcoin:` URI that holds the invoice. A nameserver checks it and serves it under its domain (BIP 353).
 6. **Without the registrar.** An owner sells a name to somebody else in the same way, with one transaction. If the registrar stops, each name still resolves, gets payments and can change hands until its paid term ends.
 
@@ -69,9 +69,9 @@ In `bakery@names.example` the registrar of this system sells `bakery`. The domai
 
 Ownership rests on Bitcoin, on RGB validation and on the same rules in every verifier.
 
-- **Registrar.** It can refuse a sale or a renewal, and it sets the prices. A renewal is paid first: the signed offer proves a broken promise, but does not bring the money back. The registrar cannot take back or shorten a name whose line is final.
+- **Registrar.** It can refuse a sale or a renewal, and it sets the prices. It cannot take back or shorten a name whose line is final. Until the next line is final too, it can still drop the line of a renewal by ending its log. Everybody sees that, and the signed offer proves the debt.
 - **Keys.** A thief with two daily keys can end the log for ever. Paid terms still last until their end.
-- **Privacy.** Every name in the log, its first output and its end are public for ever.
+- **Privacy.** Every name in the log, its first output and its end are public for ever, and so are the outputs that pay for a renewal.
 - **DNS.** A wallet that reads only BIP 353 trusts the nameserver's DNS zone for the whole answer, and most wallets will. The name changes with the domain.
 - **Invoice.** The owner's wallet must come online to rotate it. Anyone can fill its quota with junk transfers, and all payments go to one visible address.
 - **Bitcoin data.** A verifying wallet needs its own node or a trusted server, which could hide the newest state.

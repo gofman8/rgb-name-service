@@ -10,6 +10,7 @@ use rgb_names_chain::{Electrum, SourceError};
 use crate::backup;
 use crate::buy::write_orders;
 use crate::error::WalletError;
+use crate::order::Way;
 use crate::report::{Deed, End, News, Report, Wait};
 use crate::rgb::Rgb;
 use crate::store::{self, Record, Restore, Settings, State};
@@ -61,6 +62,10 @@ impl Wallet {
             // the lost wallet may have paid the offer, and an offer gets no second payment
             for order in orders.values_mut().filter(|order| order.end.is_none() && order.payment.is_none()) {
                 order.end = Some(End::OldOrder.to_string());
+            }
+            // it can also have built this payment once more on a later log coin
+            for order in orders.values_mut().filter(|order| order.end.is_none() && order.way == Way::Append) {
+                order.old = true;
             }
             write_orders(folder, &orders)?;
             // the lock is on the disk before the first call that goes online

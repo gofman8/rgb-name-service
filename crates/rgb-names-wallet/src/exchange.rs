@@ -25,7 +25,7 @@ use crate::transactions::Coin;
 use crate::wallet::{Wallet, is_waiting, whole};
 
 /// The recipient of an invoice. The exchange with the own invoice for the token is a transfer to it.
-fn recipient(invoice: &str) -> Result<String, WalletError> {
+pub(crate) fn recipient(invoice: &str) -> Result<String, WalletError> {
     Ok(SaleInvoice::parse(invoice)?.recipient_id)
 }
 
@@ -41,7 +41,7 @@ pub(crate) fn is_whole(tx: &Transaction) -> bool {
 
 /// The smallest coin that pays the fee of an exchange in units, and also of the transaction which takes it back. It stays
 /// locked until the exchange ends.
-fn back_coin(coins: &[Coin], rate: FeeRate) -> Result<&Coin, WalletError> {
+pub(crate) fn back_coin(coins: &[Coin], rate: FeeRate) -> Result<&Coin, WalletError> {
     let (needed, value) = (2 * output_value(rate), |coin: &&Coin| coin.output.value.to_sat());
     let good = coins.iter().filter(|coin| value(coin) >= needed).min_by_key(value);
     let largest = coins.iter().map(|coin| value(&coin)).max().unwrap_or_default();
@@ -267,7 +267,7 @@ impl Wallet {
             return Err(WalletError::Psbt);
         };
         if self.chance_of(&payment.transaction, now)? != Chance::Open {
-            self.change_order(number, |order| order.answer = Some(Answer::Silence))?;
+            self.change_order(number, |order| order.answer = Some(Answer::Over))?;
             return Ok(true);
         }
         let mut invoices = vec![question.own.as_str()];

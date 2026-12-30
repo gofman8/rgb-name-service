@@ -29,6 +29,7 @@ use crate::journal::JOURNAL;
 use crate::keys::{KeyError, OwnKey};
 use crate::node;
 use crate::offers::{self, Answer, Deal, OffersError, OrderForm, Shelf, read_id};
+use crate::paid_append::PaidAppend;
 use crate::sales::Board;
 use crate::seller::{BEHIND, Outcome, Seller, Ways};
 use crate::settings::{RegistrarForm, SalesForm, SettingsError, network_of, read_secret, root_of};
@@ -121,6 +122,8 @@ pub struct Paying {
     pub offer: Id,
     pub transaction: Transaction,
     pub file: Option<Vec<u8>>,
+    /// Only if the transaction is the append of the offer.
+    pub append: Option<PaidAppend>,
 }
 
 /// What the threads of the HTTP interface use.
@@ -131,6 +134,8 @@ pub struct Front {
     held: Arc<RwLock<Arc<Held>>>,
     shelf: Shelf,
     questions: SyncSender<Question>,
+    /// The least fee rate of an append with its payment.
+    pub append_fee_rate: u64,
 }
 
 impl Front {
@@ -255,11 +260,12 @@ pub fn open(folder: &Path) -> Result<(Front, Worker), ServiceError> {
         fee_rate: log.fee_rate,
         lowest_fee_rate: form.lowest_fee_rate,
     };
+    let append_fee_rate = ways.append_fee_rate();
     let node = log.node.connect(folder, network)?;
     let desk = Desk::new(rgb, node, shelf.clone(), copy);
     let seller = Seller::new(shop.clone(), ways, key, check, desk, writer.board());
     let (questions, waiting) = sync_channel(QUEUE);
-    let front = Front { shop, board: writer.board(), held: seller.held(), shelf, questions };
+    let front = Front { shop, board: writer.board(), held: seller.held(), shelf, questions, append_fee_rate };
     match writer.terms() {
         Ok(Some(there)) if there == terms => {}
         Ok(there) => {
@@ -338,11 +344,12 @@ impl Worker {
                 let _ = reply.send(offer);
             }
             Question::Pay(paying, reply) => {
-                let Paying { offer, transaction, file } = &*paying;
+                let Paying { offer, transaction, file, append } = &*paying;
                 if self.is_behind.is_none() {
                     self.look();
                 }
-                let deal = self.seller.pay(offer, transaction, file.as_deref());
+                let (file, append) = (file.as_deref(), append.as_ref());
+                let deal = self.seller.pay(offer, transaction, file, append, &mut self.writer);
                 self.seller.publish();
                 self.is_due |= deal.is_ok();
                 self.tell_later("a payment", &deal);

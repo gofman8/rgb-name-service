@@ -452,12 +452,11 @@ step 'The registrar has promised Ben the same time once more for the same price.
   'rgb-names wallet status --wallet ben' 'the registrar promised 33 more blocks for at most 30000 sat'
 step 'Ben needs only 11 more blocks and asks for their price.' \
   'rgb-names wallet price flowers --term 11 --currency bitcoin --renewal --wallet ben' 'price: 10000 sat'
-step 'Ben pays for them.' \
+step 'Ben pays for them. The payment and the new line of the log are one transaction, and the registrar signs last.' \
   'rgb-names wallet renew flowers --term 11 --currency bitcoin --at-most 10000 --fee-rate 5 --wallet ben' \
   'the registrar accepted the payment'
-step 'The payment needs its three blocks.' 'mine 3'
 lines 'The renewal is the fifth entry of the log.' 5
-step 'The line needs its two blocks.' 'mine 2'
+step 'It needs two blocks.' 'mine 2'
 later 'The name now ends 11 blocks later.' \
   'rgb-names wallet advance --wallet ben
 rgb-names wallet names --wallet ben' "flowers: until height $((end + 11)),"

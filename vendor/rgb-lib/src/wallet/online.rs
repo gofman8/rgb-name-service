@@ -4,7 +4,7 @@
 
 use std::sync::atomic;
 
-use super::rust_only::Exchange;
+use super::rust_only::{Exchange, Given};
 use super::*;
 
 /// Signed TX of an outgoing transfer, saved to broadcast it once the transfer is accepted
@@ -27,10 +27,6 @@ const SENDER_PROXY_ATTEMPTS: u32 = 5;
 pub(crate) const SEND_CANCELLED_FILE: &str = "send_cancelled";
 
 const MIN_FEE_RATE: u64 = 1;
-
-/// Witness of a taproot key spend: the number of its items, the length and the signature
-const FOREIGN_WITNESS: bdk_wallet::bitcoin::Weight =
-    bdk_wallet::bitcoin::Weight::from_wu_usize(66);
 
 pub(crate) const UTXO_SIZE: u32 = 1000;
 pub(crate) const UTXO_NUM: u8 = 5;
@@ -620,10 +616,17 @@ pub trait WalletOnline: WalletOffline {
         psbt: &Psbt,
         batch_transfer_idx: i32,
     ) -> Result<(), Error> {
+        // the coin of another party can be an input of more than one transfer
+        let reserved: HashSet<BdkOutPoint> = txn
+            .iter_reserved_txos()?
+            .into_iter()
+            .map(BdkOutPoint::from)
+            .collect();
         let reservations: Vec<DbReservedTxoActMod> = psbt
             .unsigned_tx
             .input
             .iter()
+            .filter(|i| !reserved.contains(&i.previous_output))
             .map(|i| DbReservedTxoActMod {
                 txid: ActiveValue::Set(i.previous_output.txid.to_string()),
                 vout: ActiveValue::Set(i.previous_output.vout),
@@ -6110,11 +6113,31 @@ pub trait WalletOnline: WalletOffline {
         fee_rate: FeeRate,
         exchange: Option<&Exchange>,
     ) -> Result<(Psbt, Option<BtcChange>), Error> {
-        let foreign = exchange.filter(|e| input_outpoints.remove(&e.outpoint));
         let change_addr = self
             .get_output_address(KeychainKind::External)?
             .script_pubkey();
         let mut builder = self.bdk_wallet_mut().build_tx();
+        if let Some(exchange) = exchange {
+            input_outpoints.remove(&exchange.outpoint);
+            let input = bdk_wallet::bitcoin::psbt::Input {
+                witness_utxo: Some(exchange.output.clone()),
+                ..Default::default()
+            };
+            let weight = bdk_wallet::bitcoin::Weight::from_wu(exchange.witness_weight);
+            // as the own inputs, so that the lock time counts
+            let sequence = bdk_wallet::bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME;
+            builder
+                .add_foreign_utxo_with_sequence(exchange.outpoint, input, weight, sequence)
+                .map_err(|e| Error::Internal {
+                    details: e.to_string(),
+                })?;
+            if let Given::Operations { height, .. } = &exchange.given {
+                let height = bdk_wallet::bitcoin::absolute::LockTime::from_height(*height);
+                builder.nlocktime(height.map_err(|e| Error::Internal {
+                    details: e.to_string(),
+                })?);
+            }
+        }
         builder
             .add_data(&[0; 32])
             .add_utxos(&input_outpoints.into_iter().collect::<Vec<_>>())
@@ -6122,17 +6145,6 @@ pub trait WalletOnline: WalletOffline {
             .manually_selected_only()
             .fee_rate(fee_rate)
             .ordering(bdk_wallet::tx_builder::TxOrdering::Untouched);
-        if let Some(exchange) = foreign {
-            let input = bdk_wallet::bitcoin::psbt::Input {
-                witness_utxo: Some(exchange.output.clone()),
-                ..Default::default()
-            };
-            builder
-                .add_foreign_utxo(exchange.outpoint, input, FOREIGN_WITNESS)
-                .map_err(|e| Error::Internal {
-                    details: e.to_string(),
-                })?;
-        }
         for (script_buf, amount_sat) in witness_recipients {
             builder.add_recipient(script_buf.clone(), BdkAmount::from_sat(*amount_sat));
         }
@@ -8010,6 +8022,16 @@ pub trait WalletOnline: WalletOffline {
             exchange,
         )?;
         psbt.unsigned_tx.output[0].script_pubkey = ScriptBuf::new_op_return([]);
+        if let Some(Given::Operations {
+            contract_id,
+            bundle_id,
+            ..
+        }) = exchange.map(|e| &e.given)
+        {
+            psbt.outputs[0]
+                .set_mpc_message((*contract_id).into(), (*bundle_id).into())
+                .map_err(InternalError::from)?;
+        }
 
         // prepare RGB PSBT
         let begin_operation_data = match self.prepare_rgb_psbt(
@@ -8035,10 +8057,11 @@ pub trait WalletOnline: WalletOffline {
         let mut begin_operation_data = begin_operation_data;
         // the wallet spends no allocation on the UTXO of the other wallet
         if let Some(exchange) = exchange
+            && let Given::Asset(asset_id) = &exchange.given
             && let Some(transfer_info) = begin_operation_data
                 .info_batch_transfer
                 .transfers
-                .get_mut(&exchange.asset_id)
+                .get_mut(asset_id)
         {
             transfer_info.assignments_spent.remove(&exchange.outpoint);
         }
@@ -8166,6 +8189,11 @@ pub trait WalletOnline: WalletOffline {
         let chainnet: ChainNet = self.bitcoin_network().into();
         let mut witness_recipients: Vec<(ScriptBuf, u64)> = vec![];
         let mut recipient_vout = 1;
+        // the output of the operations of another contract stands in front of the recipients
+        if let Some(Given::Operations { output, .. }) = exchange.map(|e| &e.given) {
+            witness_recipients.push((output.script_pubkey.clone(), output.value.to_sat()));
+            recipient_vout += 1;
+        }
         let main_transition = MainTransition::Transfer;
         let mut assets_data: BTreeMap<String, (AssetInfo, AssignmentsCollection)> = BTreeMap::new();
         let mut local_recipients: BTreeMap<String, Vec<LocalRecipient>> = BTreeMap::new();
@@ -8294,7 +8322,7 @@ pub trait WalletOnline: WalletOffline {
                     };
 
                 // if no more assignments this returns an error that makes the loop stop
-                let asset_spend = match exchange.filter(|e| e.asset_id == *asset_id) {
+                let asset_spend = match exchange.filter(|e| e.gives(asset_id)) {
                     // the allocation is on the UTXO of the other wallet
                     Some(exchange) => AssetSpend {
                         input_outpoints: vec![exchange.outpoint.into()],

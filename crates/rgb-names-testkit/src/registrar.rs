@@ -274,7 +274,7 @@ impl Registrar {
         let output = TxOut { value: VALUE, script_pubkey: form.to.clone().unwrap_or_else(|| to.clone()) };
         let inputs = [inputs, &form.inputs].concat();
         let lock = form.lock.unwrap_or(LockTime::ZERO);
-        let mut bundles = writer::transaction(operations, &inputs, output, lock).expect("operations of a log");
+        let mut bundles = writer::transaction(operations, &inputs, vec![output], lock).expect("operations of a log");
         let mut tx = bundles[0].tx.clone();
         tx.input.iter_mut().take(form.final_inputs).for_each(|input| input.sequence = Sequence::MAX);
         self.sign(&mut tx, form.offline);

@@ -24,8 +24,10 @@ use crate::keys::OwnKey;
 use crate::next::{Facts, FirstCoinState, Next, Said};
 use crate::node::{self, Judgement};
 use crate::offers::{Answer, AppendForm, Deal, Entry, OrderForm, Payment, Refund, TokenForm, script_of};
+use crate::paid_append::PaidAppend;
 use crate::sales::{Append, Board, LogState, Paid, Sales, SalesError, Status};
 use crate::shop::{EXCHANGE_APPENDS, Held, Kind, No, Open, Refusal, Shop, no_line};
+use crate::writer::Writer;
 
 /// A refund invoice stays valid for at least so many seconds behind the order.
 const REFUND_TIME: u64 = 30 * 24 * 60 * 60;
@@ -148,19 +150,26 @@ impl Seller {
 
     /// Nothing happens to the offer any more: its append or its refund stands deep in the chain. An append whose line
     /// does not count gets a refund too. An exchange is done if nobody can pay it any more, or if its payment stands deep
-    /// in the chain and the disk has the answer.
+    /// in the chain and the disk has the answer. An append that gave way is done if another one stands deep in the chain
+    /// on its log coin.
     fn is_done(&self, deal: &Deal) -> bool {
         let is_deep = |height: u32| self.tip >= height.saturating_add(u32::from(self.shop.confirmations));
+        let status = self.board.status();
+        if let Some(height) = status.overtaken.get(&deal.id) {
+            return is_deep(*height);
+        }
         if deal.offer().is_exchange() {
-            let facts = self.facts(deal, &self.board.status());
+            let facts = self.facts(deal, &status);
             return !facts.holds_name() || facts.said == Said::Yes && facts.paid_at.is_some_and(is_deep);
         }
         let block = match (&deal.entry.refund, &deal.entry.goes_back) {
             (Some(refund), _) => self.place(&refund.txid),
             (None, Some(_)) => None,
-            (None, None) => self.board.status().append(&deal.id).and_then(|begun| begun.block),
+            (None, None) => status.append(&deal.id).and_then(|begun| begun.block),
         };
-        block.is_some_and(is_deep)
+        let has_units = |payment: &Payment| payment.append.is_none() || deal.asset().is_none() || payment.is_taken;
+        let is_whole = deal.entry.refund.is_some() || deal.entry.payment.as_ref().is_none_or(has_units);
+        block.is_some_and(is_deep) && is_whole
     }
 
     /// Finds the block of a transaction: the Electrum server names a height, and the own node has to have it there.
@@ -180,6 +189,10 @@ impl Seller {
         Ok(())
     }
 
+    pub(crate) fn has_block(&self, tx: &Txid) -> bool {
+        self.place(tx).is_some()
+    }
+
     fn place(&self, tx: &Txid) -> Option<u32> {
         self.places.get(tx).map(|(height, _)| *height)
     }
@@ -194,6 +207,7 @@ impl Seller {
         });
         Facts {
             is_exchange: deal.offer().is_exchange(),
+            is_inside: deal.is_inside(),
             tip: self.tip,
             confirmations: self.shop.confirmations.into(),
             pay_until: deal.offer().pay_until,
@@ -206,7 +220,8 @@ impl Seller {
         }
     }
 
-    fn next(&self, deal: &Deal, status: &Status) -> Result<Next, SellerError> {
+    /// What comes next for an offer, with the first coin of a sale as the node has it now.
+    pub(crate) fn next(&self, deal: &Deal, status: &Status) -> Result<Next, SellerError> {
         let mut facts = self.facts(deal, status);
         if facts.next() == Next::Append
             && let Line::Sale { first, .. } = &deal.line
@@ -338,6 +353,9 @@ impl Seller {
             if facts.is_exchange {
                 return facts.is_open();
             }
+            if facts.is_inside && facts.said == Said::No {
+                return false;
+            }
             let waits = facts.holds_name() || facts.goes_back;
             !has_append && !has_refund && (tip < facts.pay_until || waits)
         };
@@ -380,7 +398,15 @@ impl Seller {
     }
 
     /// Checks the payment of an offer and keeps the answer. The answer itself follows from the offer that this gives.
-    pub fn pay(&mut self, id: &Id, tx: &Transaction, file: Option<&[u8]>) -> Outcome<Arc<Deal>> {
+    /// `append`: the payment is an append of the log.
+    pub fn pay(
+        &mut self,
+        id: &Id,
+        tx: &Transaction,
+        file: Option<&[u8]>,
+        append: Option<&PaidAppend>,
+        writer: &mut Writer,
+    ) -> Outcome<Arc<Deal>> {
         let deal = self.desk.shelf.get(id).ok_or(No::NoOffer)?;
         let txid = tx.compute_txid();
         if let Some(payment) = &deal.entry.payment {
@@ -393,6 +419,8 @@ impl Seller {
                 Answer::Yes => return Ok(deal),
                 // the history of the units gets older, so the same payment can be good later
                 Answer::No(why) if *why == No::YoungHistory.to_string() && !goes_back => {}
+                // the file of an append is checked, and the append can still get a block
+                Answer::No(_) if payment.append.is_some() => return Ok(deal),
                 Answer::No(_) => {
                     self.keep_file(&deal, file).map_err(later)?;
                     return Ok(deal);
@@ -401,6 +429,9 @@ impl Seller {
         }
         if deal.offer().is_exchange() {
             return self.pay_exchange(&deal, tx, file);
+        }
+        if let Some(append) = append {
+            return self.pay_inside(&deal, tx, file, append, writer);
         }
         self.has_newest()?;
         // the change of the wallet can stand at the address of an offer
@@ -417,7 +448,7 @@ impl Seller {
         // the block of a late payment can stand in the chain already
         let is_yes = answer == Answer::YesNotSent;
         self.keep_file(&deal, file).map_err(later)?;
-        let payment = Some(Payment { txid, transaction: serialize_hex(tx), answer });
+        let payment = Some(Payment { txid, transaction: serialize_hex(tx), answer, append: None, is_taken: false });
         let entry = Entry { payment, ..deal.entry.clone() };
         let deal = self.desk.write(entry).map_err(later)?;
         self.find(txid).map_err(later)?;
@@ -434,15 +465,14 @@ impl Seller {
         self.desk.write_transfer(&deal.id, file)
     }
 
-    /// The checks of a payment, the cheap ones first.
-    fn check(&self, deal: &Deal, tx: &Transaction, file: Option<&[u8]>) -> Outcome<()> {
-        let status = self.board.status();
+    /// Ok if the line of an offer can still come into the log. `more`: the appends that the registrar pays for it.
+    pub(crate) fn check_line<'a>(&self, deal: &Deal, status: &'a Status, more: u64) -> Outcome<&'a Names> {
         let (offer, held) = (deal.offer(), self.holds());
         let Some(names) = &status.names else { return Err(Refusal::Later("the log is not read yet".into())) };
         if names.tip >= offer.pay_until {
             return Err(No::Late.into());
         }
-        self.shop.writes(&status, &held, 1)?;
+        self.shop.writes(status, &held, more)?;
         if held.names.contains(&offer.label) {
             return Err(No::Taken.into());
         }
@@ -456,6 +486,13 @@ impl Seller {
         {
             return Err(No::Line.into());
         }
+        Ok(names)
+    }
+
+    /// The checks of a payment, the cheap ones first.
+    fn check(&self, deal: &Deal, tx: &Transaction, file: Option<&[u8]>) -> Outcome<()> {
+        let (status, offer) = (self.board.status(), deal.offer());
+        self.check_line(deal, &status, 1)?;
         let is_exact = |sum: u64| if deal.asset().is_some() { sum > 0 } else { sum == offer.amount };
         let mut own = tx.output.iter().filter(|output| output.script_pubkey == deal.script);
         if !own.any(|output| is_exact(output.value.to_sat())) {
@@ -498,6 +535,12 @@ impl Seller {
         }
     }
 
+    /// The receive of the offer still waits for a payment.
+    pub(crate) fn is_open(&self, deal: &Deal) -> Result<bool, SellerError> {
+        let status = deal.entry.receive.map(|receive| self.desk.rgb.status(receive)).transpose()?;
+        Ok(status.flatten() == Some(TransferStatus::WaitingCounterparty))
+    }
+
     /// Reads the transfer file of a payment. None: it is not valid, or the payment also goes to another offer.
     fn read_file(
         &self,
@@ -532,11 +575,7 @@ impl Seller {
         let scripts: BTreeSet<_> = txs.iter().flat_map(|tx| &tx.output).map(|output| &output.script_pubkey).collect();
         let mut found = vec![];
         for other in self.desk.shelf.all() {
-            if other.id != deal.id
-                && scripts.contains(&other.script)
-                && let Some(receive) = other.entry.receive
-                && self.desk.rgb.status(receive)? == Some(TransferStatus::WaitingCounterparty)
-            {
+            if other.id != deal.id && scripts.contains(&other.script) && self.is_open(&other)? {
                 found.push(other);
             }
         }
@@ -545,15 +584,21 @@ impl Seller {
 
     /// Transfer files with their receives that the wallet has to take before this one. It ends each other open receive that
     /// the history of a file pays, so a payment that can still go back comes first, and one with a shorter history before
-    /// a longer one. An offer without a good payment in a block loses its receive.
+    /// a longer one. An offer without a good payment in a block loses its receive, and only an accepted append needs it
+    /// until its block.
     fn earlier(&self, deal: &Deal, file: &[u8]) -> Result<Vec<(Vec<u8>, i32)>, SellerError> {
         let mut found = vec![];
         for other in self.also_paid(deal, &transactions_in(file)?)? {
             let (Some(receive), Some(asset), Some(tx)) = (other.entry.receive, other.asset(), other.payment()) else {
                 continue;
             };
-            let Ok(kept) = self.desk.shelf.transfer(&other.id) else { continue };
             let has_block = self.place(&tx.compute_txid()).is_some();
+            let is_accepted = other.entry.payment.as_ref().is_some_and(|payment| payment.answer == Answer::Yes);
+            if other.is_inside() && is_accepted && !has_block {
+                let name = &other.offer().label;
+                return Err(SellerError::NextBlock(format!("the append for {name} needs its block first")));
+            }
+            let Ok(kept) = self.desk.shelf.transfer(&other.id) else { continue };
             if has_block && self.read_file(&other, &asset, &tx, &kept)?.is_some_and(|found| found.units > 0) {
                 found.push((transactions_in(&kept)?.len(), kept, receive));
             }
@@ -630,7 +675,7 @@ impl Seller {
 
     /// The wallet gets the transfer file of a payment, if its receive still waits for one. None: the receive has refused
     /// it, or has taken another payment.
-    fn take(&mut self, deal: &Deal, receive: i32) -> Result<Option<Received>, SellerError> {
+    pub(crate) fn take(&mut self, deal: &Deal, receive: i32) -> Result<Option<Received>, SellerError> {
         let waits =
             |found: &Option<Received>| found.is_some_and(|found| found.status == TransferStatus::WaitingCounterparty);
         let mut found = self.desk.rgb.receive_of(receive)?;
@@ -671,6 +716,13 @@ impl Seller {
             let name = format!("{} ({})", deal.offer().label, deal.id.as_hex());
             let done = self.next(&deal, &status).and_then(|next| match next {
                 Next::Wait if deal.offer().is_exchange() => self.follow_exchange(&deal),
+                Next::Wait | Next::Append if deal.is_inside() => {
+                    let done = self.follow_inside(&deal);
+                    if matches!(done, Err(SellerError::NextBlock(_))) {
+                        self.resting.insert(deal.id);
+                    }
+                    done
+                }
                 Next::Wait | Next::Append => self.send_again(&deal).map(|()| None),
                 Next::Send => self.send(&deal).map(|deal| match &deal.entry.payment {
                     Some(Payment { answer: Answer::No(why), .. }) => Some(format!("the payment gets a no: {why}")),
@@ -933,8 +985,13 @@ impl Sales for Seller {
             if self.is_done(&deal) || self.next(&deal, &status)? != Next::Append {
                 continue;
             }
-            let line = Paid { offer: deal.id, line: deal.line.clone(), append_until: deal.offer().append_until };
-            if deal.offer().is_exchange() {
+            let payment = deal.entry.payment.as_ref();
+            let ready = payment.and_then(|payment| payment.append.as_ref());
+            // an unreadable one is still no line that the registrar writes itself
+            let ready = ready.map(|part| BASE64_STANDARD.decode(part).unwrap_or_default());
+            let (offer, line, append_until) = (deal.id, deal.line.clone(), deal.offer().append_until);
+            let line = Paid { offer, line, append_until, ready };
+            if deal.offer().is_exchange() || deal.is_inside() {
                 paid.push(line);
                 continue;
             }
@@ -962,6 +1019,15 @@ impl Sales for Seller {
         if deal.entry.goes_back.is_none() {
             let entry = Entry { goes_back: Some(reason.into()), ..deal.entry.clone() };
             self.desk.write(entry)?;
+        }
+        Ok(())
+    }
+
+    fn void(&mut self, offer: &Id, _reason: &str) -> Result<(), SalesError> {
+        let deal = self.deal(offer)?;
+        let answer = Answer::No(No::Void.to_string());
+        if deal.entry.payment.as_ref().is_some_and(|payment| payment.answer != answer) {
+            self.set_answer(&deal, answer)?;
         }
         Ok(())
     }

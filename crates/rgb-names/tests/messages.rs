@@ -91,7 +91,7 @@ fn each_request_has_an_example_of_each_answer() {
     assert_eq!(messages.iter().map(|m| text(m, "request")).collect::<BTreeSet<_>>(), in_rules);
 
     for (request, expected) in [
-        ("POST /v1/price", vec!["200 amounts", "200 no"]),
+        ("POST /v1/price", vec!["200 amounts", "200 amounts feeRate", "200 no"]),
         ("POST /v1/order", vec!["200 no", "200 offer"]),
         (
             "POST /v1/payment",
@@ -119,7 +119,7 @@ fn the_messages_of_a_sale_and_of_a_renewal() {
     let key = id(text(&golden["keys"]["offer"][0], "public"));
     let (prices, orders) = (examples(&golden, "POST /v1/price"), examples(&golden, "POST /v1/order"));
     let payments = examples(&golden, "POST /v1/payment");
-    assert_eq!((orders.len(), payments.len()), (3, 3));
+    assert_eq!((orders.len(), payments.len()), (3, 4));
     for i in 0..2 {
         let (order, payment) = (&orders[i]["question"], &payments[i]["question"]);
         let signed = SignedOffer::parse(text(&orders[i]["answers"][0]["body"], "offer")).unwrap();
@@ -208,4 +208,37 @@ fn the_messages_of_an_exchange() {
     assert_eq!((asked.input[0].previous_output, asked.compute_txid()), (coin, done.compute_txid()));
     let signed = |tx: &Transaction| tx.input.iter().map(|input| !input.witness.is_empty()).collect::<Vec<_>>();
     assert_eq!((signed(&asked), signed(&done)), (vec![false, true], vec![true, true]));
+}
+
+/// The renewal of the second offer, whose payment stands in the next append of the log.
+#[test]
+fn the_messages_of_a_renewal_inside_its_append() {
+    let golden = golden();
+    let payment = examples(&golden, "POST /v1/payment")[3];
+    let (question, written) = (&payment["question"], &payment["answers"][1]["body"]["append"]);
+    let offer = SignedOffer::parse(&format!(
+        "{}\nsig:{}",
+        text(&golden["offers"][1], "text"),
+        text(&golden["offers"][1], "signature")
+    ));
+    let signed = offer.unwrap();
+    let offer = signed.offer();
+    assert_eq!(text(question, "offer"), offer.digest().to_lower_hex_string());
+    assert!(question["consignment"].is_string() && question["append"].is_string());
+    let price = examples(&golden, "POST /v1/price")[2];
+    assert_eq!([&price["question"]["renewal"], &price["question"]["append"]], [&Value::from(true); 2]);
+    let amount = &price["answers"][0]["body"]["amounts"][offer.currency.to_string()];
+    assert_eq!(amount.as_str(), Some(&offer.amount.to_string()[..]));
+
+    let tx: Transaction = bitcoin::consensus::encode::deserialize_hex(text(question, "transaction")).unwrap();
+    assert_eq!(text(written, "txid"), tx.compute_txid().to_string());
+    // the payer has signed its own input, and the log coin waits for the signers
+    assert_eq!(tx.input.iter().map(|input| !input.witness.is_empty()).collect::<Vec<_>>(), [false, true]);
+    let keys = question["keys"].as_array().unwrap().iter().map(|key| XOnlyPublicKey::from_str(key.as_str().unwrap()));
+    assert_eq!(keys.filter(Result::is_ok).count(), tx.input.len() - 1);
+    assert!(tx.output[0].script_pubkey.is_op_return() && tx.output[0].value == bitcoin::Amount::ZERO);
+    assert_eq!(tx.output[1].script_pubkey.to_hex_string(), text(&golden["scripts"], "log"));
+    let invoice = uri::invoice(&uri::from_invoice(&offer.pay_to).unwrap()).unwrap();
+    assert!(invoice.text.contains(":wvout:"));
+    assert!(tx.lock_time.to_consensus_u32() < offer.pay_until);
 }

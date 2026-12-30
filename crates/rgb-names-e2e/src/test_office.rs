@@ -102,6 +102,10 @@ impl Sales for TestBuyers {
         self.returned.push(*offer);
         Ok(())
     }
+
+    fn void(&mut self, _offer: &Id, reason: &str) -> Result<(), SalesError> {
+        panic!("no buyer builds an append here: {reason}")
+    }
 }
 
 /// The program `rgb-names-registrar signer` with a folder.
@@ -315,7 +319,7 @@ impl<'a> TestOffice<'a> {
     /// A buyer has paid for this line, and the writer sends its append.
     pub fn sell(&mut self, line: Line) -> Txid {
         let (number, until) = (self.buyers.paid.len() as u64 + 1, self.stack.height() as u32 + TIME_FOR_APPEND);
-        self.buyers.paid.push(Paid { offer: hash(number), line, append_until: until });
+        self.buyers.paid.push(Paid { offer: hash(number), line, append_until: until, ready: None });
         let mut sent = None;
         wait("both signers have the newest append", || {
             match self.step_for_buyers() {

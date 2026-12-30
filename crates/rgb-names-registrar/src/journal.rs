@@ -15,6 +15,7 @@ use rgbstd::containers::{SpvProof, WitnessBundle};
 use rgbstd::{ContractId, Genesis, Operation as _, TransitionType};
 use serde::{Deserialize, Serialize};
 
+use crate::keys::Way;
 use crate::new_log::{Coins, NewLogError};
 use crate::record::{RecordError, Records};
 use crate::settings::KeysForm;
@@ -125,8 +126,19 @@ impl Built {
     }
 
     pub fn fee(&self) -> u64 {
-        let spent: u64 = self.spent.iter().map(|output| output.value.to_sat()).sum();
-        spent.saturating_sub(self.value().to_sat())
+        let sum = |outputs: &[TxOut]| outputs.iter().map(|output| output.value.to_sat()).sum::<u64>();
+        sum(&self.spent).saturating_sub(sum(&self.tx().output))
+    }
+
+    /// The payer built this append, and the payment for its line stands behind output 1. It gives way to each other
+    /// append on its log coin, because its line and its payment end together.
+    pub fn holds_payment(&self) -> bool {
+        holds_payment(self.tx())
+    }
+
+    /// Whose signatures the inputs need.
+    pub fn way(&self) -> Way {
+        if self.holds_payment() { Way::Paid } else { Way::Daily }
     }
 
     /// Every input has its signatures.
@@ -136,9 +148,7 @@ impl Built {
 
     /// The only line of an append. None: it has none.
     pub fn line(&self) -> Option<Line> {
-        let mut lines =
-            entries(&self.witness).iter().filter_map(|entry| read_entry(entry)).flatten().collect::<Vec<_>>();
-        lines.pop().filter(|_| lines.is_empty())
+        line_of(&self.witness)
     }
 
     /// The file with the genesis and this operation.
@@ -160,19 +170,28 @@ impl Built {
 impl BuiltForm {
     /// None: the file has another form or more than one operation.
     pub fn read(self) -> Option<Built> {
-        let file = file::load(&BASE64_STANDARD.decode(self.file).ok()?, MAX_FILE).ok()?;
-        let [witness] = &file.bundles[..] else { return None };
+        let (genesis, witness) = read_part(&BASE64_STANDARD.decode(self.file).ok()?)?;
         let BuiltForm { spent, origin, height, behind, .. } = self;
-        let witness = witness.clone();
-        (spent.len() == witness.tx.input.len()).then_some(Built {
-            genesis: file.genesis,
-            witness,
-            spent,
-            origin,
-            height,
-            behind,
-        })
+        (spent.len() == witness.tx.input.len()).then_some(Built { genesis, witness, spent, origin, height, behind })
     }
+}
+
+/// The genesis and the only operation of a part of a log. None: it has another form.
+pub fn read_part(bytes: &[u8]) -> Option<(Genesis, WitnessBundle)> {
+    let file = file::load(bytes, MAX_FILE).ok()?;
+    let [witness] = &file.bundles[..] else { return None };
+    Some((file.genesis, witness.clone()))
+}
+
+/// The only line of an append. None: it has none, or more than one.
+pub fn line_of(witness: &WitnessBundle) -> Option<Line> {
+    let mut lines = entries(witness).iter().filter_map(|entry| read_entry(entry)).flatten().collect::<Vec<_>>();
+    lines.pop().filter(|_| lines.is_empty())
+}
+
+/// True if an append has outputs behind the commitment and the next log coin.
+pub fn holds_payment(tx: &Transaction) -> bool {
+    tx.output.len() > 2
 }
 
 /// The entries of the first operation of a transaction.
@@ -255,6 +274,8 @@ pub enum Entry {
     Closed(Origin),
     /// The same, and no signer has signed for it: the only one that was asked has no permission.
     Unsigned(Origin),
+    /// This append with its payment gives way to another one. Its line needs a new payment.
+    Void { tx: Txid },
 }
 
 /// What the records say.
@@ -277,6 +298,8 @@ pub struct Journal {
     /// The signers that can have signed for a line of a person.
     pub asked: HashMap<Origin, BTreeSet<String>>,
     pub closed: HashSet<Origin>,
+    /// The appends with a payment that gave way.
+    pub void: HashSet<Txid>,
 }
 
 impl Journal {
@@ -300,6 +323,7 @@ impl Journal {
             answered: HashMap::new(),
             asked: HashMap::new(),
             closed: HashSet::new(),
+            void: HashSet::new(),
         };
         journal.take_all(&found)?;
         Ok(journal)
@@ -371,6 +395,9 @@ impl Journal {
             Entry::Unsigned(origin) => {
                 self.asked.remove(&origin);
                 self.closed.insert(origin);
+            }
+            Entry::Void { tx } => {
+                self.void.insert(tx);
             }
         }
         Some(())
@@ -446,7 +473,10 @@ impl Journal {
     /// asked for a line of a person can have signed, and then it signs nothing else on this coin.
     pub fn versions(&self, coin: OutPoint) -> impl Iterator<Item = &Built> {
         let is_done = |own: Origin| self.closed.contains(&own) && !self.asked.contains_key(&own);
-        let is_open = move |built: &Built| built.is_signed() || !built.origin.is_some_and(is_done);
+        let is_open = move |built: &Built| match built.holds_payment() {
+            true => !self.void.contains(&built.id()) && !built.origin.is_some_and(is_done),
+            false => built.is_signed() || !built.origin.is_some_and(is_done),
+        };
         let on_coin = move |built: &&Built| built.kind() == Some(APPEND) && built.first_input() == coin;
         self.operations.iter().filter(on_coin).filter(move |built| is_open(built))
     }
@@ -469,8 +499,9 @@ impl Journal {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use rgb_names::audit_log::Log;
     use rgb_names::audit_log::writer::{append, genesis};
-    use rgb_names_testkit::{NETWORK, TestKeys, entry, regtest_rules, sale};
+    use rgb_names_testkit::{NETWORK, TestKeys, TestPayer, entry, hash, regtest_rules, sale};
 
     use super::*;
 
@@ -483,7 +514,7 @@ mod tests {
         let address = TestKeys::new([1, 2, 3], [4, 5, 6]).public().log_address();
         let coins = [0, 1].map(|vout| OutPoint::new(Txid::from_raw_hash(*OutPoint::null().txid.as_raw_hash()), vout));
         let genesis = genesis(NETWORK, &regtest_rules(2), &address, coins[0], coins[1]).unwrap();
-        let log = rgb_names::audit_log::Log::new(NETWORK, &regtest_rules(2).rule_set, &genesis).unwrap();
+        let log = Log::new(NETWORK, &regtest_rules(2).rule_set, &genesis).unwrap();
         let witness = append(&log, &[entry(&[sale("a", 1, 9)])], &[], Amount::from_sat(1_000), 5).unwrap();
         let mut built = Built { genesis, witness, spent: vec![], origin: None, height: 5, behind: None };
         let mut last = None;
@@ -497,5 +528,49 @@ mod tests {
         let line = journal.line(last);
         assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
         assert!(line.iter().eq(journal.operations.iter().map(Built::id).collect::<Vec<_>>().iter()));
+    }
+
+    /// Such an append gives way for good, also with all signatures. One without a payment never does.
+    #[test]
+    fn an_append_with_its_payment_gives_way() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(folder.path(), None).unwrap();
+        let output = |value, script_pubkey| TxOut { value: Amount::from_sat(value), script_pubkey };
+        let (last, payer) = (output(1_000, TestKeys::default().public().log_address()), TestPayer::new(7));
+        let [coin, link, money] = [0, 1, 2].map(|vout| OutPoint { vout, ..OutPoint::null() });
+        let genesis = genesis(NETWORK, &regtest_rules(2), &last.script_pubkey, coin, link).unwrap();
+        let log = Log::new(NETWORK, &regtest_rules(2).rule_set, &genesis).unwrap();
+        let (money, change) = ((money, output(900, payer.script())), [300, 500].map(|n| output(n, payer.script())));
+        let paid = |end| {
+            let line = entry(&[Line::Renewal { label: b"a".into(), token: hash(1), end }]);
+            let witness = payer.append(&log, &line, &last, std::slice::from_ref(&money), &change, 5);
+            let (origin, spent) = (Some(Origin::Offer(hash(end.into()))), vec![last.clone(), money.1.clone()]);
+            Built { genesis: genesis.clone(), witness, spent, origin, height: 5, behind: None }
+        };
+        let [first, second] = [8, 9].map(paid);
+        let witness = append(&log, &[entry(&[sale("a", 1, 9)])], &[], Amount::from_sat(600), 5).unwrap();
+        let own = Built { witness, spent: vec![last.clone()], origin: Some(Origin::Offer(hash(1))), ..first.clone() };
+        assert_eq!((first.holds_payment(), first.way(), first.fee()), (true, Way::Paid, 100));
+        assert_eq!((own.holds_payment(), own.way(), own.fee()), (false, Way::Daily, 400));
+
+        let versions = |journal: &Journal| journal.versions(coin).map(Built::id).collect::<Vec<_>>();
+        let ids = [&first, &second, &own].map(Built::id);
+        for built in [&first, &second, &own] {
+            assert!(!built.is_signed());
+            journal.add_built(built).unwrap();
+            let mut signed = built.tx().clone();
+            signed.input[0].witness.push([1]);
+            journal.add_signed(&signed).unwrap();
+            assert!(journal.operation(&built.id()).unwrap().is_signed());
+        }
+        assert_eq!(versions(&journal), ids);
+        journal.add(Entry::Void { tx: ids[0] }).unwrap();
+        assert_eq!(versions(&journal), ids[1..]);
+        for built in [&second, &own] {
+            journal.add(Entry::Closed(built.origin.unwrap())).unwrap();
+        }
+        for journal in [Journal::open(folder.path(), None).unwrap(), journal] {
+            assert_eq!((versions(&journal), &journal.void), (vec![ids[2]], &HashSet::from([ids[0]])));
+        }
     }
 }

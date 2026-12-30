@@ -93,7 +93,7 @@ sequenceDiagram
 - **The money moves only together with the name.** Before the registrar signs, nothing has moved. Afterwards both have moved.
 - **The wallet has to run until the end.** Only a running wallet can take the money back.
 - **Anna does not pay?** Then the registrar keeps the name and sells it to the next one who asks.
-- **`--pay-first` turns the order around.** The wallet makes the token itself and pays before the line is written, as in diagram 5.
+- **`--pay-first` turns the order around.** The wallet makes the token itself and pays before the line is written. Then Anna trusts the registrar for some blocks: if neither the line nor a refund comes, the signed offer proves it to everybody, but it does not bring the money back.
 
 ## 2. Anna says where to pay
 
@@ -212,7 +212,7 @@ sequenceDiagram
 
 ## 5. Anna renews the name
 
-Anna types `rgb-names wallet renew bakery` with the term, the currency and the highest price. A renewal is paid first: the token stays with Anna, so there is nothing to exchange for the money.
+Anna types `rgb-names wallet renew bakery` with the term, the currency and the highest price. This time Anna's wallet writes the next line of the log itself, and the money for it stands in the same Bitcoin transaction.
 
 ```mermaid
 sequenceDiagram
@@ -226,32 +226,36 @@ sequenceDiagram
     A->>N: GET /v1/logs/{id}
     N-->>A: the log
     A->>A: the name still belongs<br/>to this token, else STOP
-    A->>R: POST /v1/price {name, term, renewal}
-    R-->>A: the price, or no with a reason
+    A->>R: POST /v1/price {name, term, renewal, append}
+    R-->>A: the price and the lowest fee rate,<br/>or no with a reason
     A->>R: POST /v1/order {name, term, currency, token, refund}
     R-->>A: signed offer: new end, price, where to pay, last blocks
     A->>A: check the offer, else STOP
 
-    Note over A,B: First the money
-    A->>R: POST /v1/payment<br/>{offer, transaction, transfer file}
-    R->>R: check the money
-    R-->>A: yes. After a no the wallet keeps the money
-    A->>B: send the payment. The registrar sends it too
-    Note over N,B: Wait until the payment has enough confirmations, for example 3
+    Note over A,B: One transaction for the line and the money
+    A->>A: build the next line of the log:<br/>"bakery has this token until a later block".<br/>Put the money into its transaction.<br/>Sign only for the money
+    A->>R: POST /v1/payment<br/>{offer, transaction, line, transfer file}
+    R->>R: check the line and the money
+    R-->>A: yes, or no with a reason
 
-    alt the line comes in time
+    alt the log signs
         R->>S: POST /v1/sign<br/>{log with the new line}
         S-->>R: signatures,<br/>2 of 3 keys
         R->>N: POST /v1/logs/{id}<br/>{the new line}
-        R->>B: sendrawtransaction: the fingerprint of<br/>"bakery has this token until a later block"
-        Note over A,B: End: the same owner, a later end
-    else it cannot come in time
-        R->>B: sendrawtransaction: the refund
-        Note over A,B: End: the old end, and Anna has the money less the fees
+        R->>B: sendrawtransaction:<br/>the fingerprint of the line, and the money
+        Note over A,B: End: the same owner, a later end. The registrar has the money
+    else the log does not sign in time
+        A->>B: after the last block: sendrawtransaction,<br/>which takes the money back
+        Note over A,B: End: the old end, and Anna has the money
     end
 ```
 
-- **Here Anna trusts the registrar for some blocks**, because one side has to go first. Only the registrar can write the new end into the log. If it did so before the payment, Anna could keep the longer term without paying. So Anna pays first. If then neither the line nor the refund comes, the signed offer proves it to everybody, but it does not bring the money back.
+- **The line and the money come together, or both stay away.** Bitcoin takes the transaction as a whole or not at all. So the registrar cannot take the money and forget the line.
+- **The registrar cannot hide a paid line.** Anna's wallet has the whole line. If no nameserver shows it, the wallet gives it to them itself.
+- **Only one line can be the next one.** If another line comes first, Anna's transaction is worth nothing, and no money has moved. The wallet then builds it again behind the newest line. If the registrar has already said yes, Anna orders the renewal once more.
+- **One gap stays.** With its offline keys the registrar can end the log and leave out the newest line. If this is Anna's line, the money is paid and the line does not count. Everybody sees it, and the signed offer proves that the registrar owes the money. As soon as the next line is behind Anna's line and has enough confirmations, this is over.
+- **The log shows Anna's outputs.** The transaction is a part of the log, so everybody can see for ever which outputs paid for the renewal.
+- **`--pay-first` pays in a transaction of its own**, before the line. The log then does not show the payment, but Anna trusts the registrar for some blocks.
 - **An early renewal loses nothing.** The new blocks come behind the old end.
 - **Everybody can pay for it.** The name stays with its token.
 
@@ -295,7 +299,7 @@ sequenceDiagram
 | Question | Answer |
 | --- | --- |
 | Who decides who owns `bakery`? | Bitcoin: the log names the token, and one unspent output holds it |
-| Can somebody pay and get no name? | Not in the diagrams 1 and 6, where the name and the money move in one transaction. In diagram 5 the registrar can break its word |
+| Can somebody pay and get no name? | Not in the diagrams 1 and 6, where the name and the money move in one transaction. In diagram 5 the new line and the money do so too, but one gap stays. With `--pay-first` the registrar can break its word |
 | Can the registrar take a name back? | No. It can refuse a sale or a renewal, and it sets its prices |
 | Can a nameserver cheat a payer? | Not with the full check. It can be silent, or show an older invoice of the same owner that is still good |
 | What does the owner of the domain decide? | Nothing, if the wallet knows a nameserver and asks no DNS. With `--server` this owner can stop a payment, but not lead it to somebody else. With `--light` a payer trusts this owner for the whole answer |

@@ -70,7 +70,7 @@ enum Command {
     /// Write the request that puts the link right on another coin
     Move(MakeRequest),
     /// Write the request that ends this log and goes on in the newest one that lies ready
-    Link(MakeRequest),
+    Link(MakeLink),
     /// Show a request in words, and sign it with an offline key after a yes
     Offline(Offline),
     /// Send a link or a move with the signatures of two offline keys
@@ -110,6 +110,21 @@ struct MakeRequest {
 }
 
 #[derive(Args)]
+struct MakeLink {
+    #[command(flatten)]
+    request: MakeRequest,
+    #[command(flatten)]
+    payments: Payments,
+}
+
+#[derive(Args)]
+struct Payments {
+    /// Do not wait for a renewal whose payer can still end the link, because the log cannot go on without it
+    #[arg(long)]
+    at_once: bool,
+}
+
+#[derive(Args)]
 struct Offline {
     #[command(flatten)]
     folder: Folder,
@@ -137,6 +152,8 @@ struct Finish {
     /// The two files with signatures
     #[arg(long, value_name = "FILE", num_args = 2, required = true)]
     signatures: Vec<PathBuf>,
+    #[command(flatten)]
+    payments: Payments,
 }
 
 #[derive(Args)]
@@ -388,9 +405,12 @@ impl MakeRequest {
     fn make_move(&self) -> Outcome {
         self.write(&Writer::open(&self.folder.folder)?.make_move(self.fee)?)
     }
+}
 
-    fn make_link(&self) -> Outcome {
-        self.write(&Writer::open(&self.folder.folder)?.make_link(self.fee)?)
+impl MakeLink {
+    fn run(&self) -> Outcome {
+        let mut writer = Writer::open(&self.request.folder.folder)?;
+        self.request.write(&writer.make_link(self.request.fee, self.payments.at_once)?)
     }
 }
 
@@ -417,7 +437,7 @@ impl Finish {
         let [first, second] = &self.signatures[..] else { return Err("two files with signatures are needed".into()) };
         let signatures: [SignaturesForm; 2] = [read(first)?, read(second)?];
         let mut writer = Writer::open(&self.folder.folder)?;
-        println!("{}", writer.finish(&request, signatures.each_ref())?);
+        println!("{}", writer.finish(&request, signatures.each_ref(), self.payments.at_once)?);
         writer.close();
         Ok(())
     }
@@ -496,7 +516,7 @@ fn main() -> ExitCode {
         Command::Look(folder) => folder.look(),
         Command::Terms(terms) => terms.run(),
         Command::Move(request) => request.make_move(),
-        Command::Link(request) => request.make_link(),
+        Command::Link(link) => link.run(),
         Command::Offline(request) => request.run(),
         Command::Finish(finish) => finish.run(),
     };

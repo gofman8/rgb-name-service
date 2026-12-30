@@ -1,20 +1,23 @@
 //! The transactions that only move bitcoin: a payment, its next version, and one that takes a payment back.
+use bitcoin::secp256k1::Secp256k1;
+use bitcoin::sighash::Prevouts;
 use bitcoin::{
     Amount, FeeRate, OutPoint, Script, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Weight, Witness, absolute,
     transaction,
 };
+use rgb_lib::bdk_wallet::miniscript::Interpreter;
 
 /// The value of an output that takes an asset, in satoshis.
 pub const ASSET_VALUE: u64 = 1_000;
 /// Bitcoin Core does not relay a smaller Taproot output.
-const DUST: u64 = 330;
+pub(crate) const DUST: u64 = 330;
 /// The weight of a signed input that spends an output by its key.
 const INPUT_WEIGHT: Weight = Weight::from_wu(230);
 /// The most coins that the wallet adds to a transaction.
 const MAX_COINS: usize = 150;
 /// The lowest fee rate by which a replacement has to exceed the transaction before it.
 const REPLACEMENT_STEP: FeeRate = FeeRate::from_sat_per_vb_u32(1);
-const SIGNATURE_SIZE: usize = 64;
+pub(crate) const SIGNATURE_SIZE: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum BuildError {
@@ -38,14 +41,33 @@ impl Coin {
         Some(Coin { outpoint: OutPoint { txid: tx.compute_txid(), vout }, output })
     }
 
-    fn value(&self) -> u64 {
+    pub(crate) fn value(&self) -> u64 {
         self.output.value.to_sat()
     }
 }
 
 /// The fee of a transaction whose inputs are all in `inputs`.
 pub fn fee(tx: &Transaction, inputs: &[Coin]) -> Option<u64> {
-    sum(inputs.iter().map(Coin::value))?.checked_sub(sum(tx.output.iter().map(|o| o.value.to_sat()))?)
+    fee_of_spent(tx, inputs.iter().map(|coin| &coin.output))
+}
+
+/// The fee of a transaction that spends exactly these outputs.
+pub fn fee_of_spent<'a>(tx: &Transaction, spent: impl Iterator<Item = &'a TxOut>) -> Option<u64> {
+    let value = |output: &TxOut| output.value.to_sat();
+    sum(spent.map(value))?.checked_sub(sum(tx.output.iter().map(value))?)
+}
+
+/// True if each input from this index on has every signature that its output wants. `spent` are the outputs that all
+/// inputs spend.
+pub fn is_signed(tx: &Transaction, spent: &[TxOut], from: usize) -> bool {
+    let (secp, all) = (Secp256k1::verification_only(), Prevouts::All(spent));
+    spent.len() == tx.input.len()
+        && (from..spent.len()).all(|n| {
+            let (input, script) = (&tx.input[n], &spent[n].script_pubkey);
+            let read =
+                Interpreter::from_txdata(script, &input.script_sig, &input.witness, input.sequence, tx.lock_time);
+            read.is_ok_and(|read| read.iter(&secp, tx, n, &all).all(|part| part.is_ok()))
+        })
 }
 
 fn sum(mut values: impl Iterator<Item = u64>) -> Option<u64> {

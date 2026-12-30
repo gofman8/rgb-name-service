@@ -10,7 +10,7 @@ use rgb_names::token::{Sale, sold_token};
 use rgb_names_testkit::bitcoin_core::TestCore;
 use rgb_names_wallet::rgb::check::asset_id;
 use rgb_names_wallet::rgb::exchange::{ExchangeOrder, Price};
-use rgb_names_wallet::rgb::sale::transaction_of;
+use rgb_names_wallet::rgb::sale::{PaymentOrder, transaction_of};
 use rgb_names_wallet::rgb::{Rgb, new_mnemonic};
 use rgb_names_wallet::transactions::Coin;
 use serde_json::Value;
@@ -100,6 +100,18 @@ impl Buyer {
         buyer
     }
 
+    /// An ordinary payment of these units for an offer. The network does not have it yet.
+    pub fn pay(&mut self, asset_id: &str, offer: &SignedOffer) -> Paying {
+        let (units, invoice) = (offer.offer().amount, &offer.offer().pay_to);
+        let order = PaymentOrder { asset_id, units, invoice, confirmations: 1, fee_rate: 2, at_once: false };
+        let signed = self.rgb.begin_payment(&order, now()).unwrap();
+        self.rgb.end_payment(&signed).unwrap();
+        let to = rgb_lib::wallet::Invoice::new(invoice.clone()).unwrap().invoice_data().recipient_id;
+        let sent = self.rgb.payment_to(&to).unwrap().unwrap();
+        let payment = self.rgb.payment_files(asset_id, &sent).unwrap();
+        Paying { file: Some(payment.consignment), ..payment.transaction.into() }
+    }
+
     /// The wallet learns the token from the values in the log.
     pub fn learn(&self, stand: &Stand, offer: &SignedOffer) {
         let (root, first) = (stand.office.lab.log().id(), first_of(&stand.entry(offer)));
@@ -142,7 +154,7 @@ impl Buyer {
             invoices.push(terms.pay_to.clone());
             self.rgb.exchange_file(asset, &transaction.compute_txid()).unwrap()
         });
-        Begun { paying: Paying { transaction, file }, token: token.clone(), invoices, receive }
+        Begun { paying: Paying { file, ..transaction.into() }, token: token.clone(), invoices, receive }
     }
 
     /// The buyer uses the coins of an exchange again that nobody has sent.

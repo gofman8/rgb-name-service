@@ -80,7 +80,28 @@ Here Anna trusts the registrar for a few blocks. The signed offer is the proof: 
 
 ## 4. A renewal
 
-A renewal needs no new token and no exchange, and it is paid first. The order names the token of the name, and the new end counts from the old one. Everybody can pay for the renewal of a name. The wallet of the holder does nothing, its token does not move, and its record stays valid.
+A renewal needs no new token. The order names the token of the name, and the new end counts from the old one. Everybody can pay for the renewal of a name. The wallet of the holder does nothing, its token does not move, and its record stays valid.
+
+The line and the money stand in **one transaction**, and this transaction is the next append of the log:
+
+1. The wallet gets a price and a signed offer, as for a sale. With the price comes the lowest fee rate for the append. If the user set no rate, the wallet follows it up to 10 satoshis for a virtual byte, or up to twice the estimate of its own server. The offer also names where a refund goes.
+2. The wallet takes its checked copy of the log and builds the next append itself: the line with the new end, the payment to the registrar, and its own change. It pays the whole fee and signs its own inputs. Each of its coins is a plain Taproot coin without a script, and the wallet shows this with the keys. The input with the log coin has no signature yet, so nobody can send the transaction.
+3. The registrar checks the line and the money, and answers yes or no. After a no nothing has moved.
+4. After a yes two daily keys sign the log coin. Two nameservers get the append, and then the registrar sends it.
+
+**If another append takes the log coin first,** the transaction of the wallet is worth nothing, and nothing was paid. Before the yes the wallet builds it again for the same offer, behind the newest append. After the yes this offer is over, and the payer orders again. If the chain changes and the append gets a block all the same, the renewal counts.
+
+**Such an append does not stop the log.** If the payer has spent a coin elsewhere, or if a server has not answered for two blocks, the next line takes its place. While another line waits, the registrar takes no append of a payer.
+
+**If the registrar does not sign,** the wallet spends a coin of the payment itself after the last block, as after an exchange. The wallet has to run for this.
+
+**If the registrar shows the line to nobody,** the wallet does it. It has the whole append, and a nameserver takes it from everybody.
+
+**One gap stays.** As long as this append is the newest one, the registrar can end the log with a link that drops it (section 10), and keep the money. Everybody sees such a link, and the signed offer proves the debt. When the next append is final, nobody can drop the line any more.
+
+**A link waits for the payer.** As long as an append with a payment has no block, its payer can end a link: with another transaction for the same coins, or with the append itself, if it gave way before. So the program makes no link until a block ends this. It does not wait if a thief has spent the log coin, or if a person says `--at-once`.
+
+The transaction is a part of the log. So everybody can see for ever which outputs paid for a renewal. With `--pay-first` the payment is a transaction of its own and comes before the line, as for a sale.
 
 Behind the end of its term a name no longer resolves. During the grace period nobody else gets it, and a renewal brings it back. After the grace period the name is free, and the registrar can sell it again.
 
@@ -135,6 +156,7 @@ A copy of the log can come from anybody. It can be too short, and then the progr
 | Change the maximum term and the grace period for later sales, inside the limits of the root | Change the rules, the limits or the smallest number of confirmations |
 | Fill the log with so many lines that later ones cannot be shown | Make a line count that nobody sees |
 | Stop for good | End a name with it. Every name goes on until its end |
+| Drop its newest append with a link, also one that holds the payment of a renewal. Everybody sees it | Drop an older one |
 
 If the registrar stops, no name gets a new term. Until its end each name still resolves, can be paid, and can be moved to another wallet. After its end a payer gets the answer "ended" or "not proven".
 
@@ -151,7 +173,7 @@ A nameserver keeps the logs, the histories of moved tokens and the signed record
 
 There are three **daily keys** and three **offline keys**. An append needs two signatures of the daily keys. A link needs two of the offline keys. Both kinds are plain Taproot scripts on the log coin and the link coin.
 
-- **The two signers run on two computers.** A signer gets the complete log with the new append, reads it like a payer, builds the transaction again and signs only if both are the same. It signs one append for each log coin, and the same one again with a higher fee. For a key line or a settings line a person has to leave a permission on its computer.
+- **The two signers run on two computers.** A signer gets the complete log with the new append, reads it like a payer, builds the transaction again and signs only if both are the same. It signs one append for each log coin, and the same one again with a higher fee. The payer of a renewal builds the append with the payment, so there a signer checks the line, the log coin and the next one, and leaves the other outputs to the payer and the registrar. Such an append gives way to another one on the same log coin, because its line and its payment end together. For a key line or a settings line a person has to leave a permission on its computer.
 - **One stolen daily key does nothing.** A thief needs two.
 - **The log coin pays the fees** of the appends. A person can name another payment to the log address, and the next append takes it in.
 - **The link coin holds at least as much as the log coin.** So a repair can always pay a higher fee than a thief who burns the log coin.
@@ -192,7 +214,8 @@ A root fixes these values for ever: the rule set, the smallest number of confirm
 ## 13. Limits
 
 - The software runs on Bitcoin regtest only. It has no external audit.
-- A renewal is paid before its line stands in the log, and so is a sale with `--pay-first`.
+- The payer of a renewal can spend a coin of it elsewhere until its append has a block. Then the appends behind it leave the network too, and the registrar writes their lines again. The payer can also send own transactions behind its append, and pays a fee for each. If they fill the places that a Bitcoin node gives to such a chain, the next line waits for the next block. No other payment is lost by this.
+- The registrar can drop the line of a renewal with a link until the next append is final. A sale and a renewal with `--pay-first` are paid before the line stands in the log.
 - A name that has moved once, also in an exchange, comes back only with a backup file and not with the seed alone.
 - An Electrum server that the user trusts can hide a spent coin or the newest blocks. An own node cannot be fooled in this way.
 - The registrar writes one line in each append. Readers accept many.

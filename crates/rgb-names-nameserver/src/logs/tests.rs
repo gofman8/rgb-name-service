@@ -1,14 +1,16 @@
 use amplify::confinement::Confined;
 use bitcoin::hashes::Hash;
-use bitcoin::{ScriptBuf, Transaction};
+use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut};
 use rgb_names::audit_log::schema::APPEND_RIGHT;
 use rgb_names::audit_log::writer::Step;
-use rgb_names::audit_log::{Log, Rules, file};
+use rgb_names::audit_log::{Line, Log, Rules, file};
+use rgb_names::token::token_genesis;
 use rgb_names_resolver::logs::MAX_PART;
 use rgb_names_testkit::node::TestNode;
 use rgb_names_testkit::registrar::Form;
 use rgb_names_testkit::{
-    Dice, NETWORK, Next, OwnLog, RULE_SET, Registrar, Takes, TestNameserver, entry, regtest_rules, sale,
+    Dice, NETWORK, Next, OwnLog, RULE_SET, Registrar, Takes, TestNameserver, TestPayer, entry, first_coin,
+    regtest_rules, sale,
 };
 use rgb_names_verify::log_files::MOST_OTHERS;
 use rgb_names_verify::logs::{Known, Names, Says, read};
@@ -321,6 +323,103 @@ fn the_version_in_the_block_counts() {
     bench.assert_same_after_a_restart();
 }
 
+/// A version that has lost its place gets it back when it waits at the node again, and only then.
+#[test]
+fn a_version_comes_back_to_its_place() {
+    let mut bench = Bench::new();
+    bench.append("alice");
+    let front = bench.registrar.clone();
+    let mut write = |name| {
+        bench.registrar = front.clone();
+        (bench.write(name), last(bench.registrar.log()))
+    };
+    let [bob, carol] = ["bob", "carol"].map(&mut write);
+    for (tx, part) in [&bob, &carol] {
+        bench.node.send(tx);
+        assert_eq!(bench.offer(part).unwrap(), 1);
+    }
+    let copy = |bench: &Bench| {
+        let core = bench.follower.node.open().unwrap();
+        let taken = bench.follower.take(&core, &bob.1, true).unwrap();
+        bench.follower.save_and_look(&bench.shared, &core).unwrap();
+        taken
+    };
+    let shows = |bench: &Bench, tx: &Transaction| bench.first()[1..] == [(tx.compute_txid(), None)];
+    // carol waits at the node
+    assert_eq!((bench.offer(&bob.1).unwrap(), copy(&bench)), (0, 0));
+    assert!(shows(&bench, &carol.0));
+    // nobody waits there: another nameserver changes nothing, an upload does
+    bench.node.forget();
+    assert_eq!(copy(&bench), 0);
+    assert!(shows(&bench, &carol.0));
+    assert_eq!(bench.offer(&bob.1).unwrap(), 1);
+    assert!(shows(&bench, &bob.0));
+    // what waits at the node comes back from another nameserver too
+    assert_eq!(bench.offer(&carol.1).unwrap(), 1);
+    bench.node.send(&bob.0);
+    assert_eq!(copy(&bench), 1);
+    assert!(shows(&bench, &bob.0));
+    bench.assert_same_after_a_restart();
+}
+
+/// The next append with the renewal of alice and its payment. A payer builds it on the last log coin.
+fn paid_renewal(bench: &Bench, end: u32) -> WitnessBundle {
+    let (own, payer) = (bench.registrar.log(), TestPayer::new(21));
+    let mut log = Log::new(NETWORK, &RULE_SET, &own.genesis).unwrap();
+    own.bundles.iter().for_each(|witness| log.add(witness).unwrap());
+    let first = first_coin("alice".len() as u64);
+    let token = token_genesis(&bench.registrar.root().to_byte_array(), NETWORK, "alice", &first).unwrap();
+    let line = Line::Renewal { label: "alice".into(), token: token.contract_id().to_byte_array(), end };
+    let pays = |script_pubkey, value| TxOut { value: Amount::from_sat(value), script_pubkey };
+    let coin = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+    bench.node.fund(&[coin]);
+    let (last, coins) = (pays(own.address(), 1_000), [(coin, pays(payer.script(), 9_000))]);
+    payer.append(&log, &entry(&[line]), &last, &coins, &[pays(payer.script(), 8_000)], bench.node.height())
+}
+
+/// Another append can spend the same log coin. Until a block has one of them, the nameserver shows the newest one.
+#[test]
+fn an_append_with_its_payment_and_another_one() {
+    let mut bench = Bench::new();
+    bench.append("alice");
+    let (front, renewed) = (bench.registrar.clone(), START + 55);
+    let paid = paid_renewal(&bench, renewed);
+    let mut write = |name| {
+        bench.registrar = front.clone();
+        (bench.write(name), last(bench.registrar.log()))
+    };
+    let [bob, carol] = ["bob", "carol"].map(&mut write);
+    let paid = (paid.tx.clone(), one(&front.log().genesis, paid));
+    for (count, (tx, part)) in [&bob, &paid, &carol].into_iter().enumerate() {
+        assert_eq!(bench.offer(part).unwrap(), 1);
+        assert_eq!(bench.first()[1..], [(tx.compute_txid(), None)]);
+        assert_eq!(bench.follower.state().versions().len(), count);
+        bench.assert_same_after_a_restart();
+        bench.follow();
+    }
+    let end = |bench: &Bench| match bench.names().says(b"alice") {
+        Says::Held(held) => held.end,
+        says => panic!("{says}"),
+    };
+    // the block decides, and a reorganization brings the other one
+    let height = bench.mine(&[&carol.0]);
+    assert_eq!(bench.first()[1..], [(carol.0.compute_txid(), Some(height))]);
+    assert_eq!((end(&bench), bench.says("carol")), (START + 50, "pending".into()));
+    bench.node.remove(1);
+    bench.mine(&[&paid.0]);
+    assert_eq!(bench.first()[1..], [(paid.0.compute_txid(), Some(height))]);
+    // another one no longer takes the place of what a block has
+    bench.registrar = front;
+    bench.write("dave");
+    let refused = bench.offer(&last(bench.registrar.log())).unwrap_err();
+    assert!(matches!(&refused, NotTaken::Node(why) if why == "missing-inputs"), "{refused}");
+    bench.mine(&[]);
+    assert_eq!((end(&bench), bench.says("carol")), (renewed, "free".into()));
+    assert_eq!(bench.first()[1..], [(paid.0.compute_txid(), Some(height))]);
+    assert!(bench.follower.state().versions().is_empty());
+    bench.assert_same_after_a_restart();
+}
+
 #[test]
 fn a_transaction_that_spends_no_coin_of_the_log_moves_nothing() {
     let mut bench = Bench::new();
@@ -542,29 +641,52 @@ fn a_node_that_has_deleted_a_block() {
     bench.assert_same_after_a_restart();
 }
 
+/// The oldest version without a place makes room for the next one. It comes back if a block has it.
 #[test]
 fn a_log_has_a_limit_for_what_waits() {
     let mut bench = Bench::new();
     bench.registrar.signs = false;
     let before = bench.registrar.clone();
     let mut versions = vec![];
-    for n in 0..MAX_WAITING {
+    for n in 0..=MAX_WAITING {
         bench.registrar = before.clone();
-        versions.push(bench.write(&format!("name-{n}")));
+        // the first one is the oldest one
+        if n == 1 {
+            bench.mine(&[]);
+        }
+        let tx = bench.write(&format!("name-{n}"));
         assert_eq!(bench.offer(&last(bench.registrar.log())).unwrap(), 1, "{n}");
+        versions.push((tx, last(bench.registrar.log())));
     }
-    bench.registrar = before;
-    bench.write("one-more");
-    let more = last(bench.registrar.log());
-    assert!(matches!(bench.offer(&more), Err(NotTaken::Full)));
-    // the first version comes into the chain, and at the confirmation depth the others are gone
-    let height = bench.mine(&[&versions[0]]);
-    assert_eq!(bench.first(), [(versions[0].compute_txid(), Some(height))]);
-    assert_eq!(bench.follower.state().versions().len(), MAX_WAITING - 1);
+    let log = bench.registrar.root();
+    let knows = |bench: &Bench, n: usize| bench.follower.state().knows((log, versions[n].0.compute_txid()));
+    assert_eq!([0, 1, MAX_WAITING].map(|n| knows(&bench, n)), [false, true, true]);
+    assert_eq!(bench.follower.state().waiting(log), MAX_WAITING);
+    bench.assert_same_after_a_restart();
+    bench.follow();
+
+    // the forgotten version comes into the chain, and at the confirmation depth the others are gone
+    let (first, part) = &versions[0];
+    let height = bench.mine(&[first]);
+    assert_eq!(bench.content().1, [first.compute_txid()]);
+    assert_eq!(bench.offer(part).unwrap(), 1);
+    assert_eq!(bench.first(), [(first.compute_txid(), Some(height))]);
+    assert_eq!(bench.follower.state().waiting(log), MAX_WAITING);
     bench.mine(&[]);
     assert!(bench.follower.state().versions().is_empty());
-    assert!(matches!(bench.offer(&more), Err(NotTaken::Node(why)) if why == "missing-inputs"));
+    assert!(matches!(bench.offer(&versions[1].1), Err(NotTaken::Node(why)) if why == "missing-inputs"));
     bench.assert_same_after_a_restart();
+}
+
+#[test]
+fn a_log_of_appends_that_all_have_a_place_is_full() {
+    let mut bench = Bench::new();
+    for n in 0..=MAX_WAITING {
+        let tx = bench.write(&format!("name-{n}"));
+        let offered = bench.offer(&last(bench.registrar.log()));
+        assert_eq!(matches!(offered, Err(NotTaken::Full)), n == MAX_WAITING, "{n}: {offered:?}");
+        bench.node.send(&tx);
+    }
 }
 
 #[test]

@@ -17,19 +17,18 @@ use rgb_names_verify::logs::{Names, Says};
 use crate::error::WalletError;
 use crate::names::{Fresh, check_label};
 use crate::offer::{Promised, Wanted, check_offer};
-use crate::order::{
-    Answer, Asked, Entry, LineOf, Offered, Order, PaidFrom, Payment, Step, Token, Way, append_of, entry,
-};
+use crate::order::{Answer, Asked, Entry, LineOf, Offered, Order, PaidFrom, Payment, Step, Token, Way, append_of};
 use crate::order::{First, line_of};
+use crate::paid_append::refused_append;
 use crate::report::{Deed, End, News, Report, Wait};
 use crate::rgb::SPARE_VALUE;
 use crate::rgb::check::{SaleInvoice, asset_id};
 use crate::rgb::sale::{PaymentOrder, transaction_of};
-use crate::service::{NoAnswer, Ordered, Question, Reason, Refund, Said, Service};
+use crate::service::{NoAnswer, Ordered, Prices, Question, Reason, Refund, Said, Service};
 use crate::store::{Settings, read_file, read_json, write_file, write_json};
 use crate::trade::Chance;
 use crate::transactions::{ASSET_VALUE, BuildError};
-use crate::wallet::{ONLY_OWNER, Wallet, is_waiting, whole};
+use crate::wallet::{MAX_ESTIMATE, ONLY_OWNER, Wallet, is_waiting, whole};
 
 /// The folder with one file for each order.
 const ORDERS: &str = "orders";
@@ -41,6 +40,8 @@ const STEPS: usize = 8;
 const SAME_QUESTION: u32 = 1;
 /// The virtual bytes of a payment in an asset, which its coloured output pays.
 const PAYMENT_SIZE: u64 = 300;
+/// The wallet follows a registrar up to this fee rate without a question to the user, in satoshis for a virtual byte.
+const SMALL_RATE: u64 = 10;
 /// The new coloured outputs of a purchase: one for the token, and one for the rest of the asset.
 const NEW_OUTPUTS: u8 = 2;
 
@@ -66,6 +67,8 @@ pub enum Kind {
     /// The token of a name of another wallet has to be named.
     Renewal {
         token: Option<[u8; 32]>,
+        /// The wallet pays before the line. Else the payment stands in the append with the line.
+        pay_first: bool,
     },
 }
 
@@ -78,7 +81,7 @@ pub struct OrderStatus {
 }
 
 /// Why a step of an order does not go on.
-enum Stop {
+pub(crate) enum Stop {
     Wait(Wait),
     End(End),
 }
@@ -180,6 +183,24 @@ pub(crate) fn last_block(order: &Order, offer: &Offer) -> u32 {
     if order.way == Way::Exchange { offer.pay_until.min(half) } else { offer.pay_until }
 }
 
+/// True if the wallet may pay the least fee rate of the registrar: not above the one of the user. Without one it can be
+/// small, or up to twice the estimate.
+fn is_allowed(own: Option<u64>, estimate: FeeRate, least: u64) -> bool {
+    least <= own.unwrap_or_else(|| (2 * whole(estimate)).clamp(SMALL_RATE, MAX_ESTIMATE))
+}
+
+/// The rate, or the least one that the registrar takes.
+fn at_least(rate: FeeRate, least: Option<u64>) -> FeeRate {
+    least.and_then(FeeRate::from_sat_per_vb).map_or(rate, |least| rate.max(least))
+}
+
+/// What the registrar asks for a name in the currency of an order.
+pub struct Priced {
+    pub price: u64,
+    /// Only for a renewal in its append: its least fee rate, in satoshis for a virtual byte.
+    pub fee_rate: Option<u64>,
+}
+
 /// The value of a coloured output that holds the fee of its own payment.
 pub(crate) fn output_value(rate: FeeRate) -> u64 {
     PAYMENT_SIZE.saturating_mul(whole(rate)).saturating_add(ASSET_VALUE).max(SPARE_VALUE)
@@ -226,7 +247,10 @@ impl Wallet {
         let (way, token) = match kind {
             Kind::Exchange => (Way::Exchange, None),
             Kind::PayFirst => (Way::PayFirst, None),
-            Kind::Renewal { token } => (Way::Renewal, self.renewed_token(name, token, &fresh.names)?),
+            Kind::Renewal { token, pay_first } => {
+                let way = if pay_first { Way::Renewal } else { Way::Append };
+                (way, self.renewed_token(name, token, &fresh.names)?)
+            }
         };
         let order = Order { token, fee_rate, ..Order::new(name, term, way, currency, at_most) };
         judge(&order, &fresh)?;
@@ -244,16 +268,16 @@ impl Wallet {
     fn open_order(&self, name: &str, names: &Names) -> Result<Option<u32>, WalletError> {
         let mut unpaid = None;
         for (number, order) in self.orders.iter().filter(|(_, order)| order.name == name) {
-            match (order.next(), &order.offer) {
-                (Some(Step::Ask | Step::Pay), _) => unpaid = Some(*number),
-                (Some(Step::HandIn | Step::Follow), Some(Offered(signed))) => {
-                    let found = entry(names, &self.logs, signed.offer(), order.term, order.append);
+            match order.next() {
+                Some(Step::Ask | Step::Pay) => unpaid = Some(*number),
+                Some(Step::HandIn | Step::Follow | Step::Again) => {
+                    let found = order.entry(names, &self.logs);
                     // the next append makes it final, and a renewal can be the next append
-                    if !matches!(found, Entry::Works | Entry::Final) {
+                    if !matches!(found, Some(Entry::Works | Entry::Final)) {
                         return Err(WalletError::OrderRuns(*number));
                     }
                 }
-                _ => {}
+                Some(Step::Watch) | None => {}
             }
         }
         Ok(unpaid)
@@ -277,9 +301,9 @@ impl Wallet {
         Ok(Some(Token { id: id.to_byte_array(), first: None }))
     }
 
-    /// Ends the purchase of a name that is not paid yet. False: the wallet has signed a payment for one transaction with
-    /// the token, and its next step takes this payment back.
-    pub fn give_up(&mut self, name: &str) -> Result<bool, WalletError> {
+    /// Ends an order for a name that is not paid yet. False: the wallet has signed a payment for one transaction with the
+    /// token or with the line, and its next step takes this payment back.
+    pub fn give_up(&mut self, name: &str, now: u64) -> Result<bool, WalletError> {
         let open = |is_it: fn(&Order) -> bool| {
             let mut found = self.orders.iter().filter(|(_, order)| order.name == name && is_it(order));
             found.next().map(|(number, _)| *number)
@@ -288,7 +312,14 @@ impl Wallet {
             return self.end_order(number, End::GivenUp, &mut vec![]).map(|_| true);
         }
         if let Some(number) = open(|order| order.way == Way::Exchange && order.next() == Some(Step::HandIn)) {
-            return self.change_order(number, |order| order.answer = Some(Answer::Silence)).map(|()| false);
+            return self.change_order(number, |order| order.answer = Some(Answer::Over)).map(|()| false);
+        }
+        let is_signed = |step| matches!(step, Some(Step::HandIn | Step::Follow | Step::Again));
+        let mut signed = self.orders.iter().rev();
+        let signed =
+            signed.find(|(_, order)| order.name == name && order.way == Way::Append && is_signed(order.next()));
+        if let Some((number, order)) = signed.map(|(number, order)| (*number, order.clone())) {
+            return self.give_up_append(number, &order, now).map(|()| false);
         }
         if self.end_exchange(name)? { Ok(false) } else { Err(WalletError::NoOrder) }
     }
@@ -376,12 +407,13 @@ impl Wallet {
             Some(Step::Pay) => self.pay_offer(number, &order, now, news),
             Some(Step::HandIn) => self.hand_in(number, &order, now, news),
             Some(Step::Follow) => self.follow(number, &order, now, news),
+            Some(Step::Again) => self.pay_again(number, &order, now, news),
             Some(Step::Watch) => self.watch(number, &order, now, news),
         }
     }
 
     /// The names by the newest log, if it lets the wallet pay.
-    fn look(&mut self, order: &Order, now: u64) -> Result<Result<Arc<Names>, Stop>, WalletError> {
+    pub(crate) fn look(&mut self, order: &Order, now: u64) -> Result<Result<Arc<Names>, Stop>, WalletError> {
         let fresh = match self.fresh_names(now) {
             Err(WalletError::Logs(why)) => return Ok(Err(Wait::NoLog(why).into())),
             fresh => fresh?,
@@ -398,28 +430,37 @@ impl Wallet {
             Ok(names) => names,
             Err(stop) => return self.stop(number, stop, news),
         };
+        if let Some(txid) = self.earlier_append(number, order) {
+            return wait(news, Wait::Earlier(txid));
+        }
         let asked = self.ask_price(&order.name, order.term, &order.currency, order.way)?;
-        news.extend(self.broken_promise(order, &names, &asked));
-        let price = match asked {
-            Ok(price) if price > order.at_most => {
+        news.extend(self.broken_promise(order, &names, asked.as_ref().map(|priced| priced.price)));
+        let Priced { price, fee_rate } = match asked {
+            Ok(Priced { price, .. }) if price > order.at_most => {
                 return self.end_order(number, End::Price { price, most: order.at_most }, news);
             }
-            Ok(price) => price,
+            Ok(priced) => priced,
             Err(stop) => return self.stop(number, stop, news),
         };
+        if let Some(least) = fee_rate.filter(|least| !is_allowed(order.fee_rate, rate, *least)) {
+            return self.end_order(number, End::FeeRate(least), news);
+        }
+        let rate = at_least(rate, fee_rate);
         match order.way {
             Way::Exchange => self.check_exchange(&order.currency, price, rate)?,
+            Way::Append => self.check_append(&order.currency, price, rate)?,
             Way::PayFirst | Way::Renewal => self.check_money(&order.currency, price)?,
         }
         let token = match order.way {
             Way::Exchange => None,
             Way::PayFirst => Some(self.token_for(&order.name, rate, now, news)?),
-            Way::Renewal => order.token,
+            Way::Renewal | Way::Append => order.token,
         };
-        let is_new = |asked: &Asked| asked.price == price && names.tip <= asked.at + SAME_QUESTION;
+        let is_new =
+            |asked: &Asked| (asked.price, asked.fee_rate) == (price, fee_rate) && names.tip <= asked.at + SAME_QUESTION;
         let question = match order.question.clone().filter(is_new) {
             Some(question) => question,
-            None => self.question(order, price, names.tip, now)?,
+            None => Asked { fee_rate, ..self.question(order, price, names.tip, now)? },
         };
         self.change_order(number, |order| (order.token, order.question) = (token, Some(question.clone())))?;
 
@@ -448,7 +489,7 @@ impl Wallet {
         }
         self.change_order(number, |order| order.offer = Some(Offered(signed)))?;
         let (pay_until, Offer { amount, currency, end, .. }) = (last_block(order, &offer), offer);
-        news.push(News::Did(Deed::Offer { amount, currency: currency.to_string(), end, pay_until }));
+        news.push(News::Did(Deed::Offer { amount, currency: currency.to_string(), end, pay_until, fee_rate }));
         Ok(true)
     }
 
@@ -462,22 +503,22 @@ impl Wallet {
     }
 
     /// The news that this answer to a question for the price breaks a promise.
-    fn broken_promise(&self, order: &Order, names: &Names, asked: &Result<u64, Stop>) -> Option<News> {
+    fn broken_promise(&self, order: &Order, names: &Names, asked: Result<u64, &Stop>) -> Option<News> {
         let said = match asked {
-            Ok(price) => Ok(*price),
+            Ok(price) => Ok(price),
             Err(Stop::End(End::Registrar(why))) => Err(why.clone()),
             Err(Stop::End(End::NoCurrency(_))) => Err(Reason::from("currency".to_owned())),
             Err(_) => return None,
         };
         let is_it = |(promised, from): &(Promised, u32)| {
             let is_same = promised.currency == order.currency && promised.promise.term == order.term;
-            is_same && order.way == Way::Renewal && *from <= names.tip
+            is_same && order.way.is_renewal() && *from <= names.tip
         };
         let (promised, _) = self.promises(&order.name, names).into_iter().find(is_it)?;
         promised.broken_by(&said).map(|why| News::Broken(promised, why))
     }
 
-    fn wanted<'a>(&self, order: &'a Order, token: Option<&Token>, question: &'a Asked) -> Wanted<'a> {
+    pub(crate) fn wanted<'a>(&self, order: &'a Order, token: Option<&Token>, question: &'a Asked) -> Wanted<'a> {
         Wanted {
             root: self.settings.root_id,
             label: &order.name,
@@ -492,7 +533,7 @@ impl Wallet {
     }
 
     /// The price of a name at the registrar, or of more blocks for it. The wallet makes no order and pays nothing.
-    pub fn price(&self, name: &str, term: u32, currency: &Currency, way: Way) -> Result<u64, WalletError> {
+    pub fn price(&self, name: &str, term: u32, currency: &Currency, way: Way) -> Result<Priced, WalletError> {
         Ok(self.ask_price(name, term, currency, way)??)
     }
 
@@ -502,19 +543,19 @@ impl Wallet {
         term: u32,
         currency: &Currency,
         way: Way,
-    ) -> Result<Result<u64, Stop>, WalletError> {
+    ) -> Result<Result<Priced, Stop>, WalletError> {
         let question = Question { root: &self.settings.root_id, name, term };
-        let amounts = match self.service()?.price(question, way) {
+        let Prices { amounts, fee_rate } = match self.service()?.price(question, way) {
             Err(why) => return Ok(Err(Wait::Registrar(why).into())),
             Ok(Err(why)) => return Ok(Err(refused(why))),
-            Ok(Ok(amounts)) => amounts,
+            Ok(Ok(prices)) => prices,
         };
         let currency = currency.to_string();
         let Some(price) = amounts.get(&currency) else {
             return Ok(Err(End::NoCurrency(currency).into()));
         };
         let price = price.parse().ok().filter(|price| *price > 0);
-        Ok(price.ok_or(Wait::Registrar(NoAnswer::Form).into()))
+        Ok(price.map(|price| Priced { price, fee_rate }).ok_or(Wait::Registrar(NoAnswer::Form).into()))
     }
 
     /// Fails if the wallet has less than the price. The fee of a payment comes on top of it.
@@ -546,7 +587,7 @@ impl Wallet {
                 (invoice.0, Some(invoice.1))
             }
         };
-        Ok(Asked { price, own, receive, at })
+        Ok(Asked { price, fee_rate: None, own, receive, at })
     }
 
     /// The confirmation depth of the root for rgb-lib.
@@ -581,9 +622,15 @@ impl Wallet {
         Ok(found.map(|(id, sale)| Token { id, first: Some(First::from(sale)) }))
     }
 
+    /// The fee rate for the payment of an order that has an offer.
+    pub(crate) fn rate_of(&mut self, order: &Order) -> Result<Option<FeeRate>, WalletError> {
+        let least = order.question.as_ref().and_then(|question| question.fee_rate);
+        Ok(self.fee_rate(order.fee_rate)?.map(|rate| at_least(rate, least)))
+    }
+
     /// Looks at the log and the offer once more and signs the payment. Nobody has it before the next step.
     fn pay_offer(&mut self, number: u32, order: &Order, now: u64, news: &mut Vec<News>) -> Result<bool, WalletError> {
-        let Some(rate) = self.fee_rate(order.fee_rate)? else {
+        let Some(rate) = self.rate_of(order)? else {
             return wait(news, Wait::FeeRate);
         };
         let (Some(Offered(signed)), Some(question)) = (&order.offer, &order.question) else {
@@ -602,8 +649,13 @@ impl Wallet {
         if let Err(fault) = check_offer(signed, &wanted, &names, names.tip, self.network.into()) {
             return self.end_order(number, End::Offer(fault), news);
         }
-        if order.way == Way::Exchange {
-            return self.pay_exchange(number, order, &names, rate, now, news);
+        if let Some(txid) = self.earlier_append(number, order) {
+            return wait(news, Wait::Earlier(txid));
+        }
+        match order.way {
+            Way::Exchange => return self.pay_exchange(number, order, &names, rate, now, news),
+            Way::Append => return self.pay_append(number, order, &names, rate, now, news),
+            Way::PayFirst | Way::Renewal => {}
         }
         self.before_moving(now)?;
         let payment = match &offer.currency {
@@ -671,7 +723,7 @@ impl Wallet {
     /// Frees the coins of each payment in bitcoin that stands in no order file.
     pub(crate) fn free_unknown_payments(&mut self) -> Result<(), WalletError> {
         let known: BTreeSet<Txid> =
-            self.orders.values().filter_map(|order| Some(order.payment.as_ref()?.txid)).collect();
+            self.orders.values().flat_map(Order::payments).map(|payment| payment.txid).collect();
         for txid in self.rgb.open_bitcoin()? {
             if !known.contains(&txid) {
                 self.rgb.free_bitcoin(txid)?;
@@ -699,22 +751,27 @@ impl Wallet {
     }
 
     /// Asks the registrar about the payment of an order. The first question hands it in.
-    fn ask_about(&self, number: u32, order: &Order) -> Result<Result<Said, NoAnswer>, WalletError> {
+    pub(crate) fn ask_about(&self, number: u32, order: &Order) -> Result<Result<Said, NoAnswer>, WalletError> {
         let (Some(Offered(signed)), Some(payment)) = (&order.offer, &order.payment) else {
             return Err(WalletError::Psbt);
         };
-        let file = match payment.paid_from {
-            PaidFrom::Exchange(_) if order.currency == Currency::Bitcoin => None,
-            PaidFrom::Transfer(_) | PaidFrom::Exchange(_) => {
-                Some(read_file(&transfer_file(&self.folder, number, &order.name))?)
-            }
-            PaidFrom::Bitcoin(_) => None,
+        let has_file = !matches!(payment.paid_from, PaidFrom::Bitcoin(_)) && order.currency != Currency::Bitcoin;
+        let file = has_file.then(|| read_file(&transfer_file(&self.folder, number, &order.name))).transpose()?;
+        let append = match &payment.paid_from {
+            PaidFrom::Append { part, keys, .. } => Some((part.as_str(), &keys[..])),
+            _ => None,
         };
-        Ok(self.service()?.pay(&signed.offer().digest(), &payment.transaction, file.as_deref()))
+        Ok(self.service()?.pay(&signed.offer().digest(), &payment.transaction, file.as_deref(), append))
     }
 
     /// Gives the payment to the registrar and writes the answer to the disk.
-    fn hand_in(&mut self, number: u32, order: &Order, now: u64, news: &mut Vec<News>) -> Result<bool, WalletError> {
+    pub(crate) fn hand_in(
+        &mut self,
+        number: u32,
+        order: &Order,
+        now: u64,
+        news: &mut Vec<News>,
+    ) -> Result<bool, WalletError> {
         let (Some(Offered(signed)), Some(payment)) = (&order.offer, &order.payment) else {
             return Err(WalletError::Psbt);
         };
@@ -722,6 +779,13 @@ impl Wallet {
         // the height comes first, so that the last question is not older than the last payment block
         let height = self.tip(now)?.height;
         let mut said = self.ask_about(number, order)?;
+        // the network can have the payment although no answer came
+        if order.way == Way::Append
+            && said.is_err()
+            && let Some(found) = self.append_in_network(order, now)?
+        {
+            return self.take_up(number, order, found, news);
+        }
         if let Ok(Said { no: Some(why), .. }) = &said
             && height < u64::from(until)
         {
@@ -730,6 +794,10 @@ impl Wallet {
             }
             if order.way == Way::Exchange && why.is_early() {
                 return wait(news, Wait::Written { until });
+            }
+            // the same answer once more
+            if order.next() == Some(Step::Again) && why.is_moved() {
+                return wait(news, Wait::NextCoin { until });
             }
         }
         let mut whole = None;
@@ -743,6 +811,13 @@ impl Wallet {
         }
         let (answer, deed) = match said {
             Ok(Said { no: None, .. }) => (Answer::Yes, Deed::Accepted(txid)),
+            Ok(Said { no: Some(why), .. }) if order.way == Way::Append && why.is_moved() => {
+                (Answer::No(why), Deed::Moved(txid))
+            }
+            Ok(Said { no: Some(why), .. }) if order.way == Way::Append => {
+                let deed = refused_append(txid, &why);
+                (Answer::No(why), deed)
+            }
             Ok(Said { no: Some(why), .. }) => (Answer::No(why.clone()), Deed::Refused { txid, why }),
             Err(why) if height < u64::from(until) => return wait(news, Wait::Answer { until, why }),
             Err(_) => (Answer::Silence, Deed::Silence { txid, until }),
@@ -753,7 +828,10 @@ impl Wallet {
                 payment.transaction = whole;
             }
         })?;
-        news.push(News::Did(deed));
+        // the lost wallet can have paid the offer with another payment
+        if !(order.old && matches!(deed, Deed::Over { .. })) {
+            news.push(News::Did(deed));
+        }
         Ok(true)
     }
 
@@ -765,6 +843,11 @@ impl Wallet {
         let offer = signed.offer();
         match &payment.paid_from {
             PaidFrom::Exchange(_) => return self.follow_exchange(number, order, now, news),
+            PaidFrom::Append { .. } => {
+                if let Some(goes_on) = self.follow_append(number, order, payment, now, news)? {
+                    return Ok(goes_on);
+                }
+            }
             PaidFrom::Transfer(batch) => {
                 if self.rgb.status(*batch)? == Some(TransferStatus::WaitingCounterparty) {
                     self.rgb.accepted(&SaleInvoice::parse(&offer.pay_to)?.recipient_id)?;
@@ -779,7 +862,7 @@ impl Wallet {
             }
         }
         let names = self.names(now)?;
-        let found = entry(&names, &self.logs, offer, order.term, order.append);
+        let found = order.entry(&names, &self.logs).unwrap_or(Entry::Missing);
         if found.is_right() {
             let append = append_of(&self.logs, offer);
             self.change_order(number, |order| order.append = append.or(order.append))?;
@@ -787,7 +870,7 @@ impl Wallet {
         let said = self.ask_about(number, order)?;
         // the right entry of a sale counts more than a refund, but another payer can have renewed the name to this end
         if let Ok(Said { refund: Some(refund), .. }) = &said
-            && (order.way == Way::Renewal || !found.is_right())
+            && (order.way.is_renewal() || !found.is_right())
         {
             match self.take_refund(number, order, refund, now, news)? {
                 Back::Here => return Ok(false),
@@ -797,6 +880,7 @@ impl Wallet {
         }
         let end = names.now.names.get(offer.label.as_bytes()).map_or(offer.end, |held| held.end);
         match found {
+            Entry::Final if self.moves_units(payment)? => wait(news, Wait::NextAppend { end }),
             Entry::Final => {
                 self.keep_name(order, end, news)?;
                 let deed = Deed::Final { end };
@@ -812,6 +896,13 @@ impl Wallet {
                 Some(txid) => wait(news, Wait::Append(txid)),
                 None => wait(news, Wait::Entry { until: offer.append_until }),
             },
+            Entry::Missing if order.way == Way::Append && !self.is_deep(&payment.txid, now)? => {
+                wait(news, Wait::Append(payment.txid))
+            }
+            Entry::Missing if order.way == Way::Append && self.is_unshown(&names, &payment.transaction) => {
+                self.show_append(&names, payment)?;
+                wait(news, Wait::Unshown(payment.txid))
+            }
             Entry::Missing => self.miss_entry(number, order, &names, said, news),
             wrong => wait(news, Wait::WrongEntry(wrong)),
         }
@@ -916,6 +1007,7 @@ impl Wallet {
         let txid = payment.txid;
         match payment.paid_from {
             PaidFrom::Exchange(batch) => return self.watch_exchange(number, payment, batch, now, news),
+            PaidFrom::Append { .. } => return self.watch_append(number, order, payment, now, news),
             PaidFrom::Transfer(batch) => _ = self.rgb.end_unsent(batch)?,
             PaidFrom::Bitcoin(_) => self.rgb.free_bitcoin(txid)?,
         }
@@ -937,11 +1029,11 @@ impl Wallet {
             return wait(news, if is_waiting { Wait::SentAnyway { txid, height: None } } else { Wait::Refused(txid) });
         };
         match payment.paid_from {
-            PaidFrom::Transfer(_) | PaidFrom::Exchange(_) => {
+            PaidFrom::Bitcoin(_) => self.rgb.sync_bitcoin()?,
+            _ => {
                 self.rgb.sync_assets()?;
                 self.rgb.follow()?;
             }
-            PaidFrom::Bitcoin(_) => self.rgb.sync_bitcoin()?,
         }
         match self.ask_about(number, order)? {
             // the registrar accepted the payment, and its answer did not arrive
@@ -969,15 +1061,20 @@ fn refused(why: Reason) -> Stop {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::io::{BufReader, Write};
     use std::net::TcpListener;
+    use std::thread;
 
+    use bitcoin::absolute::LockTime;
+    use bitcoin::{OutPoint, Transaction, TxIn, transaction};
     use rgb_names::audit_log::Rules;
     use rgb_names::root::ChainNet;
     use rgb_names::spec::RULE_SET;
     use rgb_names::token::sold_token_id;
     use rgb_names_chain::{Limits, SourceError};
     use rgb_names_check::{equal, holds, refused};
-    use rgb_names_testkit::registrar::key_pair;
+    use rgb_names_testkit::registrar::{Takes, key_pair};
+    use rgb_names_testkit::server::{http, question};
     use rgb_names_testkit::{
         Form, NETWORK, OFFER_KEY, Registrar, TestNameserver, TestSource, entry as write, first_coin, regtest_rules,
         sale,
@@ -996,7 +1093,7 @@ pub(crate) mod tests {
     pub(crate) struct Case {
         pub wallet: Wallet,
         pub source: Arc<TestSource>,
-        /// The program of the registrar. It gives no answer.
+        /// The program of the registrar. It gives no answer without [`Case::says`].
         service: TcpListener,
         _folder: tempfile::TempDir,
     }
@@ -1048,6 +1145,14 @@ pub(crate) mod tests {
 
         /// The same, and if the wallet goes on with the order at once.
         fn last_step(&mut self, way: Way) -> Result<(bool, Vec<News>), WalletError> {
+            let order = self.offered(way)?;
+            self.wallet.write_order(1, order).expect("a write");
+            let mut news = vec![];
+            Ok((self.wallet.step(1, NOW, &mut news)?, news))
+        }
+
+        /// An order with a good offer and no payment.
+        fn offered(&mut self, way: Way) -> Result<Order, WalletError> {
             let root = self.wallet.settings.root_id;
             let first = first_coin(1);
             let id = sold_token_id(&root, NETWORK, "alice", &first).expect("a token");
@@ -1066,20 +1171,31 @@ pub(crate) mod tests {
                 promise: None,
             };
             let own = if is_exchange { self.wallet.rgb.any_invoice(1, NOW)?.0 } else { ADDRESS.into() };
-            let order = Order {
+            Ok(Order {
                 fee_rate: Some(5),
                 token: Some(Token { id, first: (way == Way::PayFirst).then_some(First::from(first)) }),
-                question: Some(Asked { price: 1_000, own, receive: None, at: START }),
+                question: Some(Asked { price: 1_000, fee_rate: None, own, receive: None, at: START }),
                 offer: Some(Offered(offer.sign(&key_pair(OFFER_KEY)).expect("a signature"))),
                 ..Order::new("alice", TERM, way, Currency::Bitcoin, 1_000)
-            };
-            self.wallet.write_order(1, order).expect("a write");
-            let mut news = vec![];
-            Ok((self.wallet.step(1, NOW, &mut news)?, news))
+            })
         }
 
         fn is_silent(&self) -> bool {
             self.service.accept().is_err()
+        }
+
+        /// The program of the registrar gives these answers, one to each question.
+        fn says(&self, answers: &[&str]) {
+            let service = self.service.try_clone().expect("a socket");
+            service.set_nonblocking(false).expect("a socket");
+            let answers: Vec<_> = answers.iter().map(|answer| http(answer)).collect();
+            thread::spawn(move || {
+                for answer in answers {
+                    let mut stream = BufReader::new(service.accept().expect("a connection").0);
+                    question(&mut stream).expect("a question");
+                    stream.get_mut().write_all(answer.as_bytes()).expect("a reader");
+                }
+            });
         }
     }
 
@@ -1192,16 +1308,16 @@ pub(crate) mod tests {
         let id = sold_token_id(&root, NETWORK, "alice", &first_coin(1)).unwrap();
         let mut case = Case::new(&registrar);
         for (name, token) in [("alice", [1; 32]), ("bob", id)] {
-            let ordered = case.order(name, Kind::Renewal { token: Some(token) });
+            let ordered = case.order(name, Kind::Renewal { token: Some(token), pay_first: false });
             assert!(matches!(ordered, Err(WalletError::NotNow(_))), "{ordered:?}");
         }
-        assert_eq!(case.order("alice", Kind::Renewal { token: Some(id) }), Ok(1));
+        assert_eq!(case.order("alice", Kind::Renewal { token: Some(id), pay_first: false }), Ok(1));
         assert_eq!(case.wallet.orders[&1].next(), Some(Step::Ask));
         // the grace period counts too, and the last block of it does not
         let last = case.wallet.names(NOW).unwrap().later.names[&b"alice"[..]].last;
         for (height, is_good) in [(last - 1, true), (last, false)] {
             registrar.chain.mine_to(height as u32);
-            let ordered = Case::new(&registrar).order("alice", Kind::Renewal { token: Some(id) });
+            let ordered = Case::new(&registrar).order("alice", Kind::Renewal { token: Some(id), pay_first: true });
             assert_eq!(ordered.is_ok(), is_good, "{ordered:?}");
         }
     }
@@ -1212,7 +1328,7 @@ pub(crate) mod tests {
         registrar.append(&[write(&[sale("alice", 1, END)])]);
         registrar.chain.mine();
         let id = sold_token_id(&registrar.root().to_byte_array(), NETWORK, "alice", &first_coin(1)).unwrap();
-        let renewal = Kind::Renewal { token: Some(id) };
+        let renewal = Kind::Renewal { token: Some(id), pay_first: false };
         let mut case = Case::new(&registrar);
         assert_eq!(case.order("alice", renewal), Ok(1));
 
@@ -1221,7 +1337,7 @@ pub(crate) mod tests {
         let refusal = WalletError::NotNow("the log says unknown for this name".into());
         let ordered = case.order("alice", renewal);
         let is_empty = case.wallet.orders.is_empty() && case.is_silent();
-        let paid = case.pay(Way::Renewal);
+        let paid = case.pay(Way::Append);
         let is_good = is_empty && ordered == Err(refusal) && paid == Ok(vec![News::Waits(Wait::Log(Says::Unknown))]);
         holds("REQ-108", "no-payment-when-unknown", is_good, format!("{ordered:?}, and before a payment {paid:?}"));
     }
@@ -1231,7 +1347,7 @@ pub(crate) mod tests {
         let mut case = Case::new(&registrar());
         let alias = case.wallet.alias(0).unwrap();
         let reason = "the label has the form of an alias";
-        let renewed = case.order(&alias, Kind::Renewal { token: Some([1; 32]) }).unwrap_err();
+        let renewed = case.order(&alias, Kind::Renewal { token: Some([1; 32]), pay_first: false }).unwrap_err();
         assert!(renewed.to_string().contains(reason), "{renewed}");
         let ordered = case.order(&alias, Kind::PayFirst);
         assert!(case.wallet.orders.is_empty() && case.is_silent());
@@ -1242,8 +1358,211 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_registrar_cannot_ask_for_every_fee_rate() {
+        let most = |own: Option<u64>, estimate: u64| {
+            let estimate = FeeRate::from_sat_per_vb(estimate).unwrap();
+            (1..=2 * MAX_ESTIMATE).rfind(|least| is_allowed(own, estimate, *least))
+        };
+        let found = [most(Some(5), 40), most(Some(400), 1), most(None, 1), most(None, 40), most(None, MAX_ESTIMATE)];
+        let wanted = [5, 400, SMALL_RATE, 80, MAX_ESTIMATE].map(Some);
+        let fact = "the rate of the user, or a small one, or twice the estimate";
+        equal("REQ-143", "fee-rate-has-a-limit", found, wanted, fact);
+    }
+
+    #[test]
     fn the_value_of_a_new_output_holds_the_fee_of_a_payment() {
         let value = |rate| output_value(FeeRate::from_sat_per_vb(rate).unwrap());
         assert_eq!([1, 6, 7, 100].map(value), [3_000, 3_000, 3_100, 31_000]);
+    }
+
+    /// The end of a name that is renewed in time.
+    const HELD: u32 = START + 30;
+    const PAY_UNTIL: u32 = START + 20;
+
+    /// A payment of this wallet inside an append on this log coin. The network does not have it.
+    fn inside(log_coin: OutPoint) -> Payment {
+        let input = TxIn { previous_output: log_coin, ..TxIn::default() };
+        let (version, lock_time) = (transaction::Version::TWO, LockTime::ZERO);
+        let transaction = Transaction { version, lock_time, input: vec![input], output: vec![] };
+        let paid_from = PaidFrom::Append { part: String::new(), keys: vec![], coins: vec![], batch: None };
+        Payment { txid: transaction.compute_txid(), transaction, paid_from }
+    }
+
+    fn renewal(token: [u8; 32], pay_first: bool) -> Kind {
+        Kind::Renewal { token: Some(token), pay_first }
+    }
+
+    impl Case {
+        /// An order with an offer for one more term.
+        fn renewing(&mut self, token: [u8; 32]) -> Order {
+            let order = self.offered(Way::Append).unwrap();
+            let offer = order.offer.as_ref().unwrap().0.offer().clone();
+            let (pay_until, append_until) = (PAY_UNTIL, PAY_UNTIL + 1);
+            let offer = Offer { token, end: HELD + TERM, pay_until, append_until, ..offer };
+            let offer = Some(Offered(offer.sign(&key_pair(OFFER_KEY)).unwrap()));
+            Order { token: Some(Token { id: token, first: None }), offer, ..order }
+        }
+
+        /// The same with its payment in an append on this log coin.
+        fn paid_inside(&mut self, token: [u8; 32], log_coin: OutPoint, answer: Option<Answer>) {
+            let order = self.renewing(token);
+            self.wallet.write_order(1, Order { payment: Some(inside(log_coin)), answer, ..order }).unwrap();
+        }
+
+        fn step(&mut self, number: u32) -> Vec<News> {
+            let mut news = vec![];
+            self.wallet.step(number, NOW, &mut news).unwrap();
+            news
+        }
+    }
+
+    fn id_of(registrar: &Registrar) -> [u8; 32] {
+        sold_token_id(&registrar.root().to_byte_array(), NETWORK, "alice", &first_coin(1)).unwrap()
+    }
+
+    /// The registrar can keep a payment without a yes and use it later. So a second order waits until it cannot.
+    #[test]
+    fn a_name_has_one_open_payment_for_its_renewal() {
+        let registrar = sold(HELD);
+        let (id, coin) = (id_of(&registrar), registrar.log().log_coin);
+        let moved = || Answer::No("log-moved".to_owned().into());
+        for answer in [None, Some(Answer::Yes), Some(moved())] {
+            let mut case = Case::new(&registrar);
+            case.paid_inside(id, coin, answer);
+            assert_eq!(case.order("alice", renewal(id, false)), Err(WalletError::OrderRuns(1)));
+        }
+        let mut case = Case::new(&registrar);
+        case.paid_inside(id, coin, Some(Answer::Silence));
+        let txid = case.wallet.orders[&1].payment.as_ref().unwrap().txid;
+        let waits = [false, true].map(|pay_first| {
+            assert_eq!(case.order("alice", renewal(id, pay_first)), Ok(2));
+            case.step(2)
+        });
+        let is_good = waits.iter().all(|news| *news == [News::Waits(Wait::Earlier(txid))]) && case.is_silent();
+        holds("REQ-143", "second-order-asks-nobody", is_good, format!("{waits:?}"));
+        // it does not pay an offer that it has either
+        let order = case.renewing(id);
+        case.wallet.write_order(2, order).unwrap();
+        assert_eq!(case.step(2), [News::Waits(Wait::Earlier(txid))]);
+        assert!(case.wallet.orders[&2].payment.is_none());
+        // an accepted payment has its line in the log, and the next order builds on it
+        case.wallet.change_order(1, |order| order.answer = Some(Answer::Yes)).unwrap();
+        assert!(case.wallet.earlier_append(2, &case.wallet.orders[&2]).is_none());
+        case.wallet.change_order(1, |order| (order.answer, order.end) = (None, Some("done".into()))).unwrap();
+        assert!(case.wallet.earlier_append(2, &case.wallet.orders[&2]).is_none());
+    }
+
+    /// The nameservers show an append that the network does not have. Its payer can have taken the money back, and then it
+    /// never gets a block.
+    #[test]
+    fn an_append_without_a_place_stops_no_payment() {
+        let registrar = sold(HELD);
+        let mut newer = registrar.clone();
+        newer.append(&[write(&[sale("carol", 5, HELD)])]);
+        let of = |chain: &Registrar, published: &Registrar| {
+            let mut case = Case::with_logs(chain, published);
+            let names = case.wallet.names(NOW).unwrap();
+            let found = case.wallet.last_log(&names).unwrap();
+            found.map(|(log, value)| (log.append_coin().unwrap(), log.appends().len(), value))
+        };
+        let (old, new) = (of(&registrar, &registrar).unwrap(), of(&newer, &newer).unwrap());
+        assert_eq!((old.0, new.0, new.1), (registrar.log().log_coin, newer.log().log_coin, old.1 + 1));
+        let found = of(&registrar, &newer);
+        let fact = format!("{found:?}, and without this append {old:?}");
+        equal("REQ-143", "append-without-a-place-stops-no-payment", found, Some(old), fact);
+    }
+
+    /// A log with a link behind its last append never gets one more.
+    #[test]
+    fn a_log_that_ends_before_an_append_is_only_late() {
+        let first = sold(HELD);
+        let mut paid = first.clone();
+        paid.append(&[write(&[rgb_names_testkit::renewal(first.root(), "alice", 1, HELD + TERM)])]);
+        paid.chain.mine();
+        let append = paid.logs[0].bundles.last().unwrap().tx.clone();
+        let mut linked = first.clone();
+        linked.link(Takes::Right);
+        linked.chain.mine();
+        let found = [(&paid, &first), (&paid, &paid), (&linked, &linked)].map(|(chain, published)| {
+            let mut case = Case::with_logs(chain, published);
+            let names = case.wallet.names(NOW).unwrap();
+            case.wallet.is_unshown(&names, &append)
+        });
+        assert_eq!(found, [true, false, false]);
+    }
+
+    #[test]
+    fn the_user_gives_up_only_a_payment_that_the_network_does_not_have() {
+        let registrar = sold(HELD);
+        let (id, coin) = (id_of(&registrar), registrar.log().log_coin);
+        for answer in [None, Some(Answer::Yes), Some(Answer::No("log-moved".to_owned().into()))] {
+            let mut case = Case::new(&registrar);
+            case.paid_inside(id, coin, answer);
+            assert_eq!(case.wallet.give_up("alice", NOW), Ok(false));
+            assert_eq!(case.wallet.orders[&1].next(), Some(Step::Watch));
+        }
+        for answer in [None, Some(Answer::Yes)] {
+            let mut case = Case::new(&registrar);
+            case.paid_inside(id, coin, answer);
+            let mut whole = case.wallet.orders[&1].payment.as_ref().unwrap().transaction.clone();
+            whole.input[0].witness.push([1; 64]);
+            case.source.chain.lock().unwrap().mine_these(&[whole]).unwrap();
+            assert_eq!(case.wallet.give_up("alice", NOW), Err(WalletError::OrderRuns(1)));
+        }
+    }
+
+    const MOVED: &str = r#"{"no":"log-moved"}"#;
+
+    /// The network loses the line that took the log coin first.
+    #[test]
+    fn a_payment_is_good_again_on_its_old_log_coin() {
+        let registrar = sold(HELD);
+        let mut case = Case::new(&registrar);
+        let moved = Some(Answer::No("log-moved".to_owned().into()));
+        case.paid_inside(id_of(&registrar), registrar.log().log_coin, moved);
+        let txid = case.wallet.orders[&1].payment.as_ref().unwrap().txid;
+        case.says(&[MOVED, r#"{"yes":true}"#]);
+        let found = [(); 2].map(|()| case.step(1));
+        let expected = [News::Waits(Wait::NextCoin { until: PAY_UNTIL }), News::Did(Deed::Accepted(txid))];
+        equal("REQ-143", "moved-payment-is-good-again", &found, &expected.map(|news| vec![news]), format!("{found:?}"));
+        assert_eq!(case.wallet.orders[&1].next(), Some(Step::Follow));
+    }
+
+    /// The offer decides how long the wallet builds a payment again, and for which end of the name.
+    #[test]
+    fn a_payment_is_built_again_only_for_an_offer_that_still_holds() {
+        let next = |registrar: &Registrar, height, published: Option<&Registrar>| {
+            let mut registrar = registrar.clone();
+            registrar.chain.mine_to(height);
+            let mut case = Case::with_logs(&registrar, published.unwrap_or(&registrar));
+            let moved = Some(Answer::No("log-moved".to_owned().into()));
+            case.paid_inside(id_of(&registrar), registrar.log().log_coin, moved);
+            case.says(&[MOVED]);
+            (case.step(1), case.wallet.orders[&1].next())
+        };
+        let is_over = |(news, step): &(Vec<News>, Option<Step>), text: &str| {
+            let is_told = matches!(&news[..], [News::Did(Deed::Over { why, .. })] if why.contains(text));
+            is_told && *step == Some(Step::Watch)
+        };
+        let first = sold(HELD);
+        // no nameserver shows the line that took the log coin, and the registrar says the same again
+        let waits = (vec![News::Waits(Wait::NextCoin { until: PAY_UNTIL })], Some(Step::Again));
+        assert_eq!(next(&first, first.chain.height(), None), waits);
+        assert_eq!(next(&first, PAY_UNTIL - 1, None), waits);
+        let late = next(&first, PAY_UNTIL, None);
+        // the deadline counts too while the nameservers have an old log
+        let mut old = registrar();
+        old.append(&[write(&[sale("alice", 1, HELD)])]);
+        let blind = next(&first, PAY_UNTIL - 1, Some(&old));
+        assert!(matches!(&blind.0[..], [News::Waits(Wait::Log(_))]), "{blind:?}");
+        let blind = next(&first, PAY_UNTIL, Some(&old));
+        // somebody else renewed the name
+        let mut renewed = first.clone();
+        renewed.append(&[write(&[rgb_names_testkit::renewal(first.root(), "alice", 1, HELD + TERM)])]);
+        renewed.chain.mine();
+        let other = next(&renewed, renewed.chain.height(), None);
+        let is_late = is_over(&late, "last payment block") && is_over(&blind, "last payment block");
+        let fact = format!("{late:?} {other:?}");
+        holds("REQ-143", "no-new-payment-for-an-offer-that-is-over", is_late && is_over(&other, "the offer"), fact);
     }
 }

@@ -20,6 +20,11 @@ const NO_KEY: [u8; 32] = [
 ];
 /// The number of signatures that each script asks for.
 const SIGNATURES: usize = 2;
+/// The bytes of each part of the witness with which two daily keys spend a log coin: two signatures, the place of the
+/// third one, the script, and the control block with the hash of the other leaf.
+pub const DAILY_WITNESS: [usize; 5] = [64, 64, 0, 104, 33 + NODE];
+/// The hash in a control block of a tree with two leaves.
+pub const NODE: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SpendError {

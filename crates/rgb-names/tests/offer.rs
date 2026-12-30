@@ -24,6 +24,9 @@ fn id(hex: &str) -> [u8; 32] {
 
 /// The first golden offer from its values.
 fn sale() -> Offer {
+    let golden = golden();
+    let mut messages = golden["messages"].as_array().unwrap().iter();
+    let order = messages.find(|message| message["request"] == "POST /v1/order").unwrap();
     Offer {
         root: id("bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19"),
         label: "alice".into(),
@@ -32,7 +35,7 @@ fn sale() -> Offer {
         currency: Currency::Bitcoin,
         amount: 20_000,
         pay_to: "bcrt1pavwhj0em38gdhk5yhxxc53ncwhe59r58j0sd99z3gyrqvnh3lmms2j20n4".into(),
-        refund: golden()["messages"][2]["question"]["refund"].as_str().map(str::to_owned),
+        refund: order["question"]["refund"].as_str().map(str::to_owned),
         pay_until: 206,
         append_until: 212,
         promise: None,

@@ -154,8 +154,8 @@ pub fn check_offer(
         return Err(OfferFault::Amount { amount: offer.amount, price: wanted.price });
     }
 
-    let is_renewal = wanted.way == Way::Renewal;
-    let start = if is_renewal { can_renew(wanted, names, newest, offer.append_until)? } else { wanted.asked_at };
+    let start =
+        if wanted.way.is_renewal() { can_renew(wanted, names, newest, offer.append_until)? } else { wanted.asked_at };
     let least = u64::from(start) + u64::from(wanted.term);
     if u64::from(offer.end) < least {
         return Err(OfferFault::Term { end: offer.end, least });

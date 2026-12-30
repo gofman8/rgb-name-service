@@ -19,6 +19,7 @@ pub mod node;
 pub mod numbers;
 pub mod offers;
 pub mod offline;
+pub mod paid_append;
 pub mod record;
 pub mod sales;
 pub mod seller;

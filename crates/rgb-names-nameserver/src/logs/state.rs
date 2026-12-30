@@ -144,17 +144,19 @@ impl State {
         Ok(())
     }
 
-    /// This form of an operation tells the nameserver something new.
+    /// This form of an operation can tell the nameserver something new. A version that has lost its place can come back.
     pub fn lacks(&self, log: ContractId, witness: &WitnessBundle) -> bool {
-        let key = (log, witness.tx.compute_txid());
-        match self.place_of(key) {
-            Some(at) => witness.spv_proof.is_some() && self.txs(log)[at].proof.is_none(),
-            None => witness.spv_proof.is_some() || !self.versions.contains_key(&key),
-        }
+        let place = self.place_of((log, witness.tx.compute_txid()));
+        place.is_none_or(|at| witness.spv_proof.is_some() && self.txs(log)[at].proof.is_none())
     }
 
     pub fn knows(&self, key: Key) -> bool {
-        self.versions.contains_key(&key) || self.place_of(key).is_some()
+        self.is_version(key) || self.place_of(key).is_some()
+    }
+
+    /// True for an operation that has lost its place in the log to another one with the same coin.
+    pub fn is_version(&self, key: Key) -> bool {
+        self.versions.contains_key(&key)
     }
 
     /// The transactions of a log that stand in the chain: those with a block proof, and those whose outputs they spend.
@@ -175,6 +177,28 @@ impl State {
     pub fn waiting(&self, log: ContractId) -> usize {
         let versions = self.versions.keys().filter(|(other, _)| *other == log).count();
         self.txs(log).len() - self.in_chain(log).len() + versions
+    }
+
+    /// True if the log takes no other operation that waits: it is full, and each one has its place in it.
+    pub fn is_full(&self, log: ContractId) -> bool {
+        self.waiting(log) >= MAX_WAITING && self.oldest_version(log).is_none()
+    }
+
+    /// Forgets the oldest versions of a log above the limit. One that gets a block all the same comes back with its block
+    /// proof.
+    pub fn make_room(&mut self, log: ContractId) {
+        while self.waiting(log) > MAX_WAITING
+            && let Some(oldest) = self.oldest_version(log)
+        {
+            self.versions.remove(&oldest);
+            self.changes.operations.insert(oldest);
+        }
+    }
+
+    fn oldest_version(&self, log: ContractId) -> Option<Key> {
+        let versions = self.versions.iter().filter(|((of, _), _)| *of == log);
+        let age = |((_, id), version): &(&Key, &WitnessBundle)| (version.tx.lock_time.to_consensus_u32(), *id);
+        versions.min_by_key(age).map(|(key, _)| *key)
     }
 
     /// Takes the next operation of a log, if RGB and the rules accept it. A refused one changes nothing.

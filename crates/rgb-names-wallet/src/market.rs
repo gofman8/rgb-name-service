@@ -613,7 +613,7 @@ mod tests {
         signed.exchange.as_mut().unwrap().tx.input[0].witness = Witness::from_slice(&[[8; 64]]);
         let mut give_up = |purchase: Purchase| {
             case.wallet.change_name("alice", |name| name.purchase = Some(purchase)).unwrap();
-            let found = case.wallet.give_up("alice");
+            let found = case.wallet.give_up("alice", NOW);
             (found, case.wallet.state.names["alice"].purchase.clone().unwrap().exchange.unwrap().until)
         };
         let found = [give_up(open), give_up(signed)];

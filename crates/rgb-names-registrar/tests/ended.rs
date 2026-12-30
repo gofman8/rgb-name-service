@@ -1,13 +1,12 @@
 //! A thief with two offline keys ends the log. A payment goes back only if its line can never count again.
 mod common;
 
-use bitcoin::{Amount, Transaction};
+use bitcoin::{ScriptBuf, Txid};
 use common::office::{DEPTH, Office, TestSales};
-use common::{OFFLINE, OneLog, VALUE, rules};
-use rgb_names::audit_log::Leaf;
-use rgb_names::audit_log::writer::link;
+use common::{OFFLINE, OneLog, PAYER, VALUE, pays, renewal, rules};
+use rgb_names::audit_log::{Id, Leaf};
 use rgb_names_registrar::writer::Step;
-use rgb_names_testkit::TestKeys;
+use rgb_names_testkit::{TestKeys, TestPayer};
 
 /// The log has one sale with a block, and one that waits.
 fn two_sales() -> (Office, TestSales) {
@@ -94,7 +93,7 @@ fn a_dropped_append_goes_back() {
     assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
     office.sync();
     let next = OneLog::new(&office.lab.core, TestKeys::new([61, 62, 63], [64, 65, 66]), &rules(DEPTH), [VALUE; 2]);
-    let theft = drop_newest(&office, &next);
+    let theft = office.drop_newest(&next);
     office.lab.core.send(&theft).unwrap();
     office.lab.core.mine();
     for _ in 1..DEPTH {
@@ -108,15 +107,74 @@ fn a_dropped_append_goes_back() {
     assert_eq!(sales.returned.len(), 1);
 }
 
-/// The transaction of a link that spends the last log coin without the append right.
-fn drop_newest(office: &Office, next: &OneLog) -> Transaction {
-    let log = office.lab.log().read();
-    let coins = [log.link_coin().unwrap(), log.append_coin().unwrap()];
-    let spent = coins.map(|coin| office.lab.output(coin));
-    let value = spent.iter().map(|output| output.value).sum::<Amount>() - Amount::from_sat(2_000);
-    let mut witness = link(&log, next.id(), false, &coins[1..], next.read().address(), value).unwrap();
-    let (secp, keys) = (bitcoin::secp256k1::Secp256k1::new(), &office.lab.log().keys);
-    keys.sign(&secp, &mut witness.tx, &spent, 0, Leaf::Link);
-    keys.sign(&secp, &mut witness.tx, &spent, 1, Leaf::Offline);
-    witness.tx
+/// A payer hands in the renewal of the first name. The append on the last log coin holds the payment.
+fn renew(office: &mut Office, sales: &mut TestSales) -> (Id, Txid) {
+    let coin = office.lab.payer_coin(20_000);
+    office.sync();
+    let line = renewal(&office.lab, "name0", 1, 155);
+    let change = pays(&TestPayer::new(PAYER).script(), 9_000);
+    let new = office.lab.paid(line.clone(), &[coin], &[pays(&ScriptBuf::new_op_return([9; 32]), 10_000), change]);
+    (sales.pay_inside(line, 1_000, office.lab.log().part(&new)), new.tx.compute_txid())
+}
+
+/// The block has the payment, and the line never counts. This is the only way in which the money has to go back.
+#[test]
+fn a_dropped_append_with_its_payment_goes_back() {
+    let (mut office, mut sales) = two_sales();
+    let (offer, tx) = renew(&mut office, &mut sales);
+    assert_eq!(office.sent(&mut sales), tx);
+    let height = office.lab.core.mine();
+    assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
+    office.sync();
+    let next = OneLog::new(&office.lab.core, TestKeys::new([61, 62, 63], [64, 65, 66]), &rules(DEPTH), [VALUE; 2]);
+    office.lab.core.send(&office.drop_newest(&next)).unwrap();
+    office.lab.core.mine();
+    for _ in 1..DEPTH {
+        assert!(matches!(office.step(&mut sales), Ok(Step::Alarm(_))));
+        assert_eq!(sales.returned, []);
+        office.lab.core.mine();
+    }
+    assert!(matches!(office.step(&mut sales), Ok(Step::GaveBack { offer: own, .. }) if own == offer));
+    assert!(is_ended(&office.step(&mut sales)));
+    assert_eq!((held(&office, &mut sales), sales.returned.len()), (["held"; 2].map(str::to_owned), 1));
+
+    // a reorganization brings the log back, and another line takes the log coin
+    office.lab.core.remove(height);
+    office.lab.core.forget();
+    sales.sell("other", 1);
+    assert_eq!(office.work(&mut sales), Step::Nothing);
+    assert_eq!((office.lab.core.waiting().len(), sales.voided.len(), sales.returned.len()), (2, 0, 1));
+}
+
+/// Without a block nobody has paid. In the network it can still count, and else it gives way.
+#[test]
+fn an_append_with_its_payment_at_the_end_of_the_log() {
+    for place in 0..3 {
+        let (mut office, mut sales) = two_sales();
+        office.lab.core.mine();
+        let (offer, tx) = renew(&mut office, &mut sales);
+        match place {
+            0 => {}
+            1 => {
+                office.nameservers[1].shut(true);
+                assert!(matches!(office.step(&mut sales), Ok(Step::Waits(_))));
+                office.nameservers[1].shut(false);
+            }
+            _ => assert_eq!(office.sent(&mut sales), tx),
+        }
+        steal_link_coin(&office);
+        if place == 2 {
+            assert!(is_ended(&office.step(&mut sales)));
+            assert_eq!(sales.voided, []);
+            office.lab.core.forget();
+        }
+        let step = office.step(&mut sales);
+        let is_over = |reason: &str| reason.contains("the log has ended");
+        assert!(
+            matches!(&step, Ok(Step::GaveWay { offer: own, reason }) if *own == offer && is_over(reason)),
+            "{step:?}"
+        );
+        assert!(is_ended(&office.step(&mut sales)));
+        assert_eq!((sales.voided.len(), sales.returned.len()), (1, 0));
+    }
 }

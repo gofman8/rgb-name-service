@@ -111,6 +111,11 @@ pub enum OfflineError {
     Ended(Trouble),
     #[error("the link {0} waits for its first block, and only the same link with a higher fee can take its place")]
     OtherLink(Txid),
+    #[error(
+        "the append {0} holds a payment and has no block, so its payer can still end a link. The next append with a block \
+         ends this, and --at-once does not wait for it"
+    )]
+    Paid(Txid),
     #[error("the request holds the transaction {found}, and the person has read {read}")]
     NotRead { found: Txid, read: Txid },
     #[error("the coins hold {} sat, too little for the fee of {fee} sat", coins.to_sat())]
@@ -205,10 +210,11 @@ impl Writer {
     }
 
     /// Makes the request for a link to the newest log that is ready, or for the same link as the waiting one with
-    /// another fee.
-    pub fn make_link(&mut self, fee: Option<u64>) -> Result<Made, OfflineError> {
+    /// another fee. `at_once`: the person does not wait for a payment that can still end the link.
+    pub fn make_link(&mut self, fee: Option<u64>, at_once: bool) -> Result<Made, OfflineError> {
         let _held = hold(&self.folder)?;
         let (view, _) = self.look()?;
+        self.check_payments(&view, at_once)?;
         let LinkParts { next, takes_append_right, inputs, spent } = match view.end {
             End::Link(old) => self.same_link(&view, old)?,
             _ => self.new_link(&view)?,
@@ -239,6 +245,15 @@ impl Writer {
             inputs: old.tx().input.iter().map(|input| input.previous_output).collect(),
             spent: old.spent.clone(),
         })
+    }
+
+    /// A payer can end a link. Somebody who has spent the log coin is worse than that, so then nobody waits.
+    fn check_payments(&self, view: &View, at_once: bool) -> Result<(), OfflineError> {
+        let End::Open { coin, .. } = view.end else { return Ok(()) };
+        match self.network.open_payment(view.last, coin).map_err(OfflineError::from)? {
+            Some(paid) if !at_once => Err(OfflineError::Paid(paid)),
+            _ => Ok(()),
+        }
     }
 
     /// The form of a new link follows from the last log coin.
@@ -331,8 +346,13 @@ impl Writer {
     }
 
     /// Sends an operation with the signatures of two offline keys: the node would take it, the journal has it, two
-    /// nameservers have it, and then the network gets it.
-    pub fn finish(&mut self, request: &RequestForm, signatures: [&SignaturesForm; 2]) -> Result<Step, OfflineError> {
+    /// nameservers have it, and then the network gets it. `at_once` is the one of [`Writer::make_link`].
+    pub fn finish(
+        &mut self,
+        request: &RequestForm,
+        signatures: [&SignaturesForm; 2],
+        at_once: bool,
+    ) -> Result<Step, OfflineError> {
         let _held = hold(&self.folder)?;
         let (view, names) = self.look()?;
         let checked =
@@ -341,8 +361,11 @@ impl Writer {
         if signatures.iter().any(|own| own.tx != tx.compute_txid()) {
             return Err(OfflineError::OtherSignatures);
         }
-        // a journal with a link to an unknown log would stop each later step
-        checked.next.map_or(Ok(()), |next| self.network.log(next).map(|_| ()))?;
+        if let Some(next) = checked.next {
+            // a journal with a link to an unknown log would stop each later step
+            self.network.log(next)?;
+            self.check_payments(&view, at_once)?;
+        }
         self.check_waiting_link(&view, tx)?;
         let pair = signatures.map(|own| &own.signatures[..]);
         let signed = complete(&checked.keys, tx, &request.spent, Way::Offline, pair)?;

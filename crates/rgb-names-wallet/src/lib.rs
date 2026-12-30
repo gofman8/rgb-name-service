@@ -14,6 +14,7 @@ mod names;
 pub mod nameserver;
 pub mod offer;
 pub mod order;
+mod paid_append;
 pub mod payment_proof;
 mod payments;
 mod record;
@@ -27,7 +28,7 @@ pub mod transactions;
 pub mod wallet;
 
 pub use assets::{Asset, ReceiveRequest, SendRequest, SentAsset};
-pub use buy::{Kind, OrderRequest, OrderStatus};
+pub use buy::{Kind, OrderRequest, OrderStatus, Priced};
 pub use error::WalletError;
 pub use market::{AskRequest, BuyRequest, NamePayment, PaymentFile, SaleFault, SaleFile};
 pub use names::NAMESERVERS;

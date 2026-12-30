@@ -477,12 +477,15 @@ impl Buyer {
         Proof::from_json(&fs::read(file).expect("a proof")).expect("a proof")
     }
 
-    /// The words to get a name by `exchange`, to `buy` it with a payment before the entry, or to `renew` it.
+    /// The words to get a name by `exchange`, or to `append` a renewal with its payment. To `buy` or to `renew` a name pays
+    /// before the entry.
     pub fn order(command: &str, name: &str, currency: &str, more: &[&str]) -> Vec<String> {
         let term = TERM.to_string();
         let words: &[&str] = match command {
             "exchange" => &["buy"],
             "buy" => &["buy", "--pay-first"],
+            "append" => &["renew"],
+            "renew" => &["renew", "--pay-first"],
             _ => &[command],
         };
         let mut order = [words, &[name, "--currency", currency], more].concat();

@@ -138,6 +138,12 @@ pub struct Payment {
     /// The transaction in hexadecimal digits.
     pub transaction: String,
     pub answer: Answer,
+    /// The part of the log with this transaction as the append of the offer, in Base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append: Option<String>,
+    /// The wallet has the units of such an append.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_taken: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +243,11 @@ impl Deal {
     /// The transaction of the payment.
     pub fn payment(&self) -> Option<Transaction> {
         deserialize_hex(&self.entry.payment.as_ref()?.transaction).ok()
+    }
+
+    /// The append of the offer holds the payment.
+    pub fn is_inside(&self) -> bool {
+        self.entry.payment.as_ref().is_some_and(|payment| payment.append.is_some())
     }
 
     /// The outputs of the payment that go to the registrar.

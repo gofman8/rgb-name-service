@@ -28,6 +28,8 @@ pub enum FirstCoinState {
 pub struct Facts {
     /// The payment comes behind the append, in the transaction that also moves the token.
     pub is_exchange: bool,
+    /// The append itself holds the payment.
+    pub is_inside: bool,
     /// The height of the newest block.
     pub tip: u32,
     /// The confirmations of the settings.
@@ -91,7 +93,9 @@ impl Facts {
         if self.is_exchange {
             return self.is_open() || matches!(self.said, Said::Yes | Said::YesOnDisk) && !self.goes_back;
         }
-        let is_in_time = self.paid_at.map_or(self.is_payable(), |height| height <= self.pay_until);
+        let is_paid_in_time = self.paid_at.map_or(self.is_payable(), |height| height <= self.pay_until);
+        // the writer says when such an append gives way
+        let is_in_time = self.is_inside || is_paid_in_time;
         matches!(self.said, Said::Yes | Said::YesOnDisk) && !self.goes_back && is_in_time
     }
 
@@ -110,6 +114,9 @@ impl Facts {
             Said::YesOnDisk => return Next::Send,
             // nobody has paid without the token
             Said::Yes | Said::No if self.is_exchange => return Next::Wait,
+            Said::Yes if self.is_inside && !self.goes_back && !self.has_append => return Next::Append,
+            // nobody has paid without the line. Only the writer knows a line in the chain that never counts
+            Said::Yes | Said::No if self.is_inside && !self.goes_back => return Next::Wait,
             Said::Yes | Said::No => {}
         }
         let Some(height) = self.paid_at else { return Next::Wait };
@@ -135,11 +142,14 @@ impl Facts {
 
 #[cfg(test)]
 mod tests {
+    use rgb_names_check::equal;
+
     use super::*;
 
     /// A sale whose payment has the block 101 and 3 confirmations.
     const PAID: Facts = Facts {
         is_exchange: false,
+        is_inside: false,
         tip: 103,
         confirmations: 3,
         pay_until: 106,
@@ -227,6 +237,39 @@ mod tests {
         assert_eq!(Facts { said: Said::No, paid_at: Some(101), ..written }.next(), Next::Wait);
         // a payment that comes first needs no open exchange
         assert!(!PAID.is_open() && !Facts { said: Said::Nothing, ..PAID }.is_open());
+    }
+
+    /// Nobody has paid without the line, so only the writer ends such an append or gives its payment back.
+    #[test]
+    fn an_append_that_holds_its_payment() {
+        let fresh = Facts { is_inside: true, paid_at: None, ..PAID };
+        for tip in [103, 106, 112, 200] {
+            let ready = Facts { tip, ..fresh };
+            assert_eq!((ready.next(), ready.holds_name()), (Next::Append, true), "{tip}");
+            let begun = Facts { has_append: true, ..ready };
+            assert_eq!((begun.next(), begun.holds_name()), (Next::Wait, true), "{tip}");
+            let written = Facts { paid_at: Some(tip), tip: tip + 9, ..begun };
+            assert_eq!((written.next(), written.holds_name()), (Next::Wait, true), "{tip}");
+        }
+        assert!(!fresh.is_open() && !fresh.takes_place());
+        // it gave way, and somebody can still send it
+        let void = Facts { said: Said::No, ..fresh };
+        assert_eq!((void.next(), void.holds_name()), (Next::Wait, false));
+        let sent = [false, true].map(|has_append| Facts { paid_at: Some(101), tip: 200, has_append, ..void }.next());
+        equal(
+            "REQ-142",
+            "paid-line-gives-nothing-back",
+            sent,
+            [Next::Wait; 2],
+            "the line and its payment have a block",
+        );
+        // its line never counts
+        for said in [Said::Yes, Said::No] {
+            let lost = Facts { said, goes_back: true, paid_at: Some(101), has_append: true, ..fresh };
+            assert_eq!((lost.next(), lost.holds_name()), (Next::GiveBack(Why::Before), false));
+            assert_eq!(Facts { tip: 102, ..lost }.next(), Next::Wait);
+            assert_eq!(Facts { paid_at: None, ..lost }.next(), Next::Wait);
+        }
     }
 
     #[test]

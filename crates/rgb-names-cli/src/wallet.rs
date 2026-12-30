@@ -14,7 +14,7 @@ use rgb_names_chain::Limits;
 use rgb_names_verify::logs::Says;
 use rgb_names_wallet::report::unit;
 use rgb_names_wallet::{
-    Asset, CoreLogin, Kind, NameStatus, News, OrderRequest, OrderStatus, Own, Pause, ReceiveRequest, Report,
+    Asset, CoreLogin, Kind, NameStatus, News, OrderRequest, OrderStatus, Own, Pause, Priced, ReceiveRequest, Report,
     RestoreOrder, SendRequest, SentAsset, Settings, Wallet, WalletError, Way, store::Sent,
 };
 use rgbstd::ContractId;
@@ -54,7 +54,7 @@ pub enum Command {
     Price(Price),
     /// Buy a free name from the registrar; the steps that wait for an answer or a block follow with `advance` or `run`
     Buy(Buy),
-    /// End the purchase of a name that is not paid yet; `advance` or `run` takes back what waits for a signature
+    /// End an order for a name that is not paid yet; `advance` or `run` takes back what waits for a signature
     GiveUp(GiveUp),
     /// Pay the registrar for more blocks of a name, also of the name of another wallet
     Renew(Renew),
@@ -405,7 +405,8 @@ impl TakeBack {
 
 #[derive(Args)]
 pub struct Fee {
-    /// Fee rate in satoshis for a virtual byte; without it the estimate for the next block counts
+    /// Fee rate in satoshis for a virtual byte; without it the estimate for the next block counts, and for a renewal also
+    /// the lowest rate of the registrar
     #[arg(long, value_name = "SAT")]
     pub fee_rate: Option<u64>,
 }
@@ -438,7 +439,7 @@ pub struct Price {
     name: String,
     #[command(flatten)]
     term: Term,
-    /// The price of more blocks for a name that has a token
+    /// The price of more blocks for a name that has a token. It is the same with and without `--pay-first`
     #[arg(long)]
     renewal: bool,
     /// The price for a payment that comes before the entry
@@ -450,12 +451,13 @@ impl Price {
     fn run(self) -> Outcome {
         let Term { term, currency } = self.term;
         let way = match (self.renewal, self.pay_first) {
-            (true, _) => Way::Renewal,
+            (true, _) => Way::Append,
             (_, true) => Way::PayFirst,
             _ => Way::Exchange,
         };
-        let price = self.folder.open()?.price(&self.name, term, &currency, way)?;
-        line(format_args!("price: {price} {}", unit(&currency.to_string())))
+        let Priced { price, fee_rate } = self.folder.open()?.price(&self.name, term, &currency, way)?;
+        line(format_args!("price: {price} {}", unit(&currency.to_string())))?;
+        fee_rate.map_or(Ok(()), |least| line(format_args!("fee rate: {least} sat/vB or more")))
     }
 }
 
@@ -512,7 +514,7 @@ pub struct GiveUp {
 
 impl GiveUp {
     fn run(self) -> Outcome {
-        let end = if self.folder.open()?.give_up(&self.name)? {
+        let end = if self.folder.open()?.give_up(&self.name, now()?)? {
             "the order has ended, and the wallet paid nothing"
         } else {
             "the wallet takes its payment back with the next step of its work"
@@ -530,13 +532,18 @@ pub struct Renew {
     /// Contract ID of the token of the name; the name of another wallet needs it
     #[arg(long, value_name = "ID", value_parser = contract)]
     token: Option<[u8; 32]>,
+    /// Pay before the registrar writes the line. Without it the payment and the line stand in one transaction, so nobody
+    /// pays without the line
+    #[arg(long)]
+    pay_first: bool,
     #[command(flatten)]
     order: Order,
 }
 
 impl Renew {
     fn run(self) -> Outcome {
-        self.order.open(&self.folder, &self.name, Kind::Renewal { token: self.token })
+        let Renew { folder, name, token, pay_first, order } = self;
+        order.open(&folder, &name, Kind::Renewal { token, pay_first })
     }
 }
 

@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::serve::IncomingStream;
 use axum::{Extension, Json, Router};
+use bitcoin::XOnlyPublicKey;
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
 use bitcoin::consensus::encode::deserialize_hex;
 use rgb_names_nameserver::net::{Gate, Times, site};
@@ -26,6 +27,7 @@ use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 use crate::offers::{OrderForm, read_id};
+use crate::paid_append::PaidAppend;
 use crate::seller::Outcome;
 use crate::service::{Front, Paying};
 use crate::settings::{SalesForm, SettingsError};
@@ -53,6 +55,8 @@ struct PriceForm {
     renewal: bool,
     #[serde(default)]
     exchange: bool,
+    #[serde(default)]
+    append: bool,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +66,10 @@ struct PaymentForm {
     transaction: String,
     #[serde(default)]
     consignment: Option<String>,
+    #[serde(default)]
+    append: Option<String>,
+    #[serde(default)]
+    keys: Option<Vec<String>>,
 }
 
 /// How the interface counts its clients.
@@ -181,16 +189,22 @@ async fn in_time<T>(outcome: impl Future<Output = Outcome<T>>) -> Outcome<T> {
 }
 
 async fn price(State(front): State<Front>, body: Bytes) -> Response {
-    let wish = read::<PriceForm>(&body).and_then(|form| {
+    let wish = read::<PriceForm>(&body).filter(|form| form.renewal || !form.append).and_then(|form| {
         let kind = match (form.renewal, form.exchange) {
             (true, true) => return None,
             (true, false) => Kind::Renewal(None),
             (false, true) => Kind::Exchange(None),
             (false, false) => Kind::Sale(None),
         };
-        Some(Wish { root: read_id(&form.root)?, label: form.name, term: form.term, kind })
+        Some((Wish { root: read_id(&form.root)?, label: form.name, term: form.term, kind }, form.append))
     });
-    answer(wish.map(|wish| Ok(json!({ "amounts": front.price(&wish)? }))))
+    answer(wish.map(|(wish, is_in_append)| {
+        let mut prices = json!({ "amounts": front.price(&wish)? });
+        if is_in_append {
+            prices["feeRate"] = front.append_fee_rate.into();
+        }
+        Ok(prices)
+    }))
 }
 
 async fn order(State(front): State<Front>, Extension(client): Extension<Client>, body: Bytes) -> Response {
@@ -200,8 +214,17 @@ async fn order(State(front): State<Front>, Extension(client): Extension<Client>,
 
 impl PaymentForm {
     fn read(self) -> Option<Paying> {
-        let file = self.consignment.map(|text| BASE64_STANDARD.decode(text)).transpose().ok()?;
-        Some(Paying { offer: read_id(&self.offer)?, transaction: deserialize_hex(&self.transaction).ok()?, file })
+        let read = |text: Option<String>| text.map(|text| BASE64_STANDARD.decode(text)).transpose().ok();
+        let append = match (read(self.append)?, self.keys) {
+            (Some(part), Some(keys)) => {
+                let key = |text: &String| XOnlyPublicKey::from_slice(&read_id(text)?).ok();
+                Some(PaidAppend { part, keys: keys.iter().map(key).collect::<Option<_>>()? })
+            }
+            (None, None) => None,
+            _ => return None,
+        };
+        let (offer, transaction) = (read_id(&self.offer)?, deserialize_hex(&self.transaction).ok()?);
+        Some(Paying { offer, transaction, file: read(self.consignment)?, append })
     }
 }
 
@@ -215,10 +238,47 @@ mod tests {
     use std::io::{ErrorKind, Read, Write};
     use std::net::TcpStream;
 
+    use bitcoin::absolute::LockTime;
+    use bitcoin::consensus::encode::serialize_hex;
+    use bitcoin::transaction::Version;
+    use bitcoin::{Transaction, TxIn};
     use rgb_names_resolver::http::{self, Address, HttpError};
     use tokio::runtime::Runtime;
 
     use super::*;
+
+    /// The x coordinate of the generator, which is a good key.
+    const TAPROOT_TEST_KEY: [u8; 32] = bitcoin::secp256k1::constants::GENERATOR_X;
+
+    /// A payment can bring a transfer file, a part of the log with the keys of the payer, or both.
+    #[test]
+    fn the_files_of_a_payment() {
+        let (version, input) = (Version::TWO, vec![TxIn::default()]);
+        let transaction = Transaction { version, lock_time: LockTime::ZERO, input, output: vec![] };
+        let read = |more: Value| {
+            let mut body = json!({ "offer": "01".repeat(32), "transaction": serialize_hex(&transaction) });
+            body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let paying = read::<PaymentForm>(&body.to_string().into()).and_then(PaymentForm::read)?;
+            assert_eq!((paying.offer, &paying.transaction), ([1; 32], &transaction));
+            Some((paying.file, paying.append.map(|append| (append.part, append.keys))))
+        };
+        let key = XOnlyPublicKey::from_slice(&TAPROOT_TEST_KEY).unwrap();
+        let keys = [key.to_string(), key.to_string()];
+        assert_eq!(read(json!({})), Some((None, None)));
+        assert_eq!(read(json!({ "append": "AQI=", "keys": [] })), Some((None, Some((vec![1, 2], vec![])))));
+        let both = read(json!({ "append": "AQI=", "keys": keys, "consignment": "Aw==" }));
+        assert_eq!(both, Some((Some(vec![3]), Some((vec![1, 2], vec![key; 2])))));
+        for wrong in [json!("AQI"), json!("AQ I="), json!("%"), json!(7)] {
+            assert_eq!(read(json!({ "append": wrong, "keys": [] })), None);
+            assert_eq!(read(json!({ "append": wrong, "keys": [], "consignment": "Aw==" })), None);
+        }
+        for wrong in [json!("02"), json!(["02"]), json!(["00".repeat(32)]), json!([7]), json!(key.to_string())] {
+            assert_eq!(read(json!({ "append": "AQI=", "keys": wrong })), None);
+        }
+        for wrong in [json!({ "part": "AQI=" }), json!({ "append": "AQI=" }), json!({ "keys": keys })] {
+            assert_eq!(read(wrong), None);
+        }
+    }
 
     /// Each client sends its whole body and gets the answer, also when the body is above the limit.
     #[test]

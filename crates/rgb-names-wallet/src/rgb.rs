@@ -20,6 +20,7 @@ use crate::error::WalletError;
 use crate::report::Move;
 use crate::transactions::{ASSET_VALUE, Coin};
 
+pub mod append;
 pub mod check;
 pub mod exchange;
 pub mod sale;

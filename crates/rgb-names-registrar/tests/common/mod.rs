@@ -2,8 +2,10 @@
 //! and the built program with its folders.
 #![allow(dead_code)]
 pub mod buyer;
+pub mod door;
 pub mod office;
 pub mod person;
+pub mod renewer;
 pub mod stand;
 
 use std::fs;
@@ -19,16 +21,17 @@ use bitcoin::secp256k1::schnorr::Signature;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 use rgb_names::audit_log::file;
 use rgb_names::audit_log::writer::{self, Step};
-use rgb_names::audit_log::{Leaf, Line, Log, Rules};
+use rgb_names::audit_log::{Id, Leaf, Line, Log, Rules};
 use rgb_names::spec::RULE_SET;
-use rgb_names_registrar::journal::Built;
+use rgb_names::token::token_genesis;
+use rgb_names_registrar::journal::{Built, holds_payment};
 use rgb_names_registrar::keys::{Way, complete};
 use rgb_names_registrar::node::place;
 use rgb_names_registrar::signer::Request;
 use rgb_names_registrar::signer_http::{AnswerForm, SignForm};
 use rgb_names_resolver::logs::id_text;
 use rgb_names_testkit::bitcoin_core::TestCore;
-use rgb_names_testkit::{NETWORK, TestKeys, entry, regtest_rules};
+use rgb_names_testkit::{NETWORK, TestKeys, TestPayer, entry, first_coin, regtest_rules};
 use rgbstd::containers::WitnessBundle;
 use rgbstd::{ContractId, Genesis, Operation};
 use serde_json::{Value, json};
@@ -37,6 +40,8 @@ use tempfile::TempDir;
 /// The first bytes of the secret keys.
 pub const DAILY: [u8; 3] = [1, 2, 3];
 pub const OFFLINE: [u8; 3] = [4, 5, 6];
+/// The first byte of the secret key of a payer.
+pub const PAYER: u8 = 21;
 /// The value of each coin of a log.
 pub const VALUE: u64 = 1_000_000;
 /// The fee of an append of a check.
@@ -97,6 +102,11 @@ impl OneLog {
         let mut log = Log::new(NETWORK, &RULE_SET, &self.genesis).unwrap();
         self.bundles.iter().for_each(|witness| log.add(witness).unwrap());
         log
+    }
+
+    /// The part of the log with this operation alone.
+    pub fn part(&self, new: &WitnessBundle) -> Vec<u8> {
+        file::save(&file::assemble(&self.genesis, vec![new.clone()]).unwrap()).unwrap()
     }
 
     pub fn file(&self, new: Option<&WitnessBundle>) -> Vec<u8> {
@@ -185,6 +195,18 @@ impl Lab {
         writer::append(&self.log().read(), entries, refills, value, self.core.height()).unwrap()
     }
 
+    /// A coin of the payer. It has a block.
+    pub fn payer_coin(&self, value: u64) -> OutPoint {
+        OutPoint::new(self.core.pay(&[pays(&TestPayer::new(PAYER).script(), value)]), 0)
+    }
+
+    /// The next append with this line, these coins of the payer and these outputs of the payment. The payer has signed.
+    pub fn paid(&self, line: Line, coins: &[OutPoint], outputs: &[TxOut]) -> WitnessBundle {
+        let (log, (_, last)) = (self.log().read(), self.coin());
+        let coins: Vec<_> = coins.iter().map(|coin| (*coin, self.output(*coin))).collect();
+        TestPayer::new(PAYER).append(&log, &entry(&[line]), &last, &coins, outputs, self.core.height())
+    }
+
     /// The append with other values.
     pub fn special(&self, entries: &[Vec<u8>], coins: &[OutPoint], output: TxOut, lock: LockTime) -> WitnessBundle {
         writer::write(&self.log().read(), &[Step::Append(entries)], coins, output, lock).unwrap()
@@ -203,8 +225,8 @@ impl Lab {
         let spent: Vec<_> = new.tx.input.iter().map(|input| self.output(input.previous_output)).collect();
         match (first, second) {
             (Ok(first), Ok(second)) => {
-                let keys = self.log().keys.public();
-                Ok(complete(&keys, &new.tx, &spent, Way::Daily, [&first, &second]).unwrap())
+                let (keys, way) = (self.log().keys.public(), way(&new.tx));
+                Ok(complete(&keys, &new.tx, &spent, way, [&first, &second]).unwrap())
             }
             (Err(first), second) => {
                 assert_eq!(second, Err(first.clone()));
@@ -214,7 +236,7 @@ impl Lab {
         }
     }
 
-    /// Signs the append with the test keys and mines it.
+    /// Signs the append with the test keys of the log and mines it.
     pub fn take(&mut self, new: WitnessBundle) -> Txid {
         let witness = self.sign_with_test_keys(new);
         self.mine(witness)
@@ -223,7 +245,8 @@ impl Lab {
     pub fn sign_with_test_keys(&self, mut new: WitnessBundle) -> WitnessBundle {
         let secp = bitcoin::secp256k1::Secp256k1::new();
         let spent: Vec<_> = new.tx.input.iter().map(|input| self.output(input.previous_output)).collect();
-        for n in 0..spent.len() {
+        let own = if way(&new.tx) == Way::Paid { 1 } else { spent.len() };
+        for n in 0..own {
             self.log().keys.sign(&secp, &mut new.tx, &spent, n, Leaf::Daily);
         }
         new
@@ -255,6 +278,11 @@ impl Lab {
     pub fn write_line(&mut self, line: Line) -> Result<Txid, String> {
         self.write(&[entry(&[line])])
     }
+}
+
+/// Whose signatures an append needs.
+fn way(tx: &Transaction) -> Way {
+    if holds_payment(tx) { Way::Paid } else { Way::Daily }
 }
 
 /// The body of a request to a signer.
@@ -359,4 +387,36 @@ pub fn records(path: &Path) -> Vec<Built> {
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.to_lower_hex_string()
+}
+
+/// The token of a sale in the root of the lab.
+pub fn token(lab: &Lab, label: &str, first: u64) -> Id {
+    let genesis = token_genesis(&lab.logs[0].id().to_byte_array(), NETWORK, label, &first_coin(first)).unwrap();
+    genesis.contract_id().to_byte_array()
+}
+
+pub fn renewal(lab: &Lab, label: &str, first: u64, end: u32) -> Line {
+    Line::Renewal { label: label.into(), token: token(lab, label, first), end }
+}
+
+/// Hides an operation in the bundle: another input belongs to an operation that the file does not show.
+pub fn hide_one(lab: &Lab, new: &WitnessBundle) -> WitnessBundle {
+    use amplify::ByteArray;
+    use amplify::confinement::Confined;
+    use bitcoin::Amount;
+    use rgbstd::rgbcore::commit_verify::mpc::{self, MPC_MINIMAL_DEPTH};
+    use rgbstd::rgbcore::commit_verify::{CommitId, TryCommitVerify};
+    let mut hidden = new.clone();
+    let (input, id) = hidden.bundle.input_map.iter().next().map(|(input, id)| (*input, *id)).unwrap();
+    let other = rgbstd::Opout { no: input.no + 1, ..input };
+    hidden.bundle.input_map.insert(other, id).unwrap();
+    let contract = lab.log().id();
+    let message = mpc::Message::from(hidden.bundle.bundle_id());
+    let messages = Confined::try_from_iter([(contract.into(), message)]).unwrap();
+    let source = mpc::MultiSource { min_depth: MPC_MINIMAL_DEPTH, messages, static_entropy: Some(0) };
+    let tree = mpc::MerkleTree::try_commit(&source).unwrap();
+    let commitment = ScriptBuf::new_op_return(tree.commit_id().to_byte_array());
+    hidden.tx.output[0] = bitcoin::TxOut { value: Amount::ZERO, script_pubkey: commitment };
+    hidden.anchor.mpc_proof = mpc::MerkleBlock::from(&tree).to_merkle_proof(contract.into()).unwrap();
+    hidden
 }

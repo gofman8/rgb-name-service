@@ -2,6 +2,9 @@
 use std::path::PathBuf;
 
 use bitcoin::{OutPoint, Txid};
+use rgb_names::audit_log::EntryError;
+use rgb_names::audit_log::file::FileError;
+use rgb_names::audit_log::writer::WriteError;
 use rgb_names::bip322::Bip322Error;
 use rgb_names::keys::KeyError;
 use rgb_names::label::LabelError;
@@ -53,6 +56,20 @@ pub enum WalletError {
     Build(#[from] BuildError),
     #[error("the PSBT is damaged")]
     Psbt,
+    #[error("the log has no log coin for a next line")]
+    LogEnded,
+    #[error("the line does not fit into the log: {0}")]
+    Line(#[from] WriteError),
+    #[error(transparent)]
+    Entry(#[from] EntryError),
+    #[error("the part of the log with the payment: {0}")]
+    LogPart(#[from] FileError),
+    #[error(
+        "the payment spends too many coins for one line of the log, where it takes {size} bytes and may take {most}: \
+         send the bitcoin of the wallet to its own address first, which joins the coins, or order the renewal with \
+         --pay-first"
+    )]
+    ManyCoins { size: usize, most: usize },
     #[error("the contract file of the token {0} is damaged")]
     TokenFile(String),
     #[error("the transfer file of the payment is missing or cannot be written")]

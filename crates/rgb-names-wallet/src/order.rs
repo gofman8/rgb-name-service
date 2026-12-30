@@ -2,7 +2,7 @@
 use std::fmt;
 
 use bitcoin::consensus::serde::{Hex, With};
-use bitcoin::{OutPoint, Transaction, Txid};
+use bitcoin::{OutPoint, Transaction, Txid, XOnlyPublicKey};
 use rgb_names::audit_log::{Held, Line, State, file, read_entry};
 use rgb_names::offer::{Currency, Offer, OfferError, SignedOffer};
 use rgb_names::token::{Sale, sold_token_id};
@@ -33,6 +33,13 @@ pub struct Order {
     pub offer: Option<Offered>,
     /// The signed payment. The transfer file of an asset stands in a file beside this one.
     pub payment: Option<Payment>,
+    /// The earlier payments whose log coin another line took. Each of them spends the same bitcoin as `payment`, so at
+    /// most one of all can count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<Payment>,
+    /// The order comes from a backup file, and the lost wallet can have paid it with a later append.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old: bool,
     pub answer: Option<Answer>,
     /// The append with the line of the offer.
     pub append: Option<Txid>,
@@ -54,6 +61,15 @@ pub enum Way {
     PayFirst,
     /// The wallet pays first for more blocks of the name that a token has.
     Renewal,
+    /// The payment for more blocks stands in the append with the line, so nobody pays without the line.
+    Append,
+}
+
+impl Way {
+    /// True for more blocks of the name that a token has.
+    pub fn is_renewal(self) -> bool {
+        matches!(self, Way::Renewal | Way::Append)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +114,9 @@ impl From<First> for Sale {
 pub struct Asked {
     /// The price that the registrar told.
     pub price: u64,
+    /// The least fee rate that the registrar told for a renewal in its append.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_rate: Option<u64>,
     /// The address or the invoice of the wallet for a refund, or its invoice for the token of an exchange.
     pub own: String,
     /// The receive of rgb-lib for this invoice.
@@ -144,6 +163,17 @@ pub enum PaidFrom {
     Bitcoin(String),
     /// The number of the transfer of an exchange, in an asset or in bitcoin.
     Exchange(i32),
+    /// The payment stands in an append of the log.
+    Append {
+        /// The part of the log with this append, in Base64.
+        part: String,
+        /// The internal key of each input behind the log coin.
+        keys: Vec<XOnlyPublicKey>,
+        /// The bitcoin of the wallet that it spends.
+        coins: Vec<OutPoint>,
+        /// The number of the transfer of a payment in an asset.
+        batch: Option<i32>,
+    },
 }
 
 /// What the registrar program said to the payment.
@@ -154,6 +184,8 @@ pub enum Answer {
     No(Reason),
     /// No clear answer came up to the last payment block. It counts as a no.
     Silence,
+    /// The payment got no entry in time, or the user gave it up.
+    Over,
 }
 
 /// What an open order needs next.
@@ -167,6 +199,8 @@ pub enum Step {
     HandIn,
     /// The entry in the log, or a refund.
     Follow,
+    /// The same payment in an append on the next log coin.
+    Again,
     /// The end of a refused payment, which somebody else can still send.
     Watch,
 }
@@ -184,6 +218,8 @@ impl Order {
             question: None,
             offer: None,
             payment: None,
+            moved: vec![],
+            old: false,
             answer: None,
             append: None,
             sent_anyway: None,
@@ -202,15 +238,32 @@ impl Order {
             (None, _) => Step::Pay,
             (Some(_), None) => Step::HandIn,
             (Some(_), Some(Answer::Yes)) => Step::Follow,
-            (Some(_), Some(Answer::No(_) | Answer::Silence)) => Step::Watch,
+            (Some(_), Some(Answer::No(why))) if self.way == Way::Append && why.is_moved() => Step::Again,
+            (Some(_), Some(Answer::No(_) | Answer::Silence | Answer::Over)) => Step::Watch,
         })
     }
 
     /// The transaction whose bitcoin no other one may spend.
     pub(crate) fn held_transaction(&self) -> Option<&Transaction> {
         let payment = self.payment.as_ref()?;
-        let is_held = matches!(self.next(), Some(Step::HandIn | Step::Follow));
+        let is_held = matches!(self.next(), Some(Step::HandIn | Step::Follow | Step::Again));
         (is_held && !matches!(payment.paid_from, PaidFrom::Transfer(_))).then_some(&payment.transaction)
+    }
+
+    /// Every payment that the wallet signed for the offer, the first one first. At most one of them can count.
+    pub(crate) fn payments(&self) -> impl DoubleEndedIterator<Item = &Payment> {
+        self.moved.iter().chain(&self.payment)
+    }
+
+    /// What the log shows of the offer. None without an offer.
+    pub(crate) fn entry(&self, names: &Names, files: &LogFiles) -> Option<Entry> {
+        let offer = self.offer.as_ref()?.0.offer();
+        let Some(payment) = self.payment.as_ref().filter(|_| self.way == Way::Append) else {
+            return Some(entry(names, files, offer, self.term, self.append));
+        };
+        let found = entry(names, files, offer, self.term, Some(payment.txid));
+        // another payer can have renewed the name to the same end, and then the append of this order never counts
+        Some(if found.is_right() && !has_append(files, &payment.txid) { Entry::Missing } else { found })
     }
 
     /// The order as it was before the wallet asked for an offer. Its token stays.
@@ -224,7 +277,7 @@ impl fmt::Display for Order {
         write!(
             f,
             "{} of {} blocks for {}: ",
-            if self.way == Way::Renewal { "renewal" } else { "purchase" },
+            if self.way.is_renewal() { "renewal" } else { "purchase" },
             self.term,
             self.currency
         )?;
@@ -237,8 +290,12 @@ impl fmt::Display for Order {
         match &self.answer {
             None => write!(f, "the payment {txid} has no answer yet")?,
             Some(Answer::Yes) => write!(f, "the registrar accepted the payment {txid}")?,
+            Some(Answer::No(_)) if self.next() == Some(Step::Again) => {
+                write!(f, "another line went into the log before the payment {txid}, so the wallet builds it again")?;
+            }
             Some(Answer::No(why)) => write!(f, "the registrar refused the payment {txid}: {why}")?,
             Some(Answer::Silence) => write!(f, "the payment {txid} got no answer in time")?,
+            Some(Answer::Over) => write!(f, "the wallet does not wait for the payment {txid} any more")?,
         }
         self.sent_anyway.iter().try_for_each(|height| write!(f, ", and somebody sent it: it is in block {height}"))?;
         self.append.iter().try_for_each(|txid| write!(f, ", and the append {txid} has its entry"))?;
@@ -298,6 +355,12 @@ pub fn entry(names: &Names, files: &LogFiles, offer: &Offer, term: u32, seen: Op
         logs.any(|log| log.link().is_some() && log.appends().iter().any(|append| append.tx == *txid))
     };
     seen.filter(is_dropped).map_or(Entry::Missing, Entry::Dropped)
+}
+
+/// True if an append of the logs is this transaction.
+pub(crate) fn has_append(files: &LogFiles, txid: &Txid) -> bool {
+    let mut logs = files.chain().into_iter().filter_map(|id| files.log(id));
+    logs.any(|log| log.appends().iter().any(|append| append.tx == *txid))
 }
 
 /// What the append of the registrar says about the name of an offer.
@@ -535,5 +598,72 @@ pub(crate) mod tests {
         assert_eq!(serde_json::from_str::<Order>(&text).unwrap(), order);
         order.end = Some("done".into());
         assert_eq!(order.next(), None);
+    }
+
+    /// A signed payment that differs from another one only by its lock time.
+    fn payment(lock: u32, paid_from: PaidFrom) -> Payment {
+        let (version, lock_time) = (transaction::Version::TWO, LockTime::from_consensus(lock));
+        let transaction = Transaction { version, lock_time, input: vec![TxIn::default()], output: vec![] };
+        Payment { txid: transaction.compute_txid(), transaction, paid_from }
+    }
+
+    fn inside() -> PaidFrom {
+        PaidFrom::Append { part: "a part".into(), keys: vec![], coins: vec![], batch: None }
+    }
+
+    #[test]
+    fn only_a_payment_inside_an_append_is_built_again() {
+        let registrar = Registrar::new(regtest_rules(2), START);
+        let signed = offer(&registrar, END).sign(&key_pair(OFFER_KEY)).unwrap();
+        let order = |way, paid_from, why: &str| Order {
+            offer: Some(Offered(signed.clone())),
+            payment: Some(payment(2, paid_from)),
+            answer: Some(Answer::No(why.to_owned().into())),
+            ..Order::new("alice", TERM, way, Currency::Bitcoin, 1)
+        };
+        let bitcoin = || PaidFrom::Bitcoin("a PSBT".into());
+        let moved = order(Way::Append, inside(), "log-moved");
+        let (void, other) = (order(Way::Append, inside(), "void"), order(Way::Renewal, bitcoin(), "log-moved"));
+        let next = [&moved, &void, &other].map(|order| (order.next(), order.held_transaction().is_some()));
+        assert_eq!(next, [(Some(Step::Again), true), (Some(Step::Watch), false), (Some(Step::Watch), false)]);
+        assert!(moved.to_string().contains("builds it again") && !void.to_string().contains("again"));
+    }
+
+    #[test]
+    fn the_file_names_every_payment_of_an_order() {
+        let mut order = Order::new("alice", TERM, Way::Append, Currency::Bitcoin, 1);
+        order.payment = Some(payment(1, inside()));
+        let text = serde_json::to_string(&order).unwrap();
+        assert!(!text.contains("moved"), "{text}");
+        assert_eq!(serde_json::from_str::<Order>(&text).unwrap(), order);
+        order.moved.extend(order.payment.replace(payment(2, inside())));
+        order.moved.extend(order.payment.replace(payment(3, inside())));
+        let read = serde_json::from_str::<Order>(&serde_json::to_string(&order).unwrap()).unwrap();
+        let locks: Vec<_> = read.payments().map(|payment| payment.transaction.lock_time.to_consensus_u32()).collect();
+        assert_eq!((&read, locks), (&order, vec![1, 2, 3]));
+    }
+
+    /// Another payer can renew the name to the same end, and then nobody has the money of this order.
+    #[test]
+    fn only_the_append_with_the_payment_is_its_entry() {
+        let mut registrar = Registrar::new(regtest_rules(2), START);
+        registrar.append(&[write(&[sale("alice", 1, END)])]);
+        let txid = registrar.append(&[write(&[renewal(registrar.root(), "alice", 1, END + TERM)])]);
+        registrar.chain.mine();
+        let signed = offer(&registrar, END + TERM).sign(&key_pair(OFFER_KEY)).unwrap();
+        let found = |registrar: &Registrar, way, paid: Payment| {
+            let offer = Some(Offered(signed.clone()));
+            let order = Order { offer, payment: Some(paid), ..Order::new("alice", TERM, way, Currency::Bitcoin, 1) };
+            order.entry(&registrar.names(), &files_of(registrar)).unwrap()
+        };
+        let own = || Payment { txid, ..payment(1, inside()) };
+        assert_eq!(found(&registrar, Way::Append, own()), Entry::Works);
+        assert_eq!(found(&registrar, Way::Append, payment(1, inside())), Entry::Missing);
+        // the append of the registrar has the line of a payment before it
+        assert_eq!(found(&registrar, Way::Renewal, payment(1, PaidFrom::Bitcoin("a PSBT".into()))), Entry::Works);
+        // the wallet has the transaction ID before it sees the line
+        registrar.link(Takes::Coin);
+        assert_eq!(found(&registrar, Way::Append, own()), Entry::Dropped(txid));
+        assert_eq!(found(&registrar, Way::Append, payment(1, inside())), Entry::Missing);
     }
 }

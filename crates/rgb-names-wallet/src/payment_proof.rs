@@ -145,10 +145,12 @@ impl Wallet {
         };
         let paid = match payment.paid_from {
             PaidFrom::Exchange(_) => Paid::Exchange(self.with_block(&payment.transaction)?),
-            PaidFrom::Transfer(_) => {
+            PaidFrom::Transfer(_) | PaidFrom::Append { batch: Some(_), .. } => {
                 Paid::Consignment(STANDARD.encode(read_file(&transfer_file(&self.folder, *number, name))?))
             }
-            PaidFrom::Bitcoin(_) => Paid::Bitcoin(self.with_block(&payment.transaction)?),
+            PaidFrom::Bitcoin(_) | PaidFrom::Append { batch: None, .. } => {
+                Paid::Bitcoin(self.with_block(&payment.transaction)?)
+            }
         };
         Ok(PaymentProof { offer: signed.write(), payment: paid })
     }

@@ -19,9 +19,11 @@ use crate::journal::Place;
 const UNKNOWN: i64 = -5;
 /// The error code of Bitcoin Core for a height above its newest block.
 const NO_HEIGHT: i64 = -8;
-/// The answers of Bitcoin Core for a transaction that it has.
-const IN_MEMPOOL: &str = "txn-already-in-mempool";
+/// The answers of Bitcoin Core for a transaction that waits, also with another witness, and for one with a block.
+const IN_MEMPOOL: [&str; 2] = ["txn-already-in-mempool", "txn-same-nonwitness-data-in-mempool"];
 const IN_CHAIN: &str = "txn-already-known";
+/// Its answer if too many transactions wait around this one. The next block shortens their line.
+pub const LONG_LINE: &str = "too-large-cluster";
 /// Bitcoin Core shows a transaction with its block.
 const WITH_BLOCK: u8 = 1;
 /// And with the outputs that it spends.
@@ -32,6 +34,8 @@ const TX_INDEX: &str = "txindex";
 const WEIGHT: f64 = 4.0;
 /// The person or the settings limit each fee, so the node does not need to.
 const ANY_FEE: u32 = 0;
+/// All bitcoin. A payer can burn some of its own on an output that nobody can spend.
+const ANY_BURN: u32 = 21_000_000;
 
 /// An output that exists, with the confirmations of its transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,7 +220,7 @@ pub fn rivals(node: &Core, coins: &[OutPoint]) -> Result<Rivals, SourceError> {
 pub fn refusal(node: &Core, tx: &Transaction) -> Result<Option<String>, SourceError> {
     let answer = ask(node, tx)?;
     let reason = answer.reject_reason.unwrap_or_else(|| "no reason".into());
-    Ok((!answer.allowed && reason != IN_MEMPOOL && reason != IN_CHAIN).then_some(reason))
+    Ok((!answer.allowed && !IN_MEMPOOL.contains(&&*reason) && reason != IN_CHAIN).then_some(reason))
 }
 
 fn ask(node: &Core, tx: &Transaction) -> Result<AcceptForm, SourceError> {
@@ -230,7 +234,7 @@ pub fn judge(node: &Core, tx: &Transaction) -> Result<Judgement, SourceError> {
     let reason = answer.reject_reason.unwrap_or_else(|| "no reason".into());
     Ok(match (answer.allowed, answer.fees, answer.vsize) {
         (true, Some(fees), Some(size)) => Judgement::Good { fee: fees.base.to_sat(), size },
-        _ if reason == IN_MEMPOOL => match entry(node, tx.compute_txid())? {
+        _ if IN_MEMPOOL.contains(&&*reason) => match entry(node, tx.compute_txid())? {
             Some(entry) => Judgement::Good { fee: entry.fee, size: entry.size },
             None => Judgement::InChain,
         },
@@ -270,7 +274,7 @@ pub fn spent_scripts(node: &Core, tx: Txid, block: BlockHash) -> Result<Option<V
 
 /// Gives a transaction to the network.
 pub fn send(node: &Core, tx: &Transaction) -> Result<(), SourceError> {
-    node.call::<Txid>("sendrawtransaction", json!([serialize_hex(tx), ANY_FEE])).map(|_| ())
+    node.call::<Txid>("sendrawtransaction", json!([serialize_hex(tx), ANY_FEE, ANY_BURN])).map(|_| ())
 }
 
 /// The block of the active chain at this height.

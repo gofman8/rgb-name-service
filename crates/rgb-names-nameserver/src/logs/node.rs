@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use bitcoin::block::Header;
 use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::{BlockHash, Network, OutPoint, Transaction, Txid};
-use rgb_names_chain::{Core, Limits, SourceError, block_proof};
+use rgb_names_chain::{Core, Limits, Source, SourceError, block_proof};
 use rgbstd::containers::SpvProof;
 use serde::Deserialize;
 use serde_json::json;
@@ -17,8 +17,10 @@ use crate::chain::open_core;
 const NO_BLOCK: i64 = -1;
 /// Its error for bytes that are no transaction for it.
 const NO_TRANSACTION: i64 = -22;
-/// The reason of the node for a transaction that waits there already, and for one that has a block.
+/// The reasons of the node for a transaction that waits there already, also with another witness, and for one that has a
+/// block.
 const WAITS: &str = "txn-already-in-mempool";
+const HAS_OTHER_WITNESS: &str = "txn-same-nonwitness-data-in-mempool";
 const HAS_BLOCK: &str = "txn-already-known";
 /// The fee is no question of a nameserver.
 const ANY_FEE_RATE: u32 = 0;
@@ -43,8 +45,10 @@ impl Node {
 /// What the node says about a transaction that somebody offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Offered {
-    /// The node takes it, or it waits there already.
+    /// The node takes it. It can take the place of others that wait.
     Good,
+    /// It waits there already, perhaps with this other witness, which the node has checked.
+    Waits(Option<Box<Transaction>>),
     HasBlock,
     Refused(String),
 }
@@ -64,7 +68,11 @@ pub fn offer(core: &Core, tx: &Transaction) -> Result<Offered, SourceError> {
     };
     Ok(match reason.as_deref() {
         _ if allowed == Some(true) => Offered::Good,
-        Some(WAITS) => Offered::Good,
+        Some(WAITS) => Offered::Waits(None),
+        Some(HAS_OTHER_WITNESS) => match core.transaction(&tx.compute_txid())? {
+            Some(other) => Offered::Waits(Some(Box::new(other))),
+            None => Offered::Refused(HAS_OTHER_WITNESS.into()),
+        },
         Some(HAS_BLOCK) => Offered::HasBlock,
         reason => Offered::Refused(reason.unwrap_or("the node gives no reason").into()),
     })
@@ -119,6 +127,12 @@ struct Output {
 #[derive(Deserialize)]
 struct Place {
     height: u32,
+}
+
+/// True if a waiting transaction spends a coin of this one.
+pub fn has_rival(core: &Core, tx: &Transaction) -> Result<bool, SourceError> {
+    let coins: Vec<_> = tx.input.iter().map(|input| input.previous_output).collect();
+    Ok(!spent_by_waiting(core, &coins)?.is_empty())
 }
 
 /// The block proof of a transaction whose output is unspent. None: the output is spent, or the node has no such block.

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bitcoin::base64::{Engine, engine::general_purpose::STANDARD};
 use bitcoin::hex::DisplayHex;
-use bitcoin::{Transaction, Txid, consensus};
+use bitcoin::{Transaction, Txid, XOnlyPublicKey, consensus};
 use rgb_names::offer::{Currency, SignedOffer};
 use rgb_names::token::Sale;
 use rgb_names_resolver::http::{Address, Client, HttpError, plain};
@@ -66,6 +66,11 @@ impl Reason {
         self.0 == "not-written"
     }
 
+    /// Another line has taken the log coin of the payment. The registrar kept nothing of it, and the offer still counts.
+    pub fn is_moved(&self) -> bool {
+        self.0 == "log-moved"
+    }
+
     /// The units of the payment need more confirmations, so the same payment can be good later.
     pub fn is_young(&self) -> bool {
         self.0 == "young-history"
@@ -87,7 +92,11 @@ impl From<Reason> for String {
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str(&self.0)?;
-        f.write_str(if self.0 == "exchange" { ", so it sells names only with --pay-first" } else { "" })
+        f.write_str(match self.0.as_str() {
+            "exchange" => ", so it sells names only with --pay-first",
+            "void" => ", so the log has no line for it and nothing was paid",
+            _ => "",
+        })
     }
 }
 
@@ -142,10 +151,14 @@ struct No {
     no: Reason,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Prices {
-    amounts: BTreeMap<String, String>,
+/// What the registrar asks for a name.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Prices {
+    /// The amount in each currency of the registrar.
+    pub amounts: BTreeMap<String, String>,
+    /// The least fee rate of an append with its payment, in sat/vB.
+    pub fee_rate: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -193,16 +206,16 @@ impl Service {
         Ok(self.client.post(&self.address, path, &question.to_string(), limit)?)
     }
 
-    /// The price of a name in each currency of the registrar.
-    pub fn price(&self, question: Question, way: Way) -> Result<Result<BTreeMap<String, String>, Reason>, NoAnswer> {
+    pub fn price(&self, question: Question, way: Way) -> Result<Result<Prices, Reason>, NoAnswer> {
         let Question { root, name, term } = question;
-        let (root, renewal) = (root.to_lower_hex_string(), way == Way::Renewal);
+        let (root, renewal) = (root.to_lower_hex_string(), way.is_renewal());
         let mut question = json!({ "root": root, "name": name, "term": term, "renewal": renewal });
-        if way == Way::Exchange {
-            question["exchange"] = json!(true);
+        match way {
+            Way::Exchange => question["exchange"] = json!(true),
+            Way::Append => question["append"] = json!(true),
+            Way::PayFirst | Way::Renewal => {}
         }
-        let answer = self.ask("/v1/price", &question, MAX_TEXT)?;
-        or_no(&answer, |Prices { amounts }| Ok(amounts))
+        or_no(&self.ask("/v1/price", &question, MAX_TEXT)?, Ok)
     }
 
     /// Orders a name and gives the offer.
@@ -231,17 +244,22 @@ impl Service {
         or_no(&answer, |Offered { offer }| SignedOffer::parse(&offer).map_err(|_| NoAnswer::Form))
     }
 
-    /// Hands a payment in, or asks for news about it.
+    /// Hands a payment in, or asks for news about it. `append`: the part of the log with a payment inside, in Base64, and
+    /// the internal keys of the payer.
     pub fn pay(
         &self,
         offer: &[u8; 32],
         transaction: &Transaction,
         consignment: Option<&[u8]>,
+        append: Option<(&str, &[XOnlyPublicKey])>,
     ) -> Result<Said, NoAnswer> {
         let transaction = consensus::encode::serialize_hex(transaction);
         let mut question = json!({ "offer": offer.to_lower_hex_string(), "transaction": transaction });
         if let Some(file) = consignment {
             question["consignment"] = json!(STANDARD.encode(file));
+        }
+        if let Some((part, keys)) = append {
+            (question["append"], question["keys"]) = (json!(part), json!(keys));
         }
         read_said(&self.ask("/v1/payment", &question, MAX_FILES)?)
     }
@@ -312,8 +330,8 @@ mod tests {
         assert_eq!(said[..5].iter().map(parts).collect::<Vec<_>>(), bitcoin);
         assert_eq!(said[5..].iter().map(parts).filter(|(_, _, refund)| *refund == Some(true)).count(), 2);
         let prices = answers("POST /v1/price");
-        let price = |answer: &[u8]| or_no(answer, |Prices { amounts }| Ok(amounts)).unwrap();
-        assert_eq!(price(&prices[0]).unwrap()["bitcoin"], "20000");
+        let price = |answer: &[u8]| or_no(answer, |prices: Prices| Ok(prices)).unwrap();
+        assert_eq!(price(&prices[0]).unwrap().amounts["bitcoin"], "20000");
         assert_eq!(price(&prices[1]), Err(Reason::from("taken".to_owned())));
         for answer in answers("POST /v1/order") {
             let offer = or_no(&answer, |Offered { offer }| SignedOffer::parse(&offer).map_err(|_| NoAnswer::Form));

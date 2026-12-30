@@ -2,15 +2,16 @@
 use bitcoin::{Transaction, Txid};
 use rgb_lib::wallet::Invoice as RgbInvoice;
 use rgb_lib::{Assignment, ReceiveAmountPolicy, TransferStatus};
-use rgb_names_chain::{OutputState, SourceError, Tip, at_one_tip};
+use rgb_names_chain::{SourceError, Tip, at_one_tip};
 use rgb_names_verify::check;
 use rgb_names_verify::logs::Says;
 
 use crate::assets::{INVOICE_MARGIN, LEAST_TIME, Payment, SentAsset};
 use crate::error::WalletError;
+use crate::payments::fate_of;
 use crate::report::{Deed, End, News, Wait};
 use crate::rgb::{Moving, ReceiveOrder, SPARE_VALUE, Target};
-use crate::store::{Invoice, Place, Purchase, Record};
+use crate::store::{Fate, Invoice, Place, Purchase, Record};
 use crate::wallet::Wallet;
 
 /// What the chain says about a transaction that it does not have.
@@ -259,17 +260,18 @@ impl Wallet {
         before: Option<Place>,
         now: u64,
     ) -> Result<(Tip, Option<Place>), WalletError> {
-        let source = self.source()?;
+        let (source, rgb, txid) = (self.source()?, &self.rgb, tx.compute_txid());
         at_one_tip(&*source, now, |tip| {
             let is_there = |(height, hash): &Place| {
                 let header = if *height > tip.height { None } else { source.header(*height, tip)? };
                 Ok::<_, SourceError>(header.is_some_and(|header| header.block_hash() == *hash))
             };
-            if source.height(&tx.compute_txid(), tip)?.is_some() {
+            if source.height(&txid, tip)?.is_some() {
                 return Ok(None);
             }
-            for input in &tx.input {
-                if matches!(source.output(&input.previous_output, tip)?, OutputState::Spent(_)) {
+            // the first input can be the log coin, and a server gives the whole history of its address
+            for input in tx.input.iter().rev() {
+                if fate_of(&*source, rgb, |by| by == txid, &input.previous_output, tip)? == Fate::Spent {
                     let kept = before.map(|place| is_there(&place)).transpose()? == Some(true);
                     return Ok(before.filter(|_| kept).or(Some((tip.height, tip.hash))));
                 }

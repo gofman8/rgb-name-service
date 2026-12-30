@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use bitcoin::{OutPoint, Transaction, TxOut, Txid};
 use rgb_lib::{BitcoinNetwork, TransferStatus};
@@ -11,7 +12,7 @@ use rgb_names::root::ChainNet;
 use rgb_names::spec::RULE_SET;
 use rgb_names::token::Sale;
 use rgb_names_chain::Limits;
-use rgb_names_testkit::bitcoin_core::TestCore;
+use rgb_names_testkit::bitcoin_core::{Fault, TestCore};
 use rgb_names_testkit::{NETWORK, entry, sale};
 use rgb_names_verify::log_files::LogFiles;
 use rgb_names_wallet::rgb::Rgb;
@@ -28,6 +29,8 @@ pub const COIN: u64 = 100_000;
 pub struct Person {
     pub folder: TempDir,
     electrum: String,
+    /// What is wrong with the Electrum server of the wallet.
+    pub fault: Arc<Fault>,
 }
 
 impl Person {
@@ -36,7 +39,8 @@ impl Person {
         let folder = tempfile::tempdir().unwrap();
         let login = folder.path().join("login");
         secret_file(&login, "user:word");
-        let electrum = core.electrum();
+        let fault = Arc::<Fault>::default();
+        let electrum = core.electrum_with(fault.clone());
         let settings = Settings {
             root_id: root.to_byte_array(),
             network: ChainNet::BitcoinRegtest,
@@ -50,7 +54,7 @@ impl Person {
             domains: vec![],
             confirmation_depth: None,
         };
-        let person = Person { folder, electrum };
+        let person = Person { folder, electrum, fault };
         Wallet::create(&person.path(), &settings, None).unwrap();
         let mut rgb = person.rgb();
         let get_coin = |rgb: &mut Rgb| core.pay(&[pays(&script(&rgb.address().unwrap()), COIN)]);

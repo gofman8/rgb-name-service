@@ -112,6 +112,13 @@ impl TestRegistrar {
         self.finish(witness, Leaf::Daily, self.log)
     }
 
+    /// Takes an append that somebody else built into the log.
+    pub fn take(&mut self, witness: &WitnessBundle) {
+        self.files.add(self.log, witness).expect("the log takes the operation");
+        let own = OutPoint { txid: witness.tx.compute_txid(), vout: 1 };
+        self.coins.insert(own, (witness.tx.output[1].clone(), self.keys[&self.log]));
+    }
+
     /// The link to `next`, which goes on then. The offline keys sign each input. `coins` are the inputs behind the link
     /// coin, as in [`writer::link`].
     pub fn link(&mut self, next: ContractId, takes_append_right: bool, coins: &[OutPoint]) -> Transaction {

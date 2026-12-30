@@ -511,8 +511,8 @@ area: exchange
 case: REQ-138 dropped-payment-in-units-comes-back
 check: cargo test --locked -p rgb-names-registrar --test owners -- --nocapture --exact a_dropped_payment_in_units_comes_back
 file: crates/rgb-names-wallet/src/payments.rs
--        self.forget(tx.compute_txid())?;
-+        let _ = tx.compute_txid();
+-        payments.iter().try_for_each(|tx| self.forget(tx.compute_txid()))?;
++        payments.iter().for_each(|tx| _ = tx.compute_txid());
 
 # The wallet of a seller sends a sale before rgb-lib knows it, and stops then.
 [sale-leaves-before-rgb-lib-knows-it]
@@ -608,6 +608,18 @@ file: crates/rgb-names-wallet/src/exchange.rs
 -                return self.end_order(number, End::Free(txid), news);
 +                return self.end_order(number, End::Free(txid), news);
 
+# An exchange that can still count gives its units to another payment.
+[open-exchange-frees-its-units]
+area: exchange
+case: REQ-138 moved-token-money-comes-back
+check: cargo test --locked -p rgb-names-registrar --test lying_registrar -- --nocapture --exact a_purchase_ends_when_the_registrar_moves_the_token
+file: crates/rgb-names-wallet/src/exchange.rs
+-        let txid = payment.txid;
+-        self.rgb.end_unsent(batch)?;
++        let txid = payment.txid;
++        self.rgb.end_unsent(batch)?;
++        self.rgb.follow()?;
+
 # A coin of the buyer counts as spent when its own transaction has lost its block.
 [missing-coin-counts-as-spent]
 area: exchange
@@ -625,3 +637,346 @@ check: cargo test --locked -p rgb-names-registrar --test exchange -- --nocapture
 file: crates/rgb-names-registrar/src/node.rs
 -    Ok(!indexes.contains_key(TX_INDEX))
 +    Ok(!indexes.is_empty())
+
+# A payer who gives up blocks the log: the signers sign no other append on the same log coin.
+[signer-holds-on-to-a-payment]
+area: signer program
+case: REQ-141 paid-append-gives-way
+check: cargo test --locked -p rgb-names-registrar --test paid_signer -- --nocapture --exact such_an_append_gives_way
+file: crates/rgb-names-registrar/src/signer.rs
+-        let last = versions.iter().rfind(|version| !version.holds_payment());
++        let last = versions.last();
+
+# A payer takes the place of an append that the signers have signed for the registrar.
+[payment-replaces-an-own-append]
+area: signer program
+case: REQ-141 append-without-a-payment-stays
+check: cargo test --locked -p rgb-names-registrar --test paid_signer -- --nocapture --exact such_an_append_gives_way
+file: crates/rgb-names-registrar/src/signer.rs
+-        if last.is_some_and(|last| !is_lower(last)) {
++        if last.is_some_and(|last| !is_lower(last)) && !holds_payment(tx) {
+
+# The signers sign an append that commits to more than its file shows.
+[signer-signs-what-the-file-hides]
+area: signer program
+case: REQ-141 other-transaction-refused
+check: cargo test --locked -p rgb-names-registrar --test paid_signer -- --nocapture --exact only_the_part_of_the_log_that_the_signer_builds
+file: crates/rgb-names-registrar/src/signer.rs
+-    if own != asked.new.bundle {
++    if own != asked.new.bundle && asked.entries.is_empty() {
+
+# The registrar writes the line of a renewal again whose payment is gone.
+[line-again-without-its-payment]
+area: registrar program
+case: REQ-142 no-line-without-its-payment
+check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact its_log_coin_never_comes_into_the_chain
+file: crates/rgb-names-registrar/src/writer.rs
+-        let is_append = |built: &&Built| built.kind() == Some(APPEND) && !built.holds_payment();
++        let is_append = |built: &&Built| built.kind() == Some(APPEND);
+
+# An append of a payer that can never have a block stops the registrar.
+[lost-payment-blocks-the-log]
+area: registrar program
+case: REQ-142 lost-log-coin-gives-way
+check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact its_log_coin_never_comes_into_the_chain
+file: crates/rgb-names-registrar/src/writer.rs
+-        if let Some((offer, tx)) = self.lost_payment(&view, &state) {
++        if let Some((offer, tx)) = self.lost_payment(&view, &state).filter(|_| false) {
+
+# The registrar gives money back whose renewal stands in the log.
+[refund-of-a-renewal-in-the-log]
+area: registrar program
+case: REQ-142 paid-line-gives-nothing-back
+check: cargo test --locked -p rgb-names-registrar --lib -- --nocapture --exact next::tests::an_append_that_holds_its_payment
+file: crates/rgb-names-registrar/src/next.rs
+-            Said::Yes | Said::No if self.is_inside && !self.goes_back => return Next::Wait,
++            Said::Yes if self.is_inside && !self.goes_back => return Next::Wait,
+
+# The payment on the next log coin does not spend the bitcoin of the one before, so both can count.
+[next-append-leaves-the-coins-of-the-one-before]
+area: renewal
+case: REQ-143 built-again-on-the-next-log-coin-in-bitcoin
+check: cargo test --locked -p rgb-names-registrar --test renewal -- --nocapture --exact a_renewal_in_bitcoin_behind_other_lines
+file: crates/rgb-names-wallet/src/paid_append.rs
+-                always: &before,
++                always: &[],
+
+# A second order for the same name pays while the payment of the first one can still count.
+[second-renewal-does-not-wait]
+area: renewal
+case: REQ-143 second-order-waits-for-the-first-payment-in-bitcoin
+check: cargo test --locked -p rgb-names-registrar --test renewal -- --nocapture --exact a_second_order_in_bitcoin
+file: crates/rgb-names-wallet/src/paid_append.rs
+-        open.next().filter(|_| order.way.is_renewal()).map(|payment| payment.txid)
++        open.next().filter(|_| order.way == Way::Renewal).map(|payment| payment.txid)
+
+# The wallet calls a payment dead as soon as one block has another transaction with its coin.
+[payment-is-dead-before-the-confirmation-depth]
+area: renewal
+case: REQ-143 second-order-waits-for-the-first-payment-in-bitcoin
+check: cargo test --locked -p rgb-names-registrar --test renewal -- --nocapture --exact a_second_order_in_bitcoin
+file: crates/rgb-names-wallet/src/trade.rs
+-            Some((height, _)) if tip.height >= self.depth(height) => Chance::Dead,
++            Some((height, _)) if tip.height >= height => Chance::Dead,
+
+# A renewal ends, and rgb-lib still waits for its payment.
+[dead-append-holds-its-units]
+area: renewal
+case: REQ-143 log-coin-that-never-comes-in-units
+check: cargo test --locked -p rgb-names-registrar --test renewal_ends -- --nocapture --exact a_log_coin_that_never_comes_in_units
+file: crates/rgb-names-wallet/src/paid_append.rs
+-                self.end_dead(&tx.compute_txid())?;
+-                self.evict(&Sent::of_rgb_lib(tx))?;
++                self.evict(&Sent::of_rgb_lib(tx))?;
+
+# The registrar takes payers one after the other while a line of a person waits.
+[payer-comes-before-a-person]
+area: registrar program
+case: REQ-142 line-of-a-person-comes-first
+check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact a_line_of_a_person_comes_first
+file: crates/rgb-names-registrar/src/writer.rs
+-        orders(&self.folder).map_or(true, |orders| !orders.is_empty()) || self.lost_lines().into_iter().any(is_next)
++        self.lost_lines().into_iter().any(is_next)
+
+# An append that has waited for its block for a long time gives way at the first failure of a server.
+[old-append-gives-way-at-once]
+area: registrar program
+case: REQ-142 two-blocks-from-the-first-failure
+check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact its_two_blocks_begin_with_the_first_failure
+file: crates/rgb-names-registrar/src/writer.rs
+-        let begun = journal.operation(&tx).filter(|_| !journal.answered.values().any(|sent| *sent == tx));
++        let begun = journal.operation(&tx);
+
+# A payer gives a satoshi away with the fingerprint, and no node sends the append.
+[satoshi-on-the-fingerprint-stops-the-log]
+area: registrar program
+case: REQ-142 fingerprint-with-a-satoshi-sent
+check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact a_fingerprint_that_holds_a_satoshi
+file: crates/rgb-names-registrar/src/node.rs
+-    node.call::<Txid>("sendrawtransaction", json!([serialize_hex(tx), ANY_FEE, ANY_BURN])).map(|_| ())
++    node.call::<Txid>("sendrawtransaction", json!([serialize_hex(tx), ANY_FEE])).map(|_| ())
+
+# A payer sends the append with another signature, and the nameservers refuse the one of the registrar.
+[other-signature-of-the-payer-stops-the-log]
+area: nameserver
+case: REQ-142 other-signature-of-the-payer-stops-nothing
+check: cargo test --locked -p rgb-names-registrar --test paid_publish -- --nocapture --exact another_signature_of_the_payer_stops_nothing
+file: crates/rgb-names-nameserver/src/logs/node.rs
+-        Some(HAS_OTHER_WITNESS) => match core.transaction(&tx.compute_txid())? {
++        Some(HAS_OTHER_WITNESS) if tx.input.is_empty() => match core.transaction(&tx.compute_txid())? {
+
+# The appends that gave way take all places of a log at a nameserver.
+[given-up-appends-fill-the-log]
+area: nameserver
+case: REQ-142 room-behind-appends-that-gave-way
+check: cargo test --locked -p rgb-names-registrar --test paid_publish -- --nocapture --exact appends_that_gave_way_leave_room_for_the_next_line
+file: crates/rgb-names-nameserver/src/logs/state.rs
+-        self.waiting(log) >= MAX_WAITING && self.oldest_version(log).is_none()
++        self.waiting(log) >= MAX_WAITING
+
+# The wallet believes a server that shows the append with a signature that is none.
+[invented-signature-counts]
+area: renewal
+case: REQ-143 server-that-invents-a-signature-in-bitcoin
+check: cargo test --locked -p rgb-names-registrar --test renewal_ends -- --nocapture --exact an_invented_signature_in_bitcoin
+file: crates/rgb-names-wallet/src/exchange.rs
+-        Ok((height.is_some() || is_waiting(&*source, &tx)?).then_some(tx))
++        Ok((height.is_some() || is_waiting(&*source, &tx).is_ok()).then_some(tx))
+
+# A nameserver never shows an operation again that has lost its place.
+[version-never-comes-back]
+area: nameserver
+case: REQ-142 payment-that-comes-back-stops-nothing
+check: cargo test --locked -p rgb-names-registrar --test paid_publish -- --nocapture --exact a_payment_that_comes_back_stops_nothing
+file: crates/rgb-names-nameserver/src/logs/mod.rs
+-            if has_place {
++            if has_place || is_version {
+
+# An append behind one that gave way waits for it for ever.
+[void-payment-keeps-the-next-one]
+area: registrar program
+case: REQ-142 ends-with-the-payment-in-front
+check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact it_ends_with_the_payment_in_front_of_it
+file: crates/rgb-names-registrar/src/writer.rs
+-            !journal.void.contains(tx) && journal.operation(tx).is_some_and(|built| built.first_input() == coin)
++            journal.operation(tx).is_some_and(|built| built.first_input() == coin)
+
+# The program makes a link behind an append that its payer can still end.
+[link-behind-a-payment-without-a-block]
+area: link
+case: REQ-142 link-waits-for-the-block-of-a-payment
+check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact a_link_waits_for_the_block_of_a_payment
+file: crates/rgb-names-registrar/src/network.rs
+-        let line = self.journal.line(last);
++        let line = self.journal.line(last.and(None));
+
+# A payment behind an accepted append takes the receive of this append with it.
+[later-units-end-the-receive-of-an-append]
+area: registrar program
+case: REQ-142 units-of-an-append-come-first
+check: cargo test --locked -p rgb-names-registrar --test paid_seller -- --nocapture --exact units_with_a_payment_for_a_renewal_in_their_history
+file: crates/rgb-names-registrar/src/seller.rs
+-                let name = &other.offer().label;
+-                return Err(SellerError::NextBlock(format!("the append for {name} needs its block first")));
++                continue;
+
+# The program takes an append with units that its wallet can no longer take.
+[append-for-a-closed-receive]
+area: registrar program
+case: REQ-142 closed-receive-takes-no-append
+check: cargo test --locked -p rgb-names-registrar --test paid_seller -- --nocapture --exact units_with_a_payment_for_a_renewal_in_their_history
+file: crates/rgb-names-registrar/src/paid_append.rs
+-        if deal.asset().is_some() && !self.is_open(deal).map_err(later)? {
++        if deal.asset().is_some() && deal.entry.receive.is_none() {
+
+# The payer can make its append larger behind the signatures of the log.
+[input-hides-a-script]
+area: registrar program
+case: REQ-142 bad-append-refused
+check: cargo test --locked -p rgb-names-registrar --test paid_seller -- --nocapture --exact an_append_that_the_program_refuses
+file: crates/rgb-names-registrar/src/paid_append.rs
+-        if !own.into_iter().eq(without_script) {
++        if own.len() != without_script.len() {
+
+# The fee of an append does not pay for all that a node counts.
+[signature-operations-cost-nothing]
+area: registrar program
+case: REQ-142 bad-append-refused
+check: cargo test --locked -p rgb-names-registrar --test paid_seller -- --nocapture --exact an_append_that_the_program_refuses
+file: crates/rgb-names-registrar/src/keys.rs
+-    get_virtual_tx_size(signed.weight().to_wu() as i64, operations as i64) as u64
++    get_virtual_tx_size(signed.weight().to_wu() as i64, operations.min(0) as i64) as u64
+
+# The program accepts an append that no node takes.
+[append-against-the-rules-of-the-node]
+area: registrar program
+case: REQ-142 bad-append-refused
+check: cargo test --locked -p rgb-names-registrar --test paid_seller -- --nocapture --exact an_append_that_the_program_refuses
+file: crates/rgb-names-registrar/src/paid_append.rs
+-            Some(reason) if !reason.starts_with(UNSIGNED) => return Err(No::Transaction(reason).into()),
++            Some(reason) if reason == UNSIGNED => return Err(No::Transaction(reason).into()),
+
+# An append waits although another transaction of its payer has one of its coins.
+[rival-of-a-payment-is-no-reason]
+area: registrar program
+case: REQ-142 lost-coin-of-the-payer-gives-way
+check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact a_coin_of_the_payer_is_gone
+file: crates/rgb-names-registrar/src/writer.rs
+-            if is_spent || node.spender(&coin)?.is_some_and(|other| other != tx) {
++            if is_spent {
+
+# The registrar names a fee rate, and the wallet pays it whatever it is.
+[registrar-chooses-any-fee-rate]
+area: renewal
+case: REQ-143 fee-rate-has-a-limit
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact buy::tests::a_registrar_cannot_ask_for_every_fee_rate
+file: crates/rgb-names-wallet/src/buy.rs
+-    least <= own.unwrap_or_else(|| (2 * whole(estimate)).clamp(SMALL_RATE, MAX_ESTIMATE))
++    least <= own.unwrap_or(MAX_ESTIMATE)
+
+# The wallet keeps a late yes before it ends the order that waits. A stop in between pays for the name twice.
+[late-yes-comes-before-the-end-of-the-next-order]
+area: renewal
+case: REQ-143 stop-while-a-late-append-counts
+check: cargo test --locked -p rgb-names-registrar --test renewal -- --nocapture --exact a_stop_while_a_late_append_counts
+file: crates/rgb-names-wallet/src/paid_append.rs
+-        self.end_waiting(&order.name, txid, news)?;
+-        self.change_order(number, |order| {
+-            (order.payment, order.moved, order.answer) = (Some(found), others, Some(Answer::Yes));
+-        })?;
++        self.change_order(number, |order| {
++            (order.payment, order.moved, order.answer) = (Some(found), others, Some(Answer::Yes));
++        })?;
++        self.end_waiting(&order.name, txid, news)?;
+
+# The registrar shows a paid line to no nameserver, and the wallet only waits.
+[line-of-a-payment-stays-hidden]
+area: renewal
+case: REQ-143 wallet-shows-a-line-that-nobody-shows
+check: cargo test --locked -p rgb-names-registrar --test renewal -- --nocapture --exact an_append_that_no_nameserver_shows
+file: crates/rgb-names-wallet/src/buy.rs
+-                self.show_append(&names, payment)?;
++                let _ = payment;
+
+# A restored wallet says that a renewal cost nothing that the lost one has paid.
+[restored-order-hides-its-payment]
+area: renewal
+case: REQ-143 restored-order-with-an-old-payment
+check: cargo test --locked -p rgb-names-registrar --test renewal_ends -- --nocapture --exact a_restored_order_does_not_say_that_nothing_was_paid
+file: crates/rgb-names-wallet/src/paid_append.rs
+-            let end = if order.old { End::OldOrder } else { End::Free(payment.txid) };
++            let end = End::Free(payment.txid);
+
+# A nameserver shows an append for ever whose payer took the money back, and the wallet waits for it.
+[dead-append-hides-the-log-coin]
+area: renewal
+case: REQ-143 append-without-a-place-stops-no-payment
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact buy::tests::an_append_without_a_place_stops_no_payment
+file: crates/rgb-names-wallet/src/paid_append.rs
+-        if let Some(at) = log.txs().iter().position(|tx| tx.spends(coin)) {
+-            log.cut(at);
+-        }
+
+# The line that took the log coin is lost, and the wallet waits for the next one.
+[moved-payment-never-comes-back]
+area: renewal
+case: REQ-143 moved-payment-is-good-again
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact buy::tests::a_payment_is_good_again_on_its_old_log_coin
+file: crates/rgb-names-wallet/src/paid_append.rs
+-            return self.hand_in(number, order, now, news);
++            return wait(news, Wait::NextCoin { until });
+
+# A sale whose first coin never gets a block keeps every payer of a renewal waiting.
+[sale-without-a-first-coin-comes-first]
+area: registrar program
+case: REQ-142 sale-that-cannot-go-on-stops-no-payer
+check: cargo test --locked -p rgb-names-registrar --test paid_seller -- --nocapture --exact a_sale_that_cannot_go_on_stops_no_payer
+file: crates/rgb-names-registrar/src/paid_append.rs
+-            if self.next(&deal, status)? == Next::Append {
++            if self.facts(&deal, status).next() == Next::Append {
+
+# The program makes a link beside an append that its payer can bring back.
+[link-beside-an-append-that-can-come-back]
+area: link
+case: REQ-142 link-waits-for-an-append-that-can-come-back
+check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact a_link_waits_for_an_append_that_can_come_back
+file: crates/rgb-names-registrar/src/network.rs
+-            if self.has_its_coins(built)? {
++            if !self.has_its_coins(built)? {
+
+# The program sends a link that was made before the payment came.
+[link-sent-beside-an-append-that-can-come-back]
+area: link
+case: REQ-142 link-waits-for-an-append-that-can-come-back
+check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact a_link_waits_for_an_append_that_can_come_back
+file: crates/rgb-names-registrar/src/offline.rs
+-            self.network.log(next)?;
+-            self.check_payments(&view, at_once)?;
++            self.network.log(next)?;
+
+# Two daily keys are lost, and the program waits for a payment that nobody can end.
+[person-waits-for-a-payment]
+area: link
+case: REQ-142 person-does-not-wait-with-a-link
+check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact a_link_waits_for_an_append_that_can_come_back
+file: crates/rgb-names-registrar/src/offline.rs
+-            Some(paid) if !at_once => Err(OfflineError::Paid(paid)),
++            Some(paid) if at_once || !at_once => Err(OfflineError::Paid(paid)),
+
+# Another payer fills the line of the network for a moment, and the offer of the next payer is over.
+[full-line-ends-an-offer]
+area: registrar program
+case: REQ-142 full-line-of-the-network-waits
+check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact a_full_line_of_another_payer_ends_nothing
+file: crates/rgb-names-registrar/src/writer.rs
+-            if node::refusal(node, built.tx())?.is_some_and(|reason| reason != LONG_LINE) {
++            if node::refusal(node, built.tx())?.is_some_and(|_| !LONG_LINE.is_empty()) {
+
+# The program looks for the payment of an offer that is over at each block, for ever.
+[void-offer-is-looked-up-for-ever]
+area: registrar program
+case: REQ-142 void-offer-costs-nothing-more
+check: cargo test --locked -p rgb-names-registrar --test paid_seller -- --nocapture --exact an_append_that_gives_way
+file: crates/rgb-names-registrar/src/seller.rs
+-            return is_deep(*height);
++            return is_deep(*height) && false;

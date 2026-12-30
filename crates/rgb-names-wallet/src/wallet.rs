@@ -417,7 +417,8 @@ pub(crate) fn new_folder(folder: &Path, network: BitcoinNetwork, mnemonic: &str)
 
 /// True if the transaction is in the mempool of the source.
 pub(crate) fn is_waiting(source: &dyn Source, tx: &Transaction) -> Result<bool, SourceError> {
-    let Some(input) = tx.input.first() else {
+    // the first input of an append is the log coin, and the history of its address is long
+    let Some(input) = tx.input.last() else {
         return Ok(false);
     };
     Ok(source.spender(&input.previous_output)? == Some(tx.compute_txid()))

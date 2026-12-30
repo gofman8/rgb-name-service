@@ -1,14 +1,13 @@
 //! Names that change hands with their payment in one transaction, with the real programs. The registrar writes the entry
 //! first, the wallet pays behind the final entry, and the registrar signs last.
 use std::fs;
-use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
-use bitcoin::{Script, Transaction, Txid};
+use bitcoin::{Script, Transaction};
 use rgb_names::token::details;
 use rgb_names_check::{equal, holds};
-use rgb_names_e2e::shop_wallets::trade;
+use rgb_names_e2e::shop_wallets::{accepted, order_file, stage, trade};
 use rgb_names_e2e::stack::wait;
 use rgb_names_e2e::test_service::Buyer;
 use rgb_names_e2e::test_service::world::BITCOIN;
@@ -59,12 +58,6 @@ fn deal(shop: &TestShop, name: &str) -> std::sync::Arc<Deal> {
 /// The satoshis that a transaction sends to this script.
 fn received(tx: &Transaction, script: &Script) -> u64 {
     tx.output.iter().filter(|output| *output.script_pubkey == *script).map(|output| output.value.to_sat()).sum()
-}
-
-/// The payment that the registrar has accepted.
-fn accepted(output: &str) -> Txid {
-    let (_, id) = output.split_once("accepted the payment ").unwrap_or_else(|| panic!("no yes: {output}"));
-    id.lines().next().unwrap_or_default().parse().expect("an ID")
 }
 
 /// The wallet orders a name, and the entry becomes final.
@@ -201,21 +194,6 @@ fn without_an_answer(shop: &mut TestShop, wallet: &Buyer, asset: &str) {
     holds("RUN-16", "sent-without-an-answer", is_good, fact);
     shop.start();
     shop.settle();
-}
-
-/// The file of the newest order for a name.
-fn order_file(wallet: &Buyer, name: &str) -> Option<PathBuf> {
-    let files = fs::read_dir(wallet.folder.join("orders")).into_iter().flatten().flatten().map(|file| file.path());
-    let ending = format!("-{name}.json");
-    files.filter(|path| path.to_string_lossy().ends_with(&ending)).max()
-}
-
-/// The last thing that the file of the order has.
-fn stage(wallet: &Buyer, name: &str) -> &'static str {
-    let Some(file) = order_file(wallet, name) else { return "nothing" };
-    let order: Value = serde_json::from_slice(&fs::read(file).expect("a file")).expect("a whole file");
-    let fields = ["end", "answer", "payment", "offer", "question"];
-    fields.into_iter().find(|field| !order[*field].is_null()).unwrap_or("order")
 }
 
 /// Purchases in one currency, whose wallet is killed at random moments, and the registrar too.

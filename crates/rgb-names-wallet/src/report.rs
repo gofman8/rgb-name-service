@@ -39,14 +39,18 @@ pub enum Deed {
     Import { asset_id: String, end: u32 },
     /// The wallet made a token for a name that it orders.
     Token { asset_id: String },
-    /// The wallet keeps a signed offer.
-    Offer { amount: u64, currency: String, end: u32, pay_until: u32 },
+    /// The wallet keeps a signed offer. A renewal in its append pays at least this fee rate, in satoshis for a virtual byte.
+    Offer { amount: u64, currency: String, end: u32, pay_until: u32, fee_rate: Option<u64> },
     /// The registrar took the payment.
     Accepted(Txid),
     /// The registrar refused the payment, so its money is free again.
     Refused { txid: Txid, why: Reason },
     /// The registrar gave no clear answer in time, so the money of the payment is free again.
     Silence { txid: Txid, until: u32 },
+    /// Another line took the log coin of a payment inside an append.
+    Moved(Txid),
+    /// The log does not have a payment inside an append, and the wallet does not wait for it any more.
+    Over { txid: Txid, why: String },
     /// The entry has the confirmation depth.
     Works { asset_id: String, end: u32 },
     /// The next append has the entry too.
@@ -88,6 +92,8 @@ pub enum Wait {
     NoLog(String),
     /// The payment has no confirmation.
     Payment(Txid),
+    /// The transaction that takes a payment back has no confirmation yet.
+    Back(Txid),
     /// The registrar program gave no clear answer.
     Registrar(NoAnswer),
     /// The same order can be good later.
@@ -111,6 +117,18 @@ pub enum Wait {
     Young {
         until: u32,
     },
+    /// Another line took the log coin of a payment inside an append, and no nameserver shows it yet.
+    NextCoin {
+        until: u32,
+    },
+    /// The network has the append with the payment, and no nameserver shows it yet.
+    Unshown(Txid),
+    /// Another transaction spent the log coin or another coin of a payment inside an append.
+    Overtaken(Txid),
+    /// The wallet takes back a payment inside an append that the log does not have.
+    TakesBack(Txid),
+    /// The payment of an earlier order for the name can still count.
+    Earlier(Txid),
     /// The transaction with the payment and the token does not have the confirmation depth yet.
     Exchange(Txid),
     /// The seller of a name has not signed the payment yet.
@@ -220,6 +238,8 @@ impl News {
                 | Wait::Later(_)
                 | Wait::Entry { .. }
                 | Wait::Written { .. }
+                | Wait::NextCoin { .. }
+                | Wait::Unshown(_)
                 | Wait::Seller { .. }
                 | Wait::Broken { .. }
                 | Wait::WrongAppend { .. }
@@ -262,6 +282,9 @@ pub enum End {
         price: u64,
         most: u64,
     },
+    /// The registrar wants this fee rate or a higher one for the renewal. The user set a lower one, or no estimate can
+    /// be so high.
+    FeeRate(u64),
     Offer(OfferFault),
     /// The registrar named the invoice of an earlier offer again.
     UsedInvoice,
@@ -277,6 +300,8 @@ pub enum End {
     OldPayment(Txid),
     /// The user gave the order up.
     GivenUp,
+    /// The payment of an earlier order for the name counts after all.
+    Earlier(Txid),
     /// The lost wallet may have carried out the order of the backup file.
     OldOrder,
     /// Nobody paid the invoice for the token in time.
@@ -339,11 +364,12 @@ impl fmt::Display for Deed {
                 write!(f, "the wallet has the token {asset_id} of the name again, whose term ends at height {end}")
             }
             Deed::Token { asset_id } => write!(f, "made the token {asset_id} for the name"),
-            Deed::Offer { amount, currency, end, pay_until } => write!(
-                f,
-                "the registrar offers the name up to height {end} for {amount} {}, to pay before block {pay_until}",
-                unit(currency)
-            ),
+            Deed::Offer { amount, currency, end, pay_until, fee_rate } => {
+                let unit = unit(currency);
+                write!(f, "the registrar offers the name up to height {end} for {amount} {unit}")?;
+                write!(f, ", to pay before block {pay_until}")?;
+                fee_rate.iter().try_for_each(|least| write!(f, " with a fee rate of {least} sat/vB or more"))
+            }
             Deed::Accepted(txid) => write!(f, "the registrar accepted the payment {txid}"),
             Deed::Refused { txid, why } => {
                 write!(f, "the registrar refused the payment {txid}: {why}. The wallet can spend its money again")
@@ -353,6 +379,11 @@ impl fmt::Display for Deed {
                 "no answer to the payment {txid} came before the last payment block {until}. The wallet can spend its \
                  money again"
             ),
+            Deed::Moved(txid) => write!(
+                f,
+                "another line went into the log first, so the wallet builds the payment {txid} again on the next log coin"
+            ),
+            Deed::Over { txid, why } => write!(f, "the payment {txid} is over: {why}. The wallet takes its money back"),
             Deed::Works { asset_id, end } => {
                 write!(f, "the name works until height {end}, and the wallet holds its token {asset_id}")
             }
@@ -420,6 +451,7 @@ impl fmt::Display for Wait {
             Wait::Log(says) => write!(f, "the log says {says} for this name"),
             Wait::NoLog(why) => f.write_str(why),
             Wait::Payment(txid) => write!(f, "the payment {txid} has no confirmation"),
+            Wait::Back(txid) => write!(f, "the transaction {txid} that takes a payment back has no confirmation"),
             Wait::Registrar(why) => write!(f, "{why}"),
             Wait::Later(why) => write!(f, "the registrar does not sell the name now: {why}"),
             Wait::Answer { until, why } => {
@@ -436,6 +468,32 @@ impl fmt::Display for Wait {
                 "the money of the payment moved a short time ago, and the registrar takes it when it has more \
                  confirmations, up to block {until}"
             ),
+            Wait::NextCoin { until } => write!(
+                f,
+                "another line went into the log first. The wallet builds the payment again when a nameserver shows this \
+                 line, or hands the same one in when the network loses it, up to block {until}"
+            ),
+            Wait::Unshown(txid) => write!(
+                f,
+                "the network has the append {txid} with the payment and the entry, and no nameserver shows it yet. The \
+                 wallet gives it to them"
+            ),
+            Wait::Overtaken(txid) => write!(
+                f,
+                "another transaction spent a coin of the payment {txid}, so this payment does not count. The order ends \
+                 when that transaction has the confirmation depth"
+            ),
+            Wait::TakesBack(txid) => write!(
+                f,
+                "the log does not have the payment {txid}, so the wallet takes its money back. Until this has a block the \
+                 registrar can still use it, and then the renewal counts"
+            ),
+            Wait::Earlier(txid) => {
+                write!(
+                    f,
+                    "an earlier payment {txid} for this name can still count, so the wallet waits until it cannot"
+                )
+            }
             Wait::Exchange(txid) => write!(
                 f,
                 "the transaction {txid} with the payment and the token does not have the confirmation depth yet"
@@ -550,6 +608,9 @@ impl fmt::Display for End {
             End::Registrar(why) => write!(f, "the registrar refuses the order: {why}"),
             End::NoCurrency(currency) => write!(f, "the registrar does not sell the name for {currency}"),
             End::Price { price, most } => write!(f, "the price is {price}, which is above your limit of {most}"),
+            End::FeeRate(least) => {
+                write!(f, "the registrar takes the renewal only at a fee rate of {least} sat/vB or more, so set it")
+            }
             End::Offer(fault) => write!(f, "the wallet does not pay the offer: {fault}"),
             End::UsedInvoice => {
                 f.write_str("the wallet does not pay the offer: its invoice stands in an earlier offer too")
@@ -572,6 +633,7 @@ impl fmt::Display for End {
                  version of the same payment, so ask the recipient before you pay again"
             ),
             End::GivenUp => f.write_str("you gave the order up"),
+            End::Earlier(txid) => write!(f, "the network has the payment {txid} of an earlier order for this name"),
             End::OldOrder => f.write_str(
                 "the lost wallet may have paid this order after the backup: look at the state of the name before you \
                  order again",

@@ -172,6 +172,17 @@ impl Rgb {
         }))
     }
 
+    /// The state of the send with this transaction to the invoice with this recipient ID.
+    pub(super) fn status_of(&self, recipient_id: &str, txid: &Txid) -> Result<Option<TransferStatus>, Error> {
+        let (all, txid) = (self.wallet.list_transfers(AssetFilter::AnyOrNone, TransferScope::All)?, txid.to_string());
+        let mut sent = all.into_iter().filter(|transfer| {
+            transfer.kind == TransferKind::Send
+                && transfer.recipient_id.as_deref() == Some(recipient_id)
+                && transfer.txid.as_ref() == Some(&txid)
+        });
+        Ok(sent.next().map(|transfer| transfer.status))
+    }
+
     /// The transaction and the transfer file of a payment behind [`Rgb::end_payment`].
     pub fn payment_files(&self, asset_id: &str, sent: &Sent) -> Result<Payment, WalletError> {
         let (Some(txid), Some(psbt)) = (sent.txid, &sent.psbt) else { return Err(WalletError::Psbt) };

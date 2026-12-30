@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 
 use bitcoin::absolute::LockTime;
 use bitcoin::secp256k1::schnorr::Signature;
+use bitcoin::transaction::Version;
 use bitcoin::{Amount, OutPoint, Transaction, TxOut};
 use rgb_names::audit_log::file::{self, FileError, MAX_FILE};
-use rgb_names::audit_log::writer::{Step, WriteError, write};
-use rgb_names::audit_log::{Log, LogKeys, NO_LINE, Tx, read_entry, reader_depth};
+use rgb_names::audit_log::writer::{SEQUENCE, Step, WriteError, append_bundle, write};
+use rgb_names::audit_log::{Line, Log, LogKeys, NO_LINE, Tx, read_entry, reader_depth};
 use rgb_names::clock::now;
 use rgb_names::spec::RULE_SET;
 use rgb_names_chain::{Chain, ChainAt, Core, SourceError, at_newest_block};
@@ -18,8 +19,8 @@ use rgbstd::containers::WitnessBundle;
 use rgbstd::{ChainNet, ContractId};
 
 use crate::effect::{self, NoEffect};
-use crate::journal::{Built, Entry};
-use crate::keys::{KeyError, OwnKey, Way, signed_size};
+use crate::journal::{Built, Entry, holds_payment};
+use crate::keys::{KeyError, OwnKey, signed_size};
 use crate::lines::{LineError, is_allowed, needs_a_person, use_up};
 use crate::node;
 use crate::record::{RecordError, Records};
@@ -30,6 +31,9 @@ pub const SIGNED: &str = "signed";
 
 /// The refusal of a signer that has signed nothing for this line. The writer knows it by its text.
 pub const NOT_ALLOWED: &str = "only a person can allow this line on the computer of this signer";
+
+/// The file of the log shows less than the transaction does.
+const HIDES: &str = "it commits to more than the operation that the file shows";
 
 /// Why the program does not start.
 #[derive(Debug, thiserror::Error)]
@@ -81,10 +85,16 @@ pub enum Refusal {
     Permission(#[from] LineError),
     #[error("the input {0} is no output at the log address with a block")]
     Input(usize),
+    #[error("the coin of the payer at the input {0} has no block at the node of this signer")]
+    PayerCoin(usize),
     #[error("the input {0} spends the same coin as another one")]
     SameCoin(usize),
     #[error("the outputs hold more than the inputs")]
     MoreThanInputs,
+    #[error("only a renewal can have its payment in the append")]
+    NoRenewal,
+    #[error("the payment is not the only thing beside the append: {0}")]
+    Payment(&'static str),
     #[error("the waiting appends would pay more than {0} sat/vB")]
     FeeRate(u64),
     #[error("the lock time {lock} is above the newest block {tip} of this signer")]
@@ -106,7 +116,11 @@ impl Refusal {
     pub fn is_later(&self) -> bool {
         matches!(
             self,
-            Refusal::Behind { .. } | Refusal::OldTip | Refusal::Source(_) | Refusal::Read(ReadError::Source(_))
+            Refusal::Behind { .. }
+                | Refusal::OldTip
+                | Refusal::PayerCoin(_)
+                | Refusal::Source(_)
+                | Refusal::Read(ReadError::Source(_))
         )
     }
 }
@@ -202,10 +216,11 @@ impl Signer {
         asked.lock = lock.to_consensus_u32();
         // check 5
         let versions = self.signed.get(&coin).map(Vec::as_slice).unwrap_or_default();
-        if let Some(same) = versions.iter().find(|version| version.tx() == tx) {
-            return Ok(self.key.sign(&self.keys, tx, &same.spent, Way::Daily)?);
+        if let Some(same) = versions.iter().find(|version| version.id() == tx.compute_txid()) {
+            return Ok(self.key.sign(&self.keys, tx, &same.spent, same.way())?);
         }
-        let last = versions.last();
+        // an append with its payment gives way, because its line and its payment end together
+        let last = versions.iter().rfind(|version| !version.holds_payment());
         let is_lower = |last: &Built| value(tx) < last.value() && with_value(last.tx(), value(tx)) == *tx;
         if last.is_some_and(|last| !is_lower(last)) {
             return Err(Refusal::SignedAnother);
@@ -245,6 +260,9 @@ impl Signer {
         if *log.address() != address {
             return Err(Refusal::OtherKeys);
         }
+        if holds_payment(tx) {
+            return check_own_part(log, asked);
+        }
         let coins: Vec<_> = tx.input.iter().map(|input| input.previous_output).collect();
         let output = TxOut { value: value(tx), script_pubkey: address };
         let own = write(log, &[Step::Append(&asked.entries)], &coins, output, tx.lock_time);
@@ -272,7 +290,11 @@ impl Signer {
                 self.spent(&asked.new.tx, coin)?
             }
         };
-        self.check_fee(&asked.new.tx, coin, &spent)?;
+        if holds_payment(&asked.new.tx) {
+            self.check_payment(&asked.new.tx, &spent)?;
+        } else {
+            self.check_fee(&asked.new.tx, coin, &spent)?;
+        }
         Ok(spent)
     }
 
@@ -287,12 +309,15 @@ impl Signer {
             return Err(Refusal::NotTheEnd);
         }
         let [entry] = &asked.entries[..] else { return Err(Refusal::OneLine) };
-        if *entry == NO_LINE {
+        if *entry == NO_LINE && !holds_payment(&asked.new.tx) {
             return Ok(());
         }
         let lines = read_entry(entry).ok_or(Refusal::OneLine)?;
         let [line] = &lines[..] else { return Err(Refusal::OneLine) };
         effect::check(&names, line, asked.lock)?;
+        if holds_payment(&asked.new.tx) && !matches!(line, Line::Renewal { .. }) {
+            return Err(Refusal::NoRenewal);
+        }
         if needs_a_person(line) && !is_allowed(&self.folder, entry)? {
             return Err(Refusal::NotAllowed);
         }
@@ -300,7 +325,7 @@ impl Signer {
     }
 
     /// The outputs that the inputs spend. Check 8: each one behind the log coin is at the log address in the chain, and
-    /// no two inputs spend the same one.
+    /// no two inputs spend the same one. The coins of a payer are at other addresses.
     fn spent(&self, tx: &Transaction, coin: OutPoint) -> Result<Vec<TxOut>, Refusal> {
         let address = self.keys.log_address();
         let inputs: Vec<_> = tx.input.iter().map(|input| input.previous_output).collect();
@@ -309,9 +334,14 @@ impl Signer {
             return Err(Refusal::SameCoin(n));
         }
         let output = |(n, input): (usize, &OutPoint)| {
-            let found = node::coin(&self.node, *input, *input == coin)?;
-            let found = found.filter(|found| found.output.script_pubkey == address);
-            found.map(|found| found.output).ok_or(Refusal::Input(n))
+            let found = node::coin(&self.node, *input, *input == coin)?.map(|found| found.output);
+            let is_of_log = |output: &TxOut| output.script_pubkey == address;
+            if *input == coin || !holds_payment(tx) {
+                return found.filter(is_of_log).ok_or(Refusal::Input(n));
+            }
+            // the node of this signer can have fewer blocks than the one of the registrar
+            let found = found.ok_or(Refusal::PayerCoin(n))?;
+            if is_of_log(&found) { Err(Refusal::Payment("a further input spends money of the log")) } else { Ok(found) }
         };
         inputs.iter().enumerate().map(output).collect()
     }
@@ -324,6 +354,15 @@ impl Signer {
         let size = signed_size(tx, spent, &self.keys.link_address());
         let is_above = line.pays_above(size, fee, self.highest_rate);
         if is_above { Err(Refusal::FeeRate(self.highest_rate)) } else { Ok(()) }
+    }
+
+    /// Check 9 for an append with its payment: the payer pays the whole fee.
+    fn check_payment(&self, tx: &Transaction, spent: &[TxOut]) -> Result<(), Refusal> {
+        if sum(spent).zip(sum(&tx.output)).is_none_or(|(inputs, outputs)| inputs < outputs) {
+            return Err(Refusal::MoreThanInputs);
+        }
+        let is_whole = spent.first().is_some_and(|last| value(tx) >= last.value);
+        if is_whole { Ok(()) } else { Err(Refusal::Payment("the next log coin holds less than the last one")) }
     }
 
     /// Writes the append into the record and signs it. A permission is used up before, so that a stop never leaves one
@@ -339,7 +378,7 @@ impl Signer {
             Built { genesis, witness: asked.new.clone(), spent, origin: None, height: asked.lock, behind: None };
         let record = serde_json::to_vec(&Entry::Operation(built.form()?)).map_err(|_| Refusal::Form)?;
         self.record.add(&record)?;
-        let signatures = self.key.sign(&self.keys, built.tx(), &built.spent, Way::Daily)?;
+        let signatures = self.key.sign(&self.keys, built.tx(), &built.spent, built.way())?;
         self.signed.entry(built.first_input()).or_default().push(built);
         Ok(signatures)
     }
@@ -355,6 +394,25 @@ impl Signer {
     }
 }
 
+/// Check 3 for an append that a payer built: the operation, the version and input 0 are those that this signer makes
+/// itself. An append that counts pays the log address with output 1.
+fn check_own_part(log: &Log, asked: &Asked) -> Result<(), Refusal> {
+    let tx = &asked.new.tx;
+    let [entry] = &asked.entries[..] else { return Err(Refusal::OneLine) };
+    let own = append_bundle(log, entry).map_err(|e| Refusal::OtherTransaction(e.to_string()))?;
+    if own != asked.new.bundle {
+        return Err(Refusal::OtherTransaction(HIDES.into()));
+    }
+    if tx.version != Version::TWO || tx.input.first().is_none_or(|input| input.sequence != SEQUENCE) {
+        return Err(Refusal::Payment("the version or the sequence of input 0 is another one"));
+    }
+    // no signature holds such a script, so the payer could give the signed transaction another ID
+    if tx.input.iter().any(|input| !input.script_sig.is_empty()) {
+        return Err(Refusal::Payment("an input has a script outside of its witness"));
+    }
+    Ok(())
+}
+
 /// The first part in which the transactions differ.
 fn difference(own: &Transaction, tx: &Transaction) -> &'static str {
     if own.output.len() != tx.output.len() {
@@ -362,7 +420,7 @@ fn difference(own: &Transaction, tx: &Transaction) -> &'static str {
     } else if own.output.get(1) != tx.output.get(1) {
         "output 1 pays another address than the log address"
     } else if own.output != tx.output {
-        "it commits to more than the operation that the file shows"
+        HIDES
     } else if own.input != tx.input {
         "an input has another sequence, a script or a witness"
     } else {
@@ -379,6 +437,7 @@ mod tests {
         assert!(Refusal::from(SourceError::TimeOut).is_later());
         assert!(Refusal::from(ReadError::from(SourceError::NewBlocks)).is_later());
         assert!(Refusal::Behind { lock: 2, tip: 1 }.is_later() && Refusal::OldTip.is_later());
+        assert!(Refusal::PayerCoin(1).is_later() && !Refusal::Input(1).is_later());
         assert!(!Refusal::from(ReadError::NoRoot).is_later() && !Refusal::NotTheEnd.is_later());
     }
 }

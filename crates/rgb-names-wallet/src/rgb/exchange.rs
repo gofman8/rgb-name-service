@@ -7,7 +7,7 @@ use bitcoin::secp256k1::Secp256k1;
 use bitcoin::{Amount, OutPoint, Psbt, ScriptBuf, Transaction, TxOut, Txid, Witness};
 use rgb_lib::bdk_wallet::SignOptions;
 use rgb_lib::bdk_wallet::miniscript::psbt::PsbtExt;
-use rgb_lib::wallet::rust_only::Exchange;
+use rgb_lib::wallet::rust_only::{Exchange, Given};
 use rgb_lib::wallet::{AssetFilter, Invoice, Recipient, RgbWalletOpsOffline, TransferKind, TransferScope, WitnessData};
 use rgb_lib::{Assignment, Error, ReceiveAmountPolicy, TransferStatus};
 use rgb_names::audit_log::Id;
@@ -21,10 +21,12 @@ use crate::error::WalletError;
 use crate::transactions::{ASSET_VALUE, Coin};
 
 /// The least satoshis of the change in bitcoin.
-const LEAST_CHANGE: u64 = 1_000;
+pub(super) const LEAST_CHANGE: u64 = 1_000;
 /// The virtual size of an exchange with one input of units, and of each more coin of bitcoin.
 const EXCHANGE_SIZE: u64 = 400;
 const COIN_SIZE: u64 = 58;
+/// The weight of the witness with one signature for a taproot key: the number of its items, a length, and the signature.
+const KEY_WITNESS: u64 = 66;
 
 /// What the buyer pays. The output to the seller also has the satoshis of the token coin.
 #[derive(Clone, Copy, Debug)]
@@ -50,7 +52,7 @@ pub struct ExchangeOrder<'a> {
     pub fee_rate: u64,
 }
 
-fn recipient(invoice: &str, satoshis: u64, assignment: Assignment) -> Result<Recipient, Error> {
+pub(super) fn recipient(invoice: &str, satoshis: u64, assignment: Assignment) -> Result<Recipient, Error> {
     let to = Invoice::new(invoice.to_owned())?.invoice_data();
     Ok(Recipient {
         recipient_id: to.recipient_id,
@@ -64,7 +66,7 @@ fn recipient(invoice: &str, satoshis: u64, assignment: Assignment) -> Result<Rec
 }
 
 /// The signatures of a PSBT cover every amount, so an output that somebody else names is good enough.
-fn options() -> Option<SignOptions> {
+pub(super) fn options() -> Option<SignOptions> {
     Some(SignOptions { trust_witness_utxo: true, ..SignOptions::default() })
 }
 
@@ -75,7 +77,7 @@ pub(crate) fn costs(fee_rate: u64) -> u64 {
 }
 
 /// The largest coins that pay this amount, and what is left of them.
-fn coins_for(amount: u64, from: &[Coin], fee_rate: u64) -> Result<(Vec<&Coin>, u64), Error> {
+pub(super) fn coins_for(amount: u64, from: &[Coin], fee_rate: u64) -> Result<(Vec<&Coin>, u64), Error> {
     let mut all: Vec<_> = from.iter().collect();
     all.sort_by_key(|coin| std::cmp::Reverse(coin.output.value));
     let (mut needed, mut sum, mut taken) = (amount, 0u64, vec![]);
@@ -166,9 +168,10 @@ impl Rgb {
             outputs.push(pay(rest, own.assume_checked().script_pubkey()));
         }
         let part = Exchange {
-            asset_id: token.to_owned(),
+            given: Given::Asset(token.to_owned()),
             outpoint: coin.outpoint,
             output: coin.output.clone(),
+            witness_weight: KEY_WITNESS,
             inputs: coins.iter().map(|coin| coin.outpoint).collect(),
             outputs,
         };
@@ -223,6 +226,26 @@ impl Rgb {
         std::fs::read(file).map_err(|_| WalletError::TransferFile)
     }
 
+    /// The network has the transaction of a send with every signature, so the units leave, also if the wallet has ended
+    /// the send before. The same call again changes nothing.
+    pub fn complete_send(&mut self, tx: &Transaction, invoice: &str) -> Result<(), WalletError> {
+        let to = Invoice::new(invoice.to_owned())?.invoice_data().recipient_id;
+        match self.status_of(&to, &tx.compute_txid())? {
+            Some(TransferStatus::WaitingCounterparty) => {
+                self.wallet.complete_signed_tx(tx)?;
+                self.accepted(&to)?;
+            }
+            Some(TransferStatus::Failed) => {
+                self.wallet.complete_signed_tx(tx)?;
+                // rgb-lib takes a send up again if the last sync has found its transaction
+                self.sync_assets()?;
+                self.follow()?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// The buyer has the transaction with the signature of the seller, and takes the token. `invoices` are the ones that
     /// the exchange pays, the own one for the token too. The same call again takes up one that was stopped. Gives the
     /// state of the receive with this number.
@@ -233,14 +256,8 @@ impl Rgb {
         invoices: &[&str],
         receive: i32,
     ) -> Result<Option<TransferStatus>, WalletError> {
-        let online = self.online()?;
         for invoice in invoices {
-            let to = Invoice::new((*invoice).to_owned())?.invoice_data().recipient_id;
-            let is_waiting = |sent: Sent| sent.status == TransferStatus::WaitingCounterparty;
-            if self.payment_to(&to)?.is_some_and(is_waiting) {
-                self.wallet.complete_signed_tx(tx)?;
-                self.wallet.provide_out_of_band_ack(online, to)?;
-            }
+            self.complete_send(tx, invoice)?;
         }
         if self.status(receive)? != Some(TransferStatus::WaitingCounterparty) {
             return Ok(self.status(receive)?);

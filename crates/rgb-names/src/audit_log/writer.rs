@@ -162,27 +162,28 @@ pub fn operation(contract: ContractId, rights: &Rights, step: &Step) -> Result<T
     builder.complete_transition().map_err(rgb)
 }
 
+/// The operations of one contract for one transaction.
+fn bundle(operations: Vec<Transition>) -> Result<TransitionBundle, WriteError> {
+    let known: Vec<_> = operations.into_iter().map(|one| KnownTransition::new(one.id(), one)).collect();
+    let inputs = known.iter().flat_map(|known| known.transition.inputs.into_iter().map(|input| (input, known.opid)));
+    let input_map = NonEmptyOrdMap::try_from_iter(inputs).map_err(rgb)?;
+    Ok(TransitionBundle { input_map, known_transitions: Confined::try_from(known).map_err(rgb)? })
+}
+
 /// The unsigned transaction of operations of one log or more, with one bundle for each log. Output 0 holds the
-/// commitment, and `output` is output 1.
+/// commitment, and `outputs` stand behind it.
 pub fn transaction(
     operations: Vec<Transition>,
     inputs: &[OutPoint],
-    output: TxOut,
+    outputs: Vec<TxOut>,
     lock: LockTime,
 ) -> Result<Vec<WitnessBundle>, WriteError> {
-    let mut contracts: BTreeMap<ContractId, Vec<KnownTransition>> = BTreeMap::new();
+    let mut contracts: BTreeMap<ContractId, Vec<Transition>> = BTreeMap::new();
     for operation in operations {
-        let known = KnownTransition::new(operation.id(), operation);
-        contracts.entry(known.transition.contract_id).or_default().push(known);
+        contracts.entry(operation.contract_id).or_default().push(operation);
     }
-    let mut bundles = BTreeMap::new();
-    for (contract, known) in contracts {
-        let inputs =
-            known.iter().flat_map(|known| known.transition.inputs.into_iter().map(|input| (input, known.opid)));
-        let input_map = NonEmptyOrdMap::try_from_iter(inputs).map_err(rgb)?;
-        let known_transitions = Confined::try_from(known).map_err(rgb)?;
-        bundles.insert(contract, TransitionBundle { input_map, known_transitions });
-    }
+    let bundles = contracts.into_iter().map(|(contract, operations)| Ok((contract, bundle(operations)?)));
+    let bundles = bundles.collect::<Result<BTreeMap<_, _>, WriteError>>()?;
     let messages = bundles.iter().map(|(id, bundle)| ((*id).into(), mpc::Message::from(bundle.bundle_id())));
     let messages = Confined::try_from_iter(messages).map_err(rgb)?;
     let source = mpc::MultiSource { min_depth: MPC_MINIMAL_DEPTH, messages, static_entropy: Some(FIXED.into()) };
@@ -194,7 +195,7 @@ pub fn transaction(
         version: Version::TWO,
         lock_time: lock,
         input: inputs.iter().map(input).collect(),
-        output: vec![commitment, output],
+        output: [vec![commitment], outputs].concat(),
     };
     let proofs = mpc::MerkleBlock::from(&tree);
     let witness = |(contract, bundle): (ContractId, TransitionBundle)| {
@@ -220,7 +221,7 @@ pub fn write(
         rights = rights.after(&operation);
         operations.push(operation);
     }
-    let witness = transaction(operations, inputs, output, lock)?.pop();
+    let witness = transaction(operations, inputs, vec![output], lock)?.pop();
     let witness = witness.ok_or_else(|| rgb("a transaction without an operation"))?;
     log.accepts(&witness)?;
     Ok(witness)
@@ -243,6 +244,45 @@ pub fn append(
     let inputs = [&[coin], refills].concat();
     let lock = LockTime::from_height(newest_block).map_err(rgb)?;
     write(log, &[Step::Append(entries)], &inputs, pays(log.address(), value), lock)
+}
+
+/// The bundle of the next append. A transaction that somebody else builds can commit to it too.
+pub fn append_bundle(log: &Log, entry: &[u8]) -> Result<TransitionBundle, WriteError> {
+    bundle(vec![operation(log.id(), &Rights::of(log), &Step::Append(&[entry.to_vec()]))?])
+}
+
+/// The next append in a transaction that somebody else built, which commits to its bundle with this proof. RGB accepts
+/// the result behind the operations of the log.
+pub fn append_in(
+    log: &Log,
+    entry: &[u8],
+    tx: Transaction,
+    proof: mpc::MerkleProof,
+) -> Result<WitnessBundle, WriteError> {
+    let anchor = Anchor::new(proof, DbcProof::Opret(OpretProof::default()));
+    let witness = WitnessBundle::with(tx, anchor, append_bundle(log, entry)?);
+    log.accepts(&witness)?;
+    Ok(witness)
+}
+
+/// The next append with a payment inside. Input 0 is the last log coin, and output 1 is the next one with the same
+/// value, because the payer pays the whole fee. Behind them stand the coins and the outputs of the payer.
+pub fn paid_append(
+    log: &Log,
+    entry: &[u8],
+    value: Amount,
+    coins: &[OutPoint],
+    outputs: &[TxOut],
+    newest_block: u32,
+) -> Result<WitnessBundle, WriteError> {
+    let coin = log.append_coin().ok_or(WriteError::NoAppendRight)?;
+    let operation = operation(log.id(), &Rights::of(log), &Step::Append(&[entry.to_vec()]))?;
+    let lock = LockTime::from_height(newest_block).map_err(rgb)?;
+    let outputs = [&[pays(log.address(), value)], outputs].concat();
+    let witness = transaction(vec![operation], &[&[coin], coins].concat(), outputs, lock)?.pop();
+    let witness = witness.ok_or_else(|| rgb("a transaction without an operation"))?;
+    log.accepts(&witness)?;
+    Ok(witness)
 }
 
 /// The link to the next log. Input 0 is the link coin. A link with the append right keeps the last append, and `coins`

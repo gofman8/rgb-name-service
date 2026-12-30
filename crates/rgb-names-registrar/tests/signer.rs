@@ -5,24 +5,12 @@ use std::fs;
 
 use bitcoin::absolute::LockTime;
 use bitcoin::{OutPoint, ScriptBuf, Sequence};
-use common::{FEE, HIGHEST, Lab, body, pays, records, run};
-use rgb_names::audit_log::{FirstCoin, Id, Line, NO_LINE};
-use rgb_names::token::token_genesis;
+use common::{FEE, HIGHEST, Lab, body, hide_one, pays, records, renewal, run};
+use rgb_names::audit_log::{FirstCoin, Line, NO_LINE};
 use rgb_names_check::{equal, holds, refused};
-use rgb_names_testkit::{NETWORK, entry, first_coin, public_key, sale};
-use rgbstd::Operation;
+use rgb_names_testkit::{entry, first_coin, public_key, sale};
 use rgbstd::containers::WitnessBundle;
 use serde_json::json;
-
-/// The token of a sale in the root of the lab.
-fn token(lab: &Lab, label: &str, first: u64) -> Id {
-    let genesis = token_genesis(&lab.logs[0].id().to_byte_array(), NETWORK, label, &first_coin(first)).unwrap();
-    genesis.contract_id().to_byte_array()
-}
-
-fn renewal(lab: &Lab, label: &str, first: u64, end: u32) -> Line {
-    Line::Renewal { label: label.into(), token: token(lab, label, first), end }
-}
 
 /// The highest end of a line in the next append.
 fn last_end(lab: &Lab) -> u32 {
@@ -119,28 +107,6 @@ fn a_person_allows_a_key_line_and_a_settings_line() {
     assert!(lab.write_line(wrong).unwrap_err().contains("outside of the bounds"));
 }
 
-/// Hides an operation in the bundle: another input belongs to an operation that the file does not show.
-fn hide_one(lab: &Lab, new: &WitnessBundle) -> WitnessBundle {
-    use amplify::ByteArray;
-    use amplify::confinement::Confined;
-    use bitcoin::Amount;
-    use rgbstd::rgbcore::commit_verify::mpc::{self, MPC_MINIMAL_DEPTH};
-    use rgbstd::rgbcore::commit_verify::{CommitId, TryCommitVerify};
-    let mut hidden = new.clone();
-    let (input, id) = hidden.bundle.input_map.iter().next().map(|(input, id)| (*input, *id)).unwrap();
-    let other = rgbstd::Opout { no: input.no + 1, ..input };
-    hidden.bundle.input_map.insert(other, id).unwrap();
-    let contract = lab.log().id();
-    let message = mpc::Message::from(hidden.bundle.bundle_id());
-    let messages = Confined::try_from_iter([(contract.into(), message)]).unwrap();
-    let source = mpc::MultiSource { min_depth: MPC_MINIMAL_DEPTH, messages, static_entropy: Some(0) };
-    let tree = mpc::MerkleTree::try_commit(&source).unwrap();
-    let commitment = ScriptBuf::new_op_return(tree.commit_id().to_byte_array());
-    hidden.tx.output[0] = bitcoin::TxOut { value: Amount::ZERO, script_pubkey: commitment };
-    hidden.anchor.mpc_proof = mpc::MerkleBlock::from(&tree).to_merkle_proof(contract.into()).unwrap();
-    hidden
-}
-
 #[test]
 fn only_the_transaction_that_the_signer_builds() {
     let mut lab = Lab::with_signers(100, 2);
@@ -159,7 +125,7 @@ fn only_the_transaction_that_the_signer_builds() {
     let elsewhere = lab.special(&entries, &[coin], pays(&link, output.value.to_sat() - FEE), lock);
     refused("REQ-88", "other-address-at-output-1-refused", lab.signed(&elsewhere), "not an append that counts");
     let third = ask(&lab, &|new| new.tx.output.push(pays(&link, 330)));
-    refused("REQ-88", "third-output-refused", third, "another number of outputs");
+    refused("REQ-88", "third-output-refused", third, "only a renewal can have its payment in the append");
     let commitment = |byte| ScriptBuf::new_op_return([byte; 32]);
     let other = ask(&lab, &|new| new.tx.output[0].script_pubkey = commitment(7));
     refused("REQ-88", "other-commitment-refused", other, "does not commit to the operations");

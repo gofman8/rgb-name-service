@@ -8,6 +8,7 @@ use bitcoin::hex::DisplayHex;
 use bitcoin::secp256k1::Secp256k1;
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid};
+use rgb_names::audit_log::writer::link;
 use rgb_names::audit_log::{Id, Leaf, Line};
 use rgb_names::spec::RULE_SET;
 use rgb_names_registrar::journal::{Built, Journal};
@@ -21,7 +22,7 @@ use rgbstd::containers::WitnessBundle;
 use rgbstd::{ContractId, Operation};
 use serde_json::json;
 
-use super::{DAILY, Lab, OneLog, VALUE, pays, run, secret_file};
+use super::{DAILY, Lab, OFFLINE, OneLog, VALUE, key_text, pays, run, secret_file};
 
 /// The confirmation depth of the logs.
 pub const DEPTH: u8 = 2;
@@ -34,6 +35,8 @@ pub struct TestSales {
     pub paid: Vec<Paid>,
     pub answers: Vec<(Id, Append)>,
     pub returned: Vec<(Id, String)>,
+    /// The offers whose payment gave way together with its append.
+    pub voided: Vec<(Id, String)>,
     /// It can write no answer.
     pub is_broken: bool,
     /// The buyers pay only for a final append.
@@ -42,7 +45,7 @@ pub struct TestSales {
 
 impl Sales for TestSales {
     fn paid(&mut self, _names: &Names) -> Result<Vec<Paid>, SalesError> {
-        let is_open = |paid: &&Paid| self.returned.iter().all(|(offer, _)| *offer != paid.offer);
+        let is_open = |paid: &&Paid| self.returned.iter().chain(&self.voided).all(|(offer, _)| *offer != paid.offer);
         Ok(self.paid.iter().filter(is_open).cloned().collect())
     }
 
@@ -59,6 +62,14 @@ impl Sales for TestSales {
         Ok(())
     }
 
+    fn void(&mut self, offer: &Id, reason: &str) -> Result<(), SalesError> {
+        if self.is_broken {
+            return Err(SalesError("the disk is full".into()));
+        }
+        self.voided.push((*offer, reason.into()));
+        Ok(())
+    }
+
     fn needs_next(&mut self, _offer: &Id) -> Result<bool, SalesError> {
         Ok(self.waits_for_final)
     }
@@ -68,7 +79,14 @@ impl TestSales {
     /// A buyer has paid for this line. Gives the digest of the offer.
     pub fn pay(&mut self, line: Line, append_until: u32) -> Id {
         let offer = hash(1_000 + self.paid.len() as u64);
-        self.paid.push(Paid { offer, line, append_until });
+        self.paid.push(Paid { offer, line, append_until, ready: None });
+        offer
+    }
+
+    /// A buyer has handed in this part of the log, whose append holds the payment for the line.
+    pub fn pay_inside(&mut self, line: Line, append_until: u32, part: Vec<u8>) -> Id {
+        let offer = self.pay(line, append_until);
+        self.paid.last_mut().unwrap().ready = Some(part);
         offer
     }
 
@@ -187,19 +205,35 @@ impl Office {
     }
 
     /// Steps until there is nothing to do now. Gives the last one.
+    #[track_caller]
     pub fn work(&self, sales: &mut TestSales) -> Step {
         let mut writer = self.writer();
-        loop {
-            let step = writer.step(sales).unwrap();
-            if !step.goes_on() {
-                return step;
-            }
-        }
+        let mut steps = (0..300).map(|_| writer.step(sales).unwrap());
+        steps.find(|step| !step.goes_on()).expect("the writer comes to rest")
     }
 
     /// Runs the real program with this command and the folder of the registrar.
     pub fn run(&self, command: &str, words: &[&str]) -> Result<String, String> {
         run(&[&[command, "--folder", self.folder.to_str().unwrap()], words].concat())
+    }
+
+    /// The programs with two offline keys show this request and sign it. Gives the files with the signatures.
+    pub fn sign_offline(&self, request: &str) -> [String; 2] {
+        [OFFLINE[0], OFFLINE[1]].map(|key| {
+            let folder = self.lab.path(&format!("offline-{key}"));
+            if !folder.exists() {
+                fs::create_dir(&folder).unwrap();
+                secret_file(&folder.join("key"), &key_text(key));
+                let settings = json!({ "network": "regtest", "root": self.lab.root(), "keyFile": "key" });
+                fs::write(folder.join("settings.json"), settings.to_string()).unwrap();
+            }
+            let show = ["offline", "--folder", folder.to_str().unwrap(), "--request", request];
+            let shown = run(&show).unwrap();
+            let id = shown.lines().find_map(|line| line.strip_prefix("The transaction is ")).unwrap();
+            let out = format!("{request}.{key}");
+            run(&[&show[..], &["--yes", id.trim_end_matches('.'), "--out", &out]].concat()).unwrap();
+            out
+        })
     }
 
     /// Both signers allow the line, and the registrar gets it.
@@ -276,6 +310,20 @@ impl Office {
         self.lab.log().keys.sign(&Secp256k1::new(), &mut tx, &[output], 0, leaf);
         self.lab.core.send(&tx).unwrap();
         tx
+    }
+
+    /// The transaction of a link to this log that takes the last log coin without the append right, so that the last
+    /// append never counts.
+    pub fn drop_newest(&self, next: &OneLog) -> Transaction {
+        let log = self.lab.log().read();
+        let coins = [log.link_coin().unwrap(), log.append_coin().unwrap()];
+        let spent = coins.map(|coin| self.lab.output(coin));
+        let value = spent.iter().map(|output| output.value).sum::<Amount>() - Amount::from_sat(2_000);
+        let mut witness = link(&log, next.id(), false, &coins[1..], next.read().address(), value).unwrap();
+        let (secp, keys) = (Secp256k1::new(), &self.lab.log().keys);
+        keys.sign(&secp, &mut witness.tx, &spent, 0, Leaf::Link);
+        keys.sign(&secp, &mut witness.tx, &spent, 1, Leaf::Offline);
+        witness.tx
     }
 
     /// The last log coin of the registrar with its output.

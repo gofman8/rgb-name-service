@@ -24,7 +24,9 @@ use crate::shop::{Exchanges, No, Refusal};
 /// Why the registrar has a token back that it has signed away.
 const SPENT_ELSEWHERE: &str = "another transaction spends a coin of the buyer";
 /// The answer of Bitcoin Core for a transaction above [`MAX_STANDARD_TX_WEIGHT`].
-const TOO_LARGE: &str = "tx-size";
+pub(crate) const TOO_LARGE: &str = "tx-size";
+/// The program finds no coin for an input.
+pub(crate) const SPENT: &str = "an input is missing or spent";
 
 impl Seller {
     /// Ok if one more exchange can wait for its payment, and one more of this client.
@@ -66,7 +68,8 @@ impl Seller {
         let whole = self.sign_exchange(deal, tx, file)?;
         self.keep_file(deal, file).map_err(later)?;
         let answer = Answer::YesNotSent;
-        let payment = Some(Payment { txid: whole.compute_txid(), transaction: serialize_hex(&whole), answer });
+        let (txid, transaction) = (whole.compute_txid(), serialize_hex(&whole));
+        let payment = Some(Payment { txid, transaction, answer, append: None, is_taken: false });
         let deal = self.desk.write(Entry { payment, ..deal.entry.clone() }).map_err(later)?;
         self.send(&deal).map_err(later)
     }
@@ -128,12 +131,12 @@ impl Seller {
     }
 
     /// An output that a buyer spends. Its transaction has a block, so an exchange can only end with another block.
-    fn coin_in_a_block(&self, coin: OutPoint) -> Outcome<TxOut> {
+    pub(crate) fn coin_in_a_block(&self, coin: OutPoint) -> Outcome<TxOut> {
         let find = |waiting| node::coin(&self.desk.node, coin, waiting).map_err(|e| later(e.into()));
         match find(false)? {
             Some(found) => Ok(found.output),
             None if find(true)?.is_some() => Err(No::YoungHistory.into()),
-            None => Err(No::Transaction("an input is missing or spent".into()).into()),
+            None => Err(No::Transaction(SPENT.into()).into()),
         }
     }
 

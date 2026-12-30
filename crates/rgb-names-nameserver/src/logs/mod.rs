@@ -257,7 +257,8 @@ impl Follower {
         Ok(())
     }
 
-    /// Takes the operations of a part one after another. `skips`: a refused one does not end it.
+    /// Takes the operations of a part one after another. `skips`: they come from another nameserver, and a refused one does
+    /// not end the part.
     fn take(&self, core: &Core, part: &Transfer, skips: bool) -> Result<usize, NotTaken> {
         let log = part.genesis.contract_id();
         if !self.state().takes_log(log) {
@@ -270,7 +271,7 @@ impl Follower {
         };
         let mut taken = 0;
         for shown in self.look_at_proofs(core, &new)? {
-            match self.take_one(core, log, shown) {
+            match self.take_one(core, log, shown, skips) {
                 Ok(is_new) => taken += usize::from(is_new),
                 Err(e) if skips && e.is_refusal() => {}
                 Err(e) => return Err(e),
@@ -302,32 +303,38 @@ impl Follower {
         })
     }
 
-    /// Asks the node, then RGB and the rules. True if the operation is new.
-    fn take_one(&self, core: &Core, log: ContractId, shown: Shown) -> Result<bool, NotTaken> {
+    /// Asks the node, then RGB and the rules. True if the log shows a new operation.
+    fn take_one(&self, core: &Core, log: ContractId, shown: Shown, is_copy: bool) -> Result<bool, NotTaken> {
         let Shown { witness, proof, in_chain } = shown;
-        let id = witness.tx.compute_txid();
-        let (is_known, other) = {
-            let state = self.state();
-            (state.knows((log, id)), state.other(id))
+        let (id, mut tx) = (witness.tx.compute_txid(), witness.tx.clone());
+        let (has_place, is_version, other) = {
+            let (state, key) = (self.state(), (log, id));
+            (state.place_of(key).is_some(), state.is_version(key), state.other(id))
         };
         let mut proof = proof.or(other);
         if !in_chain && proof.is_none() {
-            if is_known {
+            if has_place {
                 return Ok(false);
             }
-            if self.state().waiting(log) >= MAX_WAITING {
+            if !is_version && self.state().is_full(log) {
                 return Err(NotTaken::Full);
             }
             match node::offer(core, &witness.tx)? {
+                // two nameservers would exchange their versions for ever, and an upload hides no version that waits
+                Offered::Good if is_version && (is_copy || node::has_rival(core, &witness.tx)?) => return Ok(false),
                 Offered::Good => {}
+                Offered::Waits(None) => {}
+                Offered::Waits(Some(other)) => tx = *other,
                 // output 1 of each operation takes the money
                 Offered::HasBlock => proof = node::find(core, OutPoint::new(id, 1))?,
                 Offered::Refused(why) => return Err(NotTaken::Node(why)),
             }
         }
-        let witness = WitnessBundle { spv_proof: proof, ..witness.clone() };
-        self.state_mut().place(log, &witness)?;
-        Ok(!is_known)
+        let witness = WitnessBundle { tx, spv_proof: proof, ..witness.clone() };
+        let mut state = self.state_mut();
+        state.place(log, &witness)?;
+        state.make_room(log);
+        Ok(!has_place)
     }
 
     /// Takes what the other nameserver has and this one lacks, after the same checks as for an upload. Gives the number

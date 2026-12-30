@@ -51,8 +51,9 @@ The wallet always begins. It can send each question again. A refusal is `200 {"n
 | `term` | blocks, a multiple of the unit of the registrar |
 | `renewal` | `true` for a renewal, `false` for a sale |
 | `exchange` | only for a sale: `true` for an exchange |
+| `append` | only for a renewal: `true` if its append will hold the payment |
 
-The answer is `{"amounts": {"bitcoin": "<satoshis>", "<contract ID>": "<units>"}}` with one amount for each currency of the registrar, or a no. While an exchange of the name waits for its payment, the answer has only the currency of this exchange, and only for its term.
+The answer is `{"amounts": {"bitcoin": "<satoshis>", "<contract ID>": "<units>"}}` with one amount for each currency of the registrar, or a no. With `append` it also has `"feeRate": <satoshis for a virtual byte>`, the lowest fee rate that the registrar takes for this append. While an exchange of the name waits for its payment, the answer has only the currency of this exchange, and only for its term.
 
 ### `POST /v1/order`
 
@@ -74,6 +75,8 @@ The answer is `{"offer": "<signed offer>"}` or a no. The same order gets the sam
 | `offer` | the digest of the offer, 64 hexadecimal digits |
 | `transaction` | the signed transaction in hexadecimal digits. In an exchange the input with the coin of the registrar has no signature |
 | `consignment` | only for an asset: the transfer file |
+| `append` | only for a renewal whose append holds the payment: a file of section 4 with the genesis of the last log and this one operation |
+| `keys` | only beside `append`, and always there: the internal key of each input behind input 0, in the order of the inputs, 64 hexadecimal digits each |
 
 The answer is `{"yes": true}` or `{"no": "<reason>"}`. The wallet asks the same question again to learn more. Beside the yes stands later `"append": {"txid": "<transaction ID>", "file": "<file of section 4>"}`. Beside a yes or a no stands later `"refund": {"txid": "<transaction ID>", "consignment": "<transfer file, only for an asset>"}`.
 
@@ -85,6 +88,19 @@ In an exchange the buyer builds the transaction, and the registrar signs last:
 - Beside the yes stands `"transaction": "<the transaction with all signatures>"`. The registrar has sent it, and never says no any more. The buyer checks the signatures and sends it too. A yes without a good transaction says nothing. A buyer without an answer finds the transaction in the chain.
 - After a no the offer stays open, because nobody can send the transaction without the signature of the registrar.
 - The signature of the buyer does not end by itself, so the registrar could add its own much later. A buyer that has no good yes at the last payment block spends a coin of the payment in another transaction, with a higher fee. Until that one has the confirmation depth, the exchange can still come, and then the buyer has the name.
+
+A renewal can stand in one transaction with its payment. This transaction is the next append of the log. The payer builds it, and the signers of the log sign last:
+
+- Input 0 spends the last log coin. No other input belongs to the registrar. Each other one spends a Taproot output without a script. This output has a block, and no waiting transaction spends it.
+- `keys` shows that these outputs have no script. With a hidden script the payer could make the transaction larger behind the signatures of the log.
+- Output 0 has the fingerprint of the operation, whose only line is the one of the offer. Output 1 pays exactly the satoshis of the last log coin to the log address.
+- One output behind them pays the registrar at `pay-to`: exactly the amount of the offer in bitcoin, or its units of the asset.
+- All other inputs, outputs and the whole fee are the ones of the payer. The lock time is a block that the registrar has.
+- While another line of the registrar waits for its append, the answer is 503, and the payer asks again.
+- After a yes the registrar asks the signers, gives the append to the nameservers and sends it. After a no it keeps nothing, and the offer is good for another transaction until the last payment block.
+- Another append can take the log coin before this one has a block. Then nobody can send this one any more, and nothing was paid. The answer to the same question is then the no `void`, and the offer is over. If the chain changes and this append gets a block all the same, it counts, and the answer is the yes again.
+- The signature of the payer does not end by itself. A payer that has no yes at the last payment block, or whose append is not in the chain at the last append block, spends a coin of it in another transaction.
+- A payer never has two such transactions that can both count. They have a common coin, or the later one stands in the same log behind another append on the log coin of the earlier one.
 
 ### Reasons of a no
 
@@ -114,8 +130,11 @@ In an exchange the buyer builds the transaction, and the registrar signs last:
 | `not-written` | The entry of the exchange does not stand in the log yet |
 | `token-coin` | The transaction of the exchange does not spend the coin that holds the token |
 | `amount` | No output pays exactly this amount to the address or the invoice of the offer |
+| `append` | The append with a payment does not hold exactly the line of the offer, belongs to another transaction, or cannot be the next append of the log |
+| `log-moved` | The append with a payment does not spend the last log coin. The offer is good for a new one |
+| `void` | The append with the payment gave way to another one. Nothing was paid, and the offer is over |
 | `transaction <reason>` | The registrar or its Bitcoin Core node refuses the transaction |
-| `low-fee` | The fee rate of the payment is too low |
+| `low-fee` | The fee rate of the payment is too low. For an append with its payment it is below the `feeRate` of the price |
 | `coin` | Another accepted payment spends a coin of this one, or the wallet of the registrar made the transaction |
 | `consignment` | The transfer file is not valid for this transaction and asset, or the transaction also pays another offer |
 | `young-history` | A transaction in the history of the units has too few confirmations, or an input of an exchange has no block. The same payment is good some blocks later, before the last payment block |
@@ -129,7 +148,7 @@ In an exchange the buyer builds the transaction, and the registrar signs last:
 | `logs` | the files of section 4, complete, in the order of the links. The new append is the last operation of the last file |
 | `others` | as in `GET /v1/root` of section 5 |
 
-The answer is `{"signatures": ["<128 hexadecimal digits>", ...]}` with one BIP 340 signature for each input in their order, `{"no": "<reason>"}`, or `{"later": "<reason>"}` if the node of the signer does not have the newest block of the append yet.
+The answer is `{"signatures": ["<128 hexadecimal digits>", ...]}` with one BIP 340 signature for each input in their order, `{"no": "<reason>"}`, or `{"later": "<reason>"}` if the node of the signer does not have the newest block of the append yet, or no block with a coin of the payer. An append that holds its payment gets only the signature for input 0.
 
 ## 4. The file of a log
 

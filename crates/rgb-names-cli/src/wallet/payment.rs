@@ -16,7 +16,7 @@ use rgb_names_verify::logs::Known;
 use rgb_names_wallet::Way;
 use rgb_names_wallet::payment_proof::{CONFIRMATIONS, MAX_FILE, PaymentCheck, PaymentProof, Promise, Proved, Renewal};
 use rgb_names_wallet::rgb::check::{TransferCheck, asset_id};
-use rgb_names_wallet::service::{Question, Reason, Service};
+use rgb_names_wallet::service::{Prices, Question, Reason, Service};
 
 use super::{Folder, chain, line, now};
 use crate::Outcome;
@@ -143,7 +143,7 @@ fn ask(proved: &Proved, Renewal { promised, from, tip }: &Renewal, registrar: Ad
     let said = match Service::new(registrar).price(question, Way::Renewal) {
         Err(why) => return line(format_args!("registrar: no clear answer: {why}")),
         Ok(Err(why)) => Err(why),
-        Ok(Ok(amounts)) => {
+        Ok(Ok(Prices { amounts, .. })) => {
             let amount = amounts.get(&promised.currency.to_string()).and_then(|amount| amount.parse().ok());
             amount.ok_or(Reason::from("currency".to_owned()))
         }

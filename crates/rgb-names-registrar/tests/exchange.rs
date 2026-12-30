@@ -219,7 +219,8 @@ fn wrong_payments_of_an_exchange() {
     says_no("missing-coin-refused", stand.pay(&offer, &missing), "transaction an input is missing or spent");
     // the program asks the node for no coin of a transaction that no node takes
     let mut large = slow.clone();
-    large.transaction.input.extend(vec![slow.transaction.input[0].clone(); 2_000]);
+    // the token stands in the first input
+    large.transaction.input.extend(vec![slow.transaction.input[1].clone(); 2_000]);
     stand.core().calls();
     says_no("too-large-transaction-refused", stand.pay(&offer, &large), "transaction tx-size");
     let asked = stand.core().calls().iter().filter(|call| *call == "gettxout").count();

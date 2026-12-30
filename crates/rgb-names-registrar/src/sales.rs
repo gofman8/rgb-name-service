@@ -16,6 +16,8 @@ pub struct Paid {
     pub line: Line,
     /// The last append block of the offer.
     pub append_until: u32,
+    /// The part of the log with the append that the payer built and that holds the payment.
+    pub ready: Option<Vec<u8>>,
 }
 
 /// The append of an offer as the buyer gets it.
@@ -40,6 +42,8 @@ pub trait Sales {
     fn answer(&mut self, offer: &Id, append: &Append) -> Result<(), SalesError>;
     /// The line gets no append any more: the payment goes back.
     fn give_back(&mut self, offer: &Id, reason: &str) -> Result<(), SalesError>;
+    /// The append that holds the payment of this offer gives way, so nothing was paid. The offer is over.
+    fn void(&mut self, offer: &Id, reason: &str) -> Result<(), SalesError>;
     /// The append of this offer is the last one of the log, and somebody waits until it is final.
     fn needs_next(&mut self, _offer: &Id) -> Result<bool, SalesError> {
         Ok(false)
@@ -61,6 +65,10 @@ impl Sales for NoSales {
 
     fn give_back(&mut self, _offer: &Id, _reason: &str) -> Result<(), SalesError> {
         Err(SalesError("a payment has to go back, and this command gives none back".into()))
+    }
+
+    fn void(&mut self, _offer: &Id, _reason: &str) -> Result<(), SalesError> {
+        Err(SalesError("an offer ends, and this command knows no offers".into()))
     }
 }
 
@@ -99,7 +107,12 @@ pub struct Status {
     /// The appends that the log coin can still pay at the fee rate of the settings, with the refills that a person
     /// named. An append that has begun does not count.
     pub can_pay: u64,
+    /// An append has begun on the last log coin and is not in the network yet, or a line without a payment waits: a lost
+    /// one, or one of a person. So the append of a payer comes later.
+    pub is_busy: bool,
     pub(crate) offers: HashMap<Id, Begun>,
+    /// The offers whose append gave way, with the height of the block in which another one has its log coin.
+    pub(crate) overtaken: HashMap<Id, u32>,
 }
 
 impl Status {

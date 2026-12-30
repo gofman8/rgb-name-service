@@ -289,7 +289,13 @@ impl Made {
                 };
                 Ok(params[0].as_array().expect("a list").iter().map(answer).collect())
             }
-            "getrawtransaction" => error(-5, "No such mempool transaction. Use -txindex"),
+            "getrawtransaction" => {
+                let id = params[0].as_str().and_then(|text| text.parse().ok());
+                match self.waiting.iter().find(|tx| Some(tx.compute_txid()) == id) {
+                    Some(tx) if params[1] == 0 => Ok(json!(serialize_hex(tx))),
+                    _ => error(-5, "No such mempool transaction. Use -txindex"),
+                }
+            }
             "testmempoolaccept" => {
                 let tx: Transaction = deserialize_hex(params[0][0].as_str().expect("a text")).expect("a transaction");
                 let refusal = self.refusal(&tx);

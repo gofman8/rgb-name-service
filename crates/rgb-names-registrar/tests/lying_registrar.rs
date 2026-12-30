@@ -275,13 +275,15 @@ fn a_purchase_ends_when_the_registrar_moves_the_token() {
     let had_block = core.place(&txid) == Some(height);
     core.replace(height, vec![vec![], vec![moved]]);
     let mut news = step(&mut wallet);
+    // the exchange can still count, so it keeps its units
+    let held = units(&wallet);
     for _ in 0..2 {
         confirm(core);
         news.extend(step(&mut wallet));
     }
     let after = (wallet.balance().unwrap(), units(&wallet));
-    let is_back = (after.0.confirmed, after.1) == (before.0.confirmed, before.1);
+    let is_back = held.1 == paid.1 && (after.0.confirmed, after.1) == (before.0.confirmed, before.1);
     let is_good = had_block && is_back && news.contains(&News::Ended(End::Free(txid)));
-    let fact = format!("{early:?}, units {paid:?}; {news:?}; before {before:?}, after {after:?}");
+    let fact = format!("{early:?}, units {paid:?}, then {held:?}; {news:?}; before {before:?}, after {after:?}");
     holds("REQ-138", "moved-token-money-comes-back", is_good, fact);
 }

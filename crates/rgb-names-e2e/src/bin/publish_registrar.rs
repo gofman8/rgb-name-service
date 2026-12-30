@@ -70,6 +70,10 @@ impl Sales for Buyers {
     fn give_back(&mut self, _offer: &Id, reason: &str) -> Result<(), SalesError> {
         panic!("a payment goes back: {reason}")
     }
+
+    fn void(&mut self, _offer: &Id, reason: &str) -> Result<(), SalesError> {
+        panic!("no buyer builds an append here: {reason}")
+    }
 }
 
 struct Test {
@@ -195,7 +199,8 @@ impl Test {
     /// A buyer pays for this name.
     fn sell(&mut self, label: &str) {
         let (number, end) = (self.buyers.0.len() as u64 + 1, self.stack.height() as u32 + TERM);
-        self.buyers.0.push(Paid { offer: hash(number), line: sale(label, number, end), append_until: end });
+        let line = sale(label, number, end);
+        self.buyers.0.push(Paid { offer: hash(number), line, append_until: end, ready: None });
     }
 
     /// The operations of a log at both nameservers.
@@ -302,7 +307,7 @@ fn link(test: &mut Test) {
     assert!(matches!(step, Step::Alarm(_)), "{step}");
 
     let mut writer = test.writer(RATE);
-    let made = writer.make_link(None).expect("a request for a link");
+    let made = writer.make_link(None, false).expect("a request for a link");
     let signatures = OFFLINE.map(|key| {
         let folder = test.folder.path().join(format!("offline-{key}"));
         write(
@@ -319,7 +324,7 @@ fn link(test: &mut Test) {
         let checked = offline.read(&made.request, true).expect("a good request");
         offline.sign(&made.request, &checked, made.tx).expect("the signatures")
     });
-    let step = writer.finish(&made.request, signatures.each_ref()).expect("the link");
+    let step = writer.finish(&made.request, signatures.each_ref(), false).expect("the link");
     assert_eq!(step, Step::Sent { tx: made.tx, fee: made.fee });
     // before the first block of the link
     let with_link = before.map(|log| [log, vec![made.tx]].concat());

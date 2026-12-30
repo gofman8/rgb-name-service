@@ -398,7 +398,11 @@ fn consistency_check_fail_bitcoins() {
     let online_empty = party_empty.go_online(false, None);
     let mut party_empty = party!(party_empty.wallet, online_empty);
     let request = party_empty.wallet.bdk_wallet().start_full_scan();
-    let update = party_empty.wallet.indexer().full_scan(request).unwrap();
+    let update = party_empty
+        .wallet
+        .indexer()
+        .full_scan(request, INDEXER_STOP_GAP)
+        .unwrap();
     party_empty
         .wallet
         .bdk_wallet_mut()
@@ -489,7 +493,11 @@ fn consistency_check_fail_utxos() {
     let online_empty = party_empty.go_online(false, None);
     let mut party_empty = party!(party_empty.wallet, online_empty);
     let request = party_empty.wallet.bdk_wallet().start_full_scan();
-    let update = party_empty.wallet.indexer().full_scan(request).unwrap();
+    let update = party_empty
+        .wallet
+        .indexer()
+        .full_scan(request, INDEXER_STOP_GAP)
+        .unwrap();
     party_empty
         .wallet
         .bdk_wallet_mut()

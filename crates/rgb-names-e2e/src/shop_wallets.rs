@@ -1,5 +1,6 @@
 //! What a [`TestShop`] does with wallets of the real program `rgb-names`, and its names in the DNS.
 use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use bitcoin::{Network, OutPoint, Transaction, Txid};
@@ -13,11 +14,11 @@ use rgb_names_testkit::NETWORK;
 use rgb_names_verify::logs::Known;
 use rgb_names_verify::readable::{Logs, Verified, holder, verify};
 use rgb_names_verify::{Proof, Refusal};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::asset_wallet::endpoint;
 use crate::servers::Servers;
-use crate::stack::{PASSWORD, USER, now};
+use crate::stack::{PASSWORD, USER, now, wait};
 use crate::test_dns::DOMAINS;
 use crate::test_service::Buyer;
 use crate::test_shop::{CONFIRMATIONS, DEPTH, paying_to};
@@ -29,6 +30,27 @@ const FEE_RATE: &str = "5";
 /// The wallet sends an order to `buy` or `renew` a name. Gives what it printed.
 pub fn trade(wallet: &Buyer, order: &str, name: &str, currency: &str) -> String {
     wallet.ok(&Buyer::order(order, name, currency, &["--fee-rate", FEE_RATE]))
+}
+
+/// The payment that the registrar has accepted.
+pub fn accepted(output: &str) -> Txid {
+    let (_, id) = output.split_once("accepted the payment ").unwrap_or_else(|| panic!("no yes: {output}"));
+    id.lines().next().unwrap_or_default().parse().expect("an ID")
+}
+
+/// The file of the newest order for a name.
+pub fn order_file(wallet: &Buyer, name: &str) -> Option<PathBuf> {
+    let files = fs::read_dir(wallet.folder.join("orders")).into_iter().flatten().flatten().map(|file| file.path());
+    let ending = format!("-{name}.json");
+    files.filter(|path| path.to_string_lossy().ends_with(&ending)).max()
+}
+
+/// The last thing that the file of the order has.
+pub fn stage(wallet: &Buyer, name: &str) -> &'static str {
+    let Some(file) = order_file(wallet, name) else { return "nothing" };
+    let order: Value = serde_json::from_slice(&fs::read(file).expect("a file")).expect("a whole file");
+    let fields = ["end", "answer", "payment", "offer", "question"];
+    fields.into_iter().find(|field| !order[*field].is_null()).unwrap_or("order")
 }
 
 impl TestShop {
@@ -51,10 +73,9 @@ impl TestShop {
 
     /// The payment that the registrar accepted for an order to `buy` or `renew` a name. It waits for a block.
     pub fn pay(&self, wallet: &Buyer, order: &str, name: &str, currency: &str) -> Transaction {
-        let output = trade(wallet, order, name, currency);
-        let (_, id) = output.split_once("accepted the payment ").unwrap_or_else(|| panic!("no yes: {output}"));
-        let id: Txid = id.lines().next().unwrap_or_default().parse().expect("an ID");
-        assert!(self.stack.mempool().contains(&id));
+        let id = accepted(&trade(wallet, order, name, currency));
+        // the registrar sends the append of a renewal behind its answer
+        wait("the payment waits for a block", || self.stack.mempool().contains(&id));
         self.stack.transaction(&id)
     }
 

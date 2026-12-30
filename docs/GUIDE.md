@@ -535,7 +535,7 @@ With the sale, this shop has promised the next renewal: the same time once more,
 rgb-names wallet status --wallet ben
 ```
 
-A renewal is paid first, and it has a price like a purchase. Ask for it and give it as the limit again. Ben needs less time than the promise is about:
+A renewal has a price like a purchase. Ask for it and give it as the limit again. Ben needs less time than the promise is about:
 
 ```sh
 rgb-names wallet price flowers --term 11 --currency bitcoin --renewal --wallet ben
@@ -545,7 +545,9 @@ rgb-names wallet price flowers --term 11 --currency bitcoin --renewal --wallet b
 rgb-names wallet renew flowers --term 11 --currency bitcoin --at-most 10000 --fee-rate 5 --wallet ben
 ```
 
-The new blocks come behind the old end, so an early renewal loses nothing. After three blocks for the payment and two for the line in the log, `wallet names` shows the new end. Anybody can renew a name for somebody else, with the ID of its token in `--token`.
+Ben's wallet writes the new line of the log itself and puts the money into the same Bitcoin transaction. The shop signs last, so the money moves only together with the line. After two blocks `wallet names` shows the new end. The new blocks come behind the old end, so an early renewal loses nothing.
+
+The transaction is a part of the public log, so everybody can see for ever which coins paid. With `--pay-first` the wallet pays in a transaction of its own, before the line, and then Ben has to trust the shop for some blocks. Anybody can renew a name for somebody else, with the ID of its token in `--token`.
 
 If the shop asks for more than it has promised, or does not renew at all, the wallet says `the registrar broke its promise`. Nobody can force the shop, but everybody can [check the promise](#prove-a-payment).
 
@@ -657,6 +659,8 @@ rgb-names-registrar finish --folder registrar --request request.json --signature
 
 Do the steps 2 to 7 at once, with new keys in the place of the lost ones. If the keys are only lost, nobody can sell or renew until then. A thief with two daily keys can write into the log, for example sell free names. But the thief cannot take a name that is final and has not ended.
 
+While a renewal waits for its block, the shop refuses the link, because the payer of the renewal could end it. Here you cannot wait, so add `--at-once` to the commands `link` and `finish`. If the payer ends the link after all, `look` shows an alarm, and you make the link again.
+
 ### One offline key is lost
 
 Make a new one, and start a new log with the other two and the new one. This changes who controls the log, so you have to say it twice: with `--new-offline-keys` when you make the log, and again at each offline key.
@@ -712,11 +716,13 @@ rgb-names-registrar refill --folder registrar --coin "$TRANSACTION:0"
 
 - **The wallet pays only an answer of the shop that it has checked.** If the shop refuses the order or the payment, the wallet says `refuses` or `refused` with a word, and the money is free. `late` means that the time to pay is over. `taken` means that the name has another buyer. `open-orders` means that too many names wait for their payment, so try again later. `in-stock` with a number means that the shop sells this name only for so many blocks or more. `exchange` means that the shop sells only with `--pay-first`.
 - **Money that has just arrived** has to rest for some blocks before a shop takes it. The wallet says `the money of the payment moved a short time ago`, keeps the payment, and hands it in again.
-- **In an exchange the money moves only together with the name.** If the shop never signs, the wallet takes the money back after the last block for the payment. The wallet says that the payment `has no signature of the seller`, and it pays one more fee. It has to run for this, so call `wallet advance` or leave `wallet run` on while a payment waits.
+- **In an exchange the money moves only together with the name, and in a renewal only together with the new line.** If the shop never signs, the wallet takes the money back after the last block for the payment, and pays one more fee for this. The wallet says that the payment `has no signature of the seller`, or for a renewal that it `takes its money back`. It has to run for this, so call `wallet advance` or leave `wallet run` on while a payment waits.
+- **Another line can come before a renewal.** Then nothing was paid. The wallet says `another line went into the log first`, and builds the payment again by itself. If the shop has already said yes, the wallet says that the payment `is over` with the word `void`. The order ends when the other line has its confirmations. Then order the renewal again.
+- **The shop names the lowest fee rate for a renewal,** and `wallet price` prints it with `--renewal`. If your `--fee-rate` is lower, the wallet pays nothing and says `the registrar takes the renewal only at a fee rate of` so many satoshis. Without `--fee-rate` this happens only above 10 satoshis, and only if the rate is more than twice the estimate of your server. If you agree to the rate, order the renewal again with this `--fee-rate`.
 - `a purchase in units also needs one bitcoin coin` means that the wallet has test dollars, but no bitcoin coin that is large enough for the fee, or for the fee of taking the payment back. Send it some.
 - **A payment that comes first, and too late, goes back by itself.** The shop sends it to the wallet that paid. From bitcoin it takes the fee of this transaction off. The wallet then says how much the shop paid back, and how much of the payment is missing.
 - **Money without an order stays where it is.** Never send money by hand to an address of the shop. Always use `wallet buy` or `wallet renew`.
-- **An order that is not paid** ends with `give-up`. A payment of `wallet send` without a block comes back with `take-back`:
+- **An order that is not paid** ends with `give-up`. A payment of `wallet send` without a block comes back with `take-back`. The same command gives a higher fee to a transaction that takes money back:
 
 ```bash
 rgb-names wallet give-up garden --wallet anna
@@ -843,7 +849,7 @@ The folder of an offline key has only `network`, `root` and `keyFile`, and `conf
 | `network`, `root`, `node` | As for a signer |
 | `signers` | The addresses of the two signers |
 | `nameservers` | The addresses of at least two nameservers |
-| `feeRate` | A line pays so many satoshis for each virtual byte. With 2, a line costs about 430 satoshis |
+| `feeRate` | A line pays so many satoshis for each virtual byte. With 2, a line costs about 430 satoshis. A payer who writes the line of a renewal pays at least the same rate |
 | `confirmationDepth` | As for a signer |
 | `copy` | A folder on another disk, which gets a copy of everything important. You can leave it out |
 

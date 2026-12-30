@@ -217,7 +217,7 @@ fn another_transfer_to_the_invoice_keeps_the_name() {
     holds("REQ-137", "invoice-of-another-sale-keeps-the-name", is_refused && is_kept, fact);
 
     // the honest buyer takes the money back and pays the next file
-    assert_eq!(buyer.give_up("beta"), Ok(false));
+    assert_eq!(buyer.give_up("beta", now()), Ok(false));
     let [back] = world.settle([&mut buyer]);
     let beta = ask(&mut seller, "beta", currency, 100, 60);
     let before = units(&seller);
@@ -377,13 +377,17 @@ fn a_purchase_ends_when_the_seller_moves_the_token() {
         transaction_of(&rgb.send_on(&[token], &to, 2).unwrap().unwrap()).unwrap()
     });
     core.replace(height, vec![vec![], moved.to_vec()]);
+    early.extend(step(&mut buyer));
+    // the sale can still count, so it keeps its units
+    let held = units(&buyer);
     let [news] = world.settle([&mut buyer]);
     let is_over =
         |payment: &PaymentFile| news.contains(&News::Ended(End::Unsigned(payment.transaction.compute_txid())));
     let after = (buyer.balance().unwrap(), units(&buyer));
-    let is_back = payments.iter().all(is_over) && (after.0.confirmed, after.1) == (before.0.confirmed, before.1);
-    let fact = format!("{early:?}, units {paid:?}; {news:?}; before {before:?}, after {after:?}");
-    holds("REQ-138", "payment-that-lost-its-block-comes-back", is_back, fact);
+    let is_back = held.1 == paid.1 && (after.0.confirmed, after.1) == (before.0.confirmed, before.1);
+    let is_good = payments.iter().all(is_over) && is_back;
+    let fact = format!("{early:?}, units {paid:?}, then {held:?}; {news:?}; before {before:?}, after {after:?}");
+    holds("REQ-138", "payment-that-lost-its-block-comes-back", is_good, fact);
 }
 
 /// The block of the sale has left the chain, and rgb-lib has not looked at the chain again.
@@ -482,7 +486,7 @@ fn a_refused_sale_keeps_the_name() {
     let again = payments.each_ref().map(|payment| seller.sign_sale(payment, now()));
     let is_right = again[0].is_ok() && again[1] == Err(SaleFault::NoPrice.into());
     // the buyer takes the units back and pays the next file
-    buyer.give_up(NAMES[1]).unwrap();
+    buyer.give_up(NAMES[1], now()).unwrap();
     let back = world.settle([&mut seller, &mut buyer]);
     let file = ask(&mut seller, NAMES[1], world.units(), 80, 60);
     let next = buy(&mut buyer, &file, world.units()).and_then(|paid| seller.sign_sale(&paid.file, now()));

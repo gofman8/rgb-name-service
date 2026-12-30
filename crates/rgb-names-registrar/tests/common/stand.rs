@@ -14,28 +14,35 @@ use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
 use bitcoin::consensus::encode::serialize_hex;
 use bitcoin::hashes::Hash;
 use bitcoin::hex::DisplayHex;
-use bitcoin::{Address, Network, Psbt, ScriptBuf, Transaction, Txid, WPubkeyHash};
+use bitcoin::{Address, Amount, Network, Psbt, ScriptBuf, Transaction, Txid, WPubkeyHash, XOnlyPublicKey};
+use rgb_lib::bdk_wallet::SignOptions;
 use rgb_lib::keys::{WitnessVersion, generate_keys, restore_keys};
+use rgb_lib::wallet::rust_only::{Exchange, Given};
 use rgb_lib::wallet::{
     DatabaseType, IndexerConfig, Invoice, Online, OnlineOptions, Recipient, RgbWalletOpsOffline, RgbWalletOpsOnline,
     SinglesigKeys, Wallet, WalletData, WitnessData,
 };
 use rgb_lib::{AssetSchema, Assignment, BitcoinNetwork, ReceiveAmountPolicy};
+use rgb_names::audit_log::writer::{append_bundle, append_in};
+use rgb_names::audit_log::{DAILY_WITNESS, Line};
 use rgb_names::clock::now;
 use rgb_names::offer::SignedOffer;
 use rgb_names::root::ChainNet;
+use rgb_names::spec::RULE_SET;
 use rgb_names_registrar::service;
 use rgb_names_registrar::settings::RegistrarForm;
-use rgb_names_testkit::OFFER_KEY;
 use rgb_names_testkit::bitcoin_core::{Fault, TestCore};
+use rgb_names_testkit::{NETWORK, OFFER_KEY, TestNameserver, entry};
+use rgb_names_verify::log_files::LogFiles;
 use rgb_names_wallet::rgb::new_mnemonic;
 use rgbinvoice::{Beneficiary, XChainNet};
 use rgbstd::ContractId;
+use rgbstd::containers::WitnessBundle;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::office::Office;
-use super::{key_text, pays, secret_file};
+use super::{Lab, key_text, pays, secret_file};
 
 /// The satoshis and the units for one unit of the term.
 pub const PRICE: u64 = 10_000;
@@ -275,6 +282,42 @@ impl Stand {
         serde_json::from_slice(&fs::read(self.entry_path(offer)).unwrap()).unwrap()
     }
 
+    /// These nameservers get the logs as the first one of the registrar has them, with the block proofs. `more`:
+    /// operations of the last log that a block has and that this nameserver did not get.
+    pub fn publish(&self, to: &[TestNameserver], more: &[WitnessBundle]) {
+        let (lab, own) = (&self.office.lab, &self.office.nameservers[0]);
+        let mut files = LogFiles::new(NETWORK, RULE_SET, self.office.root(), 1);
+        for (n, log) in lab.logs.iter().enumerate() {
+            let mut bundles = own.file(log.id()).map(|file| file.bundles.to_vec()).unwrap_or_default();
+            for witness in more.iter().filter(|_| n + 1 == lab.logs.len()) {
+                let spends =
+                    |other: &WitnessBundle| other.tx.input[0].previous_output == witness.tx.input[0].previous_output;
+                bundles.truncate(bundles.iter().position(spends).unwrap_or(bundles.len()));
+                bundles.push(witness.clone());
+            }
+            files.add_log(&log.genesis).unwrap();
+            for mut witness in bundles {
+                let id = witness.tx.compute_txid();
+                witness.spv_proof = self.core().place(&id).map(|height| lab.proof(id, height));
+                files.add(log.id(), &witness).unwrap();
+            }
+        }
+        to.iter().for_each(|nameserver| *nameserver.files() = files.clone());
+    }
+
+    /// These nameservers add the block proofs of what they have.
+    pub fn prove(&self, to: &[TestNameserver]) {
+        for nameserver in to {
+            let mut files = nameserver.files();
+            for log in files.chain() {
+                let ids: Vec<_> = files.file(log).unwrap().bundles.iter().map(|it| it.tx.compute_txid()).collect();
+                for (at, id) in ids.into_iter().enumerate() {
+                    files.prove(log, at, self.core().place(&id).map(|height| self.office.lab.proof(id, height)));
+                }
+            }
+        }
+    }
+
     /// The wallet of the program, which must not run.
     pub fn wallet(&self) -> rgb_names_wallet::rgb::Rgb {
         let form = RegistrarForm::load(&self.office.folder).unwrap().sales.unwrap();
@@ -304,11 +347,15 @@ pub fn ask(url: &str, path: &str, question: &Value) -> Result<Value, u16> {
 pub struct Paying {
     pub transaction: Transaction,
     pub file: Option<Vec<u8>>,
+    /// The part of the log with the transaction as the append of the offer.
+    pub append: Option<Vec<u8>>,
+    /// The internal keys of the payer. Only an append needs them.
+    pub keys: Vec<XOnlyPublicKey>,
 }
 
 impl From<Transaction> for Paying {
     fn from(transaction: Transaction) -> Self {
-        Paying { transaction, file: None }
+        Paying { transaction, file: None, append: None, keys: vec![] }
     }
 }
 
@@ -319,6 +366,9 @@ impl Paying {
         });
         if let Some(file) = &self.file {
             question["consignment"] = BASE64_STANDARD.encode(file).into();
+        }
+        if let Some(append) = &self.append {
+            (question["append"], question["keys"]) = (BASE64_STANDARD.encode(append).into(), json!(self.keys));
         }
         question
     }
@@ -334,6 +384,8 @@ pub struct Payer {
     online: Online,
     asset: String,
     folder: TempDir,
+    /// The last append of a log that the wallet has begun. It keeps the log coin until it ends.
+    begun: Option<i32>,
 }
 
 /// What a payment gives to an invoice.
@@ -381,7 +433,7 @@ impl Payer {
         core.mine();
         let asset = wallet.issue_asset_nia("TEST".into(), "Test".into(), 0, vec![1_000; 10]).unwrap().asset_id;
         core.mine_to(core.height() + CONFIRMATIONS);
-        Payer { wallet, online, asset, folder }
+        Payer { wallet, online, asset, folder, begun: None }
     }
 
     /// The contract ID in the form of the settings.
@@ -429,7 +481,62 @@ impl Payer {
         self.sign(&[to, &[Part { invoice: &own, units: rest, is_other: false }]].concat(), true)
     }
 
+    /// The last append has a block, so the wallet does not give it up.
+    pub fn keep_append(&mut self) {
+        self.begun = None;
+    }
+
+    /// The next append of the log with this line, which gives units to these invoices. A coin with bitcoin pays the fee.
+    /// The wallet gives up the one before it.
+    pub fn append(&mut self, lab: &Lab, line: Line, to: &[Part<'_>]) -> Paying {
+        const COSTS: u64 = 3_000;
+        if let Some(before) = self.begun.take() {
+            assert!(self.wallet.fail_transfers(self.online, Some(before), false, false).unwrap());
+        }
+        let (log, (outpoint, output), entry) = (lab.log().read(), lab.coin(), entry(&[line]));
+        let bundle_id = append_bundle(&log, &entry).unwrap().bundle_id();
+        let height = lab.core.height();
+        let given = Given::Operations { contract_id: log.id(), bundle_id, output: output.clone(), height };
+        let back = self.wallet.list_unspents_vanilla(self.online, 1, false).unwrap().remove(0);
+        let own = script(&self.wallet.get_address().unwrap());
+        let part = Exchange {
+            given,
+            outpoint,
+            output,
+            witness_weight: DAILY_WITNESS.iter().map(|length| 1 + *length as u64).sum::<u64>() + 1,
+            inputs: vec![back.outpoint],
+            outputs: vec![pays(&own, (back.txout.value - Amount::from_sat(COSTS)).to_sat())],
+        };
+        let all = self.recipients(to);
+        let begun = self.wallet.exchange_begin(self.online, all, part, 2, 1, now() + 3_600).unwrap();
+        self.begun = begun.batch_transfer_idx;
+        let inputs = begun.psbt.parse::<Psbt>().unwrap().inputs;
+        // the wallet does not know the log coin
+        let options = SignOptions { trust_witness_utxo: true, ..SignOptions::default() };
+        let mut paying = self.end(begun.psbt, Some(options));
+        paying.keys = inputs[1..].iter().map(|input| input.tap_internal_key.unwrap()).collect();
+        let proof = self.wallet.exchange_proof(&paying.txid().to_string(), log.id()).unwrap();
+        let new = append_in(&log, &entry, paying.transaction.clone(), proof).unwrap();
+        paying.append = Some(lab.log().part(&new));
+        paying
+    }
+
     fn sign(&mut self, to: &[Part<'_>], is_sent: bool) -> Paying {
+        let all = self.recipients(to);
+        let begun = self.wallet.send_begin(self.online, all, is_sent, 2, 1, now() + 3_600, None, false).unwrap();
+        self.end(begun.psbt, None)
+    }
+
+    /// Signs a transfer that has begun, and reads its file.
+    fn end(&mut self, begun: String, options: Option<SignOptions>) -> Paying {
+        let signed = self.wallet.sign_psbt(begun, options).unwrap();
+        let sent = self.wallet.send_end(self.online, signed.clone()).unwrap();
+        let file = fs::read(self.wallet.get_send_consignment_path(&self.asset, &sent.txid)).unwrap();
+        let transaction = signed.parse::<Psbt>().unwrap().extract_tx_unchecked_fee_rate();
+        Paying { transaction, file: Some(file), append: None, keys: vec![] }
+    }
+
+    fn recipients(&self, to: &[Part<'_>]) -> HashMap<String, Vec<Recipient>> {
         let recipients = to.iter().map(|part| {
             let data = Invoice::new(part.invoice.to_owned()).unwrap().invoice_data();
             Recipient {
@@ -442,13 +549,7 @@ impl Payer {
                 expiration_timestamp: data.expiration_timestamp,
             }
         });
-        let all = HashMap::from([(self.asset.clone(), recipients.collect())]);
-        let begun = self.wallet.send_begin(self.online, all, is_sent, 2, 1, now() + 3_600, None, false).unwrap();
-        let signed = self.wallet.sign_psbt(begun.psbt, None).unwrap();
-        let sent = self.wallet.send_end(self.online, signed.clone()).unwrap();
-        let file = fs::read(self.wallet.get_send_consignment_path(&self.asset, &sent.txid)).unwrap();
-        let transaction = signed.parse::<Psbt>().unwrap().extract_tx_unchecked_fee_rate();
-        Paying { transaction, file: Some(file) }
+        HashMap::from([(self.asset.clone(), recipients.collect())])
     }
 }
 

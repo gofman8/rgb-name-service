@@ -13,9 +13,6 @@ use crate::server::{self, Answer};
 
 /// The most headers of one answer.
 const HEADERS: usize = 2_016;
-/// The estimate of a fee in satoshis for 1,000 virtual bytes.
-const ESTIMATE: u64 = 2_000;
-
 /// What is wrong with an Electrum server.
 #[derive(Default)]
 pub struct Fault {
@@ -85,7 +82,7 @@ impl State {
         let history = || self.history(params[0].as_str().unwrap_or_default());
         match method {
             "server.ping" => Ok(Value::Null),
-            "blockchain.estimatefee" | "blockchain.relayfee" => Ok(json!(btc(ESTIMATE))),
+            "blockchain.estimatefee" | "blockchain.relayfee" => Ok(json!(btc(self.estimate()))),
             "blockchain.headers.subscribe" => {
                 Ok(json!({ "height": self.height(), "hex": serialize_hex(&self.blocks[self.blocks.len() - 1].header) }))
             }
@@ -166,12 +163,12 @@ impl TestCore {
         self.electrum_with(Arc::default())
     }
 
-    /// The same with a fault. The node notes its questions as `electrum <method>`.
+    /// The same with a fault. The node notes its questions as `electrum <method> <ID or script>`.
     pub fn electrum_with(&self, fault: Arc<Fault>) -> String {
         let state = self.state.clone();
         server::electrum(move |method, params| {
             let mut state = state.lock().expect("no panic");
-            state.calls.push(format!("electrum {method}"));
+            state.calls.push(format!("electrum {method} {}", params[0].as_str().unwrap_or_default()));
             if fault.refuses.load(Ordering::SeqCst) {
                 return error(-32603, "the server is busy");
             }

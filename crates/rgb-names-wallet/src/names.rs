@@ -5,6 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bitcoin::base64::{Engine, engine::general_purpose::STANDARD};
+use rgb_names::audit_log::file;
 use rgb_names::label;
 use rgb_names::spec::RULE_SET;
 use rgb_names_resolver::http::{Address, Client, plain};
@@ -13,6 +15,7 @@ use rgb_names_verify::logs::Names;
 use rgb_names_verify::readable::Logs;
 
 use crate::error::WalletError;
+use crate::order::{PaidFrom, Payment};
 use crate::store::Settings;
 use crate::wallet::{ONLY_OWNER, Wallet};
 
@@ -53,9 +56,7 @@ impl Wallet {
 
     /// Asks each nameserver for the logs and keeps the best copy.
     pub(crate) fn fresh_names(&mut self, now: u64) -> Result<Fresh, WalletError> {
-        // the settings check the form of an address
-        let nameservers = self.settings.nameservers.iter().filter(|text| text.contains("://"));
-        let nameservers: Vec<Address> = nameservers.filter_map(|text| text.parse().ok()).collect();
+        let nameservers = self.log_servers();
         if nameservers.is_empty() && self.logs.log(self.logs.root()).is_none() {
             return Err(WalletError::NoLogs);
         }
@@ -76,6 +77,35 @@ impl Wallet {
         let missing = asked.answers < NAMESERVERS;
         let missing = missing.then_some(WalletError::FewLogs { answers: asked.answers, silent });
         Ok(Fresh { names, missing })
+    }
+
+    /// The nameservers of the settings that have an address. A folder has no log.
+    fn log_servers(&self) -> Vec<Address> {
+        // the settings check the form of an address
+        self.settings
+            .nameservers
+            .iter()
+            .filter(|text| text.contains("://"))
+            .filter_map(|text| text.parse().ok())
+            .collect()
+    }
+
+    /// Gives the nameservers an append with the payment of an order, if the registrar shows it to nobody. A nameserver takes
+    /// it from anybody.
+    pub(crate) fn show_append(&mut self, names: &Names, payment: &Payment) -> Result<(), WalletError> {
+        let (Some(log), PaidFrom::Append { part, .. }) = (names.log, &payment.paid_from) else { return Ok(()) };
+        let part = STANDARD.decode(part).map_err(|_| WalletError::Psbt)?;
+        let mut part = file::load(&part, file::MAX_FILE)?;
+        // the order file has the append without the signature of the registrar
+        part.bundles.iter_mut().for_each(|append| append.tx = payment.transaction.clone());
+        let part = file::save(&part)?;
+        let client = Client::default().answers_in(ANSWER);
+        for address in self.log_servers() {
+            if client.add_log_part(&address, log, &part).is_ok() {
+                self.names = None;
+            }
+        }
+        Ok(())
     }
 
     /// The logs as the checks of a readable name take them.

@@ -3,6 +3,9 @@
 //! This module defines additional utility methods that are not exposed via FFI.
 
 #[cfg(feature = "_online")]
+use rgbstd::rgbcore::commit_verify::mpc::MerkleProof;
+
+#[cfg(feature = "_online")]
 use super::online::SIGNED_TX_FILE;
 use super::*;
 
@@ -26,20 +29,50 @@ pub struct ColoringInfo {
     pub nonce: Option<u64>,
 }
 
-/// The part of another wallet in a TX that moves an asset from it to this wallet against a payment.
+/// What another wallet gives in a TX against a payment of this wallet.
+#[cfg(feature = "_online")]
+#[derive(Debug, Clone)]
+pub enum Given {
+    /// Asset with an allocation on the UTXO of the other wallet, which this wallet has to know
+    Asset(String),
+    /// Operations of a contract that this wallet does not know
+    Operations {
+        /// The contract
+        contract_id: ContractId,
+        /// The bundle of the operations, to which the TX commits as well
+        bundle_id: BundleId,
+        /// The first output behind the OP_RETURN one
+        output: TxOut,
+        /// The lock time of the TX
+        height: u32,
+    },
+}
+
+/// The part of another wallet in a TX that moves an asset from it to this wallet, or that holds
+/// operations of a contract, against a payment.
 #[cfg(feature = "_online")]
 #[derive(Debug, Clone)]
 pub struct Exchange {
-    /// Asset that the other wallet gives, which this wallet has to know
-    pub asset_id: String,
-    /// The taproot UTXO of the other wallet with the allocation of the asset
+    /// What the other wallet gives
+    pub given: Given,
+    /// The UTXO of the other wallet, which is the first input
     pub outpoint: OutPoint,
     /// The output at this outpoint
     pub output: TxOut,
+    /// The weight of the witness that spends it
+    pub witness_weight: u64,
     /// Vanilla UTXOs of this wallet to spend as well
     pub inputs: Vec<OutPoint>,
     /// Outputs to add behind the ones of the recipients
     pub outputs: Vec<TxOut>,
+}
+
+#[cfg(feature = "_online")]
+impl Exchange {
+    /// True if the other wallet gives this asset
+    pub(crate) fn gives(&self, id: &str) -> bool {
+        matches!(&self.given, Given::Asset(asset_id) if asset_id == id)
+    }
 }
 
 /// Map of contract ID and list of its beneficiaries
@@ -413,8 +446,9 @@ impl Wallet {
     }
 
     /// Prepare the PSBT of an exchange: a TX that sends assets as [`send_begin`](Wallet::send_begin)
-    /// does and that also moves the asset on a UTXO of another wallet to the recipients of this
-    /// asset in the map. Every recipient is an out-of-band one.
+    /// does and that also spends a UTXO of another wallet. It moves the asset on this UTXO to the
+    /// recipients of this asset in the map, or it commits to operations of another contract. Every
+    /// recipient is an out-of-band one.
     ///
     /// The signed PSBT, which lacks the signature of the other wallet, needs to be fed to the
     /// [`send_end`](Wallet::send_end) function. [`complete_signed_tx`](Wallet::complete_signed_tx)
@@ -459,6 +493,47 @@ impl Wallet {
                 is_donation: false,
             },
         })
+    }
+
+    /// Reserve the vanilla UTXOs that a PSBT spends, as [`send_btc_begin`](Wallet::send_btc_begin)
+    /// does for its own one. The PSBT can also spend UTXOs of another wallet.
+    /// [`abort_pending_vanilla_tx`](Wallet::abort_pending_vanilla_tx) releases them.
+    ///
+    /// <div class="warning">This method is meant for special usage and is normally not needed, use
+    /// it only if you know what you're doing</div>
+    #[cfg(feature = "_online")]
+    pub fn reserve_vanilla_inputs(&self, psbt: &str) -> Result<(), Error> {
+        info!(self.logger(), "Reserving vanilla inputs...");
+        let psbt = Psbt::from_str(psbt)?;
+        let txn = self.database().begin_transaction()?;
+        self.reserve_vanilla_txos(&txn, &psbt, WalletTransactionType::SendBtc)?;
+        self.update_backup_info(&txn, false)?;
+        txn.commit()?;
+        info!(self.logger(), "Reserve vanilla inputs completed");
+        Ok(())
+    }
+
+    /// Get the proof that the TX of an exchange which has begun commits to the operations of a
+    /// contract that this wallet does not know.
+    ///
+    /// <div class="warning">This method is meant for special usage and is normally not needed, use
+    /// it only if you know what you're doing</div>
+    #[cfg(feature = "_online")]
+    pub fn exchange_proof(
+        &self,
+        txid: &str,
+        contract_id: ContractId,
+    ) -> Result<MerkleProof, Error> {
+        let internal = |details: String| Error::Internal { details };
+        let file = fs::File::open(self.get_transfer_dir(txid).join(FASCIA_FILE))?;
+        // a fascia starts with its witness
+        let mut reader = StrictReader::with(StreamReader::new::<FASCIA_MAX_LEN>(file));
+        let witness =
+            SealWitness::strict_decode(&mut reader).map_err(|e| internal(e.to_string()))?;
+        witness
+            .mpc_merkle_block
+            .to_merkle_proof(contract_id.into())
+            .map_err(|e| internal(e.to_string()))
     }
 
     /// Replace the signed TX of an exchange that has been ended with the one that has the

@@ -538,6 +538,34 @@ impl Network {
         Ok(if is_deep(names, height) { Fate::Gone } else { Fate::Open })
     }
 
+    /// An append with a payment and without a block that can end a link on this log coin. Behind the last append `last`
+    /// its payer can still take the money back. And one that gave way on the coin is good again as soon as its payer
+    /// frees its coins.
+    pub fn open_payment(&self, last: Option<Txid>, coin: OutPoint) -> Result<Option<Txid>, NetworkError> {
+        let is_open = |built: &&Built| built.holds_payment() && !self.journal.places.contains_key(&built.id());
+        let line = self.journal.line(last);
+        if let Some(built) = line.iter().filter_map(|tx| self.journal.operation(tx)).find(is_open) {
+            return Ok(Some(built.id()));
+        }
+        let on_coin = |built: &&Built| built.first_input() == coin && built.is_signed();
+        for built in self.journal.operations.iter().filter(on_coin).filter(is_open) {
+            if self.has_its_coins(built)? {
+                return Ok(Some(built.id()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// No block has spent a coin of the payer of this append.
+    fn has_its_coins(&self, built: &Built) -> Result<bool, NetworkError> {
+        for input in built.tx().input.iter().skip(1) {
+            if self.is_spent_in_chain(input.previous_output)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The operations of the file of a log.
     pub fn path(&self, log: ContractId) -> Vec<Txid> {
         let txs = self.files.log(log).map(|log| log.txs()).unwrap_or_default();

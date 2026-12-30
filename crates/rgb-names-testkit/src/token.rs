@@ -100,7 +100,7 @@ impl Token {
     /// One transaction with these operations. It spends the coins, and its output 1 pays the script.
     pub fn commit(&self, operations: Vec<Transition>, coins: &[OutPoint], script: &ScriptBuf) -> WitnessBundle {
         let output = TxOut { value: VALUE, script_pubkey: script.clone() };
-        let bundles = writer::transaction(operations, coins, output, LockTime::ZERO);
+        let bundles = writer::transaction(operations, coins, vec![output], LockTime::ZERO);
         bundles.expect("operations of the token").remove(0)
     }
 

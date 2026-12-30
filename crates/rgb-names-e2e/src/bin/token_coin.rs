@@ -355,7 +355,7 @@ fn two_assets_on_a_coin(stack: Stack) {
         let ordered = wallet.order(&shop, &registrar, name);
         assert_eq!(units.contains(&ordered.first), assets == 2);
         let digest = ordered.offer.offer().digest();
-        let ask = || registrar.pay(&digest, &ordered.transaction, Some(&ordered.file)).expect("an answer");
+        let ask = || registrar.pay(&digest, &ordered.transaction, Some(&ordered.file), None).expect("an answer");
 
         let is_yes = ask() == Said { no: None, append: None, refund: None, transaction: None };
         wallet.accepted(&ordered);
