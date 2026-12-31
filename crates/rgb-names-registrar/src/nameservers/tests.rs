@@ -425,6 +425,29 @@ fn a_sale_asks_for_nothing_old() {
     equal("REQ-69", "sale-asks-for-nothing-old", found, (0, SALES), fact);
 }
 
+/// A nameserver misses a move of the link right and takes the append behind it. The move comes at the next look.
+#[test]
+fn a_sale_hides_no_missed_move() {
+    let mut registrar = registrar();
+    append(&mut registrar);
+    let before = Arc::new(registrar.log_files());
+    put_off(&mut registrar);
+    append(&mut registrar);
+    let files = Arc::new(registrar.log_files());
+    let fake = Fake::new(&files, 1);
+    let (mut nameserver, _work) = at_rest(&fake);
+    nameserver.wanted = Some(before);
+    nameserver.catch_up();
+    let answer = nameserver.show(&files, (files.root(), *txs(&files).last().unwrap()));
+    let behind_the_sale = fake.has(&files).len();
+    nameserver.wanted = Some(files.clone());
+    nameserver.catch_up();
+    let found = (answer.is_ok(), behind_the_sale, fake.has(&files));
+    let fact =
+        format!("{answer:?}, {behind_the_sale} operations behind the sale and {} at the next look", found.2.len());
+    equal("REQ-69", "sale-hides-no-missed-move", found, (true, 2, txs(&files)), fact);
+}
+
 /// Somebody waits for the newest operation while the thread of a slow nameserver brings many older ones. The answer comes
 /// in time, and then the older work goes on.
 #[test]

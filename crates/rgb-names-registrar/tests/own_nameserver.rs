@@ -197,18 +197,23 @@ fn strangers_stop_no_append() {
 #[test]
 fn payments_leave_room_for_questions() {
     const PAYMENT: usize = 2 << 20;
+    const TURNS: usize = 16;
     let mut stand = stand();
     stand.change(|settings| settings["sales"]["clientHeader"] = json!("x-client"));
     stand.start();
-    let hold = |n: usize| {
+    let open = |n: usize| {
         let mut stream = TcpStream::connect(stand.url().trim_start_matches("http://")).unwrap();
         let client = format!("x-client: 192.0.2.{}", n / 16 + 1);
         write!(stream, "POST /v1/payment HTTP/1.1\r\nHost: a\r\n{client}\r\nContent-Length: {}\r\n\r\n", PAYMENT + 1)
             .unwrap();
-        stream.write_all(&vec![b' '; PAYMENT]).unwrap();
         stream
     };
-    let held: Vec<_> = (0..64).map(hold).collect();
+    let mut held: Vec<_> = (0..64).map(open).collect();
+    // in turns, so that each body keeps its pace on a busy computer too
+    let part = vec![b' '; PAYMENT / TURNS];
+    for _ in 0..TURNS {
+        held.iter_mut().for_each(|stream| stream.write_all(&part).unwrap());
+    }
     wait("no room for a payment", || (stand.ask("payment", &json!({})) == Err(503)).then_some(()));
     let price = json!({ "root": stand.office.lab.root(), "name": "alice", "term": TERM, "renewal": false });
     let answer = stand.ask("price", &price);

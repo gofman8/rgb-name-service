@@ -1387,6 +1387,15 @@ file: crates/rgb-names-registrar/src/nameservers.rs
 -        if is_there && has_front {
 +        if is_there && has_front && front.is_empty() {
 
+# A nameserver takes the append behind a move that it lacks, and the program thinks that it has everything.
+[sale-hides-a-missed-move]
+area: registrar program
+case: REQ-69 sale-hides-no-missed-move
+check: cargo test --locked -p rgb-names-registrar --lib -- --nocapture --exact nameservers::tests::a_sale_hides_no_missed_move
+file: crates/rgb-names-registrar/src/nameservers.rs
+-        let has_front = self.complete.remove(&log).is_some_and(|had| had.starts_with(&front));
++        let has_front = self.complete.remove(&log).is_some();
+
 # A link needs the old version of the append in front of it, and the nameserver does not get it.
 [old-version-held-back-from-a-link]
 area: registrar program
@@ -1475,6 +1484,16 @@ check: cargo test --locked -p rgb-names-registrar --test own_nameserver -- --noc
 file: crates/rgb-names-registrar/src/main.rs
 -            worker.set_own(own.clone());
 +            drop(own.clone());
+
+# Payments that strangers never end take the room of all other questions, so nobody hears a price.
+[payments-take-the-room-of-questions]
+area: registrar program
+case: REQ-145 payments-leave-room-for-questions
+check: cargo test --locked -p rgb-names-registrar --test own_nameserver -- --nocapture --exact payments_leave_room_for_questions
+file: crates/rgb-names-registrar/src/service_http.rs
+-    let (question, paid) = (room(MAX_QUESTION, QUESTIONS), room(MAX_PAYMENT, PAYMENTS));
++    let paid = room(MAX_PAYMENT, PAYMENTS);
++    let question = paid.clone();
 
 # A wrong root in the settings gets into the database for good.
 [wrong-root-in-the-database]
