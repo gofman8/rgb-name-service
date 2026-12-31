@@ -583,10 +583,11 @@ impl TestCore {
         state.height()
     }
 
-    /// The next block has exactly these transactions.
+    /// The next block has exactly these transactions. `tried` gives only what comes behind it.
     pub fn mine_these(&self, txs: &[Transaction]) -> u32 {
         let mut state = self.state();
         state.mine(vec![], txs.to_vec());
+        state.tried.clear();
         state.height()
     }
 

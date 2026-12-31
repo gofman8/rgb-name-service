@@ -85,7 +85,6 @@ fn whole(answer: &Value) -> Transaction {
 /// ends the exchange.
 fn block_and_a_try(stand: &Stand, offer: &SignedOffer, txs: &[Transaction]) -> u32 {
     let payment = stand.entry(offer)["payment"]["txid"].as_str().unwrap().parse::<Txid>().unwrap();
-    stand.core().tried();
     let height = stand.core().mine_these(txs);
     let is_tried = || stand.core().tried().contains(&payment);
     wait("the next step of the program", || (is_tried() || has_ended(stand, offer)).then_some(()));
