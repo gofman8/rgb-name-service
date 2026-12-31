@@ -188,7 +188,8 @@ impl Office {
     }
 
     /// The settings get these nameservers until the test writes them again.
-    pub fn set_nameservers(&self, addresses: &[&str]) {
+    pub fn set_nameservers(&self, addresses: &[impl AsRef<str>]) {
+        let addresses: Vec<_> = addresses.iter().map(AsRef::as_ref).collect();
         let path = self.folder.join("settings.json");
         let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         settings["log"]["nameservers"] = json!(addresses);
@@ -210,13 +211,14 @@ impl Office {
         Writer::open(&self.folder).unwrap()
     }
 
-    /// The writer of a program whose own nameserver has not read the chain yet. The one of the test is its second one.
-    pub fn writer_that_starts(&self) -> Writer {
+    /// The writer of a program, and its own nameserver, which has not read the chain yet. The one of the test is the
+    /// second one.
+    pub fn writer_that_starts(&self) -> (Writer, Arc<Nameserver>) {
         let own = self.real_nameserver();
         self.set_nameservers(&["http://127.0.0.1:1", &self.nameserver.address]);
         let mut writer = self.writer();
-        writer.set_own(own);
-        writer
+        writer.set_own(own.clone());
+        (writer, own)
     }
 
     /// A real nameserver with a new database and the node of the registrar. It has not looked at the chain yet.

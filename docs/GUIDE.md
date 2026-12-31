@@ -678,6 +678,8 @@ Do the steps 2 to 7 at once, with new keys in the place of the lost ones. If the
 
 While a renewal waits for its block, the shop refuses the link, because the payer of the renewal could end it. Here you cannot wait, so add `--at-once` to the commands `link` and `finish`. If the payer ends the link after all, `look` shows an alarm, and you make the link again.
 
+If no nameserver takes the link because their Bitcoin nodes want a higher fee, the shop raises an alarm and names the reason. Then make the link again with a higher fee: with `--fee 3000` it pays 3,000 satoshis.
+
 ### One offline key is lost
 
 Make a new one, and start a new log with the other two and the new one. This changes who controls the log, so you have to say it twice: with `--new-offline-keys` when you make the log, and again at each offline key.
@@ -873,7 +875,7 @@ The folder of an offline key has only `network`, `root` and `keyFile`, and `conf
 | `network`, `root`, `node` | As for a signer |
 | `signers` | The addresses of the two signers |
 | `nameservers` | The addresses of other nameservers, which get each new line too. You can leave it out if the part `names` is there |
-| `feeRate` | A line pays so many satoshis for each virtual byte. With 2, a line costs about 430 satoshis. A payer who writes the line of a renewal pays at least the same rate |
+| `feeRate` | A line pays so many satoshis for each virtual byte. With 2, a line costs about 430 satoshis. A payer who writes the line of a renewal pays at least the same rate. If you set a lower rate, a line that the signers have already signed with a higher fee still goes out with it |
 | `confirmationDepth` | As for a signer |
 | `copy` | A folder on another disk, which gets a copy of everything important. You can leave it out |
 

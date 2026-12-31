@@ -1378,15 +1378,67 @@ file: crates/rgb-names-registrar/src/writer.rs
 -                    self.network.write_file(view.log, &before)?;
 +                    drop(before);
 
+# A sale asks each nameserver for everything behind the last move of the link right.
+[sale-asks-for-everything-again]
+area: registrar program
+case: REQ-69 sale-asks-for-nothing-old
+check: cargo test --locked -p rgb-names-registrar --lib -- --nocapture --exact nameservers::tests::a_sale_asks_for_nothing_old
+file: crates/rgb-names-registrar/src/nameservers.rs
+-        if is_there && has_front {
++        if is_there && has_front && front.is_empty() {
+
+# A link needs the old version of the append in front of it, and the nameserver does not get it.
+[old-version-held-back-from-a-link]
+area: registrar program
+case: REQ-85 old-version-does-not-come-back
+check: cargo test --locked -p rgb-names-registrar --lib -- --nocapture --exact nameservers::tests::an_old_version_does_not_come_back
+file: crates/rgb-names-registrar/src/nameservers.rs
+-            && !is_spent(file, last.witness_id())
+
+# The network never gets the version that a nameserver shows, so nobody can renew until the next block.
+[signed-version-stays-behind]
+area: registrar program
+case: REQ-85 signed-version-goes-out-at-a-lower-rate
+check: cargo test --locked -p rgb-names-registrar --test writer -- --nocapture --exact a_signed_version_goes_out_at_a_lower_rate
+file: crates/rgb-names-registrar/src/writer.rs
+-        if needed <= entry.fee && !(is_last && journal.versions(old.first_input()).any(is_higher)) {
++        if needed <= entry.fee {
+
+# A nameserver refuses a link, and the person hears only that it does not know the next log.
+[refused-link-hides-its-reason]
+area: registrar program
+case: REQ-69 refused-link-needs-a-person
+check: cargo test --locked -p rgb-names-registrar --test offline -- --nocapture --exact a_link_that_a_nameserver_refuses
+file: crates/rgb-names-registrar/src/nameservers.rs
+-                Err(e) if !e.is_refusal() => return result.and(Err(e)),
++                Err(e) if !e.is_refusal() => return Err(e),
+
+# The program sends a person to the offline keys, and its own nameserver takes the link some seconds later.
+[alarm-before-the-first-look]
+area: registrar program
+case: REQ-69 no-alarm-before-the-first-look
+check: cargo test --locked -p rgb-names-registrar --test offline -- --nocapture --exact a_link_that_a_nameserver_refuses
+file: crates/rgb-names-registrar/src/writer.rs
+-            Carried::Refused { why, is_early: false } if is_link => Ok(Some(Step::Alarm(format!(
++            Carried::Refused { why, .. } if is_link => Ok(Some(Step::Alarm(format!(
+
+# The program starts, another nameserver refuses the old append of a payer, and the payer hears a no.
+[refusal-ends-a-renewal-at-the-start]
+area: registrar program
+case: REQ-142 refusal-at-the-start-ends-no-renewal
+check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact a_new_start_ends_no_renewal
+file: crates/rgb-names-registrar/src/writer.rs
+-            Carried::Refused { why, is_early } => (why, true, is_early),
++            Carried::Refused { why, .. } => (why, true, false),
+
 # The program starts, its own nameserver has not looked at the chain yet, and the payer of an old append hears a no.
 [start-ends-a-renewal]
 area: registrar program
 case: REQ-142 new-start-ends-no-renewal
 check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact a_new_start_ends_no_renewal
 file: crates/rgb-names-registrar/src/writer.rs
--                self.stuck.entry(id).or_insert(view.tip);
--                (why, false)
-+                (why, false)
+-        if is_early {
++        if is_early && is_refused {
 
 # The nameserver in the program never gets to read the chain, and a renewal that nobody can pay any more holds up all sales.
 [start-that-never-ends]
@@ -1394,8 +1446,8 @@ area: registrar program
 case: REQ-142 own-nameserver-that-never-reads
 check: cargo test --locked -p rgb-names-registrar --test paid_writer -- --nocapture --exact a_nameserver_that_never_reads_holds_up_no_sale
 file: crates/rgb-names-registrar/src/writer.rs
--                self.stuck.entry(id).or_insert(view.tip);
-+                self.stuck.insert(id, view.tip);
+-            self.stuck.entry(id).or_insert(view.tip);
++            self.stuck.insert(id, view.tip);
 
 # The nameserver in the program does not read the chain yet, so nobody hears that another one refuses the low fee.
 [first-look-hides-a-refusal]

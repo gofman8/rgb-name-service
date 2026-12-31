@@ -337,7 +337,7 @@ fn a_slow_nameserver_gets_further_with_each_try() {
 }
 
 /// The registrar raises the fee of the newest append. The nameserver gets this version first, and then the network
-/// refuses it for a while and keeps the old one.
+/// refuses it for a while and keeps the old one. A link behind the old one ends this.
 #[test]
 fn an_old_version_does_not_come_back() {
     let mut registrar = registrar();
@@ -354,13 +354,18 @@ fn an_old_version_does_not_come_back() {
     let mut mined = registrar.clone();
     mined.mine(&tx);
     let mined = mined.log_files();
+    let mut linked = registrar.clone();
+    let next_log = linked.new_log(&regtest_rules(2));
+    let link = linked.write_link(next_log, Takes::Right, &Form::default()).compute_txid();
+    let linked = linked.log_files();
     let next = write(&mut registrar);
     let behind = registrar.log_files();
 
-    let names = [(tx.compute_txid(), "old"), (witness.witness_id(), "new"), (next.compute_txid(), "next")];
+    let names =
+        [(tx.compute_txid(), "old"), (witness.witness_id(), "new"), (next.compute_txid(), "next"), (link, "link")];
     // what a nameserver shows of them behind each step
     let shows = |steps: &[(&str, &LogFiles)]| {
-        let fake = Fake::new(&old, 1);
+        let fake = Fake::new(&linked, 1);
         fake.state().waiting = Some(names[0].0);
         let (mut nameserver, _work) = at_rest(&fake);
         let mut found = vec![];
@@ -384,13 +389,40 @@ fn an_old_version_does_not_come_back() {
         shows(&[("keep", &old), ("give", &new), ("keep", &old), ("give", &new), ("keep", &mined)]),
         shows(&[("keep", &old), ("keep", &new)]),
         shows(&[("keep", &old), ("give", &new), ("keep", &behind)]),
+        shows(&[("give", &new), ("keep", &linked)]),
     ];
     let fact = format!(
-        "a nameserver shows {:?}, one that missed the version {:?}, and with the next append {:?}",
-        found[0], found[1], found[2]
+        "a nameserver shows {:?}, one that missed the version {:?}, with the next append {:?}, and with a link {:?}",
+        found[0], found[1], found[2], found[3]
     );
-    let expected = ["old new new new old", "old new", "old new old+next"].map(String::from);
+    let expected = ["old new new new old", "old new", "old new old+next", "new old+link"].map(String::from);
     equal("REQ-85", "old-version-does-not-come-back", found, expected, fact);
+}
+
+/// Many appends stand behind a move of the link right, and an answer about the moves holds all of them.
+#[test]
+fn a_sale_asks_for_nothing_old() {
+    const SALES: usize = 3;
+    let mut registrar = registrar();
+    put_off(&mut registrar);
+    (0..200).for_each(|_| append(&mut registrar));
+    let files = registrar.log_files();
+    let fake = Fake::new(&files, 1);
+    let mut nameservers = only(&fake, AGAIN);
+    nameservers.keep(&files);
+    wait("the log", || fake.has(&files) == txs(&files));
+    let (before, sent) = (fake.state().questions, txs(&files).len());
+    for _ in 0..SALES {
+        append(&mut registrar);
+        let files = registrar.log_files();
+        nameservers.give(&files, (files.root(), *txs(&files).last().unwrap())).unwrap();
+        nameservers.keep(&files);
+    }
+    nameservers.close();
+    let state = fake.state();
+    let found = (state.questions - before, state.sent.len() - sent);
+    let fact = format!("{SALES} sales: {} questions about the older operations, {} operations sent", found.0, found.1);
+    equal("REQ-69", "sale-asks-for-nothing-old", found, (0, SALES), fact);
 }
 
 /// Somebody waits for the newest operation while the thread of a slow nameserver brings many older ones. The answer comes

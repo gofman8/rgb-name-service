@@ -173,23 +173,28 @@ fn its_two_blocks_begin_with_the_first_failure() {
 }
 
 /// The program was off for two blocks, and it starts together with the nameserver in it, whose first look at the chain
-/// takes long.
+/// takes long. The other nameserver is silent, or its node refuses the append.
 #[test]
 fn a_new_start_ends_no_renewal() {
-    let (mut office, mut sales) = office();
-    let (offer, new) = renew(&mut office, &mut sales, 140);
-    office.nameserver.shut(true);
-    waits(office.step(&mut sales), "no nameserver has the operation");
-    office.lab.core.mine_to(office.lab.core.height() + 2);
-    let (mut writer, own) = (office.writer(), office.real_nameserver());
-    writer.set_own(own.clone());
-    let first = writer.step(&mut sales).map_err(|e| e.to_string());
-    let _tasks = own.start().unwrap();
-    let then = writer.step(&mut sales).map_err(|e| e.to_string());
-    let id = new.tx.compute_txid();
-    let is_sent = matches!(then, Ok(Step::Sent { tx, .. }) if tx == id) && sales.answer_of(&offer) == Some(id);
-    let is_good = is_waiting(&first, "it still reads the chain") && is_sent;
-    holds("REQ-142", "new-start-ends-no-renewal", is_good, format!("{first:?}, and behind the first look {then:?}"));
+    for (case, is_refused) in [("new-start-ends-no-renewal", false), ("refusal-at-the-start-ends-no-renewal", true)] {
+        let (mut office, mut sales) = office();
+        let (offer, new) = renew(&mut office, &mut sales, 140);
+        let id = new.tx.compute_txid();
+        office.nameserver.shut(true);
+        waits(office.step(&mut sales), "no nameserver has the operation");
+        office.lab.core.mine_to(office.lab.core.height() + 2);
+        if is_refused {
+            office.nameserver.shut(false);
+            office.nameserver.refuse(id);
+        }
+        let (mut writer, own) = office.writer_that_starts();
+        let first = writer.step(&mut sales).map_err(|e| e.to_string());
+        let _tasks = own.start().unwrap();
+        let then = writer.step(&mut sales).map_err(|e| e.to_string());
+        let is_sent = matches!(then, Ok(Step::Sent { tx, .. }) if tx == id) && sales.answer_of(&offer) == Some(id);
+        let is_good = is_waiting(&first, "it still reads the chain") && is_sent;
+        holds("REQ-142", case, is_good, format!("{first:?}, and behind the first look {then:?}"));
+    }
 }
 
 /// The nameserver in the program never gets to read the chain, and no other one answers. In the second round the payer has
@@ -207,7 +212,7 @@ fn a_nameserver_that_never_reads_holds_up_no_sale() {
             office.lab.core.send(&spend_elsewhere(&office, &new.tx, 9_000)).unwrap();
         }
         office.lab.core.mine_to(office.lab.core.height() + 2);
-        let mut writer = office.writer_that_starts();
+        let (mut writer, _own) = office.writer_that_starts();
         let mut blocks = 0;
         let end = loop {
             let step = writer.step(&mut sales).map_err(|e| e.to_string());

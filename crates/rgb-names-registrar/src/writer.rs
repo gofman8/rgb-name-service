@@ -426,7 +426,7 @@ impl Writer {
         let missing = at.and_then(|at| line.get(at)).copied().unwrap_or(lost);
         let before = self.network.path(view.log);
         match self.send(missing, sales)? {
-            Carried::Refused(why) if is_link => Ok(Some(Step::Alarm(format!(
+            Carried::Refused { why, is_early: false } if is_link => Ok(Some(Step::Alarm(format!(
                 "the link {lost} is not in the network, and a person has to make it again: {why}"
             )))),
             carried => match carried.into() {
@@ -570,19 +570,19 @@ impl Writer {
     /// take it now it waits some blocks.
     fn carry_ready(&mut self, view: &View, built: &Built, sales: &mut dyn Sales) -> Result<Step, WriterError> {
         let id = built.id();
-        let (why, is_refused) = match self.carry(view, id, sales)? {
-            Carried::Refused(why) => (why, true),
-            Carried::Done(Step::Waits(why)) => (why, false),
-            Carried::Early(why) => {
-                // behind a new start its blocks count from now on
-                self.stuck.entry(id).or_insert(view.tip);
-                (why, false)
-            }
+        let (why, is_refused, is_early) = match self.carry(view, id, sales)? {
+            Carried::Refused { why, is_early } => (why, true, is_early),
+            Carried::Early(why) => (why, false, true),
+            Carried::Done(Step::Waits(why)) => (why, false, false),
             Carried::Done(step) => {
                 self.stuck.remove(&id);
                 return Ok(step);
             }
         };
+        if is_early {
+            // behind a new start its blocks count from now on
+            self.stuck.entry(id).or_insert(view.tip);
+        }
         let is_late = self.is_late(id, view.tip);
         match built.origin {
             Some(Origin::Offer(offer)) if is_late || self.is_hopeless(id, is_refused)? => {
@@ -899,7 +899,8 @@ impl Writer {
     }
 
     /// Replaces the newest append if the waiting line pays too little. Only output 1 gets lower. Only a payer can change an
-    /// append with a payment, so behind such ones a new append without a line pays for the line.
+    /// append with a payment, so behind such ones a new append without a line pays for the line. A signed version goes out
+    /// also at a lower rate: the nameservers can show it already, and payers build on it.
     fn raise(&mut self, view: &View, sales: &mut dyn Sales) -> Result<Step, WriterError> {
         let journal = &self.network.journal;
         let mut own = view.last.and_then(|last| journal.operation(&last));
@@ -914,10 +915,12 @@ impl Writer {
             fees: entry.line.fees.saturating_sub(entry.fee),
         };
         let needed = before.fee(entry.size, self.form.fee_rate);
-        if needed <= entry.fee {
+        let is_last = view.last == Some(old.id());
+        let is_higher = |built: &Built| built.is_signed() && built.fee() > entry.fee;
+        if needed <= entry.fee && !(is_last && journal.versions(old.first_input()).any(is_higher)) {
             return Ok(Step::Nothing);
         }
-        if view.last == Some(old.id()) {
+        if is_last {
             return self.carry_version(view, &old, entry.size, needed, sales);
         }
         match view.end {
@@ -942,7 +945,7 @@ impl Writer {
         let needed = self.waiting(coin)?.fee(size, self.form.fee_rate);
         if best.is_signed() {
             match self.carry(view, best.id(), sales)? {
-                Carried::Refused(_) if best.fee() < needed => {}
+                Carried::Refused { .. } if best.fee() < needed => {}
                 carried => return Ok(carried.into()),
             }
         }
@@ -970,7 +973,7 @@ impl Writer {
         let mut refusal = None;
         for begun in versions.iter().filter(|built| built.fee() >= fee) {
             match self.carry(view, begun.id(), sales)? {
-                Carried::Refused(why) => refusal = Some(why),
+                Carried::Refused { why, .. } => refusal = Some(why),
                 carried => return Ok(carried.into()),
             }
         }
@@ -1008,7 +1011,7 @@ impl Writer {
             let pair = signatures.each_ref().map(|own| &own[..]);
             match complete(keys, built.tx(), &built.spent, built.way(), pair) {
                 Ok(signed) => self.network.journal.add_signed(&signed)?,
-                Err(e) => return Ok(Carried::Refused(format!("the signers have other keys: {e}"))),
+                Err(e) => return Ok(Carried::refused(format!("the signers have other keys: {e}"))),
             }
             self.network.write_file(view.log, &path)?;
         }
@@ -1038,7 +1041,7 @@ impl Writer {
                     return Ok(Err(Carried::Done(Step::Dropped { reason })));
                 }
                 (Ok(AnswerForm::No(why)), _) => {
-                    return Ok(Err(Carried::Refused(format!("the signer at {address} refuses: {why}"))));
+                    return Ok(Err(Carried::refused(format!("the signer at {address} refuses: {why}"))));
                 }
                 (Ok(AnswerForm::Later(why)), _) => return waits(format!("the signer at {address} signs later: {why}")),
                 (Err(e), _) => return waits(e.to_string()),
@@ -1064,9 +1067,10 @@ impl Writer {
         }
         if let Err(missing) = self.nameservers.give(&self.network.files, (log, tx)) {
             let why = format!("no nameserver has the operation: {}", reasons(&missing));
+            let is_early = missing.iter().any(Missing::is_unread);
             return Ok(if missing.iter().any(Missing::is_by_node) {
-                Carried::Refused(why)
-            } else if missing.iter().any(Missing::is_unread) {
+                Carried::Refused { why, is_early }
+            } else if is_early {
                 Carried::Early(why)
             } else {
                 Carried::Done(Step::Waits(why))
@@ -1076,7 +1080,7 @@ impl Writer {
         match node::send(&self.network.node, built.tx()) {
             Ok(()) => Ok(Carried::Done(Step::Sent { tx, fee: built.fee() })),
             Err(SourceError::Refused { message, .. }) => {
-                Ok(Carried::Refused(format!("the node refuses it: {message}")))
+                Ok(Carried::refused(format!("the node refuses it: {message}")))
             }
             Err(e) => Err(e.into()),
         }
@@ -1104,17 +1108,26 @@ enum Next {
 /// How far an operation came.
 pub(crate) enum Carried {
     Done(Step),
-    /// A signer or a node refuses this version.
-    Refused(String),
+    /// A signer or a node refuses this version. `is_early`: the nameserver of the program can still take it.
+    Refused {
+        why: String,
+        is_early: bool,
+    },
     /// The program has just started, and its nameserver does not know yet if it takes this version.
     Early(String),
+}
+
+impl Carried {
+    fn refused(why: String) -> Self {
+        Carried::Refused { why, is_early: false }
+    }
 }
 
 impl From<Carried> for Step {
     fn from(carried: Carried) -> Self {
         match carried {
             Carried::Done(step) => step,
-            Carried::Refused(why) | Carried::Early(why) => Step::Waits(why),
+            Carried::Refused { why, .. } | Carried::Early(why) => Step::Waits(why),
         }
     }
 }

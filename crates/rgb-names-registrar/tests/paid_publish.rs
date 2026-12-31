@@ -22,7 +22,7 @@ use rgb_names_registrar::journal::Built;
 use rgb_names_registrar::writer::{Step, Writer};
 use rgb_names_testkit::{TestPayer, sale};
 use rgbstd::containers::WitnessBundle;
-use serde_json::{Value, json};
+use serde_json::json;
 
 /// The coin of a payer, what the registrar gets, and the fee.
 const MONEY: u64 = 40_000;
@@ -41,7 +41,7 @@ fn office() -> (Office, TestSales, Vec<String>) {
     assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
     office.sync();
     let urls = [0, 1].map(|n| start_nameserver(&office, n)).to_vec();
-    change_nameservers(&office, &urls);
+    office.set_nameservers(&urls);
     (office, sales, urls)
 }
 
@@ -69,13 +69,6 @@ fn start_nameserver(office: &Office, number: usize) -> String {
         });
     });
     format!("http://{address}")
-}
-
-fn change_nameservers(office: &Office, urls: &[String]) {
-    let path = office.folder.join("settings.json");
-    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    settings["log"]["nameservers"] = json!(urls);
-    fs::write(path, settings.to_string()).unwrap();
 }
 
 /// A payer hands in the renewal of alice with this coin.
@@ -128,12 +121,12 @@ fn signed_again(office: &Office, signed: &Transaction) -> Transaction {
 }
 
 /// The payer has the append from the first nameserver before the program sends it, and the network has it with another
-/// signature of the payer. The second nameserver takes this version from its node, so the next line does not wait for a
-/// block.
+/// signature of the payer. Then the program has only the second nameserver, which takes this version from its node, so the
+/// next line does not wait for a block.
 #[test]
 fn another_signature_of_the_payer_stops_nothing() {
     let (office, mut sales, urls) = office();
-    change_nameservers(&office, &urls[..1]);
+    office.set_nameservers(&urls[..1]);
     let coin = office.lab.payer_coin(MONEY);
     let (offer, new) = renew(&office, &mut sales, coin);
     sales.is_broken = true;
@@ -142,7 +135,7 @@ fn another_signature_of_the_payer_stops_nothing() {
     let signed = office.journal().last().unwrap().tx().clone();
     assert_eq!(signed.compute_txid(), new.tx.compute_txid());
     office.lab.core.send(&signed_again(&office, &signed)).unwrap();
-    change_nameservers(&office, &urls);
+    office.set_nameservers(&urls[1..]);
     sales.sell("other", 1);
     let mut writer = office.writer();
     let steps: Vec<_> = (0..3).map(|_| writer.step(&mut sales).unwrap()).collect();

@@ -860,6 +860,33 @@ fn a_link_behind_waiting_appends() {
     assert!(waiting.starts_with(&own) && waiting.len() == 6 && !waiting.contains(&burned.compute_txid()));
 }
 
+/// The node of a nameserver wants a higher fee for a link. When the program starts, its own nameserver can still take the
+/// link, and nobody has to make it again.
+#[test]
+fn a_link_that_a_nameserver_refuses() {
+    let office = Office::usual();
+    let (desk, mut sales) = (Desk::new(&office), TestSales::default());
+    office.next_log(NEXT, NEXT_VALUES);
+    let request = desk.file("link");
+    office.run("link", &["--out", &request]).unwrap();
+    let link: Txid = shown_id(&desk.show(&request, OFFLINE[0]).unwrap()).parse().unwrap();
+    office.nameserver.refuse(link);
+    let [first, second] = [0, 1].map(|n| desk.sign(&request, OFFLINE[n]).unwrap());
+    let said = office.run("finish", &["--request", &request, "--signatures", &first, &second]).unwrap();
+    let step = office.step(&mut sales);
+    let is_told = said.contains("refused-by-node")
+        && matches!(&step, Ok(Step::Alarm(why)) if why.contains("refused-by-node") && why.contains("make it again"));
+    holds("REQ-69", "refused-link-needs-a-person", is_told, format!("{}, and the next step: {step:?}", said.trim()));
+
+    let (mut writer, own) = office.writer_that_starts();
+    let first = writer.step(&mut sales).map_err(|e| e.to_string());
+    let _tasks = own.start().unwrap();
+    let then = writer.step(&mut sales).map_err(|e| e.to_string());
+    let is_good = matches!(first, Ok(Step::Waits(_))) && matches!(then, Ok(Step::Sent { tx, .. }) if tx == link);
+    let fact = format!("{first:?}, and behind the first look {then:?}");
+    holds("REQ-69", "no-alarm-before-the-first-look", is_good, fact);
+}
+
 /// The next link coin is too small, a link with a low fee is refused, and a link that the network lost is sent again.
 #[test]
 fn a_link_that_waits_too_long() {

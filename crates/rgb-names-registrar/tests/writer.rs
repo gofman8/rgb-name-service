@@ -8,8 +8,8 @@ use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bitcoin::Txid;
 use bitcoin::hashes::Hash;
+use bitcoin::{Transaction, Txid};
 use common::office::{DEPTH, Office, RATE, TestSales, first_input};
 use common::{HIGHEST, VALUE};
 use rgb_names::audit_log::file::{self, MAX_FILE};
@@ -897,6 +897,30 @@ fn a_begun_append_gets_another_fee() {
     assert_eq!(office.labels(), ["name0", "other0"]);
 }
 
+/// A nameserver has the version with the higher fee when the program stops, and the network does not have it. Then a
+/// person sets the lower rate again. A payer builds on what the nameserver shows.
+#[test]
+fn a_signed_version_goes_out_at_a_lower_rate() {
+    let mut office = Office::usual();
+    let mut sales = TestSales::default();
+    sales.sell("name", 1);
+    let low = office.sent(&mut sales);
+    office.set_rate(RATE + 2);
+    sales.is_broken = true;
+    assert!(office.step(&mut sales).unwrap_err().contains("the disk is full"));
+    sales.is_broken = false;
+    let high = office.nameserver.txs(office.root())[0];
+    let network =
+        |office: &Office| -> Vec<_> { office.lab.core.waiting().iter().map(Transaction::compute_txid).collect() };
+    assert!(high != low && network(&office) == [low]);
+    office.set_rate(RATE);
+    let step = office.step(&mut sales);
+    let found = (network(&office), office.nameserver.txs(office.root()));
+    let fact = format!("{step:?}: the network has {:?}, and the nameserver shows {:?}", found.0, found.1);
+    equal("REQ-85", "signed-version-goes-out-at-a-lower-rate", found, (vec![high], vec![high]), fact);
+    assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
+}
+
 /// The nameserver in the program does not read the chain yet, and the node of the other one wants a higher fee.
 #[test]
 fn a_refusal_counts_during_the_first_look() {
@@ -909,7 +933,7 @@ fn a_refusal_counts_during_the_first_look() {
     let low = office.journal()[0].id();
     office.nameserver.refuse(low);
     office.set_rate(RATE + 2);
-    let step = office.writer_that_starts().step(&mut sales).map_err(|e| e.to_string());
+    let step = office.writer_that_starts().0.step(&mut sales).map_err(|e| e.to_string());
     let is_higher = matches!(step, Ok(Step::Sent { tx, fee }) if tx != low && fee == 214 * (RATE + 2));
     holds("REQ-85", "refusal-counts-during-the-first-look", is_higher, format!("a nameserver refuses {low}: {step:?}"));
 }

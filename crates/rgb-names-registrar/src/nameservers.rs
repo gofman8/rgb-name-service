@@ -304,6 +304,12 @@ impl Door for InProgram {
     }
 }
 
+/// True if another operation of the file spends an output of this transaction. Then no other version of it can come.
+fn is_spent(file: &Transfer, tx: Txid) -> bool {
+    let mut inputs = file.bundles.iter().flat_map(|witness| &witness.tx.input);
+    inputs.any(|input| input.previous_output.txid == tx)
+}
+
 /// What the thread of a nameserver knows.
 struct Nameserver {
     address: Address,
@@ -422,15 +428,20 @@ impl Nameserver {
 
     fn show(&mut self, files: &LogFiles, (log, tx): Newest) -> Result<(), Reason> {
         let file = files.file(log).ok_or(Reason::NotLast)?;
-        let last = file.bundles.last().filter(|witness| witness.witness_id() == tx).ok_or(Reason::NotLast)?;
-        // it can take the place of another version
-        self.complete.remove(&log);
+        let split = file.bundles[..].split_last().filter(|(last, _)| last.witness_id() == tx);
+        let (last, front) = split.ok_or(Reason::NotLast)?;
+        let front: Vec<_> = front.iter().map(WitnessBundle::witness_id).collect();
+        // the new operation can take the place of another version
+        let has_front = self.complete.remove(&log).is_some_and(|had| had.starts_with(&front));
         // most of the time only the new operation is missing
         let is_there = match self.send(log, &file.genesis, &[last]) {
             Err(e) if e.is_silent() => return Err(e),
             Ok(1..) => true,
             _ => self.has(log, tx)?,
         };
+        if is_there && has_front {
+            self.complete.insert(log, [front, vec![tx]].concat());
+        }
         if !is_there {
             self.complete.clear();
             let brought = self.bring_all(files);
@@ -444,12 +455,14 @@ impl Nameserver {
         next.map_or(Ok(()), |next| self.bring_log(files, next))
     }
 
-    /// Brings all logs. A refused operation holds up no other log.
+    /// Brings all logs. A refused operation holds up no other log. The first problem is the reason: a nameserver that
+    /// refuses a link does not know the next log.
     fn bring_all(&mut self, files: &LogFiles) -> Result<(), Reason> {
         let mut result = Ok(());
         for log in files.chain() {
             match self.bring_log(files, log) {
-                Err(e) if !e.is_refusal() => return Err(e),
+                Err(Reason::Stopped) => return Err(Reason::Stopped),
+                Err(e) if !e.is_refusal() => return result.and(Err(e)),
                 brought => result = result.and(brought),
             }
         }
@@ -470,7 +483,7 @@ impl Nameserver {
         let (appends, others): (Vec<_>, Vec<_>) = file.bundles.iter().partition(|witness| has_append(witness));
         let (mut result, mut has_all) = (Ok(()), true);
         for line in [appends, others] {
-            match self.bring_line(id, &file.genesis, &line) {
+            match self.bring_line(id, file, &line) {
                 Ok(has_line) => has_all &= has_line,
                 // a refused operation holds up only its own line
                 Err(refusal) if refusal.is_refusal() => result = result.and(Err(refusal)),
@@ -484,18 +497,19 @@ impl Nameserver {
     }
 
     /// Brings what the nameserver lacks of a line. False: it keeps a newer version of the last operation.
-    fn bring_line(&mut self, log: ContractId, genesis: &Genesis, line: &[&WitnessBundle]) -> Result<bool, Reason> {
+    fn bring_line(&mut self, log: ContractId, file: &Transfer, line: &[&WitnessBundle]) -> Result<bool, Reason> {
         let ids: Vec<_> = line.iter().map(|witness| witness.witness_id()).collect();
         let count = self.count(log, &ids)?;
         let (own, new) = line.split_at(count);
         if let [last] = new
+            && !is_spent(file, last.witness_id())
             && self.has_newer(log, own.last().map(|witness| witness.witness_id()), last)?
         {
             return Ok(false);
         }
         let mut taken = 0;
         for part in new.chunks(PART) {
-            taken += self.send(log, genesis, part)?;
+            taken += self.send(log, &file.genesis, part)?;
         }
         // it can have got the others from somebody else, or it shows another version of them
         let has_all = taken == new.len() || self.count(log, &ids)? == ids.len();
