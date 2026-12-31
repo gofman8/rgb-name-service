@@ -5,6 +5,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bitcoin::absolute::LockTime;
 use bitcoin::secp256k1::schnorr::Signature;
@@ -15,6 +16,7 @@ use rgb_names::audit_log::schema::{APPEND, LINK};
 use rgb_names::audit_log::writer::{SEQUENCE, WriteError, append, append_bundle};
 use rgb_names::audit_log::{Id, Line, NO_LINE, read_entry, reader_depth, write_entry};
 use rgb_names_chain::{Source, SourceError};
+use rgb_names_nameserver::Nameserver;
 use rgb_names_resolver::logs::id_text;
 use rgb_names_verify::log_files::{LogFilesError, replace};
 use rgb_names_verify::logs::Names;
@@ -30,7 +32,7 @@ use crate::nameservers::{Missing, Nameservers};
 use crate::network::{End, Fate, Network, NetworkError, View, is_deep};
 use crate::node::{self, LONG_LINE};
 use crate::sales::{Append, Begun, Board, LogState, Paid, Sales, SalesError, Status};
-use crate::settings::{Addresses, LogForm, NAMESERVERS, RegistrarForm, SettingsError, network_of, root_of};
+use crate::settings::{Addresses, LogForm, RegistrarForm, SettingsError, network_of, root_of};
 use crate::signer::{NOT_ALLOWED, Request};
 use crate::signer_http::{AnswerForm, ask};
 
@@ -158,28 +160,38 @@ pub struct Writer {
     pub reserve: usize,
     /// The appends of payers that stand still, and since which block.
     stuck: BTreeMap<Txid, u32>,
+    /// A nameserver had the log since the start of the program.
+    is_shown: bool,
 }
 
 impl Writer {
     /// Opens the folder of a registrar. It reads the chain only in a step.
     pub fn open(folder: &Path) -> Result<Self, WriterError> {
-        let form = RegistrarForm::load(folder)?.log;
-        let (network, bitcoin) = network_of(&form.network)?;
-        let (addresses, root) = (form.addresses()?, root_of(&form.root)?);
+        let form = RegistrarForm::load(folder)?;
+        let (addresses, form) = (form.addresses()?, form.log);
+        let ((network, bitcoin), root) = (network_of(&form.network)?, root_of(&form.root)?);
         let copy = form.copy.as_ref().map(|copy| folder.join(copy));
         let _held = hold(folder)?;
         let journal = Journal::open(folder, copy.as_deref())?;
         let node = form.node.connect(folder, bitcoin)?;
+        let network = Network::new(journal, node, network, root, reader_depth(network, form.confirmation_depth));
+        network.log(root)?;
         Ok(Writer {
             folder: folder.into(),
-            nameservers: Nameservers::new(addresses.nameservers.clone()),
-            network: Network::new(journal, node, network, root, reader_depth(network, form.confirmation_depth)),
+            nameservers: Nameservers::new(addresses.nameservers.clone(), addresses.client_header.clone()),
+            network,
             form,
             addresses,
             board: Board::default(),
             reserve: RESERVE,
             stuck: BTreeMap::new(),
+            is_shown: false,
         })
+    }
+
+    /// The first nameserver of the settings runs in this program.
+    pub fn set_own(&mut self, own: Arc<Nameserver>) {
+        self.nameservers.set_own(own);
     }
 
     /// Waits for the nameservers that were slower than the last step. One that does not answer in time ends it.
@@ -197,13 +209,16 @@ impl Writer {
         let _held = hold(&self.folder)?;
         let done = self.act(sales);
         // the names behind the new append, before anybody asks for the next offer
-        if done.as_ref().is_ok_and(|step| *step != Step::Nothing) || done.is_err() {
-            let looked = self.look();
-            if done.is_ok() {
-                looked?;
-            }
+        let looked = match done {
+            Ok(Step::Nothing) => Ok(()),
+            _ => self.look().map(|_| ()),
+        };
+        // also in ALARM and behind the end of the log everybody has to find it
+        let shown = if looked.is_ok() { self.show() } else { Step::Nothing };
+        match done? {
+            Step::Nothing => Ok(shown),
+            step => looked.map(|()| step),
         }
-        done
     }
 
     /// Reads the log again for the board, without a step.
@@ -397,6 +412,18 @@ impl Writer {
         }
     }
 
+    /// Gives the logs to the nameservers once, because a new one, or one with a new database, has nothing before the next
+    /// append.
+    fn show(&mut self) -> Step {
+        if !self.is_shown {
+            match self.nameservers.give(&self.network.files, None) {
+                Ok(()) => self.is_shown = true,
+                Err(missing) => return Step::Waits(format!("no nameserver has the log: {}", reasons(&missing))),
+            }
+        }
+        Step::Nothing
+    }
+
     /// Sends a link or a move again that the network lost. None: the appends go on.
     fn send_again(&mut self, view: &View, lost: Txid, sales: &mut dyn Sales) -> Result<Option<Step>, WriterError> {
         let is_link = self.is_link(&lost);
@@ -439,7 +466,7 @@ impl Writer {
         let new: Vec<_> = new.map(|(_, begun)| begun.tx).collect();
         if let Some(last) = self.network.path(view.log).last().filter(|_| !new.is_empty()) {
             // the nameservers can lack it too
-            self.nameservers.bring(&self.network.files, view.log, *last);
+            self.nameservers.bring(&self.network.files, Some((view.log, *last)));
         }
         new.into_iter().try_for_each(|tx| self.answer(tx, sales))
     }
@@ -964,7 +991,7 @@ impl Writer {
         Ok(self.carry(view, built.id(), sales)?.into())
     }
 
-    /// Carries an append of the journal: two signers, two nameservers, the answer for the buyer, the network.
+    /// Carries an append of the journal: two signers, the nameservers, the answer for the buyer, the network.
     fn carry(&mut self, view: &View, tx: Txid, sales: &mut dyn Sales) -> Result<Carried, WriterError> {
         // the file with the new append in the place of another version of it
         let coin = self.operation(tx)?.first_input();
@@ -1038,9 +1065,8 @@ impl Writer {
         if self.network.path(log).last() != Some(&tx) {
             self.network.put_last(&built)?;
         }
-        if let Err(missing) = self.nameservers.give(&self.network.files, log, tx, NAMESERVERS) {
-            let why: Vec<_> = missing.iter().map(ToString::to_string).collect();
-            let why = format!("fewer than {NAMESERVERS} nameservers have the operation: {}", why.join("; "));
+        if let Err(missing) = self.nameservers.give(&self.network.files, Some((log, tx))) {
+            let why = format!("no nameserver has the operation: {}", reasons(&missing));
             let is_refused = missing.iter().any(Missing::is_by_node);
             return Ok(if is_refused { Carried::Refused(why) } else { Carried::Done(Step::Waits(why)) });
         }
@@ -1053,6 +1079,10 @@ impl Writer {
             Err(e) => Err(e.into()),
         }
     }
+}
+
+fn reasons(missing: &[Missing]) -> String {
+    missing.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
 }
 
 /// What a step does about an append that a payer built.

@@ -208,8 +208,8 @@ pub(crate) fn output_value(rate: FeeRate) -> u64 {
 
 /// What the log means for an order that is not paid.
 fn judge(order: &Order, fresh: &Fresh) -> Result<(), Stop> {
-    if let Some(few) = &fresh.missing {
-        return Err(Wait::NoLog(few.to_string()).into());
+    if let Some(missing) = &fresh.missing {
+        return Err(Wait::NoLog(missing.to_string()).into());
     }
     let (names, label) = (&fresh.names, order.name.as_bytes());
     let says = names.says(label);
@@ -1073,12 +1073,14 @@ pub(crate) mod tests {
     use rgb_names::token::sold_token_id;
     use rgb_names_chain::{Limits, SourceError};
     use rgb_names_check::{equal, holds, refused};
+    use rgb_names_testkit::nameserver::{problem, root};
     use rgb_names_testkit::registrar::{Takes, key_pair};
     use rgb_names_testkit::server::{http, question};
     use rgb_names_testkit::{
         Form, NETWORK, OFFER_KEY, Registrar, TestNameserver, TestSource, entry as write, first_coin, regtest_rules,
         sale,
     };
+    use rgb_names_verify::log_files::LogFiles;
 
     use super::*;
     use crate::order::tests::files_of;
@@ -1089,10 +1091,11 @@ pub(crate) mod tests {
     pub(crate) const NOW: u64 = 1_800_000_000;
     pub(crate) const ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
-    /// A wallet on a made-up chain whose two nameservers have the log.
+    /// A wallet on a made-up chain whose nameserver has the log.
     pub(crate) struct Case {
         pub wallet: Wallet,
         pub source: Arc<TestSource>,
+        nameserver: TestNameserver,
         /// The program of the registrar. It gives no answer without [`Case::says`].
         service: TcpListener,
         _folder: tempfile::TempDir,
@@ -1103,12 +1106,12 @@ pub(crate) mod tests {
             Self::with_logs(registrar, registrar)
         }
 
-        /// The chain is the one of the first registrar, and the nameservers have the log of the second one.
+        /// The chain is the one of the first registrar, and the nameserver has the log of the second one.
         fn with_logs(registrar: &Registrar, published: &Registrar) -> Self {
             let folder = tempfile::tempdir().expect("a folder");
             let service = TcpListener::bind("127.0.0.1:0").expect("a port");
             service.set_nonblocking(true).expect("a socket");
-            let nameservers = [(); 2].map(|_| TestNameserver::new(files_of(published), 100).address);
+            let nameserver = TestNameserver::new(files_of(published), 100);
             let settings = Settings {
                 confirmation_depth: None,
                 domains: vec![],
@@ -1120,14 +1123,14 @@ pub(crate) mod tests {
                 registrar: Some(format!("http://{}", service.local_addr().expect("an address"))),
                 chains: [].into(),
                 rgb_proxy: None,
-                nameservers: nameservers.into(),
+                nameservers: vec![nameserver.address.clone()],
             };
             let path = folder.path().join("wallet");
             Wallet::create(&path, &settings, None).expect("a wallet");
             let mut wallet = Wallet::open(&path, Limits::default()).expect("a wallet");
             let source = Arc::new(TestSource::new(&registrar.chain));
             wallet.source = Some(source.clone());
-            Case { wallet, source, service, _folder: folder }
+            Case { wallet, source, nameserver, service, _folder: folder }
         }
 
         fn order(&mut self, name: &str, kind: Kind) -> Result<u32, WalletError> {
@@ -1225,6 +1228,31 @@ pub(crate) mod tests {
 
         case.source.chain.lock().unwrap().is_old = false;
         assert_eq!(case.order("bob", Kind::PayFirst), Ok(2));
+    }
+
+    #[test]
+    fn a_silent_nameserver_stops_an_order_and_a_payment() {
+        let registrar = registrar();
+        let nothing = LogFiles::new(NETWORK, RULE_SET, registrar.root(), 1);
+        for (name, answer) in [
+            ("no-payment-without-a-nameserver", problem(503, "unknown")),
+            ("nameserver-without-the-log-is-no-answer", (200, root(&nothing).to_string().into_bytes())),
+        ] {
+            let mut case = Case::new(&registrar);
+            // the wallet has a copy of the log, which can be old
+            case.wallet.names(NOW).expect("the names");
+            case.nameserver.set("/v1/root", answer);
+            let ordered = case.order("alice", Kind::PayFirst);
+            let is_empty = case.wallet.orders.is_empty() && case.is_silent();
+            let paid = case.pay(Way::PayFirst);
+            let why = "the log from a nameserver, and none gave it";
+            let is_refused = format!("{ordered:?}{paid:?}").matches(why).count();
+            let fact = format!("{ordered:?}, and before a payment {paid:?}");
+            holds("REQ-101", name, is_empty && is_refused == 2, fact);
+
+            case.nameserver.honest();
+            assert_eq!(case.order("bob", Kind::PayFirst), Ok(2));
+        }
     }
 
     #[test]

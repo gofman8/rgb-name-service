@@ -1,12 +1,13 @@
 //! The nameserver: the uploads, the answers and the tasks that run beside them.
 use std::fmt::Display;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use bitcoin::Txid;
 use rgb_names::alias;
 use rgb_names::audit_log::Id;
 use rgb_names::label::{check_form, has_alias_form};
@@ -14,6 +15,8 @@ use rgb_names::select::Context;
 use rgb_names::spec::RULE_SET;
 use rgb_names_verify::log_files::LogFiles;
 use rgb_names_verify::{Proof, check, verify_free};
+use rgbstd::ContractId;
+use rgbstd::containers::Transfer;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use tokio::sync::Notify;
 
@@ -98,10 +101,17 @@ impl Shared {
 pub enum StartError {
     #[error(transparent)]
     Config(#[from] ConfigError),
-    #[error(transparent)]
-    Store(#[from] StoreError),
+    #[error("{file}: {why}")]
+    Database { file: PathBuf, why: StoreError },
     #[error("a task cannot start: {0}")]
     Task(#[from] std::io::Error),
+}
+
+impl StartError {
+    fn in_database(config: &Config) -> impl Fn(StoreError) -> Self {
+        let file = config.database.clone();
+        move |why| StartError::Database { file: file.clone(), why }
+    }
 }
 
 /// Why an upload does not count.
@@ -227,7 +237,7 @@ impl Nameserver {
         }
         // a new file would belong to the user who asks
         match config.database.exists() {
-            true => Ok(Self::check_database(&config.database, &roots)?),
+            true => Self::check_database(&config.database, &roots).map_err(StartError::in_database(config)),
             false => Ok(config.new_database()?),
         }
     }
@@ -260,7 +270,8 @@ impl Nameserver {
         let roots = config.roots()?;
         let server = config.zone()?.map(|zone| Box::new(zone) as Box<dyn Server>);
         let other = config.other()?.map(Other::new);
-        let store = Store::open(&config.database, Self::rules(&config, &roots), clock.now())?;
+        let store = Store::open(&config.database, Self::rules(&config, &roots), clock.now());
+        let store = store.map_err(StartError::in_database(&config))?;
         let log = Self::open_log(&config, &roots, &store, RULE_SET, clock.clone())?;
         let names = log.clone().map(|log| log as Arc<dyn Reader>);
         Ok(Self::with(config, roots, store, Remotes { names, server, other, log }, clock))
@@ -275,7 +286,7 @@ impl Nameserver {
         clock: Clock,
     ) -> Result<Option<Arc<Follower>>, StartError> {
         let (Some(root), Some(node)) = (roots.log, config.node()?) else { return Ok(None) };
-        let mut state = store.logs(rule_set, root)?;
+        let mut state = store.logs(rule_set, root).map_err(StartError::in_database(config))?;
         if let Some(first) = config.first_log()? {
             state.add_log(&first).map_err(ConfigError::from)?;
         }
@@ -285,6 +296,17 @@ impl Nameserver {
     /// A copy of the log, if the nameserver keeps one.
     pub fn log_files(&self) -> Option<LogFiles> {
         self.log.as_ref().map(|log| log.files())
+    }
+
+    /// The operations of a log behind a transaction, or its first ones. None: the nameserver does not have them.
+    pub fn log_part(&self, log: ContractId, after: Option<Txid>) -> Option<Transfer> {
+        self.log.as_ref()?.part(log, after)
+    }
+
+    /// Takes the new operations of a part of a log, from a client or from the program that this nameserver is a part of.
+    /// Gives their number.
+    pub fn add_log_part(&self, log: ContractId, part: &Transfer) -> Result<usize, NotTaken> {
+        self.log.as_ref().ok_or(NotTaken::NoLog)?.add(&self.shared, log, part)
     }
 
     /// The address of the HTTP interface.

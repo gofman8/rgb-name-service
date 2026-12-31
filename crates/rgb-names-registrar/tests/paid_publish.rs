@@ -14,9 +14,10 @@ use common::office::{Office, TestSales};
 use common::{PAYER, pays, renewal, secret_file};
 use rgb_names::audit_log::Id;
 use rgb_names_check::{equal, holds};
+use rgb_names_nameserver::Nameserver;
 use rgb_names_nameserver::clock::Clock;
 use rgb_names_nameserver::config::Config;
-use rgb_names_nameserver::{Nameserver, http};
+use rgb_names_nameserver::http::{self, More};
 use rgb_names_registrar::journal::Built;
 use rgb_names_registrar::writer::{Step, Writer};
 use rgb_names_testkit::{TestPayer, sale};
@@ -64,7 +65,7 @@ fn start_nameserver(office: &Office, number: usize) -> String {
             listener.set_nonblocking(true).unwrap();
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             let _tasks = nameserver.start().unwrap();
-            http::serve(nameserver.clone(), listener).await.unwrap();
+            http::serve(nameserver.clone(), More::default(), listener).await.unwrap();
         });
     });
     format!("http://{address}")
@@ -126,17 +127,18 @@ fn signed_again(office: &Office, signed: &Transaction) -> Transaction {
     other
 }
 
-/// The payer has the append from the first nameserver, and the network has it with another signature of the payer. The
-/// second nameserver takes this version from its node, so the next line does not wait for a block.
+/// The payer has the append from the first nameserver before the program sends it, and the network has it with another
+/// signature of the payer. The second nameserver takes this version from its node, so the next line does not wait for a
+/// block.
 #[test]
 fn another_signature_of_the_payer_stops_nothing() {
     let (office, mut sales, urls) = office();
-    // nobody listens there
-    change_nameservers(&office, &[urls[0].clone(), "http://127.0.0.1:1".into()]);
+    change_nameservers(&office, &urls[..1]);
     let coin = office.lab.payer_coin(MONEY);
     let (offer, new) = renew(&office, &mut sales, coin);
-    let first = office.step(&mut sales);
-    assert!(matches!(&first, Ok(Step::Waits(why)) if why.contains("fewer than 2 nameservers")), "{first:?}");
+    sales.is_broken = true;
+    assert!(office.step(&mut sales).unwrap_err().contains("the disk is full"));
+    sales.is_broken = false;
     let signed = office.journal().last().unwrap().tx().clone();
     assert_eq!(signed.compute_txid(), new.tx.compute_txid());
     office.lab.core.send(&signed_again(&office, &signed)).unwrap();

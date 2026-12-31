@@ -19,8 +19,6 @@ use crate::order::{PaidFrom, Payment};
 use crate::store::Settings;
 use crate::wallet::{ONLY_OWNER, Wallet};
 
-/// A payment for a name needs the log from so many nameservers.
-pub const NAMESERVERS: usize = 2;
 /// The folder with the logs.
 const LOGS: &str = "logs";
 /// The time for the start of an answer. The wallet is closed for other programs meanwhile.
@@ -31,7 +29,7 @@ const DEPTH: u64 = 6;
 /// The names by the best copy of the logs at the newest block.
 pub(crate) struct Fresh {
     pub names: Arc<Names>,
-    /// Why too few nameservers answered for a payment.
+    /// Why no nameserver gave the log. A payment for a name waits for one, because the own copy can be old.
     pub missing: Option<WalletError>,
 }
 
@@ -74,8 +72,7 @@ impl Wallet {
         let names = Arc::new(asked.names);
         self.names = tip.ok().map(|tip| (tip, names.clone()));
         let silent = asked.silent.iter().map(|(address, why)| plain(&format!("; {address}: {why}"))).collect();
-        let missing = asked.answers < NAMESERVERS;
-        let missing = missing.then_some(WalletError::FewLogs { answers: asked.answers, silent });
+        let missing = (asked.answers == 0).then_some(WalletError::NoAnswer { silent });
         Ok(Fresh { names, missing })
     }
 

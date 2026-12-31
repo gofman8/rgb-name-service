@@ -32,7 +32,7 @@ use crate::clock::Clock;
 use crate::config::{Config, DnsConfig, Limits, Roots};
 use crate::copy::Other;
 use crate::dns::{Change, DnsError, Served};
-use crate::http::serve;
+use crate::http::{More, serve};
 use crate::logs::{NotTaken, Rows};
 use crate::names::{Look, NotProved, Proved, Reader, Watched};
 use crate::nameserver::{Nameserver, Remotes, Shared, Tasks};
@@ -494,7 +494,7 @@ impl Running {
         let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let address = listener.local_addr().unwrap();
         let tasks = nameserver.start().unwrap();
-        runtime.spawn(serve(nameserver.clone(), listener));
+        runtime.spawn(serve(nameserver.clone(), More::default(), listener));
         let running = Running { address, nameserver, chain, zone, now, tasks, _runtime: runtime };
         running.until("the chain is read", |running| running.get("/v1/status").1["chain"] == "known");
         running

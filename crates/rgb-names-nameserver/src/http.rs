@@ -1,20 +1,16 @@
 //! The HTTP interface. Signatures authorize every upload, so it knows no accounts.
 use std::fmt::Display;
-use std::future::poll_fn;
 use std::io;
 use std::net::IpAddr;
-use std::pin::Pin;
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::{Body, Bytes, HttpBody};
-use axum::extract::connect_info::Connected;
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
-use axum::serve::IncomingStream;
 use bitcoin::Txid;
 use bitcoin::hex::{DisplayHex, FromHex};
 use rgb_names::audit_log::file;
@@ -27,13 +23,13 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::spawn_blocking;
-use tokio::time::{timeout, timeout_at};
+use tokio::time::timeout;
 
 use crate::config::MAX_LOG_PART;
 use crate::log::note;
 use crate::logs::{Follower, NotTaken};
 use crate::nameserver::{Accepted, Nameserver, Progress, Published, Refused};
-use crate::net::{Gate, Pace, Times, site};
+use crate::net::{Gate, NoPart, Parts, Peer, Times, site};
 use crate::rate::{Place, Places, Rate, client};
 use crate::store::{Entry, StoreError};
 use crate::texts::{Outcome, Report};
@@ -76,8 +72,17 @@ struct Interface {
 
 type App = State<Arc<Interface>>;
 
-/// Serves the interface until the nameserver stops.
-pub async fn serve(nameserver: Arc<Nameserver>, listener: TcpListener) -> io::Result<()> {
+/// What another part of a program answers at the same address.
+#[derive(Default)]
+pub struct More {
+    /// They find the [`Peer`] of each connection.
+    pub routes: Router,
+    /// The longest time for one of its answers.
+    pub time: Duration,
+}
+
+/// Serves the interface and the other routes until the nameserver stops.
+pub async fn serve(nameserver: Arc<Nameserver>, more: More, listener: TcpListener) -> io::Result<()> {
     let limits = nameserver.config.limits.clone();
     // behind a proxy all connections have one address
     let for_each = match nameserver.config.client_header {
@@ -85,7 +90,7 @@ pub async fn serve(nameserver: Arc<Nameserver>, listener: TcpListener) -> io::Re
         None => limits.connections_per_address,
     };
     // a connection is silent while its upload waits and while the check runs
-    let idle = limits.check_time().saturating_mul(4);
+    let idle = limits.check_time().saturating_mul(4).max(more.time);
     let gate = Gate::new(listener, limits.connections, for_each, Times::new(idle, limits.patience()));
     let interface = Interface {
         reads: Rate::new(MINUTE, limits.reads_per_minute),
@@ -100,7 +105,7 @@ pub async fn serve(nameserver: Arc<Nameserver>, listener: TcpListener) -> io::Re
         unnamed: Once::new(),
         nameserver: nameserver.clone(),
     };
-    let service = router(interface).into_make_service_with_connect_info::<Peer>();
+    let service = router(interface).merge(more.routes).into_make_service_with_connect_info::<Peer>();
     let stopped = nameserver.clone();
     let server = axum::serve(gate, service).with_graceful_shutdown(async move { stopped.stopped().await });
     let last = async {
@@ -126,16 +131,6 @@ fn router(interface: Interface) -> Router {
         .route("/v1/directory/{root}", get(directory))
         .fallback(async || Problem::new(StatusCode::NOT_FOUND, "not-found", "the nameserver has no such address"))
         .with_state(Arc::new(interface))
-}
-
-/// The address at the other end of a connection.
-#[derive(Clone, Copy)]
-struct Peer(IpAddr);
-
-impl Connected<IncomingStream<'_, Gate>> for Peer {
-    fn connect_info(stream: IncomingStream<Gate>) -> Self {
-        Peer(stream.remote_addr().ip())
-    }
 }
 
 /// An answer with an error: a word for programs and a sentence for people.
@@ -226,21 +221,12 @@ impl From<NotTaken> for Problem {
     }
 }
 
-/// The parts of an upload while its client keeps the pace.
-struct Parts {
-    body: Body,
-    pace: Pace,
-}
-
-impl Parts {
-    /// The next part, or None at the end.
-    async fn next(&mut self) -> Result<Option<Bytes>, Problem> {
-        let frame = poll_fn(|context| Pin::new(&mut self.body).poll_frame(context));
-        let frame = timeout_at(self.pace.end, frame).await.map_err(|_| too_slow())?;
-        let frame = frame.transpose().map_err(|_| bad_request("the body ends too early"))?;
-        let part = frame.map(|frame| frame.into_data().unwrap_or_default());
-        self.pace.count(part.as_ref().map_or(0, Bytes::len));
-        Ok(part)
+impl From<NoPart> for Problem {
+    fn from(why: NoPart) -> Self {
+        match why {
+            NoPart::TooSlow => too_slow(),
+            NoPart::Cut => bad_request("the body ends too early"),
+        }
     }
 }
 
@@ -322,7 +308,7 @@ impl Interface {
     }
 
     fn parts(&self, body: Body) -> Parts {
-        Parts { body, pace: Pace::new(self.nameserver.config.limits.patience()) }
+        Parts::new(body, self.nameserver.config.limits.patience())
     }
 
     /// Counts the upload of a proof and gives its place, which is free again when the value is dropped.
@@ -412,7 +398,7 @@ fn hex(bytes: &[u8; 32]) -> String {
     bytes.to_lower_hex_string()
 }
 
-/// The document that leads from a domain to its interface, its roots and its limits.
+/// The document with the address of the interface, its roots and its limits.
 async fn well_known(State(app): App) -> Response {
     axum::Json(app.nameserver.roots_json()).into_response()
 }
@@ -483,7 +469,7 @@ async fn add_log_part(
     // the check goes on after the time limit or without its client, and it keeps its places until it ends
     let check = spawn_blocking(move || {
         let _places = (place, queued, permit);
-        nameserver.log.as_ref().ok_or(NotTaken::NoLog)?.add(&nameserver.shared, id, &part)
+        nameserver.add_log_part(id, &part)
     });
     match timeout(limits.check_time(), check).await {
         Err(_) => Err(Problem::later(StatusCode::SERVICE_UNAVAILABLE, "unknown", TOO_LONG, MINUTE)),

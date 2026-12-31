@@ -18,7 +18,6 @@ use rgb_names_verify::Refusal;
 use rgb_names_verify::logs::Says;
 
 use crate::market::SaleFault;
-use crate::names::NAMESERVERS;
 use crate::nameserver::NameserverError;
 use crate::transactions::BuildError;
 use crate::wallet::MAX_ESTIMATE;
@@ -82,8 +81,8 @@ pub enum WalletError {
     Logs(String),
     #[error("the settings of the wallet have no nameserver with the address of an interface, so no log is there")]
     NoLogs,
-    #[error("a payment for a name needs the log from {NAMESERVERS} nameservers, and {answers} gave it{silent}")]
-    FewLogs { answers: usize, silent: String },
+    #[error("a payment for a name needs the log from a nameserver, and none gave it{silent}")]
+    NoAnswer { silent: String },
     #[error("the settings of the wallet have no registrar, whose program sells names")]
     NoRegistrar,
     #[error(

@@ -142,7 +142,7 @@ impl Shop {
         let mut files = LogFiles::new(NETWORK, RULE_SET, self.root, 1);
         let (office, core) = (&self.stand.office, self.stand.core());
         files.add_log(&office.lab.logs[0].genesis).unwrap();
-        if let Some(mut file) = office.nameservers[0].file(self.root) {
+        if let Some(mut file) = office.nameserver.file(self.root) {
             for witness in file.bundles.iter_mut() {
                 let id = witness.tx.compute_txid();
                 witness.spv_proof = core.place(&id).map(|height| office.lab.proof(id, height));
@@ -177,7 +177,7 @@ impl Shop {
     fn pay(&mut self) -> Vec<News> {
         let mut asked = self.next();
         // the registrar repeats a step by the clock, and the blocks of a test come faster
-        wait("the first entry", || self.stand.office.nameservers[0].file(self.root));
+        wait("the first entry", || self.stand.office.nameserver.file(self.root));
         while self.liar.payments.lock().unwrap().len() < self.liar.lies.len() {
             assert!(asked.len() < 200, "the wallet does not pay: {asked:?}");
             self.stand.core().mine();

@@ -14,7 +14,7 @@ use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid};
 use rgb_names::audit_log::writer::{SEQUENCE, append};
 use rgb_names::audit_log::{Id, Leaf, Rules};
 use rgb_names::spec::RULE_SET;
-use rgb_names_e2e::stack::{Node, PASSWORD, USER, now, secret_file};
+use rgb_names_e2e::stack::{Node, PASSWORD, USER, now, secret_file, wait};
 use rgb_names_e2e::test_registrar::test_keys;
 use rgb_names_e2e::{NameserverProgram, Stack};
 use rgb_names_registrar::journal::OwnLog;
@@ -26,7 +26,7 @@ use rgb_names_registrar::settings::{LogForm, NodeForm, OfflineForm, RegistrarFor
 use rgb_names_registrar::signer::Signer;
 use rgb_names_registrar::signer_http::serve;
 use rgb_names_registrar::writer::{Step, Writer, add_log};
-use rgb_names_resolver::http::Client;
+use rgb_names_resolver::http::{Address, Client};
 use rgb_names_resolver::logs::id_text;
 use rgb_names_testkit::{NETWORK, TestKeys, entry, hash, regtest_rules, sale};
 use rgb_names_verify::log_files::LogFiles;
@@ -167,25 +167,31 @@ impl Test {
         Test { stack, folder, root, keys, signers, nameservers, client, buyers: Buyers::default() }
     }
 
-    /// The program of the registrar, started new with this fee rate.
-    fn writer(&self, fee_rate: u64) -> Writer {
+    /// The program of the registrar, started new with this fee rate and these nameservers.
+    fn writer(&self, fee_rate: u64, nameservers: &[Address]) -> Writer {
         let log = LogForm {
             confirmation_depth: None,
             network: "regtest".into(),
             root: id_text(self.root),
             node: node_form(&self.stack),
             signers: self.signers.map(|signer| format!("http://{signer}")),
-            nameservers: self.nameservers.iter().map(|nameserver| nameserver.address().to_string()).collect(),
+            nameservers: nameservers.iter().map(Address::to_string).collect(),
             fee_rate,
             copy: None,
         };
         let folder = self.folder.path().join("registrar");
-        write(&folder, &RegistrarForm { log, sales: None }, None);
+        write(&folder, &RegistrarForm { log, sales: None, names: None }, None);
         Writer::open(&folder).expect("the folder of the registrar")
     }
 
+    /// A step of the program with both nameservers.
     fn step(&mut self, fee_rate: u64) -> Step {
-        self.writer(fee_rate).step(&mut self.buyers).expect("a step of the registrar")
+        let addresses = self.nameservers.each_ref().map(NameserverProgram::address);
+        self.step_with(fee_rate, &addresses)
+    }
+
+    fn step_with(&mut self, fee_rate: u64, nameservers: &[Address]) -> Step {
+        self.writer(fee_rate, nameservers).step(&mut self.buyers).expect("a step of the registrar")
     }
 
     /// The transaction that a step sends.
@@ -209,6 +215,16 @@ impl Test {
             let part = self.client.log_part(&nameserver.address(), log, None).expect("an answer");
             part.expect("the log").bundles.iter().map(WitnessBundle::witness_id).collect()
         })
+    }
+
+    /// The operations of a log as soon as both nameservers have the same ones. The registrar waits only for one of them.
+    fn both(&self, log: ContractId) -> Vec<Txid> {
+        let mut found = self.logs(log);
+        wait("both nameservers have the same", || {
+            found = self.logs(log);
+            found[0] == found[1]
+        });
+        found[0].clone()
     }
 
     /// The logs as the first nameserver has them.
@@ -235,14 +251,14 @@ impl Test {
 fn new_version(test: &mut Test) {
     test.sell("alice");
     let first = test.sent(RATE);
-    assert_eq!(test.logs(test.root), [vec![first], vec![first]]);
+    assert_eq!(test.both(test.root), [first]);
     test.mine(1);
     test.sell("bob");
     let old = test.sent(RATE);
-    assert_eq!(test.logs(test.root), [vec![first, old], vec![first, old]]);
+    assert_eq!(test.both(test.root), [first, old]);
     let new = test.sent(HIGHER);
     assert_ne!(old, new);
-    assert_eq!(test.logs(test.root), [vec![first, new], vec![first, new]]);
+    assert_eq!(test.both(test.root), [first, new]);
     println!("both nameservers have {new} in the place of {old}");
 }
 
@@ -260,23 +276,24 @@ fn refused_by_a_node(test: &mut Test) {
     test.stack.second().rpc("sendrawtransaction", json!([serialize_hex(&rival)]));
 
     test.sell("carol");
-    let step = test.step(RATE);
-    let addresses = test.nameservers.each_ref().map(NameserverProgram::address);
-    let waits = matches!(&step, Step::Waits(why) if why.contains(&format!("{}: ", addresses[1])));
-    assert!(waits, "{step}");
-    let [first, second] = test.logs(test.root);
-    let refused = *first.last().expect("an append");
-    assert_eq!((&first[..first.len() - 1], &second), (&before[0][..], &before[1]));
-    assert!(!test.stack.mempool().contains(&refused));
-    // the same question to both nameservers, with the word of the answer
-    let missing =
-        Nameservers::new(addresses.to_vec()).give(&test.files(), test.root, refused, 2).expect_err("one refuses");
+    // the registrar has only this nameserver
+    let second = test.nameservers[1].address();
+    let step = test.step_with(RATE, std::slice::from_ref(&second));
+    assert!(matches!(&step, Step::Waits(why) if why.contains(&format!("{second}: "))), "{step}");
+    assert_eq!(test.logs(test.root), before);
+    // the other one is enough
+    let refused = test.sent(RATE);
+    let found = test.logs(test.root);
+    assert_eq!(found, [[&before[0][..], &[refused]].concat(), before[1].clone()]);
+    assert!(test.stack.mempool().contains(&refused));
+    // the same question with the word of the answer
+    let nameservers = Nameservers::new(vec![second.clone()], None);
+    let missing = nameservers.give(&test.files(), Some((test.root, refused))).expect_err("it refuses");
     let found: Vec<_> = missing.iter().map(|missing| (&missing.address, missing.is_by_node())).collect();
-    assert_eq!(found, [(&addresses[1], true)], "{missing:?}");
+    assert_eq!(found, [(&second, true)], "{missing:?}");
 
     let new = test.sent(HIGHEST);
-    let last = test.logs(test.root).map(|log| log.last().copied());
-    assert_eq!(last, [Some(new); 2]);
+    assert_eq!(test.both(test.root).last(), Some(&new));
     test.stack.join_second();
     test.mine(1);
     assert_eq!(test.stack.second().try_rpc("gettxout", json!([new, 1])).map(|output| output.is_null()), Ok(false));
@@ -306,7 +323,7 @@ fn link(test: &mut Test) {
     let step = test.step(RATE);
     assert!(matches!(step, Step::Alarm(_)), "{step}");
 
-    let mut writer = test.writer(RATE);
+    let mut writer = test.writer(RATE, &test.nameservers.each_ref().map(NameserverProgram::address));
     let made = writer.make_link(None, false).expect("a request for a link");
     let signatures = OFFLINE.map(|key| {
         let folder = test.folder.path().join(format!("offline-{key}"));
@@ -327,8 +344,9 @@ fn link(test: &mut Test) {
     let step = writer.finish(&made.request, signatures.each_ref(), false).expect("the link");
     assert_eq!(step, Step::Sent { tx: made.tx, fee: made.fee });
     // before the first block of the link
-    let with_link = before.map(|log| [log, vec![made.tx]].concat());
-    assert_eq!(test.logs(test.root), with_link);
+    let [before, _] = before;
+    assert_eq!(test.both(test.root), [before, vec![made.tx]].concat());
+    writer.close();
     assert_eq!(test.logs(next), [vec![], vec![]]);
     test.mine(DEPTH.into());
     let logs = test.nameservers.each_ref().map(|nameserver| nameserver.get("/v1/root").1["logs"].clone());

@@ -154,13 +154,13 @@ fn its_two_blocks_begin_with_the_first_failure() {
         assert_eq!(writer.step(&mut sales).unwrap(), Step::Nothing);
     }
     office.lab.core.forget();
-    office.nameservers[1].shut(true);
+    office.nameserver.mute(true);
     let waits = [(); 2].map(|()| {
         let step = writer.step(&mut sales).map_err(|e| e.to_string());
         office.lab.core.mine_these(&[]);
-        is_waiting(&step, "fewer than 2 nameservers")
+        is_waiting(&step, "no nameserver has the operation")
     });
-    office.nameservers[1].shut(false);
+    office.nameserver.mute(false);
     let again = writer.step(&mut sales);
     let is_sent = matches!(again, Ok(Step::Sent { tx, .. }) if tx == id) && sales.answer_of(&offer) == Some(id);
     holds(
@@ -183,10 +183,10 @@ fn a_stop_at_any_place_gives_the_same_transaction() {
     assert_eq!((begun.id(), begun.is_signed(), is_busy(&office)), (tx, false, true));
 
     office.start_signer_again(1);
-    office.nameservers[1].shut(true);
-    waits(office.step(&mut sales), "fewer than 2 nameservers");
+    office.nameserver.mute(true);
+    waits(office.step(&mut sales), "no nameserver has the operation");
     assert!(office.journal().pop().unwrap().is_signed());
-    office.nameservers[1].shut(false);
+    office.nameserver.mute(false);
     sales.is_broken = true;
     assert!(office.step(&mut sales).unwrap_err().contains("the disk is full"));
     sales.is_broken = false;
@@ -346,12 +346,12 @@ fn a_coin_of_the_payer_is_gone() {
                 mine(&office);
             }
             _ => {
-                office.nameservers[1].shut(true);
-                waits(office.step(&mut sales), "fewer than 2 nameservers");
+                office.nameserver.mute(true);
+                waits(office.step(&mut sales), "no nameserver has the operation");
                 office.lab.core.send(&spend_elsewhere(&office, &new.tx, [9_000, 200][place - 2])).unwrap();
             }
         }
-        let missing = "fewer than 2 nameservers";
+        let missing = "no nameserver has the operation";
         let step = office.step(&mut sales);
         if !has_given_way(&step, offer, ["a coin of the payer is spent", "", missing, missing][place]) {
             found.push((format!("{step:?}"), sales.voided.len(), sales.returned.len()));
@@ -360,7 +360,7 @@ fn a_coin_of_the_payer_is_gone() {
         if place == 1 {
             office.start_signer_again(1);
         }
-        office.nameservers[1].shut(false);
+        office.nameserver.mute(false);
         let other = office.sent(&mut sales);
         assert_eq!(first_input(&office.lab.core.waiting().pop().unwrap()), first_input(&new.tx), "{place} {other}");
         assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
@@ -370,7 +370,7 @@ fn a_coin_of_the_payer_is_gone() {
     equal("REQ-142", "lost-coin-of-the-payer-gives-way", found, vec![("alice other0".into(), 1, 0); 4], fact);
 }
 
-/// Then the next line gets the log coin, and each nameserver takes the new append in the place of the old one.
+/// Then the next line gets the log coin, and the nameserver takes the new append in the place of the old one.
 #[test]
 fn it_waits_two_blocks_for_a_server() {
     let mut found = vec![];
@@ -380,7 +380,7 @@ fn it_waits_two_blocks_for_a_server() {
         let (offer, new) = renew(&mut office, &mut sales, 140);
         match is_signer {
             true => office.lab.signers[1].stop(),
-            false => office.nameservers[1].shut(true),
+            false => office.nameserver.mute(true),
         }
         for _ in 0..2 {
             assert!(matches!(office.step(&mut sales), Ok(Step::Waits(_))));
@@ -391,13 +391,13 @@ fn it_waits_two_blocks_for_a_server() {
         if is_signer {
             office.start_signer_again(1);
         }
-        office.nameservers[1].shut(false);
+        office.nameserver.mute(false);
         office.sent(&mut sales);
         assert_eq!(first_input(&office.lab.core.waiting()[0]), first_input(&new.tx));
         assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
         found.push((office.labels().join(" "), sales.voided.len(), sales.returned.len()));
     }
-    let fact = "a signer and a nameserver that do not answer";
+    let fact = "a signer that does not answer, and a nameserver whose answers get lost";
     equal("REQ-142", "gives-way-after-two-blocks", found, vec![("alice other0".into(), 1, 0); 2], fact);
 }
 
@@ -437,9 +437,9 @@ fn its_log_coin_never_comes_into_the_chain() {
             assert_eq!(office.work(&mut sales), Step::Nothing);
             assert_eq!(waiting(&office).len(), 4);
         } else {
-            office.nameservers[1].shut(true);
-            waits(office.step(&mut sales), "fewer than 2 nameservers");
-            office.nameservers[1].shut(false);
+            office.nameserver.mute(true);
+            waits(office.step(&mut sales), "no nameserver has the operation");
+            office.nameserver.mute(false);
         }
         office.lab.core.mine_these(&old);
         let step = format!("{:?}", office.step(&mut sales));
@@ -560,9 +560,9 @@ fn a_lost_line_comes_again() {
 fn an_alarm_ends_it_after_two_blocks() {
     let (mut office, mut sales) = office();
     let (offer, new) = renew(&mut office, &mut sales, 140);
-    office.nameservers[1].shut(true);
-    waits(office.step(&mut sales), "fewer than 2 nameservers");
-    office.nameservers[1].shut(false);
+    office.nameserver.mute(true);
+    waits(office.step(&mut sales), "no nameserver has the operation");
+    office.nameserver.mute(false);
     let coin = first_input(&new.tx);
     let elsewhere = office.lab.log().keys.public().link_address();
     office.steal_coin(coin, office.lab.output(coin), &elsewhere, Leaf::Daily);
@@ -582,13 +582,13 @@ fn an_alarm_ends_it_after_two_blocks() {
 fn a_stranger_sends_it_behind_its_end() {
     let (mut office, mut sales) = office();
     let (offer, new) = renew(&mut office, &mut sales, 140);
-    office.nameservers[1].shut(true);
-    waits(office.step(&mut sales), "fewer than 2 nameservers");
-    let signed = office.nameservers[0].file(office.root()).unwrap().bundles.last().unwrap().tx.clone();
+    office.nameserver.mute(true);
+    waits(office.step(&mut sales), "no nameserver has the operation");
+    let signed = office.nameserver.file(office.root()).unwrap().bundles.last().unwrap().tx.clone();
     assert_eq!(signed.compute_txid(), new.tx.compute_txid());
     office.lab.core.mine_to(office.lab.core.height() + 2);
-    gave_way(office.step(&mut sales), offer, "fewer than 2 nameservers");
-    office.nameservers[1].shut(false);
+    gave_way(office.step(&mut sales), offer, "no nameserver has the operation");
+    office.nameserver.mute(false);
     sales.sell("other", 1);
     let other = office.sent(&mut sales);
     office.lab.core.forget();

@@ -267,8 +267,10 @@ pub enum ConfigError {
     NoFreeRoot,
     #[error("the configuration has neither a log nor the free root")]
     NoRoot,
-    #[error("the address of the interface does not start with https:// or http://, or ends with a slash")]
-    Url,
+    #[error("the field url: {0}")]
+    Url(HttpError),
+    #[error("the field url is an address of this computer, and no payer takes such an address from the DNS")]
+    OwnComputer,
     #[error("a domain and its zone stand together: one of the fields domain and dns is missing")]
     HalfZone,
     #[error("the nameserver that this one copies: {0}")]
@@ -327,29 +329,34 @@ impl Config {
     pub fn read(file: &Path) -> Result<Self, ConfigError> {
         let json = read(file, MAX_TEXT)?;
         let error = |why| ConfigError::Json { file: file.into(), why };
-        let mut config: Config = serde_json::from_slice(&json).map_err(error)?;
-        let folder = file.parent().unwrap_or(Path::new(""));
-        let login = match &mut config.source {
+        let config: Config = serde_json::from_slice(&json).map_err(error)?;
+        Ok(config.in_folder(file.parent().unwrap_or(Path::new(""))))
+    }
+
+    /// The same with paths that begin at this folder.
+    pub fn in_folder(mut self, folder: &Path) -> Self {
+        let login = match &mut self.source {
             Some(SourceConfig::Core { login_file, .. }) => Some(login_file),
             _ => None,
         };
-        let log = config.log_root.as_mut().and_then(|root| root.file.as_mut());
-        let key = config.dns.as_mut().map(|dns| &mut dns.key_file);
-        for path in [&mut config.database].into_iter().chain(key).chain(log).chain(login) {
+        let log = self.log_root.as_mut().and_then(|root| root.file.as_mut());
+        let key = self.dns.as_mut().map(|dns| &mut dns.key_file);
+        for path in [&mut self.database].into_iter().chain(key).chain(log).chain(login) {
             // an absolute path stays as it is
             *path = folder.join(&*path);
         }
-        Ok(config)
+        self
     }
 
     /// Checks everything that needs no file.
     pub fn check(&self) -> Result<(), ConfigError> {
-        let host = self.url.strip_prefix("https://").or(self.url.strip_prefix("http://"));
-        if host.is_none_or(str::is_empty) || self.url.ends_with('/') {
-            return Err(ConfigError::Url);
-        }
+        let url: Address = self.url.parse().map_err(ConfigError::Url)?;
         if self.domain.is_some() != self.dns.is_some() {
             return Err(ConfigError::HalfZone);
+        }
+        // the zone gives this address to everybody
+        if self.domain.is_some() && url.is_local() && network(&self.network) != Some(ChainNet::BitcoinRegtest) {
+            return Err(ConfigError::OwnComputer);
         }
         self.other()?;
         if self.log_root.is_some() && !matches!(self.source, Some(SourceConfig::Core { .. })) {
@@ -464,6 +471,7 @@ mod tests {
     use std::fs;
 
     use bitcoin::hex::DisplayHex;
+    use rgb_names_check::equal;
     use rgb_names_testkit::{Registrar, regtest_rules};
     use serde_json::{Value, json};
 
@@ -533,8 +541,6 @@ mod tests {
             ((|json| json["source"]["core"]["password"] = "x".into()) as fn(&mut Value), "unknown field `password`"),
             (|json| json["dns"]["key"] = "x".into(), "unknown field `key`"),
             (|json| json["limits"] = json!({ "alias": 1 }), "unknown field `alias`"),
-            (|json| json["url"] = "https://nameserver.example/".into(), "ends with a slash"),
-            (|json| json["url"] = "nameserver.example".into(), "does not start with https://"),
             (|json| json["source"] = Value::Null, "a log needs a Bitcoin Core node"),
             (|json| json["dns"] = Value::Null, "a domain and its zone stand together"),
             (|json| json["domain"] = Value::Null, "a domain and its zone stand together"),
@@ -599,6 +605,43 @@ mod tests {
         let missing = Config::read(Path::new("/nowhere/nameserver.json"));
         assert!(matches!(missing, Err(ConfigError::File { .. })));
         assert!(matches!(super::read(Path::new("/dev/zero"), 1_000), Err(ConfigError::TooLong(_))));
+    }
+
+    /// The zone gives the address to everybody, so the settings take only what a payer takes too.
+    #[test]
+    fn the_address_of_the_interface() {
+        let (far, own) = ("https://names.example/log", "http://127.0.0.1:8353");
+        let wrong = [
+            "http://names.example",
+            "https://names.example/",
+            "names.example",
+            "https://user@names.example",
+            "https://names.example?a=1",
+            "https://names.example#a",
+            "https://names example",
+            "https://",
+        ];
+        let is_taken = |network: &str, has_domain: bool, url: &str| {
+            let config = read(|json| {
+                (json["network"], json["url"]) = (network.into(), url.into());
+                if !has_domain {
+                    (json["domain"], json["dns"]) = (Value::Null, Value::Null);
+                }
+            });
+            match config {
+                Ok(_) => true,
+                Err(ConfigError::Url(_) | ConfigError::OwnComputer) => false,
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let taken = |network, has_domain| {
+            let urls = [far, own].into_iter().chain(wrong);
+            urls.filter(|url| is_taken(network, has_domain, url)).collect::<Vec<_>>()
+        };
+        let found = [taken("signet", true), taken("regtest", true), taken("signet", false)];
+        let fact =
+            format!("of {} addresses signet, regtest and signet without a domain take {found:?}", wrong.len() + 2);
+        equal("REQ-144", "address-for-nobody-refused", found, [vec![far], vec![far, own], vec![far, own]], fact);
     }
 
     #[test]

@@ -88,7 +88,7 @@ pub struct Move {
 pub enum Wait {
     /// The answer of the log about the name.
     Log(Says),
-    /// No nameserver or too few of them gave the log.
+    /// No nameserver gave the log.
     NoLog(String),
     /// The payment has no confirmation.
     Payment(Txid),

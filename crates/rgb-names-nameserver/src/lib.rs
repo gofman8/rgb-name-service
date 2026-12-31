@@ -22,6 +22,7 @@ mod texts;
 mod zone;
 
 pub use chain::open_source;
+pub use logs::NotTaken;
 pub use nameserver::{Accepted, Nameserver, Progress, Published, Refused, StartError, Tasks};
 pub use store::{Entry, StoreError};
 pub use texts::{Fault, Outcome, Report};

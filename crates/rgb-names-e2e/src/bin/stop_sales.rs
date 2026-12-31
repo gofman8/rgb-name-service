@@ -160,7 +160,7 @@ fn told<'a>(parts: impl Iterator<Item = &'a Steps>, places: &Steps) -> String {
 }
 
 fn main() {
-    let mut shop = TestShop::new(|_| {});
+    let mut shop = TestShop::with_nameservers();
     let mut buyer = TestBuyer::new(&mut shop, &[60_000; 2], &[60; 2]);
     let gates = Gates::new(&mut shop);
     shop.service = None;

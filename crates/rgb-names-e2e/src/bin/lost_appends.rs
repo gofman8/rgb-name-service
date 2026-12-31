@@ -114,7 +114,7 @@ fn higher_fees(shop: &mut TestShop, buyer: &mut TestBuyer) -> Vec<&'static str> 
     wait("the node has the version", || shown[0].is_some_and(|new| shop.stack.mempool().contains(&new)));
     shop.settle();
     let new = shown[0].expect("a version");
-    let text = format!("two nameservers and the buyer have {new} while {} waits", old[2]);
+    let text = format!("both nameservers and the buyer have {new} while {} waits", old[2]);
     let found = (shown, answered, waiting);
     equal("REQ-85", "higher-fee-version-shown-first", found, ([Some(new); 2], Some(new), old.clone()), text);
 

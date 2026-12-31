@@ -282,10 +282,10 @@ impl Stand {
         serde_json::from_slice(&fs::read(self.entry_path(offer)).unwrap()).unwrap()
     }
 
-    /// These nameservers get the logs as the first one of the registrar has them, with the block proofs. `more`:
+    /// These nameservers get the logs as the one of the registrar has them, with the block proofs. `more`:
     /// operations of the last log that a block has and that this nameserver did not get.
     pub fn publish(&self, to: &[TestNameserver], more: &[WitnessBundle]) {
-        let (lab, own) = (&self.office.lab, &self.office.nameservers[0]);
+        let (lab, own) = (&self.office.lab, &self.office.nameserver);
         let mut files = LogFiles::new(NETWORK, RULE_SET, self.office.root(), 1);
         for (n, log) in lab.logs.iter().enumerate() {
             let mut bundles = own.file(log.id()).map(|file| file.bundles.to_vec()).unwrap_or_default();

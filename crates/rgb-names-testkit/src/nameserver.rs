@@ -58,6 +58,11 @@ impl TestNameserver {
         self.fixed.lock().expect("no panic").insert(path.into(), answer);
     }
 
+    /// Gives its own answers again.
+    pub fn honest(&self) {
+        self.fixed.lock().expect("no panic").clear();
+    }
+
     /// Serves the proof of a name.
     pub fn set_proof(&self, proof: &Proof) {
         let json = proof.to_json().expect("a short proof");

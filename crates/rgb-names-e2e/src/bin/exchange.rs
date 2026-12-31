@@ -134,13 +134,20 @@ fn unpaid(shop: &TestShop, first: &Buyer, second: &Buyer) {
     holds("RUN-16", "unpaid-name-sold-to-another", is_taken && is_free && has_term && is_same, fact);
 }
 
-/// The registrar writes the entry, and never answers the payment.
+/// The registrar writes the entry, and never answers the payment. Without the log the wallet signs none, and it needs
+/// nobody to get its money back.
 fn silent(shop: &mut TestShop, wallet: &Buyer, asset: &str) {
     let before = wallet.units(&shop.asset);
     order(shop, wallet, "frank", asset);
     shop.service = None;
+    let unsigned = wallet.advance();
+    let is_unsigned = unsigned.contains("the log from a nameserver, and none gave it");
+    let is_unsigned = is_unsigned && wallet.units(&shop.asset) == before;
+    let [_, copy] = shop.nameserver_urls();
+    wallet.ok(&["nameservers", "add", &copy]);
     let paid = wallet.advance();
     let locked = wallet.units(&shop.asset);
+    shop.running_nameservers[1] = None;
     let until = u64::from(deal(shop, "frank").offer().pay_until);
     while shop.stack.height() < until {
         shop.stack.mine(1);
@@ -155,7 +162,8 @@ fn silent(shop: &mut TestShop, wallet: &Buyer, asset: &str) {
     let is_back = given_up.contains("has no signature of the seller, so the wallet takes its money back")
         && said.contains("another transaction spent a coin of the refused payment")
         && said.contains("brought the bitcoin of a payment back");
-    let is_good = !paid.contains("accepted")
+    let is_good = is_unsigned
+        && !paid.contains("accepted")
         && locked.1 < before.1
         && after == before
         && is_back
@@ -163,6 +171,8 @@ fn silent(shop: &mut TestShop, wallet: &Buyer, asset: &str) {
     let fact =
         format!("units before {before:?}, with the payment {locked:?}, at the end {after:?}: {given_up}; {said}");
     holds("RUN-16", "silent-registrar-gets-nothing", is_good, fact);
+    wallet.ok(&["nameservers", "remove", &copy]);
+    shop.start_nameserver(1);
     shop.start();
     shop.settle();
 }

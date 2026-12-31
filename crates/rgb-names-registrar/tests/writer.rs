@@ -1,4 +1,4 @@
-//! The writer with its files, two real signer programs, two nameservers, and a node whose chain the check makes. The
+//! The writer with its files, two real signer programs, a nameserver, and a node whose chain the check makes. The
 //! seller stands in the memory of the check.
 mod common;
 
@@ -12,8 +12,8 @@ use bitcoin::Txid;
 use bitcoin::hashes::Hash;
 use common::office::{DEPTH, Office, RATE, TestSales, first_input};
 use common::{HIGHEST, VALUE};
-use rgb_names::audit_log::Line;
 use rgb_names::audit_log::file::{self, MAX_FILE};
+use rgb_names::audit_log::{Leaf, Line};
 use rgb_names::spec::RULE_SET;
 use rgb_names::token::token_genesis;
 use rgb_names_check::equal;
@@ -27,11 +27,14 @@ use rgb_names_verify::log_files::LogFiles;
 use rgbstd::Operation;
 use serde_json::{Value, json};
 
+/// A nameserver gets what it lacks within this time.
+const SOON: Duration = Duration::from_secs(20);
+
 fn waits(step: &Result<Step, String>, reason: &str) -> bool {
     matches!(step, Ok(Step::Waits(why)) if why.contains(reason))
 }
 
-/// The buyers get the append after two nameservers and before the network, and a stop at any place changes nothing.
+/// The buyers get the append after a nameserver and before the network, and a stop at any place changes nothing.
 #[test]
 fn a_stop_at_any_place_gives_the_same_transaction() {
     let mut office = Office::usual();
@@ -52,21 +55,20 @@ fn a_stop_at_any_place_gives_the_same_transaction() {
         assert!(office.lab.core.waiting().is_empty() && sales.answers.is_empty());
     };
     nothing_left(&office, &sales);
-    assert_eq!(office.nameservers[0].taken(), []);
+    assert_eq!(office.nameserver.taken(), []);
 
-    // both signers sign, and one nameserver is silent
+    // both signers sign, and the nameserver is silent
     office.start_signer_again(1);
-    office.nameservers[1].shut(true);
-    assert!(waits(&office.step(&mut sales), "fewer than 2 nameservers"));
+    office.nameserver.shut(true);
+    assert!(waits(&office.step(&mut sales), "no nameserver has the operation"));
     assert!(office.journal()[0].is_signed());
-    assert_eq!(office.nameservers[0].txs(office.root()), [tx]);
     nothing_left(&office, &sales);
 
-    // two nameservers have it, and the seller cannot write the answer
-    office.nameservers[1].shut(false);
+    // the nameserver has it, and the seller cannot write the answer
+    office.nameserver.shut(false);
     sales.is_broken = true;
     assert!(office.step(&mut sales).unwrap_err().contains("the disk is full"));
-    assert_eq!(office.nameservers[1].txs(office.root()), [tx]);
+    assert_eq!(office.nameserver.txs(office.root()), [tx]);
     nothing_left(&office, &sales);
 
     // the buyer has the answer, and the node takes nothing
@@ -135,23 +137,23 @@ fn a_confirmation_depth_of_the_registrar() {
     equal("REQ-132", "registrar-takes-its-own-depth", found, [DEPTH, DEPTH, DEPTH + 3], fact);
 }
 
-/// Somebody takes the signed append from a nameserver and sends it before the program does. The buyer still gets the
-/// answer, and the second nameserver gets the append.
+/// Somebody takes the signed append from the nameserver and sends it before the program does. The buyer still gets the
+/// answer.
 #[test]
 fn a_stranger_sends_the_append_first() {
     for is_full_disk in [false, true] {
         let office = Office::usual();
         let mut sales = TestSales::default();
         let offer = sales.pay(sale("alice", 1, 150), 1_000);
-        office.nameservers[1].shut(!is_full_disk);
+        office.nameserver.mute(!is_full_disk);
         sales.is_broken = is_full_disk;
         assert!(!matches!(office.step(&mut sales), Ok(Step::Sent { .. })));
-        let tx = office.nameservers[0].file(office.root()).unwrap().bundles.last().unwrap().tx.clone();
+        let tx = office.nameserver.file(office.root()).unwrap().bundles.last().unwrap().tx.clone();
         office.lab.core.send(&tx).unwrap();
         if is_full_disk {
             assert!(office.step(&mut sales).unwrap_err().contains("the disk is full"));
         }
-        office.nameservers[1].shut(false);
+        office.nameserver.mute(false);
         sales.is_broken = false;
         let mut writer = office.writer();
         assert_eq!(writer.step(&mut sales).unwrap(), Step::Nothing);
@@ -272,7 +274,7 @@ fn slow(target: &str) -> String {
     address
 }
 
-/// The settings of the registrar get one more nameserver, in front of the others.
+/// The settings of the registrar get one more nameserver, in front of the other one.
 fn add_nameserver(office: &Office, address: &str) {
     let path = office.folder.join("settings.json");
     let mut settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -280,21 +282,62 @@ fn add_nameserver(office: &Office, address: &str) {
     std::fs::write(&path, settings.to_string()).unwrap();
 }
 
-/// The second append comes while the third nameserver still takes the first one.
+/// The second append comes while the second nameserver still takes the first one.
 #[test]
 fn a_slow_nameserver_gets_each_append() {
     let office = Office::usual();
-    let third = Uploads::new(LogFiles::new(NETWORK, RULE_SET, office.root(), 1));
-    add_nameserver(&office, &slow(&third.address));
+    let second = Uploads::new(LogFiles::new(NETWORK, RULE_SET, office.root(), 1));
+    add_nameserver(&office, &slow(&second.address));
     let mut sales = TestSales::default();
     sales.sell("name", 2);
     let mut writer = office.writer();
     while writer.step(&mut sales).unwrap().goes_on() {}
     writer.close();
-    assert_eq!(third.txs(office.root()), office.nameservers[0].txs(office.root()));
+    assert_eq!(second.txs(office.root()), office.nameserver.txs(office.root()));
 }
 
-/// Two nameservers have each append at once. The work for the third one ends with the time for one answer.
+/// One nameserver is off during two appends, and the other one takes them. No step comes behind them.
+#[test]
+fn a_nameserver_that_was_off_gets_what_it_lacks() {
+    let office = Office::usual();
+    let second = Uploads::new(LogFiles::new(NETWORK, RULE_SET, office.root(), 1));
+    add_nameserver(&office, &second.address);
+    let mut sales = TestSales::default();
+    sales.sell("name", 2);
+    let mut writer = office.writer();
+    second.shut(true);
+    while writer.step(&mut sales).unwrap().goes_on() {}
+    let (all, before) = (office.nameserver.txs(office.root()), second.txs(office.root()));
+    second.shut(false);
+    let start = Instant::now();
+    while second.txs(office.root()) != all && start.elapsed() < SOON {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let fact = format!("it was off during {} appends and has them {:?} later", all.len(), start.elapsed());
+    equal("REQ-69", "missed-append-comes-later", (before, second.txs(office.root())), (vec![], all), fact);
+}
+
+/// A thief has the last log coin, so no append will come, and the only nameserver has a new database.
+#[test]
+fn a_log_in_alarm_is_shown() {
+    let mut office = Office::usual();
+    let mut sales = TestSales::default();
+    sales.sell("name", 2);
+    office.work(&mut sales);
+    office.lab.core.mine();
+    let (coin, output) = office.coin();
+    let to = output.script_pubkey.clone();
+    office.steal_coin(coin, output, &to, Leaf::Daily);
+    let all = office.nameserver.txs(office.root());
+    office.nameserver = Uploads::new(LogFiles::new(NETWORK, RULE_SET, office.root(), 1));
+    office.write_settings();
+    let step = office.step(&mut sales).unwrap();
+    let found = (matches!(step, Step::Alarm(_)), office.nameserver.txs(office.root()));
+    let fact = format!("the step says {step}, and the new database has {} appends", found.1.len());
+    equal("REQ-145", "log-shown-in-an-alarm", found, (true, all), fact);
+}
+
+/// One nameserver has each append at once. The work for the second one ends with the time for one answer.
 #[test]
 fn a_silent_nameserver_holds_up_nothing() {
     let office = Office::usual();
@@ -418,7 +461,7 @@ fn lost_appends_are_sent_and_written_again() {
 
     // a reorganization brings everything back into the line, also with a nameserver that has lost much
     office.lab.core.mine();
-    office.nameservers[1].cut(office.root(), 1);
+    office.nameserver.cut(office.root(), 1);
     assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
     let height = office.lab.core.height();
     office.lab.core.remove(height - 1);
@@ -626,7 +669,7 @@ fn a_full_log() {
     sales.sell("name", 10);
     let mut writer = office.writer();
     writer.step(&mut sales).unwrap();
-    let size = || file::save(&office.nameservers[0].file(office.root()).unwrap()).unwrap().len();
+    let size = || file::save(&office.nameserver.file(office.root()).unwrap()).unwrap().len();
     writer.reserve = MAX_FILE - size() - 6_000;
     writer.step(&mut sales).unwrap();
     assert_eq!(writer.board().status().can_pay, 2);

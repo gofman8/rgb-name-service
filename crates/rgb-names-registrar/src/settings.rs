@@ -12,19 +12,21 @@ use bitcoin::{Network, XOnlyPublicKey};
 use rgb_names::audit_log::LogKeys;
 use rgb_names::root::{ChainNet, bitcoin_network, network};
 use rgb_names_chain::{Core, Limits};
+use rgb_names_nameserver::config::Config;
 use rgb_names_resolver::http::{Address, HttpError};
 use rgb_names_wallet::offer::MAX_WAIT;
 use rgbstd::ContractId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 use crate::fees::DUST;
 use crate::new_log::{NewLogError, check_keys};
 
 /// The settings file of a folder.
 pub const SETTINGS: &str = "settings.json";
-/// The nameservers that have an append before its transaction goes to the network.
-pub const NAMESERVERS: usize = 2;
+/// The database of the nameserver in the program, if the settings name no other file.
+const DATABASE: &str = "names.db";
 /// The bits of a file mode for the group and for everybody.
 const OTHERS: u32 = 0o077;
 
@@ -46,7 +48,7 @@ pub enum SettingsError {
     Listen(SocketAddr),
     #[error("a fee rate is at least 1 sat/vB")]
     FeeRate,
-    #[error("the log needs at least {NAMESERVERS} nameservers, each one once")]
+    #[error("the log needs a nameserver: the part names, or an address in the list nameservers, each one once")]
     Nameservers,
     #[error("the log needs two different signers on this computer")]
     Signers,
@@ -54,6 +56,10 @@ pub enum SettingsError {
     NoSales,
     #[error("the value of {0} in the part for the sale of names cannot be used")]
     Sales(&'static str),
+    #[error("the part names must not have the field {0}, which follows from the other parts")]
+    Given(&'static str),
+    #[error("the part names has a wrong form: {0}")]
+    Names(serde_json::Error),
     #[error(transparent)]
     Address(#[from] HttpError),
     #[error(transparent)]
@@ -135,6 +141,10 @@ pub struct RegistrarForm {
     /// Without it the program writes only the lines of a person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sales: Option<SalesForm>,
+    /// With it the program is a nameserver too, at the address of the sales: it shows the log and the names to everybody.
+    /// It has the fields of a nameserver that do not follow from the other parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<Map<String, Value>>,
 }
 
 /// What the writer of the log needs.
@@ -147,7 +157,9 @@ pub struct LogForm {
     pub node: NodeForm,
     /// The addresses of the two signers.
     pub signers: [String; 2],
-    /// The addresses of at least two nameservers.
+    /// The addresses of other nameservers that get each append too. One of all nameservers has it before its transaction
+    /// goes to the network, so without the part `names` there is at least one here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nameservers: Vec<String>,
     /// The satoshis for a virtual byte of the waiting appends.
     pub fee_rate: u64,
@@ -346,7 +358,10 @@ impl SignerForm {
 #[derive(Clone, Debug)]
 pub struct Addresses {
     pub signers: [Address; 2],
+    /// The program itself comes first if it is a nameserver.
     pub nameservers: Vec<Address>,
+    /// The header in which it finds its clients then.
+    pub client_header: Option<String>,
 }
 
 impl RegistrarForm {
@@ -354,30 +369,67 @@ impl RegistrarForm {
     pub fn load(folder: &Path) -> Result<Self, SettingsError> {
         read(&folder.join(SETTINGS))
     }
-}
 
-impl LogForm {
+    /// The settings of the nameserver in the program. Its paths begin at the folder. None: the program is no nameserver.
+    pub fn nameserver(&self, folder: &Path) -> Result<Option<Config>, SettingsError> {
+        let Some(mut form) = self.names.clone() else { return Ok(None) };
+        let sales = self.sales.as_ref().ok_or(SettingsError::NoSales)?;
+        let LogForm { network, root, node, confirmation_depth, .. } = &self.log;
+        for (field, value) in [
+            ("network", json!(network)),
+            ("logRoot", json!({ "id": root })),
+            ("confirmationDepth", json!(confirmation_depth)),
+            ("listen", json!(sales.listen)),
+            ("clientHeader", json!(sales.client_header)),
+        ] {
+            if form.insert(field.into(), value).is_some() {
+                return Err(SettingsError::Given(field));
+            }
+        }
+        form.entry("database").or_insert_with(|| DATABASE.into());
+        // it can have a node of its own
+        let source = || json!({ "core": { "url": node.url, "loginFile": node.login_file } });
+        form.entry("source").or_insert_with(source);
+        let config: Config = serde_json::from_value(form.into()).map_err(SettingsError::Names)?;
+        Ok(Some(config.in_folder(folder)))
+    }
+
     /// Checks the fee rate and the addresses.
     pub fn addresses(&self) -> Result<Addresses, SettingsError> {
-        if self.fee_rate == 0 {
+        let RegistrarForm { log, sales, names } = self;
+        if log.fee_rate == 0 {
             return Err(SettingsError::FeeRate);
         }
-        let [first, second] = &self.signers;
+        let [first, second] = &log.signers;
         let signers: [Address; 2] = [first.parse()?, second.parse()?];
         if signers[0] == signers[1] || !signers.iter().all(Address::is_local) {
             return Err(SettingsError::Signers);
         }
-        let nameservers = self.nameservers.iter().map(|text| text.parse()).collect::<Result<Vec<Address>, _>>()?;
+        let own = match (names, sales) {
+            (None, _) => None,
+            (Some(_), None) => return Err(SettingsError::NoSales),
+            (Some(_), Some(sales)) if !sales.listen.ip().is_loopback() => {
+                return Err(SettingsError::Listen(sales.listen));
+            }
+            // the other commands of the program have to find it too
+            (Some(_), Some(sales)) if sales.listen.port() == 0 => return Err(SettingsError::Sales("listen")),
+            (Some(_), Some(sales)) => Some(sales),
+        };
+        let address = own.map(|sales| format!("http://{}", sales.listen));
+        let nameservers = address.iter().chain(&log.nameservers).map(|text| text.parse());
+        let nameservers = nameservers.collect::<Result<Vec<Address>, _>>()?;
         let is_new = |(n, address): (usize, &Address)| !nameservers[..n].contains(address);
-        if nameservers.len() < NAMESERVERS || !nameservers.iter().enumerate().all(is_new) {
+        if nameservers.is_empty() || !nameservers.iter().enumerate().all(is_new) {
             return Err(SettingsError::Nameservers);
         }
-        Ok(Addresses { signers, nameservers })
+        Ok(Addresses { signers, nameservers, client_header: own.and_then(|sales| sales.client_header.clone()) })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use rgb_names_nameserver::config::SourceConfig;
+
     use super::*;
 
     const LOG: &str = r#"{"log": {"network": "regtest", "root": "ab", "node": {"url": "http://127.0.0.1:1",
@@ -386,7 +438,7 @@ mod tests {
 
     fn addresses(from: &str, to: &str) -> Result<Addresses, SettingsError> {
         assert!(LOG.contains(from));
-        serde_json::from_str::<RegistrarForm>(&LOG.replace(from, to)).unwrap().log.addresses()
+        serde_json::from_str::<RegistrarForm>(&LOG.replace(from, to)).unwrap().addresses()
     }
 
     #[test]
@@ -397,23 +449,98 @@ mod tests {
         assert!(matches!(addresses("1:3", "1:2"), Err(SettingsError::Signers)));
         assert!(matches!(addresses("http://127.0.0.1:3", "https://c.example"), Err(SettingsError::Signers)));
         assert!(matches!(addresses("b.example", "a.example"), Err(SettingsError::Nameservers)));
-        assert!(matches!(addresses(", \"https://b.example\"", ""), Err(SettingsError::Nameservers)));
+        assert_eq!(addresses(", \"https://b.example\"", "").unwrap().nameservers.len(), 1);
+        assert!(matches!(
+            addresses("\"https://a.example\", \"https://b.example\"", ""),
+            Err(SettingsError::Nameservers)
+        ));
         assert!(matches!(addresses("https://b", "http://b"), Err(SettingsError::Address(_))));
         for unknown in [LOG.replace("\"feeRate\"", "\"rate\": 1, \"feeRate\""), LOG.replace("\"log\"", "\"logs\"")] {
             assert!(serde_json::from_str::<RegistrarForm>(&unknown).is_err());
         }
     }
 
-    #[test]
-    fn the_settings_of_a_sale() {
-        let id = "ab".repeat(32);
-        let good = serde_json::json!({
+    fn sale() -> Value {
+        json!({
             "listen": "127.0.0.1:0", "clientHeader": "x-client", "questionsPerMinute": 60, "offerKeyFile": "offer.key",
             "termsFile": "terms.txt", "refusedNames": ["admin"], "termUnit": 11, "bitcoin": 10_000,
-            "assets": [{"id": id, "units": 20, "contractFile": "asset.rgb", "chain": {"id": 1, "server": "a"}}],
+            "assets": [{"id": "ab".repeat(32), "units": 20, "contractFile": "asset.rgb",
+                "chain": {"id": 1, "server": "a"}}],
             "confirmations": 3, "payBlocks": 6, "appendBlocks": 12, "lowestFeeRate": 1,
             "wallet": {"folder": "wallet", "seedFile": "seed", "electrum": "127.0.0.1:1"},
+        })
+    }
+
+    /// The program is a nameserver at the address of its sales, and most of its settings follow from the other parts.
+    #[test]
+    fn the_settings_of_the_nameserver() {
+        let mut good: Value = serde_json::from_str(LOG).unwrap();
+        (good["log"]["root"], good["log"]["confirmationDepth"]) = ("ab".repeat(32).into(), 6.into());
+        good["sales"] = sale();
+        good["sales"]["listen"] = "127.0.0.1:7000".into();
+        good["names"] = json!({
+            "domain": "names.example", "url": "https://names.example", "dns": {"server": "127.0.0.1:53", "keyFile": "key"},
         });
+        let read = |form: &Value| serde_json::from_value::<RegistrarForm>(form.clone()).unwrap();
+        let folder = Path::new("/registrar");
+        let config = read(&good).nameserver(folder).unwrap().unwrap();
+        config.check().unwrap();
+        let all = json!({
+            "network": "regtest", "domain": "names.example", "url": "https://names.example", "listen": "127.0.0.1:7000",
+            "database": "/registrar/names.db", "logRoot": {"id": "ab".repeat(32)}, "confirmationDepth": 6,
+            "source": {"core": {"url": "http://127.0.0.1:1", "loginFile": "/registrar/login"}},
+            "dns": {"server": "127.0.0.1:53", "keyFile": "/registrar/key"}, "clientHeader": "x-client",
+        });
+        assert_eq!(format!("{config:?}"), format!("{:?}", serde_json::from_value::<Config>(all).unwrap()));
+
+        // it comes first, and no other one is needed
+        let found = |form: &Value| {
+            let Addresses { nameservers, client_header, .. } = read(form).addresses()?;
+            Ok((nameservers.iter().map(Address::to_string).collect::<Vec<_>>(), client_header))
+        };
+        let (own, others) = ("http://127.0.0.1:7000", ["https://a.example", "https://b.example"]);
+        let header = Some("x-client".to_owned());
+        let all = [own, others[0], others[1]].map(String::from).to_vec();
+        assert_eq!(found(&good).unwrap(), (all, header.clone()));
+        good["log"].as_object_mut().unwrap().remove("nameservers");
+        assert_eq!(found(&good).unwrap(), (vec![own.to_owned()], header));
+        good["log"]["nameservers"] = json!([own]);
+        assert!(matches!(found(&good), Err(SettingsError::Nameservers)));
+        good["log"]["nameservers"] = json!([others[0]]);
+
+        let changed = |part: &str, field: &str, value: Value| {
+            let mut form = good.clone();
+            form[part][field] = value;
+            read(&form)
+        };
+        for field in ["network", "logRoot", "confirmationDepth", "listen", "clientHeader"] {
+            let error = changed("names", field, "a".into()).nameserver(folder).unwrap_err();
+            assert!(matches!(error, SettingsError::Given(given) if given == field), "{field}: {error}");
+        }
+        let unknown = changed("names", "port", 1.into()).nameserver(folder).unwrap_err().to_string();
+        assert!(unknown.contains("unknown field `port`"), "{unknown}");
+        let other = changed("names", "database", "/other/names.db".into()).nameserver(folder).unwrap().unwrap();
+        assert_eq!(other.database, Path::new("/other/names.db"));
+        let node = json!({ "core": { "url": "http://127.0.0.1:2", "loginFile": "/other/login" } });
+        let other = changed("names", "source", node).nameserver(folder).unwrap().unwrap();
+        assert!(matches!(other.source, Some(SourceConfig::Core { url, .. }) if url.ends_with(":2")));
+        let random = changed("sales", "listen", "127.0.0.1:0".into()).addresses();
+        assert!(matches!(random, Err(SettingsError::Sales("listen"))));
+        let open = changed("sales", "listen", "192.0.2.1:80".into()).addresses();
+        assert!(matches!(open, Err(SettingsError::Listen(_))));
+
+        // without a sale there is no interface
+        good.as_object_mut().unwrap().remove("sales");
+        assert!(matches!(read(&good).addresses(), Err(SettingsError::NoSales)));
+        assert!(matches!(read(&good).nameserver(folder), Err(SettingsError::NoSales)));
+        good.as_object_mut().unwrap().remove("names");
+        assert!(read(&good).nameserver(folder).unwrap().is_none());
+        assert_eq!(found(&good).unwrap(), (vec![others[0].to_owned()], None));
+    }
+
+    #[test]
+    fn the_settings_of_a_sale() {
+        let (id, good) = ("ab".repeat(32), sale());
         let log = serde_json::from_str::<RegistrarForm>(LOG).unwrap().log;
         let read = |text: serde_json::Value| serde_json::from_value::<SalesForm>(text).map_err(|e| e.to_string());
         let check = |field: &str, value: serde_json::Value| {

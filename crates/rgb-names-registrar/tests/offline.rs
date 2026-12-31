@@ -1,6 +1,5 @@
-//! REQ-96, REQ-99: the registrar program and the offline program with their files, two signer programs, two
-//! nameservers, and a node whose chain the check makes. Then every form of a link, with a seller in the memory of the
-//! check.
+//! REQ-96, REQ-99: the registrar program and the offline program with their files, two signer programs, a nameserver,
+//! and a node whose chain the check makes. Then every form of a link, with a seller in the memory of the check.
 mod common;
 
 use std::fs;
@@ -586,7 +585,7 @@ fn two_offline_keys_move_the_link_right() {
     let is_line = first_input(&appends[1]) == OutPoint::new(appends[0].compute_txid(), 1);
     let text = office.run("look", &[]).unwrap();
     holds("REQ-99", "appends-go-on", is_line && text.contains("is open"), "two more appends behind the move");
-    assert_eq!(office.nameservers[0].txs(office.root()).len(), 4);
+    assert_eq!(office.nameserver.txs(office.root()).len(), 4);
 
     let next = office.next_log(NEXT, NEXT_VALUES);
     let (_, sent) = desk.carry(&office, "link", "link");
@@ -595,18 +594,10 @@ fn two_offline_keys_move_the_link_right() {
     office.lab.core.mine();
     go_on(&mut office, next);
     write(&office, 14);
-    let found = (
-        first_input(&link),
-        office.nameservers.each_ref().map(|nameserver| nameserver.txs(office.lab.log().id()).len()),
-    );
+    let found = (first_input(&link), office.nameserver.txs(office.lab.log().id()).len());
     let new = OutPoint::new(tx.compute_txid(), 1);
-    equal(
-        "REQ-99",
-        "link-from-the-new-coin",
-        found,
-        (new, [1, 1]),
-        "the log goes on behind the link from the new coin",
-    );
+    let fact = "the log goes on behind the link from the new coin";
+    equal("REQ-99", "link-from-the-new-coin", found, (new, 1), fact);
 }
 
 /// The next log has signers of its own.
@@ -690,8 +681,7 @@ fn a_link_with_a_higher_fee() {
     let second = office.lab.core.waiting().pop().unwrap();
     assert_eq!((office.lab.core.waiting().len(), &second.input[0].previous_output), (1, &coins[0]));
     assert_ne!(second.compute_txid(), first.compute_txid());
-    let last = |office: &Office, n: usize| office.nameservers[n].txs(office.root()).pop();
-    assert_eq!([0, 1].map(|n| last(&office, n)), [Some(second.compute_txid()); 2]);
+    assert_eq!(office.nameserver.txs(office.root()).pop(), Some(second.compute_txid()));
     assert!(matches!(office.step(&mut sales), Ok(Step::Waits(why)) if why.contains("first block")));
 
     // a block takes the older one, and the log goes on behind it
@@ -813,9 +803,9 @@ fn a_link_after_two_different_records() {
     goes_on(&mut office, &mut sales, next, "It keeps every append.", 2, &["other0"]);
 }
 
-/// The nameservers lose the second append, because their node has another transaction in its place.
+/// The nameserver loses the second append, because its node has another transaction in its place.
 fn lose_append(office: &Office) {
-    office.nameservers.iter().for_each(|nameserver| nameserver.cut(office.root(), 1));
+    office.nameserver.cut(office.root(), 1);
 }
 
 #[test]
@@ -886,17 +876,17 @@ fn a_link_that_waits_too_long() {
     assert!(refused.unwrap_err().contains("the node refuses the transaction"));
     assert_eq!(office.journal().iter().filter(|built| built.behind.is_some()).count(), 0);
 
-    office.nameservers[1].shut(true);
+    office.nameserver.mute(true);
     let (_, sent) = desk.carry(&office, "link", "link");
-    assert!(sent.unwrap().contains("fewer than 2 nameservers"));
+    assert!(sent.unwrap().contains("no nameserver has the operation"));
     // the link is good, so nobody has to make another one
-    assert!(matches!(office.step(&mut sales), Ok(Step::Waits(why)) if why.contains("fewer than 2 nameservers")));
+    assert!(matches!(office.step(&mut sales), Ok(Step::Waits(why)) if why.contains("no nameserver has the operation")));
     let is_link = |tx: &Transaction| tx.output[1].script_pubkey == *next.read().address();
     assert!(!office.lab.core.waiting().iter().any(is_link));
-    office.nameservers[1].shut(false);
+    office.nameserver.mute(false);
     let link = office.sent(&mut sales);
     assert!(office.lab.core.waiting().iter().any(|tx| tx.compute_txid() == link && is_link(tx)));
-    assert!(office.nameservers.iter().all(|nameserver| nameserver.has_log(next.id())));
+    assert!(office.nameserver.has_log(next.id()));
     office.lab.core.forget();
     // the append in front of the link is lost too
     let again = [office.sent(&mut sales), office.sent(&mut sales)];

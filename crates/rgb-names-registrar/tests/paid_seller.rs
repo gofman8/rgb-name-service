@@ -384,15 +384,15 @@ fn gives_offer(good: &WitnessBundle, amounts: &[u64]) -> WitnessBundle {
     new
 }
 
-/// A nameserver is away, so the append of the payer has begun and does not come into the network.
+/// The answers of the nameserver get lost, so the append of the payer has begun and does not come into the network.
 #[test]
 fn an_append_that_gives_way() {
     let mut stand = stand();
     let [alice, bob] = ["alice", "bob"].map(|name| renewal(&stand, name, 1));
     let [first, second] = [&alice, &bob].map(|offer| append(&mut stand, offer)).map(|new| paying(&stand, &new));
-    stand.office.nameservers[1].shut(true);
+    stand.office.nameserver.mute(true);
     assert_eq!(stand.pay(&alice, &first), json!({ "yes": true }));
-    stand.told("fewer than 2 nameservers");
+    stand.told("no nameserver has the operation");
     assert_eq!(stand.answer(&alice, &first), Ok(json!({ "yes": true })));
     // nobody else gets the log coin or the name
     assert_eq!(stand.answer(&bob, &second), Err(503));
@@ -407,7 +407,7 @@ fn an_append_that_gives_way() {
     assert_ne!(next.offer().digest(), alice.offer().digest());
     let third = append(&mut stand, &next);
     let third = paying(&stand, &third);
-    stand.office.nameservers[1].shut(false);
+    stand.office.nameserver.mute(false);
     assert_eq!(stand.pay(&bob, &second)["yes"], true);
     is_written(&stand, &bob, &second);
     assert_eq!(stand.pay(&next, &third), json!({ "no": "log-moved" }));
@@ -583,12 +583,12 @@ fn a_renewal_in_units() {
 
     // an append that gives way costs no units
     let other = append(&stand, &bob, UNITS);
-    stand.office.nameservers[1].shut(true);
+    stand.office.nameserver.mute(true);
     assert_eq!(stand.pay(&bob, &other), json!({ "yes": true }));
-    stand.told("fewer than 2 nameservers");
+    stand.told("no nameserver has the operation");
     two_blocks(&stand);
     gives_way(&stand, &bob, &other);
-    stand.office.nameservers[1].shut(false);
+    stand.office.nameserver.mute(false);
 
     // the wallet takes the units behind the block, and not before
     assert_eq!(stand.pay(&alice, &good)["yes"], true);

@@ -1,4 +1,5 @@
 //! The connections of the HTTP interface. A client that sends nothing or reads too slowly loses its connection.
+use std::future::poll_fn;
 use std::io::{self, ErrorKind, IoSlice};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -6,11 +7,13 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use axum::serve::Listener;
+use axum::body::{Body, Bytes, HttpBody};
+use axum::extract::connect_info::Connected;
+use axum::serve::{IncomingStream, Listener};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::{Instant, Sleep, sleep};
+use tokio::time::{Instant, Sleep, sleep, timeout_at};
 
 use crate::rate::{Place, Places, client};
 
@@ -33,20 +36,49 @@ pub fn site(address: IpAddr) -> IpAddr {
 }
 
 /// The end of a transfer whose client is slower than [`SPEED`] or stops for longer than `patience`.
-pub struct Pace {
+struct Pace {
     patience: Duration,
-    pub end: Instant,
+    end: Instant,
 }
 
 impl Pace {
-    pub fn new(patience: Duration) -> Self {
+    fn new(patience: Duration) -> Self {
         Pace { patience, end: Instant::now() + patience }
     }
 
     /// Gives the time for these bytes. A fast client gets no more than `patience` in advance.
-    pub fn count(&mut self, bytes: usize) {
+    fn count(&mut self, bytes: usize) {
         let time = Duration::from_secs(bytes as u64) / SPEED;
         self.end = (self.end + time).min(Instant::now() + self.patience);
+    }
+}
+
+/// Why the next part of a body does not come.
+pub enum NoPart {
+    TooSlow,
+    /// The body ends too early.
+    Cut,
+}
+
+/// The parts of a body while its client keeps the pace.
+pub struct Parts {
+    body: Body,
+    pace: Pace,
+}
+
+impl Parts {
+    /// `patience` is the longest time without a part.
+    pub fn new(body: Body, patience: Duration) -> Self {
+        Parts { body, pace: Pace::new(patience) }
+    }
+
+    /// The next part, or None at the end.
+    pub async fn next(&mut self) -> Result<Option<Bytes>, NoPart> {
+        let frame = poll_fn(|context| Pin::new(&mut self.body).poll_frame(context));
+        let frame = timeout_at(self.pace.end, frame).await.map_err(|_| NoPart::TooSlow)?;
+        let part = frame.transpose().map_err(|_| NoPart::Cut)?.map(|frame| frame.into_data().unwrap_or_default());
+        self.pace.count(part.as_ref().map_or(0, Bytes::len));
+        Ok(part)
     }
 }
 
@@ -100,6 +132,16 @@ impl Listener for Gate {
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+}
+
+/// The address at the other end of a connection.
+#[derive(Clone, Copy)]
+pub struct Peer(pub IpAddr);
+
+impl Connected<IncomingStream<'_, Gate>> for Peer {
+    fn connect_info(stream: IncomingStream<Gate>) -> Self {
+        Peer(stream.remote_addr().ip())
     }
 }
 

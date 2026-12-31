@@ -1,4 +1,5 @@
-//! Sales in an asset and in bitcoin, with the real program of the registrar, two signers and two nameservers.
+//! Sales in an asset and in bitcoin, with the real program of the registrar, which shows its log itself, two signers and a
+//! nameserver of somebody else.
 use std::sync::{Arc, Mutex};
 
 use bitcoin::consensus::encode::deserialize_hex;
@@ -30,8 +31,8 @@ const RATE_ABOVE_THE_COIN: u64 = 10_000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Sent {
     tx: Txid,
-    /// Each nameserver has the append.
-    published: [bool; 2],
+    /// The program of the registrar shows the append, and the nameserver of somebody else.
+    shown: [bool; 2],
     /// The append in the answer for the buyer.
     answered: Option<String>,
 }
@@ -161,10 +162,10 @@ fn watch(shop: &TestShop, question: &Value) -> Arc<Mutex<Vec<Sent>>> {
             let tx: Transaction = deserialize_hex(params[0].as_str().unwrap_or_default()).expect("a transaction");
             if tx.output.get(1).is_some_and(|output| output.script_pubkey == address) {
                 let id = tx.compute_txid();
-                let published = [0, 1].map(|n| doors.published_ids(n).contains(&id));
+                let shown = [0, 1].map(|n| doors.shows(n, id));
                 let told = doors.ask("payment", &question).ok();
                 let answered = told.and_then(|answer| Some(answer["append"]["txid"].as_str()?.to_owned()));
-                kept.lock().unwrap().push(Sent { tx: id, published, answered });
+                kept.lock().unwrap().push(Sent { tx: id, shown, answered });
             }
         }
         answer.into()
@@ -177,7 +178,8 @@ fn log_coin(shop: &TestShop) -> OutPoint {
     shop.log().append_coin().expect("a log coin")
 }
 
-/// The registrar alone sends the payment and the append. Gives the newest block when it wrote.
+/// The registrar alone sends the payment and the append. The nameserver of somebody else is silent when the append could
+/// go. Gives the newest block when the registrar wrote.
 fn sale_in_an_asset(shop: &mut TestShop, buyer: &mut TestBuyer, order: &Value) -> u32 {
     let offer = shop.offer(order).expect("an offer");
     let paying = buyer.pay(&offer);
@@ -185,16 +187,22 @@ fn sale_in_an_asset(shop: &mut TestShop, buyer: &mut TestBuyer, order: &Value) -
     assert_eq!(shop.hand_in(&paying), Ok(json!({ "yes": true })));
     let is_sent = shop.stack.mempool().contains(&paying.txid());
     let sent = watch(shop, &paying.question());
-    shop.mine(CONFIRMATIONS);
+    shop.mine(CONFIRMATIONS - 1);
+    shop.running_nameservers[1] = None;
+    shop.mine(1);
     let height = shop.stack.height() as u32;
     let appends = sent.lock().unwrap().clone();
     let [append] = &appends[..] else { panic!("one append and not {appends:?}") };
-    let text = format!("both nameservers had {} when the node got it", append.tx);
-    equal("REQ-69", "two-nameservers-before-bitcoin", append.published, [true, true], text);
+    let text = format!("the program of the registrar showed {} when the node got it", append.tx);
+    holds("REQ-69", "nameserver-before-bitcoin", append.shown[0], text);
+    let is_enough = !append.shown[1] && shop.stack.mempool().contains(&append.tx);
+    let text = format!("{} went out while the nameserver of somebody else gave no answer", append.tx);
+    holds("REQ-69", "one-nameserver-is-enough", is_enough, text);
     let answered = append.answered.clone();
     let text = format!("the answer about the payment named {} when the node got it", append.tx);
     equal("REQ-69", "buyer-before-bitcoin", answered, Some(append.tx.to_string()), text);
     shop.node.honest();
+    shop.start_nameserver(1);
     holds(
         "REQ-82",
         "sent-by-the-registrar-alone",
@@ -204,9 +212,12 @@ fn sale_in_an_asset(shop: &mut TestShop, buyer: &mut TestBuyer, order: &Value) -
     height
 }
 
-/// The registrar and the wallet send the payment. One nameserver is silent when the append could go. Gives the newest
-/// block when the registrar wrote.
+/// The registrar and the wallet send the payment. The registrar shows nothing itself, and the only nameserver is silent
+/// when the append could go. Gives the newest block when the registrar wrote.
 fn sale_in_bitcoin(shop: &mut TestShop, buyer: &mut TestBuyer) -> u32 {
+    let names = shop.settings["names"].clone();
+    shop.restart(|shop| shop.change(|settings| settings["names"] = Value::Null));
+    shop.settle();
     let order = buyer.order("bob", 2 * UNIT, false);
     let offer = shop.offer(&order).expect("an offer");
     assert_eq!((&offer.offer().currency, offer.offer().amount), (&Currency::Bitcoin, 2 * SATOSHIS));
@@ -215,17 +226,17 @@ fn sale_in_bitcoin(shop: &mut TestShop, buyer: &mut TestBuyer) -> u32 {
     let again = shop.stack.try_rpc("sendrawtransaction", json!([paying.question()["transaction"]]));
     assert_eq!(shop.hand_in(&paying), Ok(json!({ "yes": true })));
     shop.mine(CONFIRMATIONS - 1);
-    shop.running_nameservers[1] = None;
     let coin = log_coin(shop);
+    shop.running_nameservers[1] = None;
     shop.mine(1);
     let height = shop.stack.height() as u32;
-    let is_waiting = shop.service.as_ref().expect("the service runs").says("waits:");
+    let is_waiting = shop.service.as_ref().expect("the service runs").says("waits: no nameserver has the operation");
     let is_unspent = shop.stack.is_unspent(&coin);
     holds(
         "REQ-69",
-        "one-nameserver-is-not-enough",
+        "no-nameserver-nothing-sent",
         is_unspent && is_waiting,
-        format!("with one nameserver the log coin {coin} stays unspent"),
+        format!("without a nameserver the log coin {coin} stays unspent"),
     );
     shop.start_nameserver(1);
     wait("the append of the second sale", || !shop.stack.is_unspent(&coin));
@@ -234,6 +245,8 @@ fn sale_in_bitcoin(shop: &mut TestShop, buyer: &mut TestBuyer) -> u32 {
     let again = again.map_or_else(|e| e, |id| id.to_string());
     let text = format!("the second sending gives {again}, and the log has {sales} sale of the name");
     equal("REQ-82", "sent-twice-is-one-payment", (sales, output_count(shop, &paying.transaction)), (1, 1), text);
+    shop.restart(|shop| shop.change(|settings| settings["names"] = names));
+    shop.settle();
     height
 }
 

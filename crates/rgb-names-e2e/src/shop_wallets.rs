@@ -54,17 +54,16 @@ pub fn stage(wallet: &Buyer, name: &str) -> &'static str {
 }
 
 impl TestShop {
-    /// A new wallet of the program with this registrar, both nameservers and more settings. The next block has its
-    /// bitcoin.
+    /// A new wallet of the program with this registrar and more settings. It takes the log from the registrar if they name
+    /// no nameserver. The next block has its bitcoin.
     pub fn wallet(&self, name: &str, more: &[&str]) -> Buyer {
         let servers = Servers::of(&self.stack);
         let login = self.path("login");
         fs::write(&login, format!("{USER}:{PASSWORD}")).expect("a file");
-        let [first, second] = self.nameserver_urls();
         let (root, login) = (id_text(self.root), login.to_str().expect("a path in UTF-8"));
         let words = ["create", "--network", "regtest", "--root-id", &root, "--electrum", &servers.electrum];
         let node = ["--core", self.stack.core_url(), "--core-login", login, "--registrar", &self.doors.service];
-        let others = ["--rgb-proxy", &endpoint(&servers), "--nameserver", &first, "--nameserver", &second];
+        let others = ["--rgb-proxy", &endpoint(&servers)];
         let wallet = Buyer { folder: self.path(name), electrum: servers.electrum.clone() };
         wallet.ok(&[&words[..], &node, &others, more].concat());
         wallet.fund(&self.stack);
@@ -138,7 +137,7 @@ impl TestShop {
     }
 
     fn with_logs<T>(&self, check: impl FnOnce(&Logs) -> T) -> T {
-        let (files, known) = (self.published(0), Known::default());
+        let (files, known) = (self.published(1), Known::default());
         check(&Logs { network: NETWORK, root: files.root(), rule_set: &RULE_SET, copy: files.copy(), known: &known })
     }
 
@@ -153,5 +152,13 @@ impl TestShop {
         });
         self.settle();
         (zone, TestPayer::new(&self.stack, &dns, self.root))
+    }
+
+    /// The registrar does everything alone from now on: its program is the only nameserver, and it writes into the zone of
+    /// this domain. The payer asks for the names there.
+    pub fn alone(&mut self) -> (&'static str, TestPayer) {
+        let (dns, [(domain, key), _]) = (TestDns::from_env(), DOMAINS);
+        self.serve_alone(domain, dns.server, key);
+        (domain, TestPayer::new(&self.stack, &dns, self.root))
     }
 }

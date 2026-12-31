@@ -164,9 +164,9 @@ fn an_append_with_its_payment_at_the_end_of_the_log() {
         match place {
             0 => {}
             1 => {
-                office.nameservers[1].shut(true);
+                office.nameserver.mute(true);
                 assert!(matches!(office.step(&mut sales), Ok(Step::Waits(_))));
-                office.nameservers[1].shut(false);
+                office.nameserver.mute(false);
             }
             _ => assert_eq!(office.sent(&mut sales), tx),
         }

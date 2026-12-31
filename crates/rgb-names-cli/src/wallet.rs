@@ -245,7 +245,8 @@ struct NewWallet {
     #[arg(long, value_name = "URL")]
     rgb_proxy: Option<String>,
     /// Nameserver for the logs and for the records of the wallet: the address of its interface, or a folder for the
-    /// records only; repeat it for each nameserver. A payment to a registrar needs the logs from two nameservers
+    /// records only; repeat it for each nameserver. Without this option it is the program of the registrar, and with it
+    /// only what you name
     #[arg(long = "nameserver", value_name = "URL|FOLDER")]
     nameservers: Vec<String>,
     /// Domain whose names are from this registrar, so that a payment to them needs no DNS server; repeat it for each
@@ -260,6 +261,10 @@ struct NewWallet {
 
 impl NewWallet {
     fn read(self) -> Result<(Folder, Settings), Box<dyn std::error::Error>> {
+        let nameservers = self.nameservers.iter().map(|text| nameservers::address(text)).collect::<Result<_, _>>()?;
+        // the program of a registrar shows its log and the names
+        let nameservers =
+            if self.nameservers.is_empty() { Vec::from_iter(self.registrar.clone()) } else { nameservers };
         let core = self.core.zip(self.core_login);
         let core = core.map(|(url, login)| Ok::<_, std::io::Error>(CoreLogin { url, login: fs::canonicalize(login)? }));
         let settings = Settings {
@@ -271,7 +276,7 @@ impl NewWallet {
             registrar: self.registrar,
             chains: self.chains.into_iter().collect(),
             rgb_proxy: self.rgb_proxy,
-            nameservers: self.nameservers.iter().map(|text| nameservers::address(text)).collect::<Result<_, _>>()?,
+            nameservers,
             domains: self.domains,
             confirmation_depth: self.confirmations,
         };

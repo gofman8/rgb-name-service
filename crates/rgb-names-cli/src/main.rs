@@ -32,7 +32,7 @@ enum Group {
     /// A wallet that buys, renews and sells readable names and publishes their records
     #[command(subcommand)]
     Wallet(wallet::Command),
-    /// Check the proofs of names and serve them, with their records in a DNS zone or as a mirror without one
+    /// Keep a copy of a log and of its names, check everything and serve it, with or without a DNS zone
     #[command(subcommand)]
     Nameserver(nameserver::Command),
     /// Find the payment instruction of a name in the DNS and check its DNSSEC proof

@@ -51,6 +51,9 @@ pub enum FetchError {
     Http(#[from] HttpError),
     #[error("the nameserver has another root")]
     OtherRoot,
+    /// It is new, or its database is new.
+    #[error("the nameserver does not have the log of its root yet")]
+    NoLog,
     #[error("the answer of the nameserver about its root has a wrong form")]
     Form,
     #[error("the nameserver gives a file that is no part of this log")]
@@ -207,8 +210,7 @@ impl Client {
         let (mut copies, mut silent) = (vec![own], vec![]);
         for address in nameservers {
             match self.fetch_logs(address, &settled) {
-                Ok(files) if files.log(files.root()).is_some() => copies.push(files),
-                Ok(_) => silent.push((address.clone(), FetchError::OtherRoot)),
+                Ok(files) => copies.push(files),
                 Err(e) => silent.push((address.clone(), e)),
             }
         }
@@ -227,6 +229,10 @@ impl Client {
         let answer = self.root(address)?;
         if answer.root != id_text(own.root()) {
             return Err(FetchError::OtherRoot);
+        }
+        // else the own copy would come back as an answer
+        if !answer.logs.contains(&answer.root) {
+            return Err(if answer.logs.is_empty() { FetchError::NoLog } else { FetchError::OtherRoot });
         }
         let (mut found, mut room) = (own.clone(), Room { bytes: MAX_FETCH, end: Instant::now() + MAX_TIME });
         let mut seen = HashSet::new();

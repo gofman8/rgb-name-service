@@ -26,9 +26,10 @@ fn main() {
         script.prices = [(BITCOIN.into(), SATOSHIS)].into();
         script.pay_to = [(BITCOIN.into(), address.as_str().expect("an address").into())].into();
     });
-    // the questions of this wallet go to the thief
+    // the questions of this wallet go to the thief, and it has the log from the copy of somebody else
+    let [_, copy] = shop.nameserver_urls();
     let service = mem::replace(&mut shop.doors.service, thief.address.clone());
-    let victim = shop.wallet("victim", &[]);
+    let victim = shop.wallet("victim", &["--nameserver", &copy]);
     shop.doors.service = service;
     shop.mine(1);
     shop.sell(&holder, "buy", NAME, BITCOIN);

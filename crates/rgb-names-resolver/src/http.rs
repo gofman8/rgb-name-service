@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use ureq::{Agent, AgentBuilder, Response, Transport};
+use ureq::{Agent, AgentBuilder, Request, Response, Transport};
 
 /// The time for one complete answer.
 pub const TIME_LIMIT: Duration = Duration::from_secs(60);
@@ -94,7 +94,8 @@ impl FromStr for Address {
         let parsed = ureq::get(text).request_url().map_err(|_| HttpError::Address)?;
         let (url, host) = (parsed.as_url(), parsed.host());
         let ip = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>();
-        let is_local = host == "localhost" || ip.is_ok_and(|ip| is_own(&ip));
+        let name = host.trim_end_matches('.');
+        let is_local = name == "localhost" || name.ends_with(".localhost") || ip.is_ok_and(|ip| is_own(&ip));
         let is_plain = url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
@@ -197,6 +198,8 @@ pub struct Client {
     /// The time for the start of an answer.
     limit: Duration,
     upload_limit: Duration,
+    /// The header in which each request names its client.
+    header: Option<String>,
 }
 
 impl Default for Client {
@@ -211,7 +214,20 @@ impl Client {
         // a redirect could lead to a server of this computer
         let agent = || AgentBuilder::new().redirects(0);
         let uploads = agent().max_idle_connections(0).build();
-        Client { agent: agent().build(), uploads, limit, upload_limit: limit }
+        Client { agent: agent().build(), uploads, limit, upload_limit: limit, header: None }
+    }
+
+    /// Names this computer as the client in a header, for a server that finds its clients there because a proxy stands in
+    /// front of it.
+    pub fn naming(self, header: Option<String>) -> Self {
+        Client { header, ..self }
+    }
+
+    fn named(&self, request: Request) -> Request {
+        match &self.header {
+            Some(header) => request.set(header, "127.0.0.1"),
+            None => request,
+        }
     }
 
     /// Ends each question after another time than an upload, which a nameserver answers only after its checks.
@@ -272,7 +288,7 @@ impl Client {
         limit: u64,
     ) -> Result<Vec<u8>, HttpError> {
         let time = self.upload_limit.saturating_add(more_time(bytes.len() as u64 + limit));
-        let request = self.uploads.request(method, url).timeout(time).set("Content-Type", kind);
+        let request = self.named(self.uploads.request(method, url)).timeout(time).set("Content-Type", kind);
         let response = answered(request.send_bytes(bytes))?;
         match response.status() {
             200 => body(response, limit),
@@ -283,7 +299,7 @@ impl Client {
     fn ask(&self, address: &Address, path: &str, tag: Option<&[u8; 32]>, limit: u64) -> Result<Found, HttpError> {
         use bitcoin::hex::DisplayHex;
         let time = self.limit.saturating_add(more_time(limit));
-        let mut request = self.agent.get(&format!("{address}{path}")).timeout(time);
+        let mut request = self.named(self.agent.get(&format!("{address}{path}"))).timeout(time);
         if let Some(tag) = tag {
             request = request.set("If-None-Match", &format!("\"{}\"", tag.as_hex()));
         }
@@ -375,6 +391,9 @@ mod tests {
             ("http://localhost:8353", true),
             ("http://[::1]:8353", true),
             ("https://localhost", true),
+            ("https://localhost.", true),
+            ("https://names.localhost", true),
+            ("https://localhost.example", false),
             ("https://[::ffff:7f00:1]", true),
         ] {
             assert_eq!(read(text), Ok((text.into(), is_local)));
@@ -395,6 +414,22 @@ mod tests {
         ] {
             assert_eq!(read(text), Err(HttpError::Address), "{text}");
         }
+    }
+
+    #[test]
+    fn a_request_names_its_client() {
+        let named = |header: Option<&str>| {
+            let server = TestServer::new(|_| answer(200, "", b"{}"));
+            let client = Client::default().naming(header.map(Into::into));
+            client.get(&server.address(), "/a", 100).unwrap();
+            client.post(&server.address(), "/b", "{}", 100).unwrap();
+            let requests = server.requests();
+            requests
+                .iter()
+                .filter(|request| request.to_ascii_lowercase().contains("\r\nx-client: 127.0.0.1\r\n"))
+                .count()
+        };
+        assert_eq!([named(None), named(Some("X-Client"))], [0, 2]);
     }
 
     #[test]

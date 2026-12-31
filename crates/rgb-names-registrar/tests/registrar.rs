@@ -81,8 +81,7 @@ fn two_signers_sign_each_append() {
 /// The step says ALARM with this reason, and also later the program writes nothing.
 fn alarm(office: &Office, reason: &str) -> String {
     order_key(office, 20);
-    let before =
-        (office.journal().len(), office.nameservers.each_ref().map(|nameserver| nameserver.txs(office.root())));
+    let before = (office.journal().len(), office.nameserver.txs(office.root()));
     let first = step(office);
     assert!(first.starts_with("ALARM: ") && first.contains(reason), "{first}");
     for _ in 0..3 {
@@ -90,7 +89,7 @@ fn alarm(office: &Office, reason: &str) -> String {
         office.run("step", &[]).unwrap();
     }
     assert!(office.run("look", &[]).unwrap().contains(reason));
-    let after = (office.journal().len(), office.nameservers.each_ref().map(|nameserver| nameserver.txs(office.root())));
+    let after = (office.journal().len(), office.nameserver.txs(office.root()));
     let is_same = before == after && office.lab.core.waiting().is_empty();
     holds("REQ-92", "nothing-written-after-an-alarm", is_same, format!("{} operations", after.0));
     first.trim_end().into()

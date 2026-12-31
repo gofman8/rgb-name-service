@@ -249,7 +249,7 @@ impl<'a> TestOffice<'a> {
             fee_rate: RATE,
             copy: None,
         };
-        write_settings(&self.folder(), &RegistrarForm { log, sales: None }, None);
+        write_settings(&self.folder(), &RegistrarForm { log, sales: None, names: None }, None);
     }
 
     pub fn start_signer(&mut self, n: usize) {

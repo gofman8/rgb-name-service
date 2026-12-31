@@ -1,4 +1,4 @@
-//! The complete sale with the real programs: the wallet `rgb-names`, the registrar, two signers and two nameservers.
+//! The complete sale with the real programs: the wallet `rgb-names`, the registrar, two signers and a copy of the log.
 //! One name is sold for units of an asset and one for bitcoin.
 use std::sync::{Arc, Mutex};
 

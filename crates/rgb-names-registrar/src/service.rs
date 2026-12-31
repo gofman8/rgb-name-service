@@ -17,6 +17,7 @@ use rgb_lib::wallet::restore_backup;
 use rgb_names::audit_log::Id;
 use rgb_names::offer::Currency;
 use rgb_names::root::ChainNet;
+use rgb_names_nameserver::Nameserver;
 use rgb_names_verify::log_files::replace;
 use rgb_names_wallet::WalletError;
 use rgb_names_wallet::rgb::Rgb;
@@ -295,6 +296,11 @@ fn say(line: &str) {
 }
 
 impl Worker {
+    /// The first nameserver of the settings runs in this program.
+    pub fn set_own(&mut self, own: Arc<Nameserver>) {
+        self.writer.set_own(own);
+    }
+
     /// Works until nobody can ask any more.
     pub fn run(mut self) {
         loop {

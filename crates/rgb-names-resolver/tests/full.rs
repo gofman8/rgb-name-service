@@ -5,6 +5,7 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use rgb_names::audit_log::Rules;
+use rgb_names::root::ChainNet;
 use rgb_names::select::NoAnswer;
 use rgb_names::spec::RULE_SET;
 use rgb_names::text::Body;
@@ -259,6 +260,17 @@ fn the_dns_says_where_the_log_is() {
         format!("the record at {first} gives {}, and its log and proof are good", nameserver.address),
     );
 
+    // outside of regtest no domain leads to a program on the computer of the payer
+    nameserver.requests();
+    let open = || Ok(Box::new(TestSource::new(chain)) as _);
+    let networks = [ChainNet::BitcoinMainnet, ChainNet::BitcoinSignet, ChainNet::BitcoinTestnet4];
+    let asked = networks.map(|network| full.resolve(ALICE, false, network, Some(&open), || NOW));
+    let is_refused = |asked: &Result<_, _>| matches!(asked, Err(FullError::OwnComputer(at)) if at == "names.example");
+    let found = (asked.each_ref().map(is_refused), nameserver.requests().len());
+    let address = &nameserver.address;
+    let fact = format!("{address} refused on mainnet, signet and testnet4: {:?}, {} questions to it", found.0, found.1);
+    equal("REQ-144", "own-computer-refused", found, ([true; 3], 0), fact);
+
     // the zone leads to the log of another registrar, who sold the name too
     let second = Registrar::new(Rules { rule_set: RULE_SET, ..regtest_rules(3) }, START);
     let other = SoldName::new(second, "alice", Owner::new(31), END);
@@ -314,6 +326,10 @@ fn another_root_of_the_domain() {
     served.set("/v1/root", (200, lie.to_string().into_bytes()));
     served.set_proof(&Proof { root: root_of(&own), ..other.proof() });
     assert!(matches!(ask(root_of(&own)), Err(FullError::OtherRoot { .. })));
+
+    // a new nameserver has the right root and no log yet
+    let error = payer.ask(&payer.full(root_of(&own), &[&without_logs()]), ALICE, &own.registrar.chain).unwrap_err();
+    assert!(word(&error) == "not proven" && error.to_string().contains("does not have the log of its root yet"));
 }
 
 #[test]

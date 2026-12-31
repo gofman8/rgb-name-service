@@ -1,4 +1,4 @@
-//! The registrar of a check: its folder, two signer programs, two nameservers, and a seller that keeps everything in
+//! The registrar of a check: its folder, two signer programs, a nameserver, and a seller that keeps everything in
 //! memory.
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -106,7 +106,7 @@ impl TestSales {
 
 pub struct Office {
     pub lab: Lab,
-    pub nameservers: [Uploads; 2],
+    pub nameserver: Uploads,
     pub folder: PathBuf,
     pub rate: u64,
 }
@@ -119,13 +119,13 @@ impl Office {
         lab.logs = vec![OneLog::new(&lab.core, None, keys, &super::rules(DEPTH), values)];
         lab.core.mine();
         let root = lab.logs[0].id();
-        let nameserver = || Uploads::new(LogFiles::new(NETWORK, RULE_SET, root, 1));
+        let nameserver = Uploads::new(LogFiles::new(NETWORK, RULE_SET, root, 1));
         let folder = lab.path("registrar");
         fs::create_dir_all(&folder).unwrap();
         secret_file(&folder.join("login"), "user:word");
         lab.start_signer(1, DAILY[0]);
         lab.start_signer(2, DAILY[1]);
-        let office = Office { nameservers: [nameserver(), nameserver()], folder, rate: RATE, lab };
+        let office = Office { nameserver, folder, rate: RATE, lab };
         office.new_log(&office.lab.logs[0]);
         office.write_settings();
         office
@@ -179,7 +179,7 @@ impl Office {
         let settings = json!({ "log": {
             "network": "regtest", "root": self.lab.root(), "node": { "url": self.lab.core.url, "loginFile": "login" },
             "signers": self.lab.signers.iter().map(|signer| &signer.url).collect::<Vec<_>>(),
-            "nameservers": self.nameservers.each_ref().map(|nameserver| &nameserver.address), "feeRate": self.rate,
+            "nameservers": [self.nameserver.address], "feeRate": self.rate,
         } });
         fs::write(self.folder.join("settings.json"), settings.to_string()).unwrap();
     }
@@ -276,11 +276,11 @@ impl Office {
         fs::write(&path, &bytes[..at - 4]).unwrap();
     }
 
-    /// The lab gets the operations of the last log that the first nameserver has, so it can build on them.
+    /// The lab gets the operations of the last log that the nameserver has, so it can build on them.
     pub fn sync(&mut self) {
         let log = self.lab.logs.last_mut().unwrap();
         log.bundles =
-            self.nameservers[0].file(log.genesis.contract_id()).map(|file| file.bundles.to_vec()).unwrap_or_default();
+            self.nameserver.file(log.genesis.contract_id()).map(|file| file.bundles.to_vec()).unwrap_or_default();
     }
 
     /// A thief with two daily keys spends the last log coin.
@@ -341,14 +341,10 @@ impl Office {
         self.lab.coin()
     }
 
-    /// The labels of the sales in the logs of both nameservers, in their order.
+    /// The labels of the sales in the logs of the nameserver, in their order.
     pub fn labels(&self) -> Vec<String> {
-        let [first, second] = self.nameservers.each_ref().map(|nameserver| {
-            let logs = self.lab.logs.iter().filter_map(|log| nameserver.file(log.id()));
-            logs.flat_map(|file| labels(&file)).collect::<Vec<_>>()
-        });
-        assert_eq!(first, second);
-        first
+        let logs = self.lab.logs.iter().filter_map(|log| self.nameserver.file(log.id()));
+        logs.flat_map(|file| labels(&file)).collect()
     }
 
     pub fn root(&self) -> ContractId {

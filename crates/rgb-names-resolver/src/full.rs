@@ -456,7 +456,6 @@ fn allowed(domain: &str, network: ChainNet, address: Address) -> Result<Address,
 mod tests {
     use std::fs;
 
-    use rgb_names_check::equal;
     use serde_json::json;
 
     use super::*;
@@ -494,22 +493,5 @@ mod tests {
         }
         assert!(matches!(Domains::read(Path::new("/dev/zero")), Err(FileError::TooLong(_))));
         assert!(matches!(Domains::read(Path::new("/nowhere/file")), Err(FileError::Read { .. })));
-    }
-
-    #[test]
-    fn a_domain_cannot_lead_to_this_computer() {
-        let address = |network, address: &str| {
-            allowed("names.example", network, address.parse().unwrap()).map(|address| address.to_string())
-        };
-        let own = ["http://127.0.0.1:8353", "https://localhost", "https://[::1]:8353"];
-        assert_eq!(own.map(|own| address(ChainNet::BitcoinRegtest, own).unwrap()), own);
-        let networks = [ChainNet::BitcoinMainnet, ChainNet::BitcoinSignet, ChainNet::BitcoinTestnet4];
-        let far = "https://a.example/names";
-        let taken =
-            networks.map(|network| [far].iter().chain(&own).filter_map(|to| address(network, to).ok()).collect());
-        let fact = format!("taken of {far} and {} on mainnet, signet and testnet4: {taken:?}", own.join(", "));
-        equal("REQ-144", "own-computer-refused", taken, [(); 3].map(|()| vec![far.to_owned()]), fact);
-        let refused = address(ChainNet::BitcoinMainnet, own[0]);
-        assert!(matches!(refused, Err(FullError::OwnComputer(domain)) if domain == "names.example"));
     }
 }

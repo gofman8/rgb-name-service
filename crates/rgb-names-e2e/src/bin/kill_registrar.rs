@@ -25,7 +25,7 @@ const LONGEST: u64 = 2_500;
 const OWN: [&str; 6] = ["settings.json", "login", "offer.key", "seed", "password", "terms.txt"];
 
 fn main() {
-    let mut shop = TestShop::new(|_| {});
+    let mut shop = TestShop::with_nameservers();
     let mut buyer = TestBuyer::new(&mut shop, &[60_000; 6], &[60; 5]);
     killed(&mut shop, &mut buyer);
     from_copy(&mut shop, &mut buyer);

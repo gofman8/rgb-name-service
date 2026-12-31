@@ -1136,7 +1136,7 @@ file: crates/rgb-names-wallet/src/order.rs
 [domain-leads-to-the-own-computer]
 area: resolver
 case: REQ-144 own-computer-refused
-check: cargo test --locked -p rgb-names-resolver --lib -- --nocapture --exact full::tests::a_domain_cannot_lead_to_this_computer
+check: cargo test --locked -p rgb-names-resolver --test full -- --nocapture --exact the_dns_says_where_the_log_is
 file: crates/rgb-names-resolver/src/full.rs
 -    let is_allowed = !address.is_local() || network == ChainNet::BitcoinRegtest;
 +    let is_allowed = !address.is_local() || network != ChainNet::BitcoinMainnet;
@@ -1158,3 +1158,90 @@ check: cargo test --locked -p rgb-names-nameserver --lib -- --nocapture --exact 
 file: crates/rgb-names-nameserver/src/nameserver.rs
 -                let is_done = self.show_address(server, &mut log) & self.compare_names(server, &mut names);
 +                let is_done = (seen > 0 || self.show_address(server, &mut log)) & self.compare_names(server, &mut names);
+
+# The registrar takes for granted that a nameserver has its log.
+[lost-database-stays-empty]
+area: registrar program
+case: REQ-145 lost-database-filled-again
+check: cargo test --locked -p rgb-names-registrar --test own_nameserver -- --nocapture --exact a_lost_database_comes_back
+file: crates/rgb-names-registrar/src/writer.rs
+-            is_shown: false,
++            is_shown: true,
+
+# An append goes to Bitcoin while nobody can see it.
+[append-that-nobody-shows]
+area: registrar program
+case: REQ-145 nothing-sent-while-nobody-shows-it
+check: cargo test --locked -p rgb-names-registrar --test own_nameserver -- --nocapture --exact nothing_goes_to_bitcoin_before_everybody_can_see_it
+file: crates/rgb-names-registrar/src/nameservers.rs
+-                Err(why) => missing.push(why),
+-            }
+-        }
+-        Err(missing)
++                Err(why) => missing.push(why),
++            }
++        }
++        if missing.iter().any(|missing| missing.reason.is_silent()) { Ok(()) } else { Err(missing) }
+
+# The wallet pays by its own old copy of the log.
+[payment-without-a-nameserver]
+area: purchase by the wallet
+case: REQ-101 no-payment-without-a-nameserver
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact buy::tests::a_silent_nameserver_stops_an_order_and_a_payment
+file: crates/rgb-names-wallet/src/names.rs
+-        let missing = (asked.answers == 0).then_some(WalletError::NoAnswer { silent });
++        let missing = (asked.answers == 0 && !asked.is_own).then_some(WalletError::NoAnswer { silent });
+
+# A nameserver that has nothing yet lets the wallet pay by its own old copy of the log.
+[nameserver-without-the-log-counts]
+area: purchase by the wallet
+case: REQ-101 nameserver-without-the-log-is-no-answer
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact buy::tests::a_silent_nameserver_stops_an_order_and_a_payment
+file: crates/rgb-names-resolver/src/logs.rs
+-        if !answer.logs.contains(&answer.root) {
++        if !answer.logs.contains(&answer.root) && !answer.logs.is_empty() {
+
+# The zone gives everybody an address that no payer takes.
+[address-for-nobody]
+area: nameserver
+case: REQ-144 address-for-nobody-refused
+check: cargo test --locked -p rgb-names-nameserver --lib -- --nocapture --exact config::tests::the_address_of_the_interface
+file: crates/rgb-names-nameserver/src/config.rs
+-        if self.domain.is_some() && url.is_local() && network(&self.network) != Some(ChainNet::BitcoinRegtest) {
++        if self.domain.is_some() && url.is_local() && network(&self.network) == Some(ChainNet::BitcoinMainnet) {
+
+# One nameserver has an append, and nobody thinks of the other one any more.
+[nameserver-stays-behind]
+area: registrar program
+case: REQ-69 missed-append-comes-later
+check: cargo test --locked -p rgb-names-registrar --test writer -- --nocapture --exact a_nameserver_that_was_off_gets_what_it_lacks
+file: crates/rgb-names-registrar/src/nameservers.rs
+-        answer.is_err().then(|| meanwhile.last().unwrap_or(&work).files.clone())
++        answer.is_err().then(|| meanwhile.last().unwrap_or(&work).files.clone()).filter(|_| !is_silent)
+
+# Nobody finds a log that a thief has stopped.
+[log-hidden-in-an-alarm]
+area: registrar program
+case: REQ-145 log-shown-in-an-alarm
+check: cargo test --locked -p rgb-names-registrar --test writer -- --nocapture --exact a_log_in_alarm_is_shown
+file: crates/rgb-names-registrar/src/writer.rs
+-        let shown = if looked.is_ok() { self.show() } else { Step::Nothing };
++        let shown = if matches!(done, Ok(Step::Nothing)) { self.show() } else { Step::Nothing };
+
+# The program stands in the same line as all strangers to reach its own nameserver.
+[program-goes-through-its-public-door]
+area: registrar program
+case: REQ-145 strangers-stop-no-append
+check: cargo test --locked -p rgb-names-registrar --test own_nameserver -- --nocapture --exact strangers_stop_no_append
+file: crates/rgb-names-registrar/src/main.rs
+-            worker.set_own(own.clone());
++            drop(own.clone());
+
+# A wrong root in the settings gets into the database for good.
+[wrong-root-in-the-database]
+area: registrar program
+case: REQ-145 wrong-root-leaves-no-database
+check: cargo test --locked -p rgb-names-registrar --test own_nameserver -- --nocapture --exact a_wrong_root_leaves_no_database
+file: crates/rgb-names-registrar/src/writer.rs
+-        network.log(root)?;
++        drop(network.log(root));

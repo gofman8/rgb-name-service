@@ -20,6 +20,7 @@ const MOST: usize = 1_000;
 struct State {
     files: LogFiles,
     is_shut: bool,
+    is_mute: bool,
     requests: Vec<String>,
     /// Each transaction that it took, in their order.
     taken: Vec<Transaction>,
@@ -43,7 +44,8 @@ fn problem(status: u16, error: &str) -> Answer {
 impl Uploads {
     /// Starts it with the logs that it has already.
     pub fn new(files: LogFiles) -> Self {
-        let state = Arc::new(Mutex::new(State { files, is_shut: false, requests: vec![], taken: vec![] }));
+        let state =
+            Arc::new(Mutex::new(State { files, is_shut: false, is_mute: false, requests: vec![], taken: vec![] }));
         let own = state.clone();
         let address = start(move |stream| serve(stream, &own));
         Uploads { address: format!("http://{address}"), state }
@@ -83,6 +85,11 @@ impl Uploads {
         self.state().is_shut = is_shut;
     }
 
+    /// It takes what comes, and its answers get lost as long as it is mute.
+    pub fn mute(&self, is_mute: bool) {
+        self.state().is_mute = is_mute;
+    }
+
     /// Loses the operations of a log from this place on.
     pub fn cut(&self, log: ContractId, at: usize) {
         self.state().files.cut(log, at);
@@ -112,6 +119,9 @@ fn serve(stream: TcpStream, state: &Mutex<State>) -> Option<()> {
     }
     state.requests.push(format!("{method} {path}"));
     let (status, body) = answer(method, path, &body, &mut state);
+    if state.is_mute {
+        return None;
+    }
     let head = format!("HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
     stream.get_mut().write_all(&[head.as_bytes(), &body].concat()).ok()
 }

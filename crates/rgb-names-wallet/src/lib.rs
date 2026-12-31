@@ -31,7 +31,6 @@ pub use assets::{Asset, ReceiveRequest, SendRequest, SentAsset};
 pub use buy::{Kind, OrderRequest, OrderStatus, Priced};
 pub use error::WalletError;
 pub use market::{AskRequest, BuyRequest, NamePayment, PaymentFile, SaleFault, SaleFile};
-pub use names::NAMESERVERS;
 pub use nameserver::{FolderNameserver, HttpNameserver, Nameserver, NameserverError, NameserverStatus, Roots};
 pub use order::Way;
 pub use record::{MAX_INVOICE_LIFE, MIN_INVOICE_LIFE, PublishRequest, RecordStatus};

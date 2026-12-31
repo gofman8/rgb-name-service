@@ -17,6 +17,7 @@ use rgb_names_e2e::test_service::world::{
     BITCOIN, BROKEN, Buyer, DEPTH, ESTIMATE, SATS, STOCK, TERM, UNITS, World, faults,
 };
 use rgb_names_e2e::test_service::{ORDER, PAYMENT, PRICE, Word};
+use rgb_names_testkit::nameserver::{TestNameserver, problem};
 use rgb_names_testkit::{entry, regtest_rules, sale};
 use rgb_names_verify::log_files::LogFiles;
 use rgb_names_wallet::rgb::check::SaleInvoice;
@@ -183,13 +184,19 @@ fn other_answers(w: &mut World, bob: &Buyer) {
         refused("REQ-101", case, refusal, &format!("the log says {says} for this name"));
     };
     passes(w);
-    // one nameserver is too few
-    let few = Buyer { folder: w.path("few").into(), electrum: bob.electrum.clone() };
+    // the own copy of the log can be old
+    w.nameservers.iter().for_each(|nameserver| nameserver.set("/v1/root", problem(503, "unknown")));
+    let refusal = bob.buy("bella", BITCOIN, &[]);
+    let refusal = refusal.expect_err("no nameserver");
+    assert!(refusal.contains("the log from a nameserver, and none gave it"), "{refusal}");
+    w.nameservers.iter().for_each(TestNameserver::honest);
+    // one nameserver is enough
+    let one = Buyer { folder: w.path("one").into(), electrum: bob.electrum.clone() };
     let mut settings = w.settings();
     settings.truncate(settings.len() - 2);
-    few.ok(&[vec!["create".into()], settings].concat());
-    let refusal = few.buy("bella", BITCOIN, &[]).expect_err("one nameserver");
-    assert!(refusal.contains("from 2 nameservers, and 1 gave it"), "{refusal}");
+    one.ok(&[vec!["create".into()], settings].concat());
+    let output = one.buy("bella", BITCOIN, &["--at-most", "1"]).expect("a free name");
+    assert!(output.contains("above your limit of 1"), "{output}");
 
     let end = w.newest() + 6;
     w.send(&[sale("bella", 3, end)]);

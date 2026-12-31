@@ -48,6 +48,7 @@ whole_sale	15	scripts/e2e.sh whole_sale
 life_cycle	15	scripts/e2e.sh life_cycle
 removed_append	15	scripts/e2e.sh removed_append dns
 registrar_gone	15	scripts/e2e.sh registrar_gone dns
+registrar_alone	15	scripts/e2e.sh registrar_alone dns
 stolen_key	15	scripts/e2e.sh stolen_key
 both_stopped	15	scripts/e2e.sh both_stopped
 bfa_payment	15	scripts/e2e.sh bfa_payment

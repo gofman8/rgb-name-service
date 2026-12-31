@@ -14,6 +14,9 @@ use rgb_names::clock::now;
 use rgb_names::root::{ChainNet, bitcoin_network, network};
 use rgb_names::spec::RULE_SET;
 use rgb_names_chain::{Core, Source};
+use rgb_names_nameserver::clock::Clock;
+use rgb_names_nameserver::config::Config;
+use rgb_names_nameserver::{Nameserver, http};
 use rgb_names_registrar::journal::OwnLog;
 use rgb_names_registrar::keys::OwnKey;
 use rgb_names_registrar::new_log::{address, check_keys, coins, genesis};
@@ -57,7 +60,7 @@ enum Command {
     Line(LineOf),
     /// Name a payment to the log address, which the next append spends
     Refill(Refill),
-    /// Sell and renew names as long as the program runs
+    /// Sell and renew names, and show the log and the names to everybody, as long as the program runs
     Serve(Folder),
     /// Print the bitcoin of the wallet that takes the payments, and a new address of it
     Wallet(Folder),
@@ -380,14 +383,35 @@ impl Folder {
 }
 
 impl Folder {
-    /// The seller works in this thread, and the interface has threads of its own.
+    /// The seller works in this thread, and the interface has threads of its own. It answers for the nameserver too.
     fn serve(&self) -> Outcome {
-        let (front, worker) = service::open(&self.folder)?;
-        let form = RegistrarForm::load(&self.folder)?.sales.ok_or(SettingsError::NoSales)?;
+        let form = RegistrarForm::load(&self.folder)?;
+        let config = form.nameserver(&self.folder)?;
+        if let Some(warning) = config.as_ref().and_then(Config::warning) {
+            eprintln!("warning: {warning}");
+        }
+        let (front, mut worker) = service::open(&self.folder)?;
+        // the database takes the first root for good, and now the journal is known to have this one
+        let nameserver = config.map(|config| Nameserver::open(config, Clock::default())).transpose()?;
+        let sales = form.sales.ok_or(SettingsError::NoSales)?;
+        let limits = Limits::of(&sales)?;
         let runtime = tokio::runtime::Runtime::new()?;
-        let listener = runtime.block_on(tokio::net::TcpListener::bind(form.listen))?;
+        let listener = runtime.block_on(tokio::net::TcpListener::bind(sales.listen))?;
         println!("the service listens on http://{}", listener.local_addr()?);
-        runtime.spawn(service_http::serve(front, Limits::of(&form)?, listener));
+        if let Some(own) = &nameserver {
+            worker.set_own(own.clone());
+        }
+        let _tasks = nameserver.as_ref().map(Nameserver::start).transpose()?;
+        runtime.spawn(async move {
+            let ended = match nameserver {
+                Some(own) => http::serve(own, service_http::more(front, limits), listener).await,
+                None => service_http::serve(front, limits, listener).await,
+            };
+            // the seller could not see it as long as one client holds a connection
+            let why = ended.map_or_else(|e| e.to_string(), |()| "a part of the program has stopped".into());
+            eprintln!("error: the interface has ended: {why}");
+            std::process::exit(1)
+        });
         worker.run();
         Err("the interface has ended".into())
     }

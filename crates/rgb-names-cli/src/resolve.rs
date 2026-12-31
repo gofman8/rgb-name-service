@@ -69,7 +69,8 @@ struct Root {
     /// Also check who holds the name, under the root with this ID
     #[arg(long, value_name = "HEX", value_parser = hex32)]
     root_id: Option<[u8; 32]>,
-    /// Nameserver or mirror that gives the logs and the proof; repeat it for each one. Without it the DNS names one
+    /// Address of a nameserver that gives the log and the proof, also of a copy; repeat it for each one. Without it the
+    /// DNS names one
     #[arg(long = "nameserver", value_name = "URL", id = "nameservers")]
     nameservers: Vec<Address>,
     /// The root comes from the settings of the wallet.

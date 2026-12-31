@@ -1,8 +1,9 @@
-//! The registrar of a scenario: the real program `rgb-names-registrar` with its two signers and two nameservers on the
-//! two nodes of the stack. The node of the registrar stands behind a proxy.
+//! The registrar of a scenario: the real program `rgb-names-registrar`, which is a nameserver too, its two signers and a
+//! nameserver of somebody else on the two nodes of the stack. The node of the registrar stands behind a proxy.
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -17,7 +18,7 @@ use bitcoin::secp256k1::Secp256k1;
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, Block, OutPoint, Script, Transaction, TxIn, TxOut, Txid};
 use rgb_lib::BitcoinNetwork;
-use rgb_names::audit_log::{FirstCoin, Leaf, Line, Log, read_entry};
+use rgb_names::audit_log::{FirstCoin, Leaf, Line, Log, Tx, read_entry};
 use rgb_names::spec::RULE_SET;
 use rgb_names::token::Sale;
 use rgb_names_chain::{SourceError, at_newest_block};
@@ -167,6 +168,8 @@ pub struct Doors {
     pub root: ContractId,
     /// `http://host:port` of the service.
     pub service: String,
+    /// The first one is the service itself, or another program if the registrar shows nothing. The second one is the copy
+    /// of somebody else.
     nameservers: [Address; 2],
 }
 
@@ -181,6 +184,7 @@ pub struct TestShop {
     pub asset: String,
     pub contract: PathBuf,
     pub signers: [Option<Running>; 2],
+    /// The first one runs only if the registrar shows nothing.
     pub running_nameservers: [Option<Running>; 2],
     pub service: Option<Running>,
     /// The settings file of the registrar.
@@ -255,6 +259,13 @@ impl Doors {
             .unwrap_or_default()
     }
 
+    /// This nameserver shows the operation of the first log. It does not if it gives no answer.
+    pub fn shows(&self, n: usize, id: Txid) -> bool {
+        let empty = LogFiles::new(NETWORK, RULE_SET, self.root, 1);
+        let files = Client::new(PATIENCE).fetch_logs(&self.nameservers[n], &empty);
+        files.is_ok_and(|files| files.log(self.root).is_some_and(|log| log.txs().iter().any(|tx| tx.id() == id)))
+    }
+
     /// The first coin in each sale of a name in the log.
     pub fn sales_of(&self, name: &str) -> Vec<FirstCoin> {
         self.sales_in(self.root, name)
@@ -290,14 +301,14 @@ impl Doors {
         entries.map(|texts| texts.join(" | ")).collect()
     }
 
-    /// The first log with everything that a nameserver has.
+    /// The first log with everything that the copy of somebody else has. It is there without the registrar too.
     pub fn log(&self) -> Log {
         self.log_with(self.root)
     }
 
     /// The log with this contract ID.
     pub fn log_with(&self, id: ContractId) -> Log {
-        Log::read(NETWORK, &RULE_SET, self.published(0).file(id).expect("the log")).expect("a good log")
+        Log::read(NETWORK, &RULE_SET, self.published(1).file(id).expect("the log")).expect("a good log")
     }
 }
 
@@ -305,6 +316,11 @@ impl TestShop {
     /// Everything runs, and the log has no append. `change` gets the settings of the registrar.
     pub fn new(change: impl FnOnce(&mut Value)) -> Self {
         Self::on(Stack::from_env(), change)
+    }
+
+    /// The registrar shows nothing itself, and two other nameservers show its log.
+    pub fn with_nameservers() -> Self {
+        Self::new(|settings| settings["names"] = Value::Null)
     }
 
     /// The same on a stack that the scenario has already used.
@@ -331,7 +347,12 @@ impl TestShop {
             "log": {
                 "network": "regtest", "root": id_text(root), "feeRate": FEE_RATE, "copy": "../copy",
                 "node": { "url": format!("http://{}", node.address()), "loginFile": "login" },
-                "signers": [address(ports[0]), address(ports[1])], "nameservers": [address(ports[2]), address(ports[3])],
+                "signers": [address(ports[0]), address(ports[1])], "nameservers": [address(ports[3])],
+            },
+            // its node has no proxy, so the proxy sees only what the seller asks
+            "names": {
+                "url": address(ports[4]), "freeRoot": false, "pollSeconds": 1, "limits": nameserver_limits(),
+                "source": { "core": { "url": stack.core_url(), "loginFile": "login" } },
             },
             "sales": {
                 "listen": format!("127.0.0.1:{}", ports[4]), "clientHeader": "x-client", "questionsPerMinute": 10_000,
@@ -343,11 +364,16 @@ impl TestShop {
             },
         });
         change(&mut settings);
+        let is_nameserver = !settings["names"].is_null();
+        if !is_nameserver {
+            settings["log"]["nameservers"] = json!([address(ports[2]), address(ports[3])]);
+        }
+        let first = if is_nameserver { ports[4] } else { ports[2] };
         let mut shop = TestShop {
             doors: Doors {
                 root,
                 service: address(ports[4]),
-                nameservers: [ports[2], ports[3]].map(|port| address(port).parse().expect("an address")),
+                nameservers: [first, ports[3]].map(|port| address(port).parse().expect("an address")),
             },
             signers: [None, None],
             running_nameservers: [None, None],
@@ -366,8 +392,10 @@ impl TestShop {
         shop.write_settings();
         for n in [0, 1] {
             shop.write_signer(n, ports[n], 0);
-            shop.write_nameserver(n, ports[n + 2]);
             shop.start_signer(n);
+        }
+        for n in usize::from(is_nameserver)..2 {
+            shop.write_nameserver(n, ports[n + 2]);
             shop.start_nameserver(n);
         }
         let printed = shop.run("wallet", &[]).expect("the wallet opens");
@@ -393,6 +421,21 @@ impl TestShop {
     /// Writes a file of the registrar that only its owner can read.
     pub fn write_secret(&self, name: &str, text: &str) {
         secret_file(self.home().join(name), text);
+    }
+
+    /// The program of the registrar writes into the zone of this domain from now on, and nobody else has the log.
+    pub(crate) fn serve_alone(&mut self, domain: &str, server: SocketAddr, key: &str) {
+        self.write_secret("zone-key", key);
+        self.restart(|shop| {
+            shop.change(|settings| {
+                settings["log"].as_object_mut().expect("an object").remove("nameservers");
+                settings["names"]["domain"] = domain.into();
+                settings["names"]["dns"] = json!({ "server": server, "keyFile": "zone-key" });
+            });
+        });
+        self.running_nameservers[1] = None;
+        self.doors.nameservers[1] = self.doors.nameservers[0].clone();
+        self.settle();
     }
 
     fn write_settings(&self) {
@@ -427,7 +470,7 @@ impl TestShop {
             "listen": format!("127.0.0.1:{port}"), "freeRoot": false, "pollSeconds": 1,
             "logRoot": { "id": id_text(self.root), "file": self.path("log-0.rgb") },
             "source": { "core": { "url": self.node_of(n).core_url(), "loginFile": "login" } },
-            "limits": { "writesPerMinute": 10_000, "readsPerMinute": 100_000 },
+            "limits": nameserver_limits(),
         });
         fs::write(folder.join("nameserver.json"), config.to_string()).expect("a file");
     }
@@ -472,8 +515,13 @@ impl TestShop {
         self.restart(|shop| {
             let server = shop.node_of(n).core_url().trim_start_matches("http://").to_owned();
             shop.node = Proxy::core(shop.stack.port(), &server);
-            let url = format!("http://{}", shop.node.address());
-            shop.change(|settings| settings["log"]["node"]["url"] = url.into());
+            let (url, own) = (format!("http://{}", shop.node.address()), shop.node_of(n).core_url().to_owned());
+            shop.change(|settings| {
+                settings["log"]["node"]["url"] = url.into();
+                if !settings["names"].is_null() {
+                    settings["names"]["source"]["core"]["url"] = own.into();
+                }
+            });
         });
     }
 
@@ -576,9 +624,9 @@ impl TestShop {
         height as u32
     }
 
-    /// The names of the log at the first nameserver at the newest block.
+    /// The names of the log at the copy of somebody else at the newest block.
     pub fn names(&self) -> Names {
-        let files = self.published(0);
+        let files = self.published(1);
         let read = at_newest_block(&self.stack.core(), now(), |chain| {
             Ok::<_, SourceError>(read(NETWORK, files.root(), &RULE_SET, files.copy(), None, &Known::default(), chain))
         });
@@ -590,11 +638,23 @@ impl TestShop {
         if let Says::Held(held) = self.names().says(name.as_bytes()) { Some(held.end) } else { None }
     }
 
-    /// Waits until the registrar has nothing to do any more at the newest block.
+    /// Waits until the registrar has nothing to do any more at the newest block, and each nameserver has all of it.
     pub fn settle(&self) {
         self.stack.wait_same_tip();
-        (0..2).filter(|n| self.running_nameservers[*n].is_some()).for_each(|n| self.follows(n));
+        let is_nameserver = self.service.is_some() && !self.settings["names"].is_null();
+        let runs = [is_nameserver || self.running_nameservers[0].is_some(), self.running_nameservers[1].is_some()];
+        (0..2).filter(|n| runs[*n]).for_each(|n| self.follows(n));
         self.idle();
+        // the registrar goes on as soon as one of them has an append
+        if runs == [true; 2] {
+            let shown = |n: usize| {
+                let files = self.published(n);
+                let of_log =
+                    |log: ContractId| files.log(log).map(|log| log.txs().iter().map(Tx::id).collect::<Vec<_>>());
+                files.chain().into_iter().map(of_log).collect::<Vec<_>>()
+            };
+            wait("both nameservers have the same", || shown(0) == shown(1));
+        }
     }
 
     /// Waits until the registrar has nothing to do at the newest block of its own node, which the Electrum server has.
@@ -627,6 +687,11 @@ impl TestShop {
     pub fn journal(&self) -> Vec<Built> {
         Journal::open(&self.home(), None).expect("the journal").operations.clone()
     }
+}
+
+/// The nameservers of a scenario answer each question.
+fn nameserver_limits() -> Value {
+    json!({ "writesPerMinute": 10_000, "readsPerMinute": 100_000 })
 }
 
 /// The keys of the log with this number: each log has daily keys of its own, and all have the same offline keys.

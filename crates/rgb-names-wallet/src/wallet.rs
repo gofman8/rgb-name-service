@@ -398,8 +398,8 @@ impl Wallet {
 
 /// Checks every address of the settings and gives the network of rgb-lib.
 pub(crate) fn check_settings(settings: &Settings) -> Result<BitcoinNetwork, WalletError> {
-    nameserver::open_all(&settings.nameservers)?;
     buy::service(settings)?;
+    nameserver::open_all(&settings.nameservers)?;
     BitcoinNetwork::try_from(settings.network).map_err(|_| WalletError::Network)
 }
 

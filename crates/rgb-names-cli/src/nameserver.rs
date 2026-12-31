@@ -7,6 +7,7 @@ use std::sync::Arc;
 use clap::{Args, Subcommand};
 use rgb_names_nameserver::clock::Clock;
 use rgb_names_nameserver::config::Config;
+use rgb_names_nameserver::http::More;
 use rgb_names_nameserver::{Nameserver, http};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -75,7 +76,7 @@ async fn serve(nameserver: Arc<Nameserver>) -> Outcome {
     let tasks = nameserver.start()?;
     writeln!(stdout(), "listening on {}", listener.local_addr()?)?;
     let stopped = {
-        let server = http::serve(nameserver.clone(), listener);
+        let server = http::serve(nameserver.clone(), More::default(), listener);
         tokio::pin!(server);
         let signalled = async {
             tokio::select! {

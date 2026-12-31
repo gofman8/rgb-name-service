@@ -1,29 +1,27 @@
 //! The interface for the wallets: `POST /v1/price`, `/v1/order` and `/v1/payment`. No request ends the program.
-use std::future::poll_fn;
 use std::io;
 use std::net::IpAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{Body, Bytes, HttpBody};
-use axum::extract::connect_info::Connected;
+use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderName, StatusCode, header};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::serve::IncomingStream;
 use axum::{Extension, Json, Router};
 use bitcoin::XOnlyPublicKey;
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine};
 use bitcoin::consensus::encode::deserialize_hex;
-use rgb_names_nameserver::net::{Gate, Times, site};
-use rgb_names_nameserver::rate::{Rate, client};
+use rgb_names_nameserver::http::More;
+use rgb_names_nameserver::net::{Gate, NoPart, Parts, Peer, Times, site};
+use rgb_names_nameserver::rate::{Places, Rate, client};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 
 use crate::offers::{OrderForm, read_id};
@@ -38,8 +36,10 @@ const MAX_QUESTION: usize = 64 << 10;
 const MAX_PAYMENT: usize = 2 << 20;
 /// The most bytes that the program reads of a longer body. It throws them away.
 const THROWN_AWAY: usize = 2 * MAX_PAYMENT;
+/// The most bytes of all bodies together that the program holds at one time. One client can take a quarter of them.
+const RECEIVING: usize = 64 * MAX_PAYMENT;
 const MINUTE: u64 = 60;
-/// The connections at the same time, all together and for each client.
+/// The connections at the same time, all together and for each client, who can also ask so many questions at one time.
 const CONNECTIONS: usize = 512;
 const FOR_EACH: u32 = 16;
 /// The longest time for an answer. The wallet asks again after it.
@@ -76,13 +76,17 @@ struct PaymentForm {
 pub struct Limits {
     client_header: Option<HeaderName>,
     questions: Rate,
+    /// The questions of each client that have no answer yet.
+    open: Places,
+    receiving: Arc<Semaphore>,
 }
 
 impl Limits {
     pub fn of(form: &SalesForm) -> Result<Self, SettingsError> {
         let header = form.client_header.as_ref().map(HeaderName::try_from).transpose();
         let client_header = header.map_err(|_| SettingsError::Sales("clientHeader"))?;
-        Ok(Limits { client_header, questions: Rate::new(MINUTE, form.questions_per_minute) })
+        let questions = Rate::new(MINUTE, form.questions_per_minute);
+        Ok(Limits { client_header, questions, open: Places::default(), receiving: Arc::new(Semaphore::new(RECEIVING)) })
     }
 
     fn client(&self, peer: Peer, headers: &HeaderMap) -> IpAddr {
@@ -93,34 +97,41 @@ impl Limits {
     }
 }
 
-/// The address at the other end of a connection.
-#[derive(Clone, Copy)]
-struct Peer(IpAddr);
-
 /// The address of the client that asks.
 #[derive(Clone, Copy)]
 struct Client(IpAddr);
 
-impl Connected<IncomingStream<'_, Gate>> for Peer {
-    fn connect_info(stream: IncomingStream<Gate>) -> Self {
-        Peer(stream.remote_addr().ip())
-    }
+/// The room for the bodies of a kind of question.
+#[derive(Clone)]
+struct Room {
+    /// The most bytes of one body.
+    limit: usize,
+    /// The bytes that are free for all of them together.
+    free: Arc<Semaphore>,
 }
 
 /// Answers questions as long as the program runs.
 pub async fn serve(front: Front, limits: Limits, listener: TcpListener) -> io::Result<()> {
     // behind a proxy all connections have one address
     let for_each = if limits.client_header.is_some() { u32::MAX } else { FOR_EACH };
-    let gate = Gate::new(listener, CONNECTIONS, for_each, Times::new(ANSWER + PATIENCE, PATIENCE));
-    let router = Router::new()
+    let More { routes, time } = more(front, limits);
+    let gate = Gate::new(listener, CONNECTIONS, for_each, Times::new(time, PATIENCE));
+    axum::serve(gate, routes.into_make_service_with_connect_info::<Peer>()).await
+}
+
+/// The same questions at the address of a nameserver.
+pub fn more(front: Front, limits: Limits) -> More {
+    let room = |limit| from_fn_with_state(Room { limit, free: limits.receiving.clone() }, receive);
+    let (question, paid) = (room(MAX_QUESTION), room(MAX_PAYMENT));
+    let routes = Router::new()
         .route("/v1/price", post(price))
         .route("/v1/order", post(order))
-        .layer(from_fn_with_state(MAX_QUESTION, receive))
-        .merge(Router::new().route("/v1/payment", post(payment)).layer(from_fn_with_state(MAX_PAYMENT, receive)))
+        .layer(question)
+        .merge(Router::new().route("/v1/payment", post(payment)).layer(paid))
         .layer(DefaultBodyLimit::disable())
         .layer(from_fn_with_state(Arc::new(limits), count))
         .with_state(front);
-    axum::serve(gate, router.into_make_service_with_connect_info::<Peer>()).await
+    More { routes, time: ANSWER + PATIENCE }
 }
 
 /// Counts a question before its body is read, and keeps nothing of the body of a refused one.
@@ -131,40 +142,56 @@ async fn count(
     next: Next,
 ) -> Response {
     let client = limits.client(peer, request.headers());
+    let later = |wait: u64| (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, wait.to_string())]).into_response();
+    let Some(_place) = limits.open.take(site(client), FOR_EACH) else { return later(1) };
     request.extensions_mut().insert(Client(client));
     match limits.questions.count(client) {
         Ok(()) => next.run(request).await,
-        Err(wait) => match read_body(request.into_body(), 0).await {
-            Ok(_) => (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, wait.to_string())]).into_response(),
-            Err(status) => status.into_response(),
-        },
+        Err(wait) => {
+            let nothing = Room { limit: 0, free: limits.receiving.clone() };
+            let _ = nothing.read(request.into_body()).await;
+            later(wait)
+        }
     }
 }
 
-/// Reads the body of a question up to a limit.
-async fn receive(State(limit): State<usize>, request: Request, next: Next) -> Response {
+/// Reads the body of a question. It keeps its room until the answer is there.
+async fn receive(State(room): State<Room>, request: Request, next: Next) -> Response {
     let (head, body) = request.into_parts();
-    match read_body(body, limit).await {
-        Ok(Some(bytes)) => next.run(Request::from_parts(head, Body::from(bytes))).await,
-        Ok(None) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    match room.read(body).await {
+        Ok((bytes, _places)) => next.run(Request::from_parts(head, Body::from(bytes))).await,
         Err(status) => status.into_response(),
     }
 }
 
-/// None: the body is longer than the limit. A client reads no answer while it still sends, so the rest of such a body is
-/// read too and thrown away.
-async fn read_body(mut body: Body, limit: usize) -> Result<Option<Vec<u8>>, StatusCode> {
-    let (mut bytes, mut size) = (vec![], 0);
-    while let Some(frame) = poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await {
-        let part = frame.map_err(|_| StatusCode::BAD_REQUEST)?.into_data().unwrap_or_default();
-        size += part.len();
-        if size <= limit {
-            bytes.extend_from_slice(&part);
-        } else if size > THROWN_AWAY {
-            break;
+impl Room {
+    /// Takes the places of the bytes that have come. A client reads no answer while it still sends, so the rest of a
+    /// refused body is read too and thrown away.
+    async fn read(&self, body: Body) -> Result<(Vec<u8>, OwnedSemaphorePermit), StatusCode> {
+        let places = |count: usize| {
+            let count = u32::try_from(count).unwrap_or(u32::MAX);
+            self.free.clone().try_acquire_many_owned(count).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+        };
+        let ended = |why| match why {
+            NoPart::TooSlow => StatusCode::REQUEST_TIMEOUT,
+            NoPart::Cut => StatusCode::BAD_REQUEST,
+        };
+        let (mut parts, mut size, mut kept) = (Parts::new(body, PATIENCE), 0, places(0).map(|places| (vec![], places)));
+        while size <= THROWN_AWAY
+            && let Some(part) = parts.next().await.map_err(ended)?
+        {
+            size += part.len();
+            kept = kept.and_then(|(mut bytes, mut taken)| {
+                if size > self.limit {
+                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                taken.merge(places(part.len())?);
+                bytes.extend_from_slice(&part);
+                Ok((bytes, taken))
+            });
         }
+        kept
     }
-    Ok((size <= limit).then_some(bytes))
 }
 
 /// None: the body has a wrong form.
@@ -237,6 +264,7 @@ async fn payment(State(front): State<Front>, body: Bytes) -> Response {
 mod tests {
     use std::io::{ErrorKind, Read, Write};
     use std::net::TcpStream;
+    use std::thread;
 
     use bitcoin::absolute::LockTime;
     use bitcoin::consensus::encode::serialize_hex;
@@ -287,7 +315,8 @@ mod tests {
         let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let address: Address = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
         let size = |body: Bytes| async move { body.len().to_string() };
-        let router = Router::new().route("/", post(size)).layer(from_fn_with_state(MAX_PAYMENT, receive));
+        let room = Room { limit: MAX_PAYMENT, free: Arc::new(Semaphore::new(MAX_PAYMENT)) };
+        let router = Router::new().route("/", post(size)).layer(from_fn_with_state(room, receive));
         runtime.spawn(axum::serve(listener, router.layer(DefaultBodyLimit::disable())).into_future());
         let ask = |size: usize| http::Client::new(PATIENCE).post(&address, "/", &"a".repeat(size), 100);
         for _ in 0..50 {
@@ -299,6 +328,57 @@ mod tests {
         }
     }
 
+    /// One slow body takes all the room, and the next client gets an answer all the same.
+    #[test]
+    fn all_bodies_together_have_a_limit() {
+        let runtime = Runtime::new().unwrap();
+        let room = Room { limit: 100, free: Arc::new(Semaphore::new(100)) };
+        let read = |size: usize| runtime.block_on(room.read(Body::from(vec![0; size]))).map(|(bytes, _)| bytes.len());
+        let held = runtime.block_on(room.read(Body::from(vec![0; 60]))).unwrap();
+        assert_eq!([40, 41].map(read), [Ok(40), Err(StatusCode::SERVICE_UNAVAILABLE)]);
+        drop(held);
+        assert_eq!([100, 101].map(read), [Ok(100), Err(StatusCode::PAYLOAD_TOO_LARGE)]);
+        assert_eq!(room.free.available_permits(), 100);
+    }
+
+    /// Behind a proxy a stranger holds many questions open whose bodies do not come. The others get their answers.
+    #[test]
+    fn one_client_leaves_room_for_the_others() {
+        let runtime = Runtime::new().unwrap();
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (questions, receiving) = (Rate::new(MINUTE, 10_000), Arc::new(Semaphore::new(RECEIVING)));
+        let room = Room { limit: 4, free: receiving.clone() };
+        let client_header = Some(HeaderName::from_static("x-client"));
+        let limits = Arc::new(Limits { client_header, questions, open: Places::default(), receiving });
+        let router = Router::new().route("/", post(|| async {})).layer(from_fn_with_state(room, receive));
+        let router = router.layer(from_fn_with_state(limits, count));
+        runtime.spawn(async move {
+            let gate = Gate::new(listener, CONNECTIONS, u32::MAX, Times::new(PATIENCE, PATIENCE));
+            axum::serve(gate, router.into_make_service_with_connect_info::<Peer>()).await
+        });
+        let ask = |client: &str, body: &str| {
+            let mut stream = TcpStream::connect(address).unwrap();
+            let head = format!("POST / HTTP/1.1\r\nHost: a\r\nx-client: {client}\r\nConnection: close\r\n");
+            write!(stream, "{head}Content-Length: 4\r\n\r\n{body}").unwrap();
+            stream
+        };
+        // a question of the stranger can overtake the ones before it
+        let gets = |client: &str, status: &str| {
+            (0..200).any(|_| {
+                thread::sleep(Duration::from_millis(20));
+                let mut answer = String::new();
+                let _ = ask(client, "body").read_to_string(&mut answer);
+                answer.starts_with(&format!("HTTP/1.1 {status} "))
+            })
+        };
+        let held: Vec<_> = (0..FOR_EACH).map(|_| ask("192.0.2.1", "")).collect();
+        assert!(gets("192.0.2.1", "429"));
+        assert!(gets("192.0.2.2", "200") && gets("192.0.2.1", "429"));
+        drop(held);
+        assert!(gets("192.0.2.1", "200"));
+    }
+
     /// A client that is above its limit sends its body later than the head. An answer before the body can get lost.
     #[test]
     fn a_client_above_its_limit_gets_the_answer_behind_its_body() {
@@ -306,7 +386,9 @@ mod tests {
         let runtime = Runtime::new().unwrap();
         let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let address = listener.local_addr().unwrap();
-        let limits = Arc::new(Limits { client_header: None, questions: Rate::new(MINUTE, 0) });
+        let receiving = Arc::new(Semaphore::new(RECEIVING));
+        let (questions, open) = (Rate::new(MINUTE, 0), Places::default());
+        let limits = Arc::new(Limits { client_header: None, questions, open, receiving });
         let router = Router::new().route("/", post(|| async {})).layer(from_fn_with_state(limits, count));
         runtime.spawn(async move {
             let gate = Gate::new(listener, CONNECTIONS, FOR_EACH, Times::new(PATIENCE, PATIENCE));

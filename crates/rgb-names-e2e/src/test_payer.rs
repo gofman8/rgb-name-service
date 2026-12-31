@@ -7,9 +7,12 @@ use rgb_names_resolver::logs::id_text;
 use rgb_names_resolver::{Domains, Entry, Full, FullAnswer, Resolver};
 use rgb_names_testkit::NETWORK;
 use rgbstd::ContractId;
+use tempfile::TempDir;
 
 use crate::stack::{PASSWORD, USER, core_at, now};
 use crate::{DnsProxy, NameserverProgram, Stack, TestDns, program};
+
+const LOGIN: &str = "login";
 
 pub struct TestPayer {
     dns: DnsProxy,
@@ -19,13 +22,17 @@ pub struct TestPayer {
     root: ContractId,
     /// The RPC interface of the own node.
     node: String,
+    /// Has the login file for the node.
+    folder: TempDir,
 }
 
 impl TestPayer {
     pub fn new(stack: &Stack, dns: &TestDns, root: ContractId) -> Self {
         let proxy = DnsProxy::recursive(stack.port(), dns.server);
         let resolver = Resolver::new(proxy.address()).with_anchors(vec![dns.anchor.clone()]);
-        TestPayer { dns: proxy, anchor: dns.anchor.to_string(), resolver, root, node: stack.core_url().into() }
+        let folder = tempfile::tempdir().expect("a folder");
+        fs::write(folder.path().join(LOGIN), format!("{USER}:{PASSWORD}")).expect("a file");
+        TestPayer { dns: proxy, anchor: dns.anchor.to_string(), resolver, root, node: stack.core_url().into(), folder }
     }
 
     /// A resolver that asks the same server.
@@ -46,14 +53,32 @@ impl TestPayer {
 
     /// The same with the program `rgb-names`.
     pub fn program(&self, name: &str, zone: &NameserverProgram, from: &NameserverProgram) -> Result<String, String> {
-        let folder = tempfile::tempdir().expect("a folder");
-        let login = folder.path().join("login");
-        fs::write(&login, format!("{USER}:{PASSWORD}")).expect("a file");
-        let (name, server) = (format!("{name}@{}", zone.domain()), self.dns.address().to_string());
-        let words = ["resolve", &name, "--network", "regtest", "--server", &server, "--anchor", &self.anchor];
-        let (root, from, login) =
-            (id_text(self.root), from.address().to_string(), login.to_str().expect("a path in UTF-8"));
-        let full = ["--root-id", &root, "--nameserver", &from, "--core", &self.node, "--core-login", login];
-        program::run(&[&words[..], &full].concat())
+        let from = from.address().to_string();
+        self.full_with(&["resolve", "--network", "regtest", "--nameserver", &from], name, zone.domain())
+    }
+
+    /// Runs a command of the program for a name of this domain in the full mode. Without a nameserver among the words the
+    /// DNS has to name one.
+    pub fn full_with(&self, words: &[&str], name: &str, domain: &str) -> Result<String, String> {
+        self.with_root(words, |words| self.light_with(words, name, domain))
+    }
+
+    /// The same without the DNS.
+    pub fn full_alone(&self, words: &[&str], name: &str, domain: &str) -> Result<String, String> {
+        let name = format!("{name}@{domain}");
+        self.with_root(words, |words| program::run(&[words, &[&name]].concat()))
+    }
+
+    /// Runs a command with the DNS alone.
+    pub fn light_with(&self, words: &[&str], name: &str, domain: &str) -> Result<String, String> {
+        let (name, server) = (format!("{name}@{domain}"), self.dns.address().to_string());
+        program::run(&[words, &[&name, "--server", &server, "--anchor", &self.anchor]].concat())
+    }
+
+    /// Adds what the full mode needs.
+    fn with_root<T>(&self, words: &[&str], run: impl FnOnce(&[&str]) -> T) -> T {
+        let (root, login) = (id_text(self.root), self.folder.path().join(LOGIN));
+        let login = login.to_str().expect("a path in UTF-8");
+        run(&[words, &["--root-id", &root, "--core", &self.node, "--core-login", login]].concat())
     }
 }
