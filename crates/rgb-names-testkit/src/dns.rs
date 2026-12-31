@@ -11,6 +11,7 @@ use hickory_proto::dnssec::{Algorithm, DigestType, DnssecSigner, SigningKey};
 use hickory_proto::op::{Message, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::TXT;
 use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordSet, RecordType};
+use rgb_names::input::address_name;
 use time::OffsetDateTime;
 
 use crate::server::start;
@@ -77,6 +78,11 @@ impl TestZone {
     /// Puts the payment instruction of `name@domain` in the place of an old one.
     pub fn set(&self, name: &str, uri: &str) {
         self.content().texts.insert(owner(name), uri.into());
+    }
+
+    /// Puts the address of the log of a domain in the place of an old one.
+    pub fn set_address(&self, domain: &str, address: &str) {
+        self.content().texts.insert(format!("{}.", address_name(domain)), address.into());
     }
 
     pub fn remove(&self, name: &str) {

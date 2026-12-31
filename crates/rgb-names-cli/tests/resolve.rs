@@ -188,6 +188,21 @@ fn the_output_says_what_was_checked_and_whom_it_trusts() {
         let output = full(&name, more).unwrap();
         assert_eq!((says(&output), &*mode(&output)), ([&uri, &whole, young, &end].map(str::to_owned), "full"));
     }
+    // the DNS leads to the log
+    let by_root = ["--root-id", &root];
+    let error = full(&name, &by_root).unwrap_err();
+    assert!(error.contains("the DNS does not say where the log of names.example is"), "{error}");
+    zone.set_address("names.example", &nameserver.address);
+    let output = full(&name, &by_root).unwrap();
+    let found = (says(&output), field(&output, "mode"), field(&output, "proof from"));
+    let expected = [&uri, &whole, young, &format!("block 1050; the newest block is {}", name.registrar.chain.height())];
+    equal(
+        "REQ-144",
+        "address-from-the-dns",
+        found,
+        (expected.map(|text| text.to_owned()), "full", nameserver.address.as_str()),
+        format!("proof from: {}", field(&output, "proof from")),
+    );
     // behind a link of the registrar nobody can take the sale back
     name.registrar.link(Takes::Right);
     name.settle();
@@ -220,6 +235,10 @@ fn the_output_says_what_was_checked_and_whom_it_trusts() {
     }
     let error = alone("alice@names.example", &[]).unwrap_err();
     assert!(error.contains("--root-id or --full") && error.contains("--server"), "{error}");
+    for (name, more) in [("alice@names.example", &[&by_root[..], &source].concat()[..]), (&at, &[])] {
+        let error = alone(name, more).unwrap_err();
+        assert!(error.contains("nobody says where the log of names.example is"), "{error}");
+    }
     for more in [&["--show-proof"][..], &["--anchor", &zone.anchor]] {
         let error = alone("alice@names.example", &[&by_arguments[..], more].concat()).unwrap_err();
         assert!(error.contains("--server <IP:PORT>"), "{error}");

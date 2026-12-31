@@ -20,6 +20,7 @@ use tokio::sync::Notify;
 use crate::clock::Clock;
 use crate::config::{Config, ConfigError, Roots};
 use crate::copy::{self, Other};
+use crate::dns::{Change, DnsError};
 use crate::log::{Log, note};
 use crate::logs::{Follower, NotTaken, State};
 use crate::names::{NotProved, Reader};
@@ -596,27 +597,47 @@ impl Nameserver {
     }
 
     fn compare(&self) {
-        let Some(server) = &self.server else { return };
-        let (mut log, mut next, mut seen) = (Log::default(), Instant::now(), 0);
+        let Some(server) = self.server.as_deref() else { return };
+        let (mut log, mut names, mut next, mut seen) = (Log::default(), Log::default(), Instant::now(), 0);
         while !self.shared.stops() {
             if Instant::now() >= next {
-                let time = match zone::compare(server.as_ref(), &self.shared) {
-                    Ok(differences) => {
-                        log.say("the zone is compared with the database");
-                        if differences > 0 {
-                            note(format_args!("{differences} names differ in the zone and are sent again"));
-                            self.shared.wake();
-                        }
-                        Duration::from_secs(self.config.compare_seconds)
-                    }
-                    Err(e) => {
-                        log.say(e);
-                        COMPARE_AGAIN
-                    }
-                };
+                let is_done = self.show_address(server, &mut log) & self.compare_names(server, &mut names);
+                let time = if is_done { Duration::from_secs(self.config.compare_seconds) } else { COMPARE_AGAIN };
                 next = Instant::now().checked_add(time).unwrap_or(next);
             }
             self.shared.sleep(&mut seen, TICK);
+        }
+    }
+
+    /// Writes the address of this nameserver into the zone. False if the server of the zone does not answer.
+    fn show_address(&self, server: &dyn Server, log: &mut Log) -> bool {
+        match server.change(&[Change::Address { address: &self.config.url }]) {
+            Ok(()) => {
+                log.say("the zone has the address of this nameserver");
+                true
+            }
+            Err(e) => {
+                log.say(format_args!("the zone does not take the address of this nameserver: {e}"));
+                !matches!(e, DnsError::Connection(_) | DnsError::TimeLimit)
+            }
+        }
+    }
+
+    /// False if the server does not give the content of the zone.
+    fn compare_names(&self, server: &dyn Server, log: &mut Log) -> bool {
+        match zone::compare(server, &self.shared) {
+            Ok(differences) => {
+                log.say("the zone is compared with the database");
+                if differences > 0 {
+                    note(format_args!("{differences} names differ in the zone and are sent again"));
+                    self.shared.wake();
+                }
+                true
+            }
+            Err(e) => {
+                log.say(e);
+                false
+            }
         }
     }
 }
@@ -664,13 +685,14 @@ mod tests {
     use std::net::TcpStream;
 
     use rgb_names::audit_log::{Rules as LogRules, file};
+    use rgb_names_check::equal;
     use rgb_names_resolver::logs::id_text;
     use rgb_names_testkit::{Registrar, regtest_rules};
 
     use super::*;
     use crate::config::{LogRoot, MirrorConfig, SourceConfig};
     use crate::names::Proved;
-    use crate::test_parts::{FIRST, Holder, Running, config, roots, rules, uri};
+    use crate::test_parts::{ADDRESS, FIRST, Holder, Running, config, roots, rules, uri};
 
     /// Every later use of this value ends in a panic.
     fn break_lock<T>(lock: impl FnOnce() -> T + Send) {
@@ -718,6 +740,37 @@ mod tests {
         let (running, _) = with_name(|config| config.compare_seconds = 1);
         break_lock(|| running.zone.shown());
         ends_with_an_error(running);
+    }
+
+    #[test]
+    fn the_zone_has_the_address_of_the_nameserver() {
+        let (running, free) = with_name(|config| config.compare_seconds = 1);
+        let address = |running: &Running| running.zone.shown().address.clone();
+        let is_own = |running: &Running| address(running).as_deref() == Some("https://nameserver.example");
+        running.until("the zone has the address", is_own);
+        let other = "https://other.example";
+        running.zone.shown().address = Some(other.into());
+        // a zone that keeps the other address fails the case below
+        let _ = (0..100).any(|_| {
+            thread::sleep(Duration::from_millis(100));
+            is_own(&running)
+        });
+        let (found, own) = (address(&running), "https://nameserver.example".to_owned());
+        let fact = format!("somebody put {other} there, and behind the next comparison the zone has {found:?}");
+        equal("REQ-144", "address-comes-back", found, Some(own), fact);
+        // a server that refuses the address still gets back the names that it lost
+        {
+            let mut shown = running.zone.shown();
+            (shown.refuses, shown.address) = (Some(ADDRESS.into()), None);
+            shown.records.clear();
+        }
+        running.until("the zone has the name again", |running| running.zone.uri(&free.name).is_some());
+        assert_eq!(address(&running), None);
+        // only without an answer it asks again soon
+        let is_done = || running.nameserver.show_address(&running.zone, &mut Log::default());
+        assert!(is_done());
+        running.zone.shown().fault = Some(DnsError::TimeLimit);
+        assert!(!is_done());
     }
 
     /// A nameserver that takes the names of the other one each second. It reads the chain only at the start.

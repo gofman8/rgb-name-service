@@ -12,7 +12,7 @@ use rgb_names_chain::SourceError;
 use rgb_names_check::{equal, holds, refused};
 use rgb_names_resolver::http::{Address, Client};
 use rgb_names_resolver::logs::{MAX_PART, id_text};
-use rgb_names_resolver::{Checked, Domains, Entry, Full, FullAnswer, FullError, ResolveError, Resolver};
+use rgb_names_resolver::{Checked, Domains, Entry, Full, FullAnswer, FullError, ProofError, ResolveError, Resolver};
 use rgb_names_testkit::free_name::marked_uri;
 use rgb_names_testkit::nameserver::{problem, root as root_json};
 use rgb_names_testkit::token::NOW;
@@ -227,6 +227,68 @@ fn the_local_file_says_which_root_counts() {
 
     let error = full.resolve(ALICE, false, NETWORK, None, || NOW).unwrap_err();
     assert!(matches!(error, FullError::NoSource));
+}
+
+#[test]
+fn the_dns_says_where_the_log_is() {
+    let name = alice(21);
+    let (nameserver, uri, chain) = (nameserver(&name), uri_of(&name), &name.registrar.chain);
+    let payer = Payer::new(ALICE, &uri);
+    let full = payer.full(root_of(&name), &[]);
+    let ask = || payer.ask(&full, ALICE, chain);
+    let nowhere = "the DNS does not say where the log of names.example is";
+
+    refused("REQ-144", "no-address-no-answer", ask(), &format!("{nowhere}: the DNS server says that the name has no"));
+    for wrong in ["http://names.example", "https://names.example/", "names.example", ""] {
+        payer.zone.set_address("names.example", wrong);
+        let error = ask().unwrap_err();
+        let is_form = matches!(&error, FullError::Address { why: ResolveError::Proof(ProofError::Address), .. });
+        assert!(is_form && error.to_string().starts_with(nowhere), "{wrong}: {error}");
+    }
+
+    payer.zone.set_address("names.example", &nameserver.address);
+    payer.zone.queries();
+    let found = ask().unwrap();
+    let first = payer.zone.queries().swap_remove(0);
+    let from = |found: &FullAnswer| found.nameservers.iter().map(Address::to_string).collect::<Vec<_>>();
+    equal(
+        "REQ-144",
+        "address-from-the-dns",
+        (first.as_str(), from(&found), &found.answer.uri, holder(&found)),
+        ("_rgb-names.names.example.", vec![nameserver.address.clone()], &uri, name.token.coin.to_string()),
+        format!("the record at {first} gives {}, and its log and proof are good", nameserver.address),
+    );
+
+    // the zone leads to the log of another registrar, who sold the name too
+    let second = Registrar::new(Rules { rule_set: RULE_SET, ..regtest_rules(3) }, START);
+    let other = SoldName::new(second, "alice", Owner::new(31), END);
+    let served = self::nameserver(&other);
+    payer.zone.set_address("names.example", &served.address);
+    let reason = "the domain names.example serves another root than";
+    refused("REQ-144", "address-of-another-log-refused", ask(), reason);
+
+    // the nameserver that the user names comes first
+    served.requests();
+    payer.zone.queries();
+    let found = payer.ask(&payer.full(root_of(&name), &[&nameserver]), ALICE, chain);
+    let found = found.map(|found| from(&found)).map_err(|e| e.to_string());
+    let asked = payer.zone.queries().iter().filter(|name| name.starts_with("_rgb-names")).count();
+    let fact = format!("{asked} questions about the address, {} to its server", served.requests().len());
+    equal("REQ-144", "named-nameserver-comes-first", (found, asked), (Ok(vec![nameserver.address.clone()]), 0), fact);
+
+    // a free name has its proof there too
+    let free = FreeName::new(7);
+    let at = format!("{}@names.example", free.alias);
+    let of_key = marked_uri("a", None);
+    served.set_proof(&free.proof(&[free.record(1, NOW + 1_000, &of_key)]));
+    payer.zone.set(&at, &of_key);
+    let found = payer.ask(&full, &at, chain).unwrap();
+    assert_eq!((found.answer.uri.as_str(), from(&found)), (of_key.as_str(), vec![served.address.clone()]));
+    // without a DNS server nobody says where to ask
+    for name in [ALICE, &at] {
+        let error = payer.ask(&without_dns(root_of(&other), &[]), name, chain).unwrap_err();
+        assert!(matches!(&error, FullError::NoNameserver(domain) if domain == "names.example"), "{error}");
+    }
 }
 
 #[test]

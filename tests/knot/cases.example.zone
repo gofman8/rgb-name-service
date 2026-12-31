@@ -18,6 +18,14 @@ near.user._bitcoin-payment 300 CNAME mixed.user._bitcoin-payment
 far.user._bitcoin-payment 300 CNAME alice.user._bitcoin-payment.names.example.
 loop.user._bitcoin-payment 300 CNAME loop.user._bitcoin-payment
 user._bitcoin-payment.moved 300 DNAME user._bitcoin-payment
+; the address of the log of a domain: another name of the record, two of them, and texts that are no address
+_rgb-names.near 300 CNAME _rgb-names.names.example.
+_rgb-names.two 300 TXT "http://127.0.0.1:1"
+_rgb-names.two 300 TXT "http://127.0.0.1:1/names"
+_rgb-names.mixed 300 TXT "http://127.0.0.1:1"
+_rgb-names.mixed 300 TXT "v=other"
+_rgb-names.open 300 TXT "http://names.example"
+_rgb-names.id 300 TXT "https://names.example root=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 ; one record for every name that has no own record
 *.user._bitcoin-payment.wild 300 TXT "bitcoin:?lno=wildcard&rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D4102444800"
 own.user._bitcoin-payment.wild 300 TXT "bitcoin:?lno=own&rgb=rgb%3A~%2F~%2F~%2Fbcrt%3Awvout%3ABfutFPs~-_XgZzYO-VAdHtna-nSrsnnF-NbvQHLx-fuKe27m-Akl1dSg%3Fexpiry%3D4102444800"

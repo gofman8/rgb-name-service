@@ -30,6 +30,8 @@ const REGTEST: ChainNet = ChainNet::BitcoinRegtest;
 const DAY: u64 = 86_400;
 /// The lowest TTL of the zones above a name.
 const ZONE_TTL: u64 = 60;
+/// A free name.
+const ALIAS: &str = "k1k9jf2xmkdvrs9fm6v77ha4t0qzf8k0zsjdmwpck45fqf4q6rx2msrk7teu";
 /// The threads that change and check a proof.
 const THREADS: usize = 4;
 
@@ -88,6 +90,20 @@ impl Test {
         agree(self.uri(name).map_err(|e| e.to_string()), self.program(name, Some(&self.dns.anchor), &[]))
     }
 
+    /// Where the library and the program ask for the names of the domain. At this address nobody answers.
+    fn address(&self, domain: &str) -> Found {
+        let library = self.resolver.address(domain, now).map(|address| address.to_string()).map_err(|e| e.to_string());
+        let (name, root) = (format!("{ALIAS}@{domain}"), "00".repeat(32));
+        let says = self.program(&name, Some(&self.dns.anchor), &["--root-id", &root]).unwrap_err();
+        let nowhere = format!("the DNS does not say where the log of {domain} is: ");
+        let program = match (says.strip_prefix(&nowhere), &library) {
+            (Some(why), _) => Err(why.to_owned()),
+            (None, Ok(address)) if says.contains(&format!("{address}: ")) => Ok(address.clone()),
+            (None, _) => Ok(says),
+        };
+        agree(library, program)
+    }
+
     /// Changes the answers for text records and leaves the keys of the zones as they are.
     fn change_texts(&self, mut change: impl FnMut(Vec<u8>) -> Vec<u8> + Send + 'static) {
         self.proxy.change(move |query, answer| {
@@ -119,6 +135,7 @@ fn main() {
     records_that_are_no_instruction(&test);
     aliases(&test);
     near_aliases(&test);
+    log_address(&test);
 }
 
 /// The names of a zone with their URIs. Each name occurs once.
@@ -689,10 +706,9 @@ fn aliases(test: &Test) {
 
 /// The resolver sends no query for a name that is nearly an alias before the user confirms it.
 fn near_aliases(test: &Test) {
-    let alias = "k1k9jf2xmkdvrs9fm6v77ha4t0qzf8k0zsjdmwpck45fqf4q6rx2msrk7teu";
     let uri = invoice_uri(now() + DAY, 20);
     let zone = test.dns.zone("names.example");
-    for name in [&alias[..57], &alias[..59], &format!("{alias}q"), &"a".repeat(57), &"a".repeat(63)] {
+    for name in [&ALIAS[..57], &ALIAS[..59], &format!("{ALIAS}q"), &"a".repeat(57), &"a".repeat(63)] {
         zone.set(name, &uri, MAX_TTL).unwrap();
         let text = format!("{name}@names.example");
         test.proxy.honest();
@@ -708,4 +724,75 @@ fn near_aliases(test: &Test) {
     let short = "a".repeat(56);
     assert_eq!(test.uri(&format!("{short}@names.example")), Err(ResolveError::NoRecord));
     assert_eq!(test.proxy.count(), (1, 1));
+}
+
+/// The record with the address of the log of a domain.
+fn log_address(test: &Test) {
+    let domain = "names.example";
+    let (zone, no_record) = (test.dns.zone(domain), || refusal(ResolveError::NoRecord));
+    let names = content(&zone);
+    assert_eq!(test.address(domain), no_record());
+    let set = |zone: &Zone, address: &str| zone.change(&[Change::Address { address }]);
+    let [first, second] = ["http://127.0.0.1:1".to_owned(), format!("http://127.0.0.1:1/{}", "a".repeat(300))];
+    // the key of another domain
+    let other = Zone::new(test.dns.server, domain, &key("other.example")).unwrap();
+    assert_eq!(set(&other, &first), Err(Refusal::Zone.into()));
+    assert_eq!(test.address(domain), no_record());
+
+    let [found_first, found_second, again] = [&first, &second, &second].map(|address| {
+        set(&zone, address).unwrap();
+        test.address(domain)
+    });
+    // the address is no name of the zone
+    assert_eq!(content(&zone), names);
+    let near = test.address("near.cases.example");
+    table(
+        "REQ-144",
+        "address-with-dnssec",
+        [
+            ("the address that the nameserver writes", found_first, Ok(first.clone())),
+            ("a longer one instead of it", found_second, Ok(second.clone())),
+            ("the same one again", again, Ok(second.clone())),
+            ("another domain with a CNAME to it", near, Ok(second.clone())),
+        ],
+    );
+    let several = || refusal(ProofError::SeveralAddresses);
+    let form = || refusal(ProofError::Address);
+    table(
+        "REQ-144",
+        "one-address-only",
+        [
+            ("two addresses", test.address("two.cases.example"), several()),
+            ("one beside another text", test.address("mixed.cases.example"), several()),
+            ("one without encryption", test.address("open.cases.example"), form()),
+            ("one with more than the address", test.address("id.cases.example"), form()),
+        ],
+    );
+
+    let zone = test.address("unsigned.example");
+    test.change_texts(|answer| without(&answer, RecordType::RRSIG));
+    let signature = test.address(domain);
+    test.change_texts(|mut answer| {
+        // the first byte of the address, behind its length
+        let start = answer.windows(5).position(|part| part == b"http:").unwrap();
+        answer[start + 7] ^= 1;
+        answer
+    });
+    let changed = test.address(domain);
+    let answer = ask(test.dns.server, "_rgb-names.two.cases.example", RecordType::TXT);
+    test.change_texts(move |_| answer.clone());
+    let other = test.address(domain);
+    test.proxy.honest();
+    let invalid = || refusal(ProofError::Signature);
+    table(
+        "REQ-144",
+        "unsigned-address-refused",
+        [
+            ("a zone without signatures", zone, invalid()),
+            ("the record without its signature", signature, invalid()),
+            ("a changed address", changed, invalid()),
+            ("the address of another domain", other, refusal(ProofError::OtherName)),
+            ("the whole answer", test.address(domain), Ok(second)),
+        ],
+    );
 }

@@ -1131,3 +1131,30 @@ case: REQ-104 entry-dropped-by-a-link-reported
 check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact order::tests::only_the_append_with_the_payment_is_its_entry
 file: crates/rgb-names-wallet/src/order.rs
 -            _ if dropped(files, &payment.txid).is_some_and(|at| at < names.links) => Entry::Dropped(payment.txid),
+
+# Whoever controls a domain sends its payers to a program on their own computer.
+[domain-leads-to-the-own-computer]
+area: resolver
+case: REQ-144 own-computer-refused
+check: cargo test --locked -p rgb-names-resolver --lib -- --nocapture --exact full::tests::a_domain_cannot_lead_to_this_computer
+file: crates/rgb-names-resolver/src/full.rs
+-    let is_allowed = !address.is_local() || network == ChainNet::BitcoinRegtest;
++    let is_allowed = !address.is_local() || network != ChainNet::BitcoinMainnet;
+
+# The user names a nameserver, and the payer asks the one of the domain.
+[domain-chooses-the-nameserver]
+area: resolver
+case: REQ-144 named-nameserver-comes-first
+check: cargo test --locked -p rgb-names-resolver --test full -- --nocapture --exact the_dns_says_where_the_log_is
+file: crates/rgb-names-resolver/src/full.rs
+-        if let Some(entry) = self.domains.entry(domain).filter(|entry| !entry.nameservers.is_empty()) {
++        if let Some(entry) = self.domains.entry(domain).filter(|entry| entry.nameservers.len() > 1) {
+
+# Somebody puts another address into the zone, and it stays there.
+[wrong-address-stays-in-the-zone]
+area: nameserver
+case: REQ-144 address-comes-back
+check: cargo test --locked -p rgb-names-nameserver --lib -- --nocapture --exact nameserver::tests::the_zone_has_the_address_of_the_nameserver
+file: crates/rgb-names-nameserver/src/nameserver.rs
+-                let is_done = self.show_address(server, &mut log) & self.compare_names(server, &mut names);
++                let is_done = (seen > 0 || self.show_address(server, &mut log)) & self.compare_names(server, &mut names);

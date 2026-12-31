@@ -20,7 +20,7 @@ pub const TIME_LIMIT: Duration = Duration::from_secs(60);
 const BYTES_IN_SECOND: u64 = 256 * 1024;
 /// The status for an upload that fails a check.
 const REFUSED: u16 = 422;
-/// The document that leads from a domain to its interface and its roots.
+/// The document in which a nameserver names its address and its roots.
 pub const DOCUMENT: &str = "/.well-known/rgb-names.json";
 /// The most bytes of this document and of an answer with an error.
 const MAX_DOCUMENT: u64 = 64 * 1024;

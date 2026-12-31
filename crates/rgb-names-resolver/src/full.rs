@@ -1,5 +1,6 @@
 //! The full mode: the user has the root ID, gets the logs and the proof of the name from nameservers and checks them
-//! with an own source of Bitcoin data. If the user asks the DNS too, its answer has to be the record that counts.
+//! with an own source of Bitcoin data. If the user asks the DNS too, its answer has to be the record that counts, and it
+//! says where a nameserver is if the user does not.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
@@ -22,7 +23,7 @@ use rgb_names_verify::{MAX_CONSIGNMENT, MAX_PROOF, Proof, Refusal, verify_free};
 use rgbstd::ContractId;
 use serde::Deserialize;
 
-use crate::http::{Address, Client, Document, HttpError, plain};
+use crate::http::{Address, Client, HttpError, plain};
 use crate::light::{self, Answer, ResolveError, Resolver};
 use crate::logs::{AskError, Asked, FetchError, id_text};
 
@@ -88,11 +89,13 @@ pub enum FullError {
     Logs(#[from] LogFilesError),
     #[error("this network has no free root")]
     NoFreeRoot,
-    #[error("the domain {domain} does not say where its nameserver is: {why}")]
-    Document { domain: String, why: HttpError },
-    /// Another computer sends the user to an address of this computer, or to one without encryption.
-    #[error("the domain {0} names an interface that does not start with https:// or that is on this computer")]
-    Interface(String),
+    #[error("nobody says where the log of {0} is: name a DNS server that knows it, or a nameserver")]
+    NoNameserver(String),
+    #[error("the DNS does not say where the log of {domain} is: {why}")]
+    Address { domain: String, why: ResolveError },
+    /// Another computer sends the user to a server of this computer.
+    #[error("the DNS says that the log of {0} is on this computer, and a domain must not lead there")]
+    OwnComputer(String),
     #[error("the domain {domain} serves another root than {expected}, which the user names{faults}")]
     OtherRoot { domain: String, expected: String, faults: Faults },
     /// There is no sure answer that somebody holds the name.
@@ -129,7 +132,7 @@ fn sentence(says: &Says) -> &'static str {
 pub struct Entry {
     /// The root ID for readable names.
     pub root: Option<[u8; 32]>,
-    /// Without a nameserver the domain itself names its interface.
+    /// Without a nameserver the DNS names one.
     pub nameservers: Vec<Address>,
 }
 
@@ -227,7 +230,17 @@ pub struct FullAnswer {
     /// The root ID.
     pub root: [u8; 32],
     pub checked: Checked,
+    /// The nameservers that the program asked, and what was wrong with some of them.
+    pub nameservers: Vec<Address>,
     pub faults: Faults,
+}
+
+/// What the nameservers and the checks gave, before the DNS counts.
+struct Held {
+    root: [u8; 32],
+    checked: Checked,
+    nameservers: Vec<Address>,
+    faults: Faults,
 }
 
 /// The Unix second in which the record stops to count: the earliest end of the record, its delegation and its invoice.
@@ -293,7 +306,7 @@ impl Full {
         clock: impl Fn() -> u64,
     ) -> Result<FullAnswer, FullError> {
         let input = light::read(name, confirmed)?;
-        let (root, checked, faults) = match &input.name {
+        let Held { root, checked, nameservers, faults } = match &input.name {
             Name::Alias(_) => self.free(&input, network, &clock)?,
             Name::Label(_) => self.readable(&input, network, source, &clock)?,
         };
@@ -311,21 +324,17 @@ impl Full {
             Some(dns) => Answer { cache_until: dns.cache_until.min(end), ..dns },
             None => Answer { input, uri: uri.clone(), invoice: invoice.clone(), cache_until: end, proof: None },
         };
-        Ok(FullAnswer { answer, root, checked, faults })
+        Ok(FullAnswer { answer, root, checked, nameservers, faults })
     }
 
     /// Checks a free name. It asks only for the texts of the name.
-    fn free(
-        &self,
-        input: &Input,
-        network: ChainNet,
-        clock: &dyn Fn() -> u64,
-    ) -> Result<([u8; 32], Checked, Faults), FullError> {
+    fn free(&self, input: &Input, network: ChainNet, clock: &dyn Fn() -> u64) -> Result<Held, FullError> {
         let root = free_root_id(network).ok_or(FullError::NoFreeRoot)?;
         let (name, mut faults) = (input.name.text(), Faults::default());
-        let given = self.given(&self.nameservers(input)?, &root, &name, MAX_FREE_PROOF, &mut faults);
+        let nameservers = self.nameservers(&input.domain, network, clock)?;
+        let given = self.given(&nameservers, &root, &name, MAX_FREE_PROOF, &mut faults);
         match verify_free(network, &name, &given.texts, clock()) {
-            Ok(selected) => Ok((root, Checked::Free(Box::new(selected)), faults)),
+            Ok(selected) => Ok(Held { root, checked: Checked::Free(Box::new(selected)), nameservers, faults }),
             Err(refusal) => Err(refused(name, refusal, faults)),
         }
     }
@@ -337,13 +346,13 @@ impl Full {
         network: ChainNet,
         source: Option<Open>,
         clock: &dyn Fn() -> u64,
-    ) -> Result<([u8; 32], Checked, Faults), FullError> {
+    ) -> Result<Held, FullError> {
         let root = self.domains.entry(&input.domain).and_then(|entry| entry.root);
         let root = root.ok_or_else(|| FullError::NoEntry(input.domain.clone()))?;
         let (open, id, name) = (source.ok_or(FullError::NoSource)?, ContractId::from(root), input.name.text());
         let not_held =
             |says, why: String, faults| FullError::NotHeld { name: name.clone(), says: Box::new(says), why, faults };
-        let mut nameservers = self.nameservers(input)?;
+        let nameservers = self.nameservers(&input.domain, network, clock)?;
         let source = open().map_err(|e| not_held(Says::Unknown, e.to_string(), Faults::default()))?;
         let (folder, known) = (self.logs.as_ref().map(|folder| folder.join(id_text(id))), Known::default());
         let depth = reader_depth(network, self.depth);
@@ -374,15 +383,18 @@ impl Full {
             Says::Held(_) => (),
             says => return Err(not_held(says, format!("the newest block has the height {}", names.tip), faults)),
         }
-        nameservers.retain(|address| faults.0.iter().all(|(silent, _)| silent != address));
-        let Given { consignments, texts } = self.given(&nameservers, &root, &name, MAX_PROOF, &mut faults);
+        let is_good = |address: &&Address| faults.0.iter().all(|(silent, _)| silent != *address);
+        let good: Vec<_> = nameservers.iter().filter(is_good).cloned().collect();
+        let Given { consignments, texts } = self.given(&good, &root, &name, MAX_PROOF, &mut faults);
         let logs = Logs { network, root: id, rule_set: &RULE_SET, copy: files.copy(), known: &known };
         let mut proof = Proof { root, name: name.clone(), consignment: None, texts };
         let mut last: Option<Refusal> = None;
         for consignment in consignments {
             proof.consignment = consignment;
             match readable::verify(source.as_ref(), &logs, &proof, clock()) {
-                Ok(verified) => return Ok((root, Checked::Readable(Box::new(verified)), faults)),
+                Ok(verified) => {
+                    return Ok(Held { root, checked: Checked::Readable(Box::new(verified)), nameservers, faults });
+                }
                 // the history that comes furthest has the reason for the user
                 Err(refusal) if last.as_ref().is_none_or(|last| last.check <= refusal.check) => last = Some(refusal),
                 Err(_) => (),
@@ -415,15 +427,14 @@ impl Full {
         given
     }
 
-    /// The nameservers that the user names, or else the one that the domain names.
-    fn nameservers(&self, input: &Input) -> Result<Vec<Address>, FullError> {
-        let entry = self.domains.entry(&input.domain);
-        if let Some(entry) = entry.filter(|entry| !entry.nameservers.is_empty()) {
+    /// The nameservers that the user names, or else the one that the DNS names. Nobody trusts them.
+    fn nameservers(&self, domain: &str, network: ChainNet, clock: &dyn Fn() -> u64) -> Result<Vec<Address>, FullError> {
+        if let Some(entry) = self.domains.entry(domain).filter(|entry| !entry.nameservers.is_empty()) {
             return Ok(entry.nameservers.clone());
         }
-        let document = format!("https://{}", input.domain).parse().and_then(|address| self.client.document(&address));
-        let document = document.map_err(|why| FullError::Document { domain: input.domain.clone(), why })?;
-        Ok(vec![remote_interface(input, &document)?])
+        let dns = self.dns.as_ref().ok_or_else(|| FullError::NoNameserver(domain.into()))?;
+        let address = dns.address(domain, clock).map_err(|why| FullError::Address { domain: domain.into(), why })?;
+        allowed(domain, network, address).map(|address| vec![address])
     }
 }
 
@@ -435,16 +446,17 @@ fn refused(name: String, refusal: Refusal, faults: Faults) -> FullError {
     }
 }
 
-/// The interface that the document of a domain names.
-fn remote_interface(input: &Input, document: &Document) -> Result<Address, FullError> {
-    let interface = document.interface.parse::<Address>().ok().filter(|address| !address.is_local());
-    interface.ok_or_else(|| FullError::Interface(input.domain.clone()))
+/// An address that the DNS names for a domain. Only on the test network of one computer it can be on this computer.
+fn allowed(domain: &str, network: ChainNet, address: Address) -> Result<Address, FullError> {
+    let is_allowed = !address.is_local() || network == ChainNet::BitcoinRegtest;
+    is_allowed.then_some(address).ok_or_else(|| FullError::OwnComputer(domain.into()))
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
 
+    use rgb_names_check::equal;
     use serde_json::json;
 
     use super::*;
@@ -486,14 +498,18 @@ mod tests {
 
     #[test]
     fn a_domain_cannot_lead_to_this_computer() {
-        let input = input::read("alice@names.example").unwrap();
-        let interface = |address: &str| {
-            let document = Document { interface: address.into(), root: None, free_root: None };
-            remote_interface(&input, &document).map(|address| address.to_string())
+        let address = |network, address: &str| {
+            allowed("names.example", network, address.parse().unwrap()).map(|address| address.to_string())
         };
-        assert_eq!(interface("https://a.example/names").unwrap(), "https://a.example/names");
-        for wrong in ["http://a.example", "http://127.0.0.1:8353", "https://localhost", "https://[::1]:8353", ""] {
-            assert!(matches!(interface(wrong), Err(FullError::Interface(domain)) if domain == "names.example"));
-        }
+        let own = ["http://127.0.0.1:8353", "https://localhost", "https://[::1]:8353"];
+        assert_eq!(own.map(|own| address(ChainNet::BitcoinRegtest, own).unwrap()), own);
+        let networks = [ChainNet::BitcoinMainnet, ChainNet::BitcoinSignet, ChainNet::BitcoinTestnet4];
+        let far = "https://a.example/names";
+        let taken =
+            networks.map(|network| [far].iter().chain(&own).filter_map(|to| address(network, to).ok()).collect());
+        let fact = format!("taken of {far} and {} on mainnet, signet and testnet4: {taken:?}", own.join(", "));
+        equal("REQ-144", "own-computer-refused", taken, [(); 3].map(|()| vec![far.to_owned()]), fact);
+        let refused = address(ChainNet::BitcoinMainnet, own[0]);
+        assert!(matches!(refused, Err(FullError::OwnComputer(domain)) if domain == "names.example"));
     }
 }

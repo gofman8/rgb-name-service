@@ -57,6 +57,11 @@ impl Input {
     }
 }
 
+/// The name of the TXT record with the address of the log of a domain, without the dot at the end.
+pub fn address_name(domain: &str) -> String {
+    format!("_rgb-names.{domain}")
+}
+
 fn read_name(name: &str) -> Result<Name, InputError> {
     let lower = name.to_ascii_lowercase();
     if !label::has_alias_form(&lower) {

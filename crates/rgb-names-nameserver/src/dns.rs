@@ -1,4 +1,5 @@
-//! The zone of a nameserver: one TXT record for each name, changed with dynamic updates that a TSIG key signs.
+//! The zone of a nameserver: one TXT record for each name and one with the address of the nameserver, changed with dynamic
+//! updates that a TSIG key signs.
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
@@ -159,6 +160,8 @@ pub enum Change<'a> {
     Set { name: &'a str, uri: &'a str, ttl: u32 },
     /// The name has no TXT record any more. A name without one stays as it is.
     Remove { name: &'a str },
+    /// The address becomes the only one that the domain has for its log.
+    Address { address: &'a str },
 }
 
 /// A TXT record of a name in the zone. A name with two records occurs twice.
@@ -251,22 +254,30 @@ impl Zone {
 
     /// The records of an update that make this change.
     fn records(&self, change: &Change) -> Result<Vec<Record>, DnsError> {
-        let (Change::Set { name, .. } | Change::Remove { name }) = change;
-        let owner = absolute(&input::read(&format!("{name}@{}", self.domain))?.dns_name())?;
+        let owner = match change {
+            Change::Set { name, .. } | Change::Remove { name } => {
+                input::read(&format!("{name}@{}", self.domain))?.dns_name()
+            }
+            Change::Address { .. } => input::address_name(&self.domain),
+        };
+        let owner = absolute(&owner)?;
         let mut remove = Record::update0(owner.clone(), 0, RecordType::TXT);
         remove.dns_class = DNSClass::ANY;
-        let mut records = vec![remove];
-        if let Change::Set { uri, ttl, .. } = change {
-            uri::check(uri)?;
-            if uri.len() > MAX_PUBLISHED_URI {
-                return Err(DnsError::TooLong);
+        let (text, ttl) = match change {
+            Change::Remove { .. } => return Ok(vec![remove]),
+            Change::Address { address } => (address, MAX_TTL),
+            Change::Set { uri, ttl, .. } => {
+                uri::check(uri)?;
+                if uri.len() > MAX_PUBLISHED_URI {
+                    return Err(DnsError::TooLong);
+                }
+                if !(MIN_TTL..=MAX_TTL).contains(ttl) {
+                    return Err(DnsError::Ttl);
+                }
+                (uri, *ttl)
             }
-            if !(MIN_TTL..=MAX_TTL).contains(ttl) {
-                return Err(DnsError::Ttl);
-            }
-            records.push(Record::from_rdata(owner, *ttl, RData::TXT(strings(uri)?)));
-        }
-        Ok(records)
+        };
+        Ok(vec![remove, Record::from_rdata(owner, ttl, RData::TXT(strings(text)?))])
     }
 
     /// `None` if the owner of the record is not the place of a name of this domain.
@@ -456,6 +467,22 @@ mod tests {
         ] {
             assert_eq!(served(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn the_place_of_the_address_in_the_zone() {
+        let zone = zone();
+        let address = format!("https://names.example/{}", "a".repeat(300));
+        let records = zone.records(&Change::Address { address: &address }).unwrap();
+        let [remove, set] = &records[..] else { panic!("{records:?}") };
+        let kinds = [remove, set].map(|record| (record.name.to_ascii(), record.record_type(), record.dns_class));
+        let place = "_rgb-names.names.example.";
+        let expected = [DNSClass::ANY, DNSClass::IN].map(|class| (place.to_owned(), RecordType::TXT, class));
+        assert_eq!((kinds, set.ttl), (expected, MAX_TTL));
+        let RData::TXT(text) = &set.data else { panic!("{set:?}") };
+        assert_eq!(text.txt_data.concat(), address.as_bytes());
+        // it is no name
+        assert_eq!(zone.served(set, text), None);
     }
 
     #[test]

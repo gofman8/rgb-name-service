@@ -1,4 +1,5 @@
-//! The check of a DNSSEC proof: the signed records from a root key down to the payment URI of one name.
+//! The check of a DNSSEC proof: the signed records from a root key down to the payment URI of one name, or to the address
+//! of the log of a domain.
 use std::fmt;
 use std::str::FromStr;
 
@@ -6,9 +7,11 @@ use bitcoin::hex::FromHex;
 use dnssec_prover::rr::{DS, DnsKey, Name, RR};
 use dnssec_prover::ser::parse_rr_stream;
 use dnssec_prover::validation::{ValidationError, root_hints, verify_rr_stream_with_anchors};
-use rgb_names::input::Input;
+use rgb_names::input::{Input, address_name};
 use rgb_names::root::ChainNet;
 use rgb_names::uri::{self, Invoice, UriError};
+
+use crate::http::Address;
 
 /// A text record that starts with these letters in any case is a payment instruction.
 const SCHEME: &[u8] = b"bitcoin:";
@@ -51,6 +54,10 @@ pub enum ProofError {
     OtherNetwork,
     #[error("the invoice has expired")]
     InvoiceExpired,
+    #[error("the domain has more than one text record for the address of its log")]
+    SeveralAddresses,
+    #[error("the address of the log does not start with https://")]
+    Address,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -109,9 +116,18 @@ pub struct Proved {
     pub max_ttl: u32,
 }
 
-/// The name of the query in the form of the prover.
-pub(crate) fn query_name(input: &Input) -> Result<Name, ProofError> {
-    Name::try_from(format!("{}.", input.dns_name())).map_err(|()| ProofError::OtherName)
+/// The name of the query for a payment URI in the form of the prover.
+pub(crate) fn uri_query(input: &Input) -> Result<Name, ProofError> {
+    absolute(&input.dns_name())
+}
+
+/// The name of the query for the address of the log of a domain.
+pub(crate) fn address_query(domain: &str) -> Result<Name, ProofError> {
+    absolute(&address_name(domain))
+}
+
+fn absolute(name: &str) -> Result<Name, ProofError> {
+    Name::try_from(format!("{name}.")).map_err(|()| ProofError::OtherName)
 }
 
 fn is_weak(key: &DnsKey) -> bool {
@@ -130,16 +146,18 @@ fn is_weak(key: &DnsKey) -> bool {
     (bytes.count() + 1) * 8 - (first.leading_zeros() as usize) < MIN_RSA
 }
 
-/// Checks the proof at the time `now` and gives the one payment URI of the name.
+/// The text records of one name in a valid proof, and how long the proof is valid.
+struct Texts {
+    texts: Vec<Vec<u8>>,
+    valid_from: u64,
+    valid_until: u64,
+    max_ttl: u32,
+}
+
+/// Checks the proof at the time `now` and gives the text records of the name, of which there is at least one.
 ///
 /// The proof can have valid records for other names, which count for nothing.
-pub fn check(
-    proof: &[u8],
-    input: &Input,
-    anchors: &[Anchor],
-    network: ChainNet,
-    now: u64,
-) -> Result<Proved, ProofError> {
+fn texts(proof: &[u8], name: &Name, anchors: &[Anchor], now: u64) -> Result<Texts, ProofError> {
     if proof.len() > MAX_PROOF {
         return Err(ProofError::TooLong);
     }
@@ -160,13 +178,36 @@ pub fn check(
         return Err(ProofError::Expired);
     }
 
-    let found = verified.resolve_name(&query_name(input)?);
-    let texts = || found.iter().filter_map(|record| if let RR::Txt(text) = record { Some(&text.data) } else { None });
-    if texts().next().is_none() {
+    let found = verified.resolve_name(name);
+    let text = |record: &&RR| if let RR::Txt(text) = record { Some(text.data.as_vec()) } else { None };
+    let texts: Vec<_> = found.iter().filter_map(text).collect();
+    if texts.is_empty() {
         return Err(ProofError::OtherName);
     }
+    let (valid_from, valid_until) = (verified.valid_from, verified.expires);
+    Ok(Texts { texts, valid_from, valid_until, max_ttl: verified.max_cache_ttl })
+}
+
+/// Checks the proof at the time `now` and gives the only address of the log of a domain. Whoever controls the domain can
+/// put any address there, so what comes from it needs the checks of the full mode.
+pub fn address(proof: &[u8], domain: &str, anchors: &[Anchor], now: u64) -> Result<Address, ProofError> {
+    let found = texts(proof, &address_query(domain)?, anchors, now)?;
+    let [text] = &found.texts[..] else { return Err(ProofError::SeveralAddresses) };
+    let address = std::str::from_utf8(text).ok().and_then(|text| text.parse().ok());
+    address.ok_or(ProofError::Address)
+}
+
+/// Checks the proof at the time `now` and gives the only payment URI of the name.
+pub fn check(
+    proof: &[u8],
+    input: &Input,
+    anchors: &[Anchor],
+    network: ChainNet,
+    now: u64,
+) -> Result<Proved, ProofError> {
+    let Texts { texts, valid_from, valid_until, max_ttl } = texts(proof, &uri_query(input)?, anchors, now)?;
     let is_uri = |text: &Vec<u8>| text.get(..SCHEME.len()).is_some_and(|start| start.eq_ignore_ascii_case(SCHEME));
-    let mut uris = texts().map(|data| data.as_vec()).filter(is_uri);
+    let mut uris = texts.into_iter().filter(is_uri);
     let (uri, second) = (uris.next().ok_or(ProofError::NoUri)?, uris.next());
     if second.is_some() {
         return Err(ProofError::SeveralUris);
@@ -179,8 +220,7 @@ pub fn check(
     if invoice.is_expired(now) {
         return Err(ProofError::InvoiceExpired);
     }
-    let (valid_from, valid_until) = (verified.valid_from, verified.expires);
-    Ok(Proved { uri, invoice, valid_from, valid_until, max_ttl: verified.max_cache_ttl })
+    Ok(Proved { uri, invoice, valid_from, valid_until, max_ttl })
 }
 
 #[cfg(test)]

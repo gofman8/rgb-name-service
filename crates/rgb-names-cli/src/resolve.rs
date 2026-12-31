@@ -69,7 +69,7 @@ struct Root {
     /// Also check who holds the name, under the root with this ID
     #[arg(long, value_name = "HEX", value_parser = hex32)]
     root_id: Option<[u8; 32]>,
-    /// Nameserver or mirror that gives the logs and the proof; repeat it for each one. Without it the domain names one
+    /// Nameserver or mirror that gives the logs and the proof; repeat it for each one. Without it the DNS names one
     #[arg(long = "nameserver", value_name = "URL", id = "nameservers")]
     nameservers: Vec<Address>,
     /// The root comes from the settings of the wallet.
@@ -209,7 +209,7 @@ impl Query {
                 print_light(&mut out, &answer)?;
                 return Ok(answer);
             }
-            // the key in the alias is enough, and the domain names a nameserver
+            // the key in the alias is enough
             (None, None, Name::Alias(_)) => Domains::One(Entry::default()),
             (None, None, Name::Label(_)) => return Err(NOTHING_TO_ASK.into()),
         };
@@ -263,9 +263,12 @@ fn print_light(out: &mut impl Write, answer: &Answer) -> io::Result<()> {
 }
 
 /// What the full mode checked, whom its answer trusts, and the end of the name.
-fn print_full(out: &mut impl Write, FullAnswer { answer, root, checked, faults }: &FullAnswer) -> io::Result<()> {
+fn print_full(out: &mut impl Write, found: &FullAnswer) -> io::Result<()> {
+    let FullAnswer { answer, root, checked, nameservers, faults } = found;
     let dns = if answer.proof.is_some() { "the signatures of the DNS, " } else { "" };
     writeln!(out, "root: {}", root.as_hex())?;
+    let from: Vec<_> = nameservers.iter().map(ToString::to_string).collect();
+    writeln!(out, "proof from: {}", from.join(", "))?;
     let record = checked.selected().record.statement();
     writeln!(out, "record: {}", record.digest().as_hex())?;
     match &checked.selected().delegation {

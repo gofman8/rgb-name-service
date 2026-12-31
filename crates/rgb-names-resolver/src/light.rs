@@ -4,11 +4,12 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use dnssec_prover::query::{ProofBuilder, ProofBuildingError, QueryBuf};
-use dnssec_prover::rr::TXT_TYPE;
+use dnssec_prover::rr::{Name, TXT_TYPE};
 use rgb_names::input::{self, Input, InputError};
 use rgb_names::root::ChainNet;
 use rgb_names::uri::Invoice;
 
+use crate::http::Address;
 use crate::proof::{self, Anchor, ProofError};
 use crate::tcp::Line;
 
@@ -112,7 +113,7 @@ impl Resolver {
         network: ChainNet,
         clock: impl Fn() -> u64,
     ) -> Result<Answer, ResolveError> {
-        let (proof, ttl) = self.query(&input)?;
+        let (proof, ttl) = self.query(&proof::uri_query(&input)?)?;
         // a slow server must not make an invoice or a signature look valid that ended meanwhile
         let now = clock();
         let found = proof::check(&proof, &input, &self.anchors, network, now)?;
@@ -123,10 +124,16 @@ impl Resolver {
         Ok(Answer { input, uri: found.uri, invoice: found.invoice, cache_until, proof: Some(proof) })
     }
 
+    /// The address of the log that the DNS names for a domain. `clock` gives the time in Unix seconds.
+    pub fn address(&self, domain: &str, clock: impl Fn() -> u64) -> Result<Address, ResolveError> {
+        let (proof, _) = self.query(&proof::address_query(domain)?)?;
+        Ok(proof::address(&proof, domain, &self.anchors, clock())?)
+    }
+
     /// The records of the proof, which nobody has checked, and the lowest TTL that the server gives for them.
-    fn query(&self, input: &Input) -> Result<(Vec<u8>, u32), ResolveError> {
+    fn query(&self, name: &Name) -> Result<(Vec<u8>, u32), ResolveError> {
         let mut line = Line::open(self.server, self.limit)?;
-        let (mut builder, first) = ProofBuilder::new(&proof::query_name(input)?, TXT_TYPE);
+        let (mut builder, first) = ProofBuilder::new(name, TXT_TYPE);
         line.send(&first)?;
         let mut is_first = true;
         while builder.awaiting_responses() {

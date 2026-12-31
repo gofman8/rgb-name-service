@@ -338,11 +338,15 @@ impl Reader for MadeChain {
     }
 }
 
+/// The name under which a test finds the address of the nameserver in the zone.
+pub const ADDRESS: &str = "_rgb-names";
+
 #[derive(Default)]
 pub struct Shown {
     pub records: BTreeMap<String, (String, u32)>,
+    pub address: Option<String>,
     pub fault: Option<DnsError>,
-    /// The server refuses every message with a new record of this name.
+    /// The server refuses every message with a new record of this name, which can be [`ADDRESS`].
     pub refuses: Option<String>,
     /// The server takes the changes, and its answer gets lost.
     pub loses: bool,
@@ -373,17 +377,19 @@ impl Server for MadeZone {
         }
         let name = |change: &Change| match change {
             Change::Set { name, .. } | Change::Remove { name } => name.to_string(),
+            Change::Address { .. } => ADDRESS.into(),
         };
         // like a server that takes no new record, but every removal
-        let sets = |change: &&Change| matches!(change, Change::Set { .. });
+        let sets = |change: &&Change| !matches!(change, Change::Remove { .. });
         if changes.iter().filter(sets).any(|change| Some(name(change)) == shown.refuses) {
             return Err(DnsError::Refused(crate::dns::Refusal::Failure));
         }
         for change in changes {
             match change {
-                Change::Set { uri, ttl, .. } => shown.records.insert(name(change), (uri.to_string(), *ttl)),
-                Change::Remove { .. } => shown.records.remove(&name(change)),
-            };
+                Change::Set { uri, ttl, .. } => drop(shown.records.insert(name(change), (uri.to_string(), *ttl))),
+                Change::Remove { .. } => drop(shown.records.remove(&name(change))),
+                Change::Address { address } => shown.address = Some(address.to_string()),
+            }
         }
         if shown.loses { Err(DnsError::TimeLimit) } else { Ok(()) }
     }
