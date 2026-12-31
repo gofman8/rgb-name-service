@@ -2,6 +2,7 @@
 //! memory.
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bitcoin::absolute::LockTime;
 use bitcoin::hex::DisplayHex;
@@ -11,6 +12,8 @@ use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, T
 use rgb_names::audit_log::writer::link;
 use rgb_names::audit_log::{Id, Leaf, Line};
 use rgb_names::spec::RULE_SET;
+use rgb_names_nameserver::Nameserver;
+use rgb_names_nameserver::clock::Clock;
 use rgb_names_registrar::journal::{Built, Journal};
 use rgb_names_registrar::sales::{Append, Paid, Sales, SalesError};
 use rgb_names_registrar::writer::{Step, Writer};
@@ -20,7 +23,7 @@ use rgb_names_verify::log_files::LogFiles;
 use rgb_names_verify::logs::Names;
 use rgbstd::containers::WitnessBundle;
 use rgbstd::{ContractId, Operation};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{DAILY, Lab, OFFLINE, OneLog, VALUE, key_text, pays, run, secret_file};
 
@@ -184,6 +187,14 @@ impl Office {
         fs::write(self.folder.join("settings.json"), settings.to_string()).unwrap();
     }
 
+    /// The settings get these nameservers until the test writes them again.
+    pub fn set_nameservers(&self, addresses: &[&str]) {
+        let path = self.folder.join("settings.json");
+        let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        settings["log"]["nameservers"] = json!(addresses);
+        fs::write(&path, settings.to_string()).unwrap();
+    }
+
     pub fn set_rate(&mut self, rate: u64) {
         self.rate = rate;
         self.write_settings();
@@ -197,6 +208,28 @@ impl Office {
 
     pub fn writer(&self) -> Writer {
         Writer::open(&self.folder).unwrap()
+    }
+
+    /// The writer of a program whose own nameserver has not read the chain yet. The one of the test is its second one.
+    pub fn writer_that_starts(&self) -> Writer {
+        let own = self.real_nameserver();
+        self.set_nameservers(&["http://127.0.0.1:1", &self.nameserver.address]);
+        let mut writer = self.writer();
+        writer.set_own(own);
+        writer
+    }
+
+    /// A real nameserver with a new database and the node of the registrar. It has not looked at the chain yet.
+    pub fn real_nameserver(&self) -> Arc<Nameserver> {
+        let folder = self.lab.path("real-nameserver");
+        fs::create_dir(&folder).unwrap();
+        secret_file(&folder.join("login"), "user:word");
+        let config = json!({
+            "network": "regtest", "url": "http://127.0.0.1:1", "listen": "127.0.0.1:0", "freeRoot": false,
+            "database": folder.join("names.db"), "logRoot": { "id": self.lab.root() }, "pollSeconds": 1,
+            "source": { "core": { "url": self.lab.core.url, "loginFile": folder.join("login") } },
+        });
+        Nameserver::open(serde_json::from_value(config).unwrap(), Clock::default()).unwrap()
     }
 
     /// One step of a program that starts new. Each nameserver that takes something has all of it then.

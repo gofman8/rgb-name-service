@@ -235,6 +235,11 @@ impl Client {
         Client { limit, ..self }
     }
 
+    /// Ends each question and each upload after this time.
+    pub fn within(self, limit: Duration) -> Self {
+        Client { limit, upload_limit: limit, ..self }
+    }
+
     /// Reads at most `limit` bytes.
     pub fn get(&self, address: &Address, path: &str, limit: u64) -> Result<Vec<u8>, HttpError> {
         match self.ask(address, path, None, limit)? {

@@ -50,6 +50,18 @@ fn stand_with(limits: Value) -> Stand {
     })
 }
 
+/// What the program shows when it is this, or behind a time in which it would come.
+fn shown_soon(stand: &Stand, is_good: impl Fn(&[Txid]) -> bool) -> Vec<Txid> {
+    let start = Instant::now();
+    loop {
+        let shown = shown(stand).unwrap_or_default();
+        if is_good(&shown) || start.elapsed() > SOON {
+            return shown;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// The operations of the log that everybody gets at the address of the program. None: it does not have the log.
 fn shown(stand: &Stand) -> Option<Vec<Txid>> {
     let root = stand.office.root();
@@ -97,15 +109,20 @@ fn nothing_goes_to_bitcoin_before_everybody_can_see_it() {
     assert_eq!(shown(&stand), Some(vec![id]));
 }
 
+/// A move of the link right stands behind the first append. The program has to show both again before it sells on.
 #[test]
 fn a_lost_database_comes_back() {
     let mut stand = stand();
     stand.start();
     order_key(&stand, 11);
-    let all = wait("the append", || {
+    wait("the append", || {
         stand.core().mine();
         shown(&stand).filter(|shown| !shown.is_empty())
     });
+    stand.office.carry("move");
+    stand.core().mine();
+    let all = shown(&stand).unwrap();
+    assert_eq!(all.len(), 2);
     stand.stop();
     let files = fs::read_dir(&stand.office.folder).unwrap().map(|file| file.unwrap().path());
     let own = |path: &std::path::PathBuf| path.file_name().unwrap().to_str().unwrap().starts_with(DATABASE);
@@ -113,14 +130,13 @@ fn a_lost_database_comes_back() {
     assert!(!files.is_empty());
     files.iter().for_each(|file| fs::remove_file(file).unwrap());
     stand.start();
-    let start = Instant::now();
-    let mut again = shown(&stand);
-    while again.as_ref() != Some(&all) && start.elapsed() < SOON {
-        thread::sleep(Duration::from_millis(100));
-        again = shown(&stand);
-    }
-    let fact = "the program shows the log again without a new append";
-    equal("REQ-145", "lost-database-filled-again", again, Some(all), fact);
+    let again = shown_soon(&stand, |shown| shown == all);
+    let fact = "the program shows the append and the move again without a new append";
+    equal("REQ-145", "lost-database-filled-again", &again, &all, fact);
+    order_key(&stand, 12);
+    stand.core().mine();
+    let next = shown_soon(&stand, |shown| shown.len() > all.len());
+    equal("REQ-145", "sales-go-on-behind-a-lost-database", next.len(), 3, "the next append comes");
 }
 
 /// Somebody else runs a copy that is off for a while. The program sells on, and it says what happens to the copy.

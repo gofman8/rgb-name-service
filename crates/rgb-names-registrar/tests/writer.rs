@@ -13,10 +13,11 @@ use bitcoin::hashes::Hash;
 use common::office::{DEPTH, Office, RATE, TestSales, first_input};
 use common::{HIGHEST, VALUE};
 use rgb_names::audit_log::file::{self, MAX_FILE};
-use rgb_names::audit_log::{Leaf, Line};
+use rgb_names::audit_log::{Leaf, Line, has_append};
 use rgb_names::spec::RULE_SET;
 use rgb_names::token::token_genesis;
 use rgb_names_check::{equal, holds};
+use rgb_names_nameserver::http::{More, serve};
 use rgb_names_registrar::fees::MAX_WAITING;
 use rgb_names_registrar::journal::Origin;
 use rgb_names_registrar::sales::LogState;
@@ -27,6 +28,7 @@ use rgb_names_testkit::{NETWORK, first_coin, sale};
 use rgb_names_verify::log_files::LogFiles;
 use rgbstd::Operation;
 use serde_json::{Value, json};
+use tokio::runtime::Runtime;
 
 /// A nameserver gets what it lacks within this time.
 const SOON: Duration = Duration::from_secs(20);
@@ -275,17 +277,9 @@ fn slow(target: &str) -> String {
     address
 }
 
-/// The settings of the registrar get these nameservers.
-fn set_nameservers(office: &Office, addresses: &[&str]) {
-    let path = office.folder.join("settings.json");
-    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    settings["log"]["nameservers"] = json!(addresses);
-    fs::write(&path, settings.to_string()).unwrap();
-}
-
-/// They get one more nameserver, in front of the one of the test.
+/// The settings get one more nameserver, in front of the one of the test.
 fn add_nameserver(office: &Office, address: &str) {
-    set_nameservers(office, &[address, &office.nameserver.address]);
+    office.set_nameservers(&[address, &office.nameserver.address]);
 }
 
 /// A nameserver with a new database.
@@ -328,42 +322,106 @@ fn a_nameserver_that_was_off_gets_what_it_lacks() {
     equal("REQ-69", "missed-append-comes-later", (before, second.txs(office.root())), (vec![], all), fact);
 }
 
-/// A nameserver that was off gets a move of the link right later, also if somebody else has shown it the appends behind.
+/// A move of the link right stands between the appends of a log. A nameserver that was off around it gets everything
+/// later, also if somebody else has shown it the appends behind the move, and a new one gets the next log too.
 #[test]
 fn a_missed_move_comes_later() {
     let office = Office::usual();
     let (first_log, own) = (office.root(), &office.nameserver);
     let [second, third, new] = [(); 3].map(|()| new_nameserver(&office));
-    set_nameservers(&office, &[&own.address, &second.address, &third.address]);
+    office.set_nameservers(&[&own.address, &second.address, &third.address]);
     let mut sales = TestSales::default();
-    assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
+    let mut sell = |word| {
+        sales.sell(word, 1);
+        office.work(&mut sales);
+    };
+    sell("first");
     for nameserver in [&second, &third] {
         nameserver.shut(true);
     }
+    sell("second");
     office.carry("move");
     second.shut(false);
     office.lab.core.mine();
-    sales.sell("name", 2);
-    office.work(&mut sales);
+    sell("third");
     third.shut(false);
-    let appends = file::part(&own.file(first_log).unwrap(), Some(own.txs(first_log)[0]), 2).unwrap();
+    let file = own.file(first_log).unwrap();
+    let appends = file.bundles.iter().filter(|witness| has_append(witness)).cloned().collect();
+    let appends = file::save(&file::assemble(&file.genesis, appends).unwrap()).unwrap();
     let (stranger, address) = (Client::new(SOON), third.address.parse().unwrap());
-    assert_eq!(stranger.add_log_part(&address, first_log, &file::save(&appends).unwrap()).unwrap(), 2);
+    assert_eq!(stranger.add_log_part(&address, first_log, &appends).unwrap(), 2);
     office.step(&mut sales).unwrap();
     let all = |nameserver: &Uploads| nameserver.txs(first_log).into_iter().collect::<BTreeSet<_>>();
     let (found, wanted) = ([all(&second), all(&third)], all(own));
     let fact = format!("they have {:?} operations of {}", found.each_ref().map(BTreeSet::len), wanted.len());
-    equal("REQ-69", "missed-move-comes-later", (found, wanted.len()), ([wanted.clone(), wanted], 3), fact);
+    equal("REQ-69", "missed-move-comes-later", (found, wanted.len()), ([wanted.clone(), wanted], 4), fact);
 
     office.lab.core.mine();
     let next = office.next_log([7, 8, 9], [VALUE / 2, 4 * VALUE]).id();
     office.carry("link");
-    set_nameservers(&office, &[&own.address, &new.address]);
+    office.set_nameservers(&[&own.address, &new.address]);
     office.step(&mut sales).unwrap();
     let has = |nameserver: &Uploads| (all(nameserver).len(), nameserver.has_log(next));
     let found = [own, &second, &third, &new].map(has);
     let fact = format!("operations of the first log, and the next one: {found:?}");
-    equal("REQ-69", "link-and-next-log-everywhere", found, [(4, true); 4], fact);
+    equal("REQ-69", "link-and-next-log-everywhere", found, [(5, true); 4], fact);
+}
+
+/// The network has lost a move of the link right, and its fee is too low now. So the link right stands where it stood
+/// before, and nobody gets this move to see.
+#[test]
+fn a_refused_move_is_not_shown() {
+    const LATER: Duration = Duration::from_secs(4);
+    let office = Office::usual();
+    let mut sales = TestSales::default();
+    sales.sell("name", 1);
+    office.work(&mut sales);
+    office.lab.core.mine();
+    office.carry("move");
+    office.lab.core.forget();
+    office.lab.core.ask_rate(10 * RATE);
+    let new = new_nameserver(&office);
+    new.shut(true);
+    office.set_nameservers(&[&new.address]);
+    let mut writer = office.writer();
+    let step = writer.step(&mut sales).map_err(|e| e.to_string());
+    new.shut(false);
+    let start = Instant::now();
+    while start.elapsed() < LATER && new.txs(office.root()).len() < 2 {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let shown = new.txs(office.root());
+    writer.close();
+    let fact = format!("{step:?}, and a new nameserver has the {} append in front of the move", shown.len());
+    equal("REQ-69", "refused-move-is-not-shown", shown, office.nameserver.txs(office.root())[..1].to_vec(), fact);
+}
+
+/// A real nameserver starts behind the block of the last appends, so its node takes them only with their block proofs. No
+/// append comes behind them.
+#[test]
+fn a_late_nameserver_gets_the_proofs() {
+    let office = Office::usual();
+    let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    add_nameserver(&office, &format!("http://{address}"));
+    let mut sales = TestSales::default();
+    sales.sell("name", 2);
+    let mut writer = office.writer();
+    while writer.step(&mut sales).unwrap().goes_on() {}
+    office.lab.core.mine();
+    writer.step(&mut sales).unwrap();
+
+    let (real, runtime) = (office.real_nameserver(), Runtime::new().unwrap());
+    let listener = runtime.block_on(tokio::net::TcpListener::bind(address)).unwrap();
+    runtime.spawn(serve(real.clone(), More::default(), listener));
+    let _tasks = real.start().unwrap();
+    let count = || real.log_part(office.root(), None).map_or(0, |part| part.bundles.len());
+    let start = Instant::now();
+    while count() < 2 && start.elapsed() < SOON {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let fact = format!("a real nameserver has both appends {:?} behind its start", start.elapsed());
+    equal("REQ-69", "late-nameserver-gets-the-proofs", count(), 2, fact);
+    writer.close();
 }
 
 /// An answer that says nothing was taken is good only if the nameserver has the operation.
@@ -374,7 +432,7 @@ fn a_nameserver_that_takes_nothing_does_not_count() {
     sales.sell("name", 1);
     office.nameserver.deafen(true);
     let step = office.step(&mut sales);
-    let is_kept = waits(&step, "it takes no operation") && office.lab.core.waiting().is_empty();
+    let is_kept = waits(&step, "it still lacks an operation") && office.lab.core.waiting().is_empty();
     holds("REQ-69", "nothing-taken-nothing-sent", is_kept, format!("{step:?}"));
     office.nameserver.deafen(false);
     assert_eq!(office.sent(&mut sales), office.nameserver.txs(office.root())[0]);
@@ -384,7 +442,7 @@ fn a_nameserver_that_takes_nothing_does_not_count() {
 #[test]
 fn a_step_without_a_line_waits_for_nobody() {
     let office = Office::usual();
-    set_nameservers(&office, &[&silent()]);
+    office.set_nameservers(&[&silent()]);
     let (mut writer, start) = (office.writer(), Instant::now());
     let step = writer.step(&mut TestSales::default());
     let time = start.elapsed();
@@ -392,7 +450,8 @@ fn a_step_without_a_line_waits_for_nobody() {
     holds("REQ-69", "silent-nameserver-holds-up-nobody", is_quick, format!("{step:?} after {time:?}"));
 }
 
-/// A thief has the last log coin, so no append will come, and the only nameserver has a new database.
+/// A thief has the last log coin, so no append will come, and the only nameserver has a new database. Then a person makes
+/// a link that does not take the append right, and there is a new database again.
 #[test]
 fn a_log_in_alarm_is_shown() {
     let mut office = Office::usual();
@@ -410,6 +469,18 @@ fn a_log_in_alarm_is_shown() {
     let found = (matches!(step, Step::Alarm(_)), office.nameserver.txs(office.root()));
     let fact = format!("the step says {step}, and the new database has {} appends", found.1.len());
     equal("REQ-145", "log-shown-in-an-alarm", found, (true, all), fact);
+
+    office.lab.core.mine();
+    let next = office.next_log([7, 8, 9], [VALUE / 2, 4 * VALUE]).id();
+    office.carry("link");
+    let all = office.nameserver.txs(office.root());
+    office.nameserver = new_nameserver(&office);
+    office.write_settings();
+    office.step(&mut sales).unwrap();
+    let found = (office.nameserver.txs(office.root()), office.nameserver.has_log(next));
+    let fact =
+        format!("the new database has {} operations with the link, and the next log: {}", found.0.len(), found.1);
+    equal("REQ-145", "link-shown-in-an-alarm", (found, all.len()), ((all, true), 3), fact);
 }
 
 /// One nameserver has each append at once. The work for the second one ends with the time for one answer.
@@ -824,6 +895,23 @@ fn a_begun_append_gets_another_fee() {
     assert_eq!(again.map(|tx| office.lab.core.fee(&tx).unwrap().0), [214 * 8; 2]);
     assert_eq!(office.step(&mut sales), Ok(Step::Nothing));
     assert_eq!(office.labels(), ["name0", "other0"]);
+}
+
+/// The nameserver in the program does not read the chain yet, and the node of the other one wants a higher fee.
+#[test]
+fn a_refusal_counts_during_the_first_look() {
+    let mut office = Office::usual();
+    let mut sales = TestSales::default();
+    sales.sell("name", 1);
+    office.nameserver.shut(true);
+    assert!(waits(&office.step(&mut sales), "no nameserver has the operation"));
+    office.nameserver.shut(false);
+    let low = office.journal()[0].id();
+    office.nameserver.refuse(low);
+    office.set_rate(RATE + 2);
+    let step = office.writer_that_starts().step(&mut sales).map_err(|e| e.to_string());
+    let is_higher = matches!(step, Ok(Step::Sent { tx, fee }) if tx != low && fee == 214 * (RATE + 2));
+    holds("REQ-85", "refusal-counts-during-the-first-look", is_higher, format!("a nameserver refuses {low}: {step:?}"));
 }
 
 /// The service answers from the board while another thread takes the steps.

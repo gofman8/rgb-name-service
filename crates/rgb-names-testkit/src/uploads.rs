@@ -22,6 +22,8 @@ struct State {
     is_shut: bool,
     is_mute: bool,
     is_deaf: bool,
+    /// Its node does not take this transaction.
+    refused: Option<Txid>,
     requests: Vec<String>,
     /// Each transaction that it took, in their order.
     taken: Vec<Transaction>,
@@ -46,7 +48,7 @@ impl Uploads {
     /// Starts it with the logs that it has already.
     pub fn new(files: LogFiles) -> Self {
         let (is_shut, is_mute, is_deaf) = (false, false, false);
-        let state = State { files, is_shut, is_mute, is_deaf, requests: vec![], taken: vec![] };
+        let state = State { files, is_shut, is_mute, is_deaf, refused: None, requests: vec![], taken: vec![] };
         let state = Arc::new(Mutex::new(state));
         let own = state.clone();
         let address = start(move |stream| serve(stream, &own));
@@ -95,6 +97,11 @@ impl Uploads {
     /// It says that it takes nothing, and this is true, as long as it is deaf.
     pub fn deafen(&self, is_deaf: bool) {
         self.state().is_deaf = is_deaf;
+    }
+
+    /// Its node refuses this transaction, for example because the fee is too low there.
+    pub fn refuse(&self, tx: Txid) {
+        self.state().refused = Some(tx);
     }
 
     /// Loses the operations of a log from this place on.
@@ -164,17 +171,16 @@ fn take(state: &mut State, id: ContractId, part: &Transfer) -> Answer {
     let mut taken = 0;
     for &witness in &new {
         // a node refuses a transaction without signatures
-        if witness.tx.input.iter().any(|input| input.witness.is_empty()) {
+        let is_signed = witness.tx.input.iter().all(|input| !input.witness.is_empty());
+        if !is_signed || state.refused == Some(witness.witness_id()) {
             return problem(409, "refused-by-node");
         }
+        // what stands in front of it stays
         if !add(&mut state.files, id, witness) {
-            break;
+            return problem(409, "no-place");
         }
         state.taken.push(witness.tx.clone());
         taken += 1;
-    }
-    if taken == 0 && !new.is_empty() {
-        return problem(409, "no-place");
     }
     (200, json!({ "taken": taken }).to_string().into_bytes())
 }

@@ -424,14 +424,20 @@ impl Writer {
         let line = self.network.journal.line(self.operation(lost)?.behind);
         let at = view.last.map_or(Some(0), |last| line.iter().position(|tx| *tx == last).map(|at| at + 1));
         let missing = at.and_then(|at| line.get(at)).copied().unwrap_or(lost);
-        Ok(match self.send(missing, sales)? {
-            Carried::Refused(why) if is_link => Some(Step::Alarm(format!(
+        let before = self.network.path(view.log);
+        match self.send(missing, sales)? {
+            Carried::Refused(why) if is_link => Ok(Some(Step::Alarm(format!(
                 "the link {lost} is not in the network, and a person has to make it again: {why}"
-            ))),
-            // without the move the link right stands where it stood before
-            Carried::Refused(_) | Carried::Done(Step::Waits(_)) if !is_link => None,
-            carried => Some(carried.into()),
-        })
+            )))),
+            carried => match carried.into() {
+                // without the move the link right stands where it stood before, and nobody has to show it
+                Step::Waits(_) if !is_link => {
+                    self.network.write_file(view.log, &before)?;
+                    Ok(None)
+                }
+                step => Ok(Some(step)),
+            },
+        }
     }
 
     /// The paid lines whose append has not begun.
@@ -567,6 +573,11 @@ impl Writer {
         let (why, is_refused) = match self.carry(view, id, sales)? {
             Carried::Refused(why) => (why, true),
             Carried::Done(Step::Waits(why)) => (why, false),
+            Carried::Early(why) => {
+                // behind a new start its blocks count from now on
+                self.stuck.entry(id).or_insert(view.tip);
+                (why, false)
+            }
             Carried::Done(step) => {
                 self.stuck.remove(&id);
                 return Ok(step);
@@ -960,7 +971,7 @@ impl Writer {
         for begun in versions.iter().filter(|built| built.fee() >= fee) {
             match self.carry(view, begun.id(), sales)? {
                 Carried::Refused(why) => refusal = Some(why),
-                Carried::Done(step) => return Ok(step),
+                carried => return Ok(carried.into()),
             }
         }
         if let Some(why) = refusal.filter(|_| versions.iter().any(|built| built.fee() == fee)) {
@@ -1053,8 +1064,13 @@ impl Writer {
         }
         if let Err(missing) = self.nameservers.give(&self.network.files, (log, tx)) {
             let why = format!("no nameserver has the operation: {}", reasons(&missing));
-            let is_refused = missing.iter().any(Missing::is_by_node);
-            return Ok(if is_refused { Carried::Refused(why) } else { Carried::Done(Step::Waits(why)) });
+            return Ok(if missing.iter().any(Missing::is_by_node) {
+                Carried::Refused(why)
+            } else if missing.iter().any(Missing::is_unread) {
+                Carried::Early(why)
+            } else {
+                Carried::Done(Step::Waits(why))
+            });
         }
         self.answer(tx, sales)?;
         match node::send(&self.network.node, built.tx()) {
@@ -1090,13 +1106,15 @@ pub(crate) enum Carried {
     Done(Step),
     /// A signer or a node refuses this version.
     Refused(String),
+    /// The program has just started, and its nameserver does not know yet if it takes this version.
+    Early(String),
 }
 
 impl From<Carried> for Step {
     fn from(carried: Carried) -> Self {
         match carried {
             Carried::Done(step) => step,
-            Carried::Refused(why) => Step::Waits(why),
+            Carried::Refused(why) | Carried::Early(why) => Step::Waits(why),
         }
     }
 }

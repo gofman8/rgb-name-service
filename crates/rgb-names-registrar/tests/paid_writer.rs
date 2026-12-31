@@ -2,7 +2,6 @@
 //! before every other line, and it gives way if it cannot come into the network.
 mod common;
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
@@ -10,17 +9,14 @@ use bitcoin::absolute::LockTime;
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, Txid};
 use common::office::{Office, RATE, TestSales, first_input};
-use common::{FEE, OneLog, PAYER, VALUE, hide_one, pays, renewal, rules, secret_file};
+use common::{FEE, OneLog, PAYER, VALUE, hide_one, pays, renewal, rules};
 use rgb_names::audit_log::{Id, Leaf, Line, file};
 use rgb_names_check::{equal, holds};
-use rgb_names_nameserver::Nameserver;
-use rgb_names_nameserver::clock::Clock;
 use rgb_names_registrar::fees::MAX_WAITING;
 use rgb_names_registrar::journal::{Journal, Origin};
 use rgb_names_registrar::writer::Step;
 use rgb_names_testkit::{TestKeys, TestPayer, entry, public_key, sale};
 use rgbstd::containers::WitnessBundle;
-use serde_json::json;
 
 /// The coin of a payer, what the registrar gets, and the fee.
 const MONEY: u64 = 40_000;
@@ -176,21 +172,8 @@ fn its_two_blocks_begin_with_the_first_failure() {
     );
 }
 
-/// A nameserver in the program of the registrar, which has not looked at the chain yet.
-fn own_nameserver(office: &Office) -> Arc<Nameserver> {
-    let folder = office.lab.path("own-nameserver");
-    fs::create_dir(&folder).unwrap();
-    secret_file(&folder.join("login"), "user:word");
-    let config = json!({
-        "network": "regtest", "url": "http://127.0.0.1:1", "listen": "127.0.0.1:0", "database": folder.join("names.db"),
-        "logRoot": { "id": office.lab.root() }, "freeRoot": false, "pollSeconds": 1,
-        "source": { "core": { "url": office.lab.core.url, "loginFile": folder.join("login") } },
-    });
-    Nameserver::open(serde_json::from_value(config).unwrap(), Clock::default()).unwrap()
-}
-
-/// The program was off for two blocks, and it starts together with the nameserver in it. The first look of the nameserver
-/// at the chain comes later than the first step.
+/// The program was off for two blocks, and it starts together with the nameserver in it, whose first look at the chain
+/// takes long.
 #[test]
 fn a_new_start_ends_no_renewal() {
     let (mut office, mut sales) = office();
@@ -198,18 +181,50 @@ fn a_new_start_ends_no_renewal() {
     office.nameserver.shut(true);
     waits(office.step(&mut sales), "no nameserver has the operation");
     office.lab.core.mine_to(office.lab.core.height() + 2);
-    let mut writer = office.writer();
-    let own = own_nameserver(&office);
+    let (mut writer, own) = (office.writer(), office.real_nameserver());
     writer.set_own(own.clone());
-    let first_look = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(500));
-        own.start().unwrap()
-    });
-    let step = writer.step(&mut sales).map_err(|e| e.to_string());
-    let _tasks = first_look.join().unwrap();
+    let first = writer.step(&mut sales).map_err(|e| e.to_string());
+    let _tasks = own.start().unwrap();
+    let then = writer.step(&mut sales).map_err(|e| e.to_string());
     let id = new.tx.compute_txid();
-    let is_sent = matches!(step, Ok(Step::Sent { tx, .. }) if tx == id) && sales.answer_of(&offer) == Some(id);
-    holds("REQ-142", "new-start-ends-no-renewal", is_sent, format!("{step:?}"));
+    let is_sent = matches!(then, Ok(Step::Sent { tx, .. }) if tx == id) && sales.answer_of(&offer) == Some(id);
+    let is_good = is_waiting(&first, "it still reads the chain") && is_sent;
+    holds("REQ-142", "new-start-ends-no-renewal", is_good, format!("{first:?}, and behind the first look {then:?}"));
+}
+
+/// The nameserver in the program never gets to read the chain, and no other one answers. In the second round the payer has
+/// spent its coin in another transaction.
+#[test]
+fn a_nameserver_that_never_reads_holds_up_no_sale() {
+    let mut found = vec![];
+    for is_spent in [false, true] {
+        let (mut office, mut sales) = office();
+        let (offer, new) = renew(&mut office, &mut sales, 140);
+        sales.sell("other", 1);
+        office.nameserver.mute(true);
+        waits(office.step(&mut sales), "no nameserver has the operation");
+        if is_spent {
+            office.lab.core.send(&spend_elsewhere(&office, &new.tx, 9_000)).unwrap();
+        }
+        office.lab.core.mine_to(office.lab.core.height() + 2);
+        let mut writer = office.writer_that_starts();
+        let mut blocks = 0;
+        let end = loop {
+            let step = writer.step(&mut sales).map_err(|e| e.to_string());
+            if blocks == 5 || !is_waiting(&step, "it still reads the chain") {
+                break step;
+            }
+            office.lab.core.mine_these(&[]);
+            blocks += 1;
+        };
+        office.nameserver.mute(false);
+        let next = writer.step(&mut sales);
+        let goes_on = has_given_way(&end, offer, "it still reads the chain") && matches!(next, Ok(Step::Sent { .. }));
+        found.push((blocks, goes_on));
+    }
+    let fact =
+        "blocks behind the start until the renewal gives way and the next sale comes, without and with a spent coin";
+    equal("REQ-142", "own-nameserver-that-never-reads", found, vec![(2, true), (0, true)], fact);
 }
 
 /// The nameservers are off until the append gives way, and the payer hears that nobody has paid. So nobody may show it

@@ -295,7 +295,9 @@ impl State {
             for coin in inputs(tx).filter(|coin| !coin.is_null()) {
                 spent.push(self.coins.remove_entry(&coin).expect("the output of an input"));
             }
-            self.coins.extend(outputs(tx).into_iter().map(|(coin, output)| (coin, (output, height))));
+            // nobody can spend an output with data, so a node does not keep it
+            let coins = outputs(tx).into_iter().filter(|(_, output)| !output.script_pubkey.is_op_return());
+            self.coins.extend(coins.map(|(coin, output)| (coin, (output, height))));
         }
         let root = calculate_root(txdata.iter().map(|tx| tx.compute_txid().to_raw_hash())).expect("a transaction");
         let before = self.blocks.last().map_or(BlockHash::all_zeros(), Block::block_hash);
