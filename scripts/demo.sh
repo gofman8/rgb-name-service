@@ -135,7 +135,7 @@ stay() {
   { printf 'cd %q\numask 077\n' "$folder"
     declare -f mine || true
     for name in PATH RNS_RUN RNS_SLOT RNS_BITCOIND_PORT RNS_ELECTRS_PORT RNS_PROXY_PORT RNS_SECOND_PORT NODE NODE_2 \
-      ELECTRUM RGB_PROXY REGISTRAR SIGNER_1 SIGNER_2 NAMESERVER_1 NAMESERVER_2 DNS DNS_ZONE DNS_ROOT ASSET ASSET_HEX \
+      ELECTRUM RGB_PROXY REGISTRAR SIGNER_1 SIGNER_2 COPY DNS DNS_ZONE DNS_ROOT ASSET ASSET_HEX \
       ROOT_ID RULES DAILY_1 DAILY_2 DAILY_3 OFFLINE_1 OFFLINE_2 OFFLINE_3 OFFER_KEY; do
       [ -z "${!name:-}" ] || printf 'export %s=%q\n' "$name" "${!name}"
     done; } >play
@@ -180,7 +180,7 @@ export PATH="$folder/bin:$PATH"
 port() { echo "127.0.0.1:$((RNS_BITCOIND_PORT + $1))"; }
 NODE="http://$(port 0)" NODE_2="http://127.0.0.1:$RNS_SECOND_PORT" ELECTRUM="127.0.0.1:$RNS_ELECTRS_PORT"
 RGB_PROXY="rpc://127.0.0.1:$RNS_PROXY_PORT/json-rpc"
-SIGNER_1="$(port 11)" SIGNER_2="$(port 12)" NAMESERVER_1="$(port 13)" NAMESERVER_2="$(port 14)" REGISTRAR="$(port 15)"
+SIGNER_1="$(port 11)" SIGNER_2="$(port 12)" COPY="$(port 13)" REGISTRAR="$(port 15)"
 DNS="$(port 16)" DNS_ROOT="$RNS_DNS_ANCHOR" DNS_ZONE="127.0.0.1:$RNS_KNOT_PORT"
 cd "$folder"
 umask 077
@@ -199,11 +199,10 @@ about NODE 'a Bitcoin node'
 about NODE_2 'a second Bitcoin node'
 about ELECTRUM 'the server that shows a wallet its coins'
 about RGB_PROXY 'the mailbox between two wallets'
-about REGISTRAR 'here the registrar will sell names'
+about REGISTRAR 'here the registrar will sell names and show the log'
 about SIGNER_1 'here the first signer will answer'
 about SIGNER_2 'here the second signer will answer'
-about NAMESERVER_1 'here the first nameserver will answer'
-about NAMESERVER_2 'here the second nameserver will answer'
+about COPY 'here Dana will show a copy of the log'
 about DNS 'the DNS server that a payer asks'
 about DNS_ZONE 'the DNS server of the domain names.example'
 echo "  DNS_ROOT    = $DNS_ROOT, the root key of this DNS"
@@ -280,7 +279,7 @@ step 'The registrar needs 12 secret words for the wallet of the shop. A new wall
 mv words/seed registrar/seed
 rm -r words' 'created the wallet'
 step 'The registrar writes down the terms and the prices: 11 blocks cost 20 test dollars or 10000 satoshis.' \
-  'cp login test-dollar.rgb registrar
+  'cp login zone.key test-dollar.rgb registrar
 mkdir registrar/wallet copy
 openssl rand -hex 16 >registrar/password
 echo "We sell a name to the first one who orders it. A wrong payment goes back." >registrar/terms.txt
@@ -291,7 +290,6 @@ cat >registrar/settings.json <<END
     "root": "$ROOT_ID",
     "node": { "url": "$NODE", "loginFile": "login" },
     "signers": ["http://$SIGNER_1", "http://$SIGNER_2"],
-    "nameservers": ["http://$NAMESERVER_1", "http://$NAMESERVER_2"],
     "feeRate": 2,
     "copy": "../copy"
   },
@@ -312,6 +310,13 @@ cat >registrar/settings.json <<END
     "promiseRenewals": true,
     "wallet": { "folder": "wallet", "seedFile": "seed", "electrum": "$ELECTRUM" },
     "copyPasswordFile": "password"
+  },
+  "names": {
+    "url": "http://$REGISTRAR",
+    "domain": "names.example",
+    "dns": { "server": "$DNS_ZONE", "keyFile": "zone.key" },
+    "lists": true,
+    "pollSeconds": 1
   }
 }
 END'
@@ -319,7 +324,7 @@ step 'The wallet of the registrar gets some bitcoin. It pays the fees when money
   'rgb-names-registrar wallet --folder registrar | tee wallet-address
 bitcoin-cli -rpcwallet=miner sendtoaddress "$(sed -n "s/^address: //p" wallet-address)" 0.01
 mine 1' 'address: '
-start 'The registrar opens the shop.' \
+start 'The registrar opens the shop. The same program shows the log to everybody, and writes into the DNS.' \
   'rgb-names-registrar serve --folder registrar >registrar/output 2>&1 & REGISTRAR_PROCESS=$!' \
   registrar/output 'the service listens on'
 step 'The terms have to stand in the log. A person allows this at each signer, and then orders it at the registrar.' \
@@ -328,53 +333,16 @@ rgb-names-registrar allow --folder signer-2 settings --term 55 --grace 8 --terms
 rgb-names-registrar line --folder registrar settings --term 55 --grace 8 --terms registrar/terms.txt' \
   'the next free step writes this line'
 
-title '2. Two nameservers show the log to everybody'
-step 'A nameserver keeps the log and the invoices of the names. This one also writes them into the DNS of names.example.' \
-  'mkdir nameserver-1 && cp login zone.key log.rgb nameserver-1
-cat >nameserver-1/nameserver.json <<END
-{
-  "network": "regtest",
-  "domain": "names.example",
-  "url": "http://$NAMESERVER_1",
-  "listen": "$NAMESERVER_1",
-  "database": "store",
-  "logRoot": { "id": "$ROOT_ID", "file": "log.rgb" },
-  "source": { "core": { "url": "$NODE", "loginFile": "login" } },
-  "dns": { "server": "$DNS_ZONE", "keyFile": "zone.key" },
-  "pollSeconds": 1
-}
-END
-rgb-names nameserver check --config nameserver-1/nameserver.json' 'the configuration is good'
-step 'The second nameserver belongs to somebody else and has no domain. It helps if the first one disappears.' \
-  'mkdir nameserver-2 && cp login log.rgb nameserver-2
-cat >nameserver-2/nameserver.json <<END
-{
-  "network": "regtest",
-  "url": "http://$NAMESERVER_2",
-  "listen": "$NAMESERVER_2",
-  "database": "store",
-  "logRoot": { "id": "$ROOT_ID", "file": "log.rgb" },
-  "source": { "core": { "url": "$NODE_2", "loginFile": "login" } },
-  "pollSeconds": 1
-}
-END
-rgb-names nameserver check --config nameserver-2/nameserver.json' 'the configuration is good'
-start 'The first nameserver starts.' \
-  'rgb-names nameserver run --config nameserver-1/nameserver.json >nameserver-1/output 2>&1 &' \
-  nameserver-1/output 'listening on'
-start 'The second nameserver starts.' \
-  'rgb-names nameserver run --config nameserver-2/nameserver.json >nameserver-2/output 2>&1 &' \
-  nameserver-2/output 'listening on'
 step 'The registrar works after each new block.' 'mine 1'
-later 'The terms are on their way into the log. Both signers have signed them, and both nameservers have them.' \
+later 'The terms are on their way into the log. Both signers have signed them, and everybody can read them.' \
   'cat registrar/output' 'is in the network'
 
-title '3. Anna and Ben buy names'
-step 'Anna, Ben and Carla each make a wallet. It knows the root and its domain, and so it can check a name itself.' \
+title '2. Anna and Ben buy names'
+step 'Anna, Ben and Carla each make a wallet. It knows the root and the registrar, and can check a name itself.' \
   'for person in anna ben carla; do
   rgb-names wallet create --wallet "$person" --network regtest --root-id "$ROOT_ID" --electrum "$ELECTRUM" \
-    --core "$NODE" --core-login login --registrar "http://$REGISTRAR" --rgb-proxy "$RGB_PROXY" \
-    --nameserver "http://$NAMESERVER_1" --nameserver "http://$NAMESERVER_2" --domain names.example
+    --core "$NODE" --core-login login --registrar "http://$REGISTRAR" --domain names.example \
+    --rgb-proxy "$RGB_PROXY"
 done' 'created the wallet in carla'
 step 'Each wallet gets five coins of 60000 satoshis.' \
   'for person in anna ben carla; do
@@ -425,11 +393,14 @@ later 'The name "flowers" works for Ben. The newest sale becomes final as soon a
 rgb-names wallet names --wallet ben' 'working, final with the next append'
 end="$(sed -n 's/^flowers: until height \([0-9]*\),.*/\1/p' result)"
 
-title '4. Carla pays the bakery'
-step 'Anna publishes the name with an invoice of the own wallet.' \
+title '3. Carla pays the bakery'
+step 'Anna publishes the name with an invoice of the own wallet. The registrar writes it into the DNS.' \
   'rgb-names wallet record publish bakery --wallet anna' 'published the record'
 later 'Everybody finds this invoice now with a DNS server. This needs no wallet.' \
   'rgb-names resolve bakery@names.example --network regtest --server "$DNS" --anchor "$DNS_ROOT"' 'invoice: '
+step 'The DNS also says where the log is. With the root and an own Bitcoin node everybody can check the invoice.' \
+  'rgb-names resolve bakery@names.example --network regtest --server "$DNS" --anchor "$DNS_ROOT" \
+  --root-id "$ROOT_ID" --core "$NODE" --core-login login' "proof from: http://$REGISTRAR"
 step 'Carla pays 10 test dollars to the name. The wallet checks in the log who holds the name, and asks no DNS.' \
   'rgb-names pay bakery@names.example --asset "$ASSET" --amount 10 --fee-rate 2 --wallet carla' \
   'the payment is on its way'
@@ -447,7 +418,7 @@ rgb-names wallet assets --wallet anna' "settled $1"
 }
 arrive 50 90
 
-title '5. Ben renews a name'
+title '4. Ben renews a name'
 step 'The registrar has promised Ben the same time once more for the same price. The wallet keeps this signed promise.' \
   'rgb-names wallet status --wallet ben' 'the registrar promised 33 more blocks for at most 30000 sat'
 step 'Ben needs only 11 more blocks and asks for their price.' \
@@ -461,16 +432,39 @@ later 'The name now ends 11 blocks later.' \
   'rgb-names wallet advance --wallet ben
 rgb-names wallet names --wallet ben' "flowers: until height $((end + 11)),"
 
-title '6. The registrar disappears, and the names go on'
-step 'The program of the registrar and both signers stop.' \
+title '5. The registrar disappears, and the names go on'
+step 'Dana has nothing to do with the registrar, and keeps a copy of the log and of the signed invoices.' \
+  'mkdir dana && cp login dana
+cat >dana/nameserver.json <<END
+{
+  "network": "regtest",
+  "url": "http://$COPY",
+  "listen": "$COPY",
+  "database": "store",
+  "logRoot": { "id": "$ROOT_ID" },
+  "source": { "core": { "url": "$NODE_2", "loginFile": "login" } },
+  "mirrorOf": { "url": "http://$REGISTRAR" },
+  "pollSeconds": 1
+}
+END
+rgb-names nameserver check --config dana/nameserver.json' 'the configuration is good'
+start 'The program of Dana gets everything from the registrar, and checks it with a Bitcoin node of its own.' \
+  'rgb-names nameserver run --config dana/nameserver.json >dana/output 2>&1 &' \
+  dana/output 'the names of the other nameserver are read'
+step 'Now the program of the registrar and both signers stop.' \
   'kill "$REGISTRAR_PROCESS" "$SIGNER_1_PROCESS" "$SIGNER_2_PROCESS"'
 wait "$REGISTRAR_PROCESS" "$SIGNER_1_PROCESS" "$SIGNER_2_PROCESS" 2>/dev/null || true
+step 'The three wallets take the copy of Dana from now on.' \
+  'for person in anna ben carla; do
+  rgb-names wallet nameservers add "http://$COPY" --wallet "$person"
+  rgb-names wallet nameservers remove "http://$REGISTRAR" --wallet "$person"
+done' "http://$COPY: it takes the readable names"
 step 'Carla pays the bakery again. Nobody needs the registrar for this.' \
   'rgb-names pay bakery@names.example --asset "$ASSET" --amount 10 --fee-rate 2 --wallet carla' \
   'the payment is on its way'
 arrive 60 80
 balance="$(sed -n 's/.*settled \([0-9]*\),.*/\1/p' result)"
-step 'Anna sells the bakery to Ben for 20000 satoshis. The wallet of Anna writes a file with the name and the price.' \
+step 'Anna sells the name "bakery" to Ben for 20000 satoshis. The wallet of Anna writes a file with the name and the price.' \
   'rgb-names wallet name offer bakery --price 20000 --currency bitcoin --out bakery-offer.json --wallet anna' \
   'bakery-offer.json'
 step 'Ben gets the file. The wallet of Ben checks the name in the log, and signs the payment into a second file.' \
@@ -485,7 +479,7 @@ rgb-names wallet names --wallet ben' 'bakery: until height'
 step 'Ben publishes the name with an invoice of the own wallet. From now on the payments go to Ben.' \
   'rgb-names wallet record publish bakery --wallet ben' 'bakery: published the record'
 
-title '7. Ben loses a computer, and Anna proves a payment'
+title '6. Ben loses a computer, and Anna proves a payment'
 step 'Ben saves the wallet: the 12 secret words on paper, and a backup file with a password on another disk.' \
   'cp ben/seed ben-words
 openssl rand -hex 16 >ben-password
@@ -494,19 +488,17 @@ step 'The computer of Ben is lost. The words and the file bring both names back 
   'rm -r ben
 rgb-names wallet restore --seed ben-words --backup ben.backup --password-file ben-password --wallet ben \
   --network regtest --root-id "$ROOT_ID" --electrum "$ELECTRUM" --core "$NODE" --core-login login \
-  --registrar "http://$REGISTRAR" --rgb-proxy "$RGB_PROXY" \
-  --nameserver "http://$NAMESERVER_1" --nameserver "http://$NAMESERVER_2"' 'bakery'
+  --registrar "http://$REGISTRAR" --domain names.example --rgb-proxy "$RGB_PROXY" --nameserver "http://$COPY"' 'bakery'
 step 'Anna writes a proof of the payment for "bakery" into a file.' \
   'rgb-names wallet payment proof bakery --out payment.json --wallet anna' 'wrote payment.json'
 step 'Everybody can check this file, for example a judge. It shows what the registrar has promised and got.' \
   'rgb-names wallet payment check payment.json --network regtest --root-id "$ROOT_ID" --electrum "$ELECTRUM" \
-  --core "$NODE" --core-login login --nameserver "http://$NAMESERVER_1" --nameserver "http://$NAMESERVER_2"' \
+  --core "$NODE" --core-login login --nameserver "http://$COPY"' \
   'entry: stands in the log'
 
-title '8. A name ends'
-later 'The full check of a name shows its last block. With a DNS server it also compares the invoice in the DNS.' \
-  'rgb-names resolve bakery@names.example --network regtest --server "$DNS" --anchor "$DNS_ROOT" \
-  --root-id "$ROOT_ID" --nameserver "http://$NAMESERVER_1" --nameserver "http://$NAMESERVER_2" \
+title '7. A name ends'
+later 'The full check of a name shows its last block. It also works without a DNS server.' \
+  'rgb-names resolve bakery@names.example --network regtest --root-id "$ROOT_ID" --nameserver "http://$COPY" \
   --core "$NODE" --core-login login | tee answer' 'end of the name: block'
 step 'The demo makes the blocks until then, and one more.' \
   'END="$(sed -n "s/^end of the name: block \([0-9]*\);.*/\1/p" answer)"

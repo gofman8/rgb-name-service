@@ -40,7 +40,7 @@ There are two kinds of offers:
 
 ## 2. The service of the registrar
 
-The wallet always begins. It can send each question again. A refusal is `200 {"no": "<reason>"}`. A wrong form is 400, a body above the limit is 413, too many questions of one client address are 429. 503 means that the program cannot answer now. A question for a price and an order have at most 64 KiB, a payment at most 2 MiB.
+The wallet always begins. It can send each question again. A refusal is `200 {"no": "<reason>"}`. A wrong form is 400, a body that comes too slowly is 408, a body above the limit is 413, too many questions of one client address are 429. 503 means that the program cannot answer now. A question for a price and an order have at most 64 KiB, a payment at most 2 MiB.
 
 ### `POST /v1/price`
 
@@ -158,6 +158,8 @@ A part of a log is a file with the genesis and the operations behind a transacti
 
 ## 5. The interface of a nameserver for the log
 
+The program of the registrar has this interface at the same address as the one of section 2, and each copy of the log has it too.
+
 | Request | Answer |
 | --- | --- |
 | `GET /v1/root` | JSON: `root`, `network`, `logs` (contract IDs in the order of the links), `others` (a list with `tx` in hexadecimal digits and `proof` with `height`, `pos` and `merkle`), `tip` (`height` and `hash`) |
@@ -165,12 +167,23 @@ A part of a log is a file with the genesis and the operations behind a transacti
 | `POST /v1/logs/{id}` | The body is a part of the log with the new operations, at most 1 MiB. `200 {"taken": <number>}`, 409 `no-place`, 409 `refused-by-node` with the reason of the node, 409 `refused` if RGB or the rules refuse an operation, 404 `no-log`, 413, 429 or 503 |
 | `GET /v1/names/{name}` | JSON: `root`, `name`, `consignment`, `texts`. `consignment` is `null` for a token that never moved |
 | `POST /v1/names/{name}` | The body is the same JSON. The nameserver runs the six checks. 200, 422 `refused` with the number of the first check that fails in `check`, 409 `not-kept` if it keeps other texts, 413, 429, or 503 `unknown` if a check has no result now |
+| `PUT /v1/names/{name}/record` | The body is `{"texts": ["<signed text>", ...]}`, with new texts for a name whose token the nameserver has. The answers are those of `POST`, and 404 if it does not have the token |
+| `GET /.well-known/rgb-names.json` | JSON: among others `interface` (the address of the nameserver), `domain`, `root` and `freeRoot`. A wallet sends the history of a token only to a nameserver that names its root here |
 
+- A copy also asks for `/v1/changes?after=<place>`, which names what is new. A nameserver answers this only with the setting `lists`.
 - `others` holds the transactions that spent a log coin and that no file of these `logs` shows.
-- A refusal is JSON with `error`, a word of the table, and `reason`, a text for a person.
+- A refusal is JSON with `error`, a word of the table, and `reason`, a text for a person. A body that comes too slowly is 408 `too-slow`.
 - A hash of `merkle` has 64 hexadecimal digits in the order of the double SHA-256 hash, from the leaf to the root.
 - A client asks behind the last transaction of its copy up to which each one has the confirmation depth by a good block proof, cuts its copy there and adds what comes. 1,000 transactions mean that there can be more.
 - Anybody can upload an operation. The Bitcoin Core node of the nameserver refuses a transaction without the signatures of the keys, and an append that waits has no effect on a name that is held.
+
+### The address in the DNS
+
+A nameserver with a domain writes its address into the DNS, as a TXT record at `_rgb-names.<domain>` with the TTL 300. The text is what stands in front of `/v1/` in the table, for example `https://names.example`. It holds nothing else, and never the root ID.
+
+- A program that knows the root ID and no nameserver of the domain asks for this record. It takes the record only with a good DNSSEC proof, and only if it is the only TXT record at this name.
+- Nobody trusts the address. The log that comes from there has to have the known root ID, and all checks stay the same.
+- The address begins with `https://`. An address of the own computer counts only on regtest.
 
 ## 6. The proof of a payment
 

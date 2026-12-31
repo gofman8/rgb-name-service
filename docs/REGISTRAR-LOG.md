@@ -1,6 +1,6 @@
 # Names from a registrar with a public log
 
-A registrar sells and renews readable names such as `alice`. Each sale and each renewal is a line in a public log. The log is an RGB contract: its lines stand in a file that everybody can copy and read, and Bitcoin holds only a fingerprint of each addition. So nobody can change the file afterwards. Whoever has the ID of the log can check who holds a name and until when, without the registrar.
+A registrar sells and renews readable names such as `alice`. Each sale and each renewal is a line in a public log. The log is an RGB contract: its lines stand in a file that everybody can copy and read, and Bitcoin holds only a fingerprint of each addition. So nobody can change the file afterwards. Whoever has the ID of the log and an own Bitcoin node can check who holds a name and until when, and has to trust nobody for it. The log itself comes from the registrar, or from a copy that somebody else runs.
 
 This document describes the design. [`HOW-IT-WORKS.md`](HOW-IT-WORKS.md) shows the way of a name in six diagrams. The exact rules stand in [`spec/registrar-v1/RULES.md`](../spec/registrar-v1/RULES.md), the messages between the programs in [`spec/messages.md`](../spec/messages.md), and the commands in [`GUIDE.md`](GUIDE.md).
 
@@ -11,14 +11,16 @@ The words come from DNS, and [`DETAILS.md`](../DETAILS.md) compares each role wi
 | Part | What it does | What it trusts |
 | --- | --- | --- |
 | **Log** | An RGB contract with one line for each sale and each renewal. Its contract ID is the root | Bitcoin and RGB |
-| **Registrar** | Gives prices and signed offers, writes the log, takes payments | Its own Bitcoin Core node |
+| **Registrar** | Gives prices and signed offers, writes the log, takes payments. It is also the nameserver: it shows the log and the records to everybody, and writes the invoices into the DNS | Its own Bitcoin Core node and its own Electrum server |
 | **Two signers** | Each holds one key and checks each append before it signs | A Bitcoin Core node of their own |
 | **Offline keys** | Repair the log on a bad day. They stay away from the network | A person who reads what they sign |
 | **Wallet** | Orders a name, pays, holds the token of the name, signs its record | Its own node, or an Electrum server that the user chose |
-| **Nameserver** | Keeps copies of the log and of the records, and serves payment instructions over DNS | Nobody has to trust it |
+| **Copy** | One more nameserver, which everybody can run. Nobody needs it as long as the registrar answers. It keeps the same log and the same records | Its own Bitcoin Core node. Nobody has to trust it |
 | **Payer** | Knows a name and pays it | The DNS in the light mode, only Bitcoin in the full mode |
 
 A **name token** is a UDA: an RGB asset that exists once. Whoever controls the output that holds the token holds the name.
+
+A **record** is a text with the invoice of a name, signed by the owner. A nameserver shows the whole record, and the DNS holds only the invoice.
 
 ## 2. The log
 
@@ -45,7 +47,7 @@ The names stand in the file of the log as readable text. The Bitcoin transaction
 
 **Working and final.** A line works as soon as its append has enough confirmations. It is final when the next append has them too, because a repair can drop only the newest append. An append can come without a line, only to make the one before it final.
 
-**How many confirmations are enough** is a choice of each reader. The programs take 6 if nobody says otherwise. The root names the smallest number that counts, and everybody reads the same log: who waits longer only sees a line later.
+**How many confirmations are enough** is a choice of each reader. The programs take 6 if nobody says otherwise, and on regtest the smallest number of the root. The root names the smallest number that counts, and everybody reads the same log: who waits longer only sees a line later.
 
 ## 3. A sale
 
@@ -75,7 +77,7 @@ A registrar can also sell without an exchange, for example for a longer term. Th
 
 1. Anna's wallet makes the token itself, with the ordinary issue call of its RGB library. The registrar gets only the three values that make the token: first coin, time and random number. The signed offer also names where a refund goes.
 2. The wallet pays, in an RGB asset or in bitcoin, and hands the payment to nobody but the registrar. The registrar checks it and says yes or no. After a no the money is free again. After a yes both sides send the transaction.
-3. When the payment has the confirmations that the registrar wants, and the first coin of the token too, the registrar writes the line. Two nameservers and the buyer have the append before Bitcoin sees it.
+3. When the payment has the confirmations that the registrar wants, and the first coin of the token too, the registrar writes the line. Everybody can read the append at its nameserver, and the buyer gets it, before Bitcoin sees it.
 4. The wallet compares the line with the offer, and shows the name as working and later as final.
 
 Here Anna trusts the registrar for a few blocks. The signed offer is the proof: `rgb-names wallet payment proof` writes a file with it, and with this file every person can check who promised what, that the payment arrived, and if the line is missing. In return the seed of the wallet alone brings the name back, as long as its token never moved. After an exchange a restore also needs a backup file.
@@ -91,7 +93,7 @@ The line and the money stand in **one transaction**, and this transaction is the
 1. The wallet gets a price and a signed offer, as for a sale. With the price comes the lowest fee rate for the append. If the user set no rate, the wallet follows it up to 10 satoshis for a virtual byte, or up to twice the estimate of its own server. The offer also names where a refund goes.
 2. The wallet takes its checked copy of the log and builds the next append itself: the line with the new end, the payment to the registrar, and its own change. It pays the whole fee and signs its own inputs. Each of its coins is a plain Taproot coin without a script, and the wallet shows this with the keys. The input with the log coin has no signature yet, so nobody can send the transaction.
 3. The registrar checks the line and the money, and answers yes or no. After a no nothing has moved.
-4. After a yes two daily keys sign the log coin. Two nameservers get the append, and then the registrar sends it.
+4. After a yes two daily keys sign the log coin. The registrar shows the append to everybody, and then sends it.
 
 **If another append takes the log coin first,** the transaction of the wallet is worth nothing, and nothing was paid. Before the yes the wallet builds it again for the same offer, behind the newest append. After the yes this offer is over, and the payer orders again. If the chain changes and the append gets a block all the same, the renewal counts.
 
@@ -99,9 +101,9 @@ The line and the money stand in **one transaction**, and this transaction is the
 
 **If the registrar does not sign,** the wallet spends a coin of the payment itself after the last block, as after an exchange. The wallet has to run for this.
 
-**If the registrar shows the line to nobody,** the wallet does it. It has the whole append, and a nameserver takes it from everybody.
+**If the registrar shows the line to nobody,** the wallet hands it to each nameserver that it knows. It has the whole append, and a copy takes it from everybody. A wallet that knows only the registrar needs the address of a copy for this.
 
-**One gap stays.** As long as this append is the newest one, the registrar can end the log with a link that drops it (section 10), and keep the money. Everybody sees such a link, and the signed offer proves the debt. When the next append is final, nobody can drop the line any more.
+**One gap stays.** As long as this append is the newest one, the registrar can end the log with a link that drops it (section 10), and keep the money. Everybody sees such a link, and the signed offer proves the debt. When the next append has enough confirmations, the line is final, and nobody can drop it any more.
 
 **A link waits for the payer.** As long as an append with a payment has no block, its payer can end a link: with another transaction for the same coins, or with the append itself, if it gave way before. So the program makes no link until a block ends this. It does not wait if a thief has spent the log coin, or if a person says `--at-once`.
 
@@ -115,7 +117,7 @@ The wallet pays for a renewal only if its copy of the log is the newest one, if 
 
 ## 5. The name gets another owner
 
-Ben wants to have the bakery, and Anna agrees. The registrar has no part in this, and the log does not change: the name belongs to whoever holds its token.
+Ben wants to have the name `bakery`, and Anna agrees. The registrar has no part in this, and the log does not change: the name belongs to whoever holds its token.
 
 1. Anna's wallet writes a small file: the name, the output with the token, the price, where to pay and the last block.
 2. Ben's wallet finds the name in the log, checks the history of the token, and shows how long the term still runs. It builds one transaction that moves the token to Ben and the price to Anna, signs for the money, and writes it into a second file.
@@ -136,16 +138,18 @@ Carla knows the name `bakery` and wants to pay it.
 
 In the **light mode** Carla's program asks the DNS and checks DNSSEC. It trusts the owner of the domain.
 
-In the **full mode** it has the root ID in a local file and trusts neither the domain nor a nameserver nor the registrar. It gets the log from a nameserver or a mirror and runs six checks:
+In the **full mode** it has the root ID in a local file and trusts neither the domain nor the registrar. It gets the log from the registrar or from a copy. The DNS says where: one TXT record at `_rgb-names` below the domain holds the address. Then the program runs six checks:
 
 1. **Root.** The copy belongs to the root that the payer knows.
 2. **Label.** The name follows the rules for names.
 3. **Log.** RGB accepts the log, and block proofs show that its appends stand in the chain.
 4. **Held.** The log gives the name to a token, and its term runs.
 5. **Token.** The history of the token leads to an unspent output with enough confirmations.
-6. **Record.** The owner of this output signed the payment instructions, and they are valid now.
+6. **Record.** The owner of this output signed the invoice, and it is valid now.
 
-This needs no DNS. If Carla names a DNS server too, the program compares the invoice in the DNS with the signed one, and pays neither if they differ. Without a DNS server only Carla can say that the domain belongs to this root, because another registrar can have sold a `bakery` too. So the wallet keeps the domain beside the root ID.
+Nobody has to trust the address from the DNS, because a log with another root ID fails the first check. The root ID itself never comes from the DNS. The program also compares the invoice in the DNS with the signed one, and pays neither if they differ.
+
+A program that already has an address needs no DNS for all this. Without a DNS server only Carla can say that the domain belongs to this root, because another registrar can have sold a `bakery` too. So the wallet keeps the domain beside the root ID.
 
 A copy of the log can come from anybody. It can be too short, and then the program has to notice it. So it asks Bitcoin if the last log coin of the copy is still unspent when the answer depends on it. If a check cannot be made, the answer is "unknown" or "not proven", and nobody is paid.
 
@@ -162,15 +166,20 @@ A copy of the log can come from anybody. It can be too short, and then the progr
 | Stop for good | End a name with it. Every name goes on until its end |
 | Drop its newest append with a link, also one that holds the payment of a renewal. Everybody sees it | Drop an older one |
 
-If the registrar stops, no name gets a new term. Until its end each name still resolves, can be paid, and can be moved to another wallet. After its end a payer gets the answer "ended" or "not proven".
+If the registrar stops, no name gets a new term. Until its end each name still belongs to its owner. It can be paid and moved to another wallet as long as somebody shows a copy of the log. The DNS of the registrar's domain stays as it was, so there an old invoice can stand until it ends. After the end of the name a payer gets the answer "ended" or "not proven".
 
-## 8. Nameservers
+## 8. Who shows the log
 
-A nameserver keeps the logs, the histories of moved tokens and the signed records of the holders. It answers questions over HTTP and puts the payment instructions of each valid name into the DNS, signed with DNSSEC.
+The program of the registrar is a nameserver too. It keeps the logs, the histories of moved tokens and the signed records of the holders. It answers questions over HTTP and puts the invoice of each valid name into the DNS, signed with DNSSEC, together with its own address.
 
-- Everybody can run a nameserver, and everybody can send an append or a record to it. It takes only what its own Bitcoin Core node and the rules accept.
-- A nameserver that was away gets what it missed from a mirror.
-- A nameserver can be silent or leave something out. It can prove nothing false. So a wallet asks at least two nameservers before it pays a registrar.
+**Why the DNS alone is not enough.** The DNS holds the invoice and the address, and this is enough for a payer who trusts the domain. The proof does not fit into it: the log grows by about 1.25 kB with each sale, and one DNS answer holds at most 64 kB. A DNS server also checks nothing. So a program has to check what the owners send, and has to show the log.
+
+**One nameserver is enough.** The registrar sends no append before a nameserver shows it, and its own one counts. A nameserver can be silent or leave something out, but it can prove nothing false. If a line is missing, the last log coin of this copy is spent. A wallet asks its source of Bitcoin data for this coin before it pays, and pays nothing on an old log.
+
+**Everybody can run a copy,** with the program `rgb-names nameserver`. It helps on the day when the registrar is silent, refuses the record of an owner or has gone.
+
+- It gets the log and the records from the registrar or from another copy. Everybody can also send an append or a record to it. It takes only what its own Bitcoin Core node and the rules accept.
+- A wallet can use several nameservers. It reads the log from all of them, takes the one with the most appends in the chain, and sends its records to each one.
 - One nameserver serves one log under one domain. For the names of a second registrar it runs a second time.
 
 ## 9. The keys and the money of the registrar
@@ -181,7 +190,7 @@ There are three **daily keys** and three **offline keys**. An append needs two s
 - **One stolen daily key does nothing.** A thief needs two.
 - **The log coin pays the fees** of the appends. A person can name another payment to the log address, and the next append takes it in.
 - **The link coin holds at least as much as the log coin.** So a repair can always pay a higher fee than a thief who burns the log coin.
-- **A copy on a second disk.** The seed of a wallet does not bring back RGB units, and not the unsold names. So the registrar writes a copy of its folder to another disk before it sends a payment.
+- **A copy on a second disk.** The seed of a wallet does not bring back RGB units, and not the unsold names. So the registrar keeps a copy of its wallet, its offers and the state of its sales on another disk, and brings it up to date before it sends a payment. The settings, the keys, the seed and the password of this copy are not in it.
 
 ## 10. Bad days
 
@@ -189,7 +198,7 @@ There are three **daily keys** and three **offline keys**. An append needs two s
 | --- | --- | --- |
 | One signer is off | No new line, all names work | Goes on with the same append when the signer is back |
 | Two daily keys are lost | No new line, all names work | Two offline keys link to a next log with new daily keys |
-| Two daily keys are stolen | The thief can write lines for free names, name a false offer key, or spend the log coin on something else. With two unreadable appends in a row the log has ended for good, and paid terms still last until their end | The program raises an alarm and writes nothing more. The offline keys link to a next log, before the second unreadable append has a block |
+| Two daily keys are stolen | The thief can write lines for names that nobody has, name a false offer key, or spend the log coin on something else. With two unreadable appends in a row the log has ended for good, and paid terms still last until their end | The program raises an alarm and writes nothing more. The offline keys link to a next log, before the second unreadable append has a block |
 | An append that nobody can read | The list stops before it | The link drops it. The registrar writes the lost line again in the next log |
 | The offer key is stolen | False offers. No name changes | A key line names a new key. Wallets that read it refuse the old one |
 | Two offline keys are stolen | The thief can end the log with a link to a log of its own | Nothing helps here. Names whose line is final keep their token and their end |
@@ -212,14 +221,14 @@ A root fixes these values for ever: the rule set, the smallest number of confirm
 2. Print both addresses with `rgb-names-registrar addresses` and compare them on a second computer.
 3. Send one payment with two outputs: one to the log address, one to the link address with at least as much.
 4. Wait for 6 confirmations and run `rgb-names-registrar new-log`. It prints the root ID. The same input gives the same ID on every computer.
-5. Copy the file of the log to two nameservers, and publish the root ID in several places. Payers in the full mode need nothing else.
+5. Start the program of the registrar, which shows the log. Publish the root ID together with the domain in several places. Payers in the full mode need nothing else. Better is also a copy of the log that somebody else runs.
 6. Prepare the next log in the same way, with new daily keys and `--after` with the ID of the present log, and keep it ready. A repair cannot wait for it. It fits only behind this log, so prepare another one after each link.
 
 ## 13. Limits
 
 - The software runs on Bitcoin regtest only. It has no external audit.
 - The payer of a renewal can spend a coin of it elsewhere until its append has a block. Then the appends behind it leave the network too, and the registrar writes their lines again. The payer can also send own transactions behind its append, and pays a fee for each. If they fill the places that a Bitcoin node gives to such a chain, the next line waits for the next block. No other payment is lost by this.
-- The registrar can drop the line of a renewal with a link until the next append is final. A sale and a renewal with `--pay-first` are paid before the line stands in the log.
+- The registrar can drop the line of a renewal with a link until this line is final. A sale and a renewal with `--pay-first` are paid before the line stands in the log.
 - A name that has moved once, also in an exchange, comes back only with a backup file and not with the seed alone.
 - An Electrum server that the user trusts can hide a spent coin or the newest blocks. An own node cannot be fooled in this way.
 - The registrar writes one line in each append. Readers accept many.

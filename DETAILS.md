@@ -2,7 +2,7 @@
 
 Reference material for [RGB Name Service](README.md): the rules for sales and renewals, the checks that make a name valid, the rules for wallets, the full tables and lists, the comparisons with normal DNS, ENS, Spaces, BRC-20 and Runes, the root for free names, open decisions, prior art and sources.
 
-The exact rules stand in [`spec/registrar-v1/RULES.md`](spec/registrar-v1/RULES.md) and [`spec/free-v1/RULES.md`](spec/free-v1/RULES.md). [`docs/REGISTRAR-LOG.md`](docs/REGISTRAR-LOG.md) describes the work of the registrar, its keys and the bad days. The words come from DNS: a registrar sells names, and a nameserver answers for them. The section Comparison with normal DNS explains each role.
+The exact rules stand in [`spec/registrar-v1/RULES.md`](spec/registrar-v1/RULES.md) and [`spec/free-v1/RULES.md`](spec/free-v1/RULES.md). [`docs/REGISTRAR-LOG.md`](docs/REGISTRAR-LOG.md) describes the work of the registrar, its keys and the bad days. The words come from DNS: a registrar sells names, and a nameserver answers for them. Here one program of the registrar does both, and everybody can run one more nameserver as a copy. The section Comparison with normal DNS explains each role.
 
 ## Sales, renewals and expiry
 
@@ -20,7 +20,7 @@ The log is an RGB contract, and its genesis is the root. Its lines stand in a fi
 - **Maximum term.** No line moves the end beyond its height plus the maximum term.
 - **Settings and key.** The registrar can change the maximum term and the grace period inside the limits of the root, and its offer key, each with a line in the log. A name that is sold already keeps its end and its grace period.
 - **Link.** A second right, on the link coin, names a next log if one cannot go on. A link keeps every append or drops the newest one, never an older one. The next log has the same rules, and the root ID stays.
-- **Confirmation depth.** Each reader chooses how many confirmations it wants, but never fewer than the smallest depth of the root. The programs take 6 unless told otherwise. No effect of a line depends on this number: a reader with a larger one only sees the line later.
+- **Confirmation depth.** Each reader chooses how many confirmations it wants, but never fewer than the smallest depth of the root. The programs take 6 unless told otherwise, and on regtest the smallest depth of the root. No effect of a line depends on this number: a reader with a larger one only sees the line later.
 - **Working and final.** A line works when its append has the confirmation depth. It is final when the next append has it too, because a link can no longer drop it.
 - **Zone.** A line can name another log for the names below a name. It changes no answer about the names of this log, and no program writes it.
 - **No effect.** A line that breaks these rules has no effect, ever, and blocks nothing.
@@ -36,7 +36,7 @@ RGB validation alone does not make a name valid: it shows that nobody changed or
 5. **Token.** The verifier computes the genesis of the name token from the root, the label and the three values of the sale, and accepts no other contract. For a token that never moved, the holder is the first coin of the sale. Else RGB validation accepts the consignment of the token, every Bitcoin transaction in it is confirmed to the confirmation depth, and the consignment reveals the UTXO that holds the token. That UTXO is unspent.
 6. **Record.** A record is a fixed text: a type tag, the root contract ID, the label, a sequence number, an expiry and the URI. It names the UTXO that holds the token and carries a [BIP 322](https://github.com/bitcoin/bips/blob/master/bip-0322.mediawiki) signature for the script of that UTXO; or it names a delegation and carries the signature of the record key of that delegation. A delegation is a fixed text with its own type tag: the root contract ID, the label, the UTXO that holds the token, the record key, a sequence number and an expiry, with a BIP 322 signature for the script of that UTXO. Of the delegations and of the records that count, only the one with the highest sequence number is in force, and only before its expiry.
 
-The log, the consignment of a moved token and the record are the proof of a name. Any nameserver or mirror hands them to a verifying wallet.
+The log, the consignment of a moved token and the record are the proof of a name. The registrar hands them to a verifying wallet, and so does each copy that somebody runs. The DNS says where.
 
 A copy of the log can come from anybody. It cannot add a false line, because RGB validation and the block proofs show each one. But it can be too short: an old copy does not show that a link dropped the newest append, or that a name has a later sale. So a verifier asks Bitcoin if the last log coin of its copy is still unspent, when the answer depends on it. An own node answers this question. An Electrum server answers it on trust only. If a check cannot be made, the answer is "unknown" or "not proven", and the name does not resolve.
 
@@ -59,15 +59,16 @@ The values that an implementation needs.
 
 | Item | Value |
 | --- | --- |
-| Name | `label@domain`; the label uses `a-z`, `0-9` and `-`, at most 63 bytes, and cannot start with `xn--`. The label belongs to a root, and the domain belongs to the party that runs the nameserver |
+| Name | `label@domain`; the label uses `a-z`, `0-9` and `-`, at most 63 bytes, and cannot start with `xn--`. The label belongs to a root, and the domain to the party whose nameserver writes into its DNS, most of the time the registrar |
 | Root | The genesis of the first log. Its contract ID is the root ID |
 | Log | An RGB contract of the schema `AuditLog` with the format `rgb-names/1`. It has two rights, append and link, and three operations: append, link and move. RGB validation runs with rgb-consensus 0.11.2-rc.3 |
 | Log coin | A Taproot output that takes 2 of 3 daily keys or 2 of 3 offline keys ([BIP 341](https://github.com/bitcoin/bips/blob/master/bip-0341.mediawiki)). The link coin takes 2 of 3 offline keys |
 | Append | About 214 vB with one line. The log coin pays the fee. In the file of the log a sale takes about 1.25 kB, with its signatures and its block proof |
 | Payment | On-chain, in an RGB asset or in bitcoin. The wallet hands the signed transaction to the registrar, and no RGB proxy takes part. In an exchange it is the transaction that also moves the name token: about 400 vB for an asset and 340 vB for bitcoin. In a renewal it is the transaction that also writes the line: about 460 vB for an asset and 360 vB for bitcoin |
-| Nameserver | Serves the names of one root under one DNS domain. Any party can run a nameserver for the same root under another domain and build the same directory from the same proofs |
+| Nameserver | Serves the names of one root under one DNS domain. The program of the registrar is one, and one is enough. Any party can run another one for the same root, also under another domain, and build the same directory from the same proofs |
 | Term | Counted in blocks. Recommended for a real root: a smallest confirmation depth of 1 block, a maximum term of 262,800 blocks (about five years) with limits of one and ten years, and a grace period of 4,032 blocks (about 28 days) with limits of 14 and 90 days |
 | DNS record | TXT at `label.user._bitcoin-payment.domain`, DNSSEC-signed, exactly one `bitcoin:` URI, TTL that ends before the invoice expires ([BIP 353](https://github.com/bitcoin/bips/blob/master/bip-0353.mediawiki)) |
+| Address of the log | The only TXT record at `_rgb-names.domain`, DNSSEC-signed. It holds the address of a nameserver and nothing else, never the root ID |
 | Record | `bitcoin:?rgb=<percent-encoded RGB invoice>`. The record adds the root, the label, a sequence number and an expiry, and the owner or a delegated record key signs all of it off-chain, so the record rotates without a Bitcoin transaction. [BIP 321](https://github.com/bitcoin/bips/blob/master/bip-0321.mediawiki) parameters such as `lno` and `sp` can sit beside `rgb` |
 | Default invoice | [rgb-lib](https://github.com/RGB-Tools/rgb-lib) `witness_receive` with a `quota` above 1: one address, one proxy, an expiry, an Ed25519 key for encrypted delivery; asset and amount can stay open |
 | Invoice limits | Expiry at most 10 years in rgb-lib; 30 days and 100 transfers on an [RGB proxy](https://github.com/RGB-Tools/rgb-proxy-server) with default settings |
@@ -85,22 +86,22 @@ Ownership rests on two assumptions: Bitcoin keeps confirmed transactions in thei
 
 | Party | Trusted for | Cannot do |
 | --- | --- | --- |
-| Registrar | Whoever chooses to pay first trusts it with one payment until the line stands in the log or the refund arrives. The signed offer proves what it promised. An exchange needs no trust. The payer of a renewal trusts it not to drop the newest append with a link until the next one is final. It can refuse, set any price and stop for good | Move, shorten or take a name whose line is final, take the money of an exchange without giving the name, take the money of a renewal without its line in the same transaction, or change the rules, the limits or the smallest confirmation depth |
-| Daily keys, 2 of 3 | Writing true lines. A thief with two of them can sell free names, name a false offer key and, with two unreadable appends in a row, end the log for ever | End a paid term, or write in secret: every append is a public transaction |
+| Registrar | Whoever chooses to pay first trusts it with one payment until the line stands in the log or the refund arrives. The signed offer proves what it promised. An exchange needs no trust. The payer of a renewal trusts it not to drop the newest append with a link until the next one has its confirmations. It can refuse, set any price and stop for good | Move, shorten or take a name whose line is final, take the money of an exchange without giving the name, take the money of a renewal without its line in the same transaction, or change the rules, the limits or the smallest confirmation depth |
+| Daily keys, 2 of 3 | Writing true lines. A thief with two of them can sell names that nobody has, name a false offer key and, with two unreadable appends in a row, end the log for ever | End a paid term, or write in secret: every append is a public transaction |
 | Offline keys, 2 of 3 | A repair with a link. A thief with two of them can end the log or link to a log of its own | Drop more than the newest append |
 | Name owner | Keeps the key of the token's UTXO and the token's RGB data, signs the record or a delegation, and pays for the next term in time | Recover a moved name from keys alone, or any name after a spend outside RGB |
 | Record key holder | Sets where payments go, if the owner signed a delegation to its key | Transfer the name. Its delegation ends with its expiry or when the token moves, and a later delegation ends it for every verifier that holds the later one |
 | Source of Bitcoin data | An Electrum server is trusted to show the newest blocks, and whether an output is unspent: it can hide a spend, and so make an old copy of the log look new. An own node removes that trust | Invent a line of the log or a confirmation, for a verifier that checks block headers and Merkle proofs |
-| Nameserver and its DNS zone | A wallet that only reads BIP 353 trusts the zone and the DNSSEC chain from the DNS root for the whole answer, and so trusts a new holder of a lapsed domain. The zone can withhold a record, or serve an older one until that record expires | Forge a proof: a verifying wallet detects a wrong record |
+| Nameserver and its DNS zone, most of the time those of the registrar | A wallet that only reads BIP 353 trusts the zone and the DNSSEC chain from the DNS root for the whole answer, and so trusts a new holder of a lapsed domain. The zone and the nameserver can withhold a record or the log, or serve an older record until it expires. If no copy shows the log, a verifying wallet pays nobody | Forge a proof: a verifying wallet detects a wrong record, a wrong address of the log, and a log without its newest lines |
 | RGB proxy in the invoice | Availability and the transfer quota | Read an encrypted consignment or redirect a payment |
 
-A verifying wallet needs the root ID from a source other than DNS, the log and the proof of the name from any nameserver or mirror, and a source of Bitcoin data. Most payers will read BIP 353 only, and their security is the DNS zone.
+A verifying wallet needs the root ID from a source other than DNS, the log and the proof of the name from the registrar or from any copy, and a source of Bitcoin data. Most payers will read BIP 353 only, and their security is the DNS zone.
 
 ## Wallet rules
 
 A wallet that follows these rules avoids the losses that the protocol does not prevent.
 
-- **Newest log first.** Before each payment to a registrar the wallet reads the log from two nameservers and asks if its last log coin is unspent. An old log could show an offer key that a thief has replaced.
+- **Newest log first.** Before each payment to a registrar the wallet reads the log from a nameserver and asks its source of Bitcoin data if the last log coin is unspent. An old log could show an offer key that a thief has replaced. The own copy of the wallet is not enough. One nameserver is, also the one of the registrar. A wallet that trusts an Electrum server depends on this server for the answer.
 - **Compare the offer.** The wallet pays only if the offer has the signature of the newest offer key and the name, the token, the end and the refund address of its own order, for no more than the price that the user saw. In an exchange the registrar names the token, and there is no refund address.
 - **Exchange behind a final line.** The wallet signs an exchange only when the line of the sale is final at its own depth, and only for a transaction that spends the output of the token that the log names. It pays only while at least half of the term is left.
 - **Take an unsigned payment back.** A payment with the signature of the buyer stays good as long as its coins are unspent, so the other side could sign it when the term is nearly over. If the signature of the registrar or of the seller has not come by the last block, the wallet spends one coin of the payment itself, with a higher fee than the exchange. Each exchange has a coin for this that no other payment uses. The wallet accepts a yes only with a transaction whose signatures are all good.
@@ -116,7 +117,8 @@ A wallet that follows these rules avoids the losses that the protocol does not p
 The limits of the design, grouped by subject.
 
 - **The registrar can refuse, and it can stop.** Then nobody renews a name, and each name ends with its paid term. A new root is a new set of names.
-- **The newest line can still be dropped.** A renewal and its payment stand in one transaction. But until the next append is final, the registrar can end its log with a link that drops this line, and keep the money. Everybody sees the link, and the signed offer proves the debt. Whoever chooses to pay first trusts the registrar from the payment on. A proof does not bring the money back, and a promise to renew forces nobody.
+- **Somebody has to show the log.** Most of the time this is only the registrar. If it stops and nobody has a copy, nobody can check a name any more, although the name still belongs to its owner. The DNS then keeps the last invoice until it ends, for payers who trust the domain.
+- **The newest line can still be dropped.** A renewal and its payment stand in one transaction. But until the next append has its confirmations, the registrar can end its log with a link that drops this line, and keep the money. Everybody sees the link, and the signed offer proves the debt. Whoever chooses to pay first trusts the registrar from the payment on. A proof does not bring the money back, and a promise to renew forces nobody.
 - **An unpaid order costs the registrar a fee.** In an exchange the line stands in the log before the buyer pays. So the registrar limits the open orders and their term, and sells an unpaid name to the next buyer.
 - **A low fee holds up an exchange or a renewal.** Both sides have signed the transaction, so the programs cannot raise its fee afterwards. The next append can pay for a renewal in front of it.
 - **A buyer has to come back.** Only a running wallet can take an unsigned payment back. If it is off for a long time, the other side can still sign, and the buyer then gets a name with less of its term.
@@ -140,17 +142,17 @@ This design uses the words of DNS where the roles are close. The table names eac
 | Registrar | Sets prices, takes payments, sells and renews names, and writes each sale into the log | A domain registrar, the company that sells a domain and renews it each year | A domain registrar can suspend a domain. Here the registrar can refuse a sale or a renewal, but it cannot take back or shorten a name whose line is final. If it stops, each name lasts until its end |
 | Public log | Holds every sale and every renewal, in order | The registry of a top-level domain: the official list, kept by one organization | The log is an RGB contract: a file that everyone can copy, whose order Bitcoin fixes. Only the registrar adds lines, nobody changes an old one, and everyone can check all of it |
 | Root | The contract ID of the first log, where every check begins | The root zone and its key, where every lookup begins | A payer keeps the ID in a file of its own. There can be many roots, and no central body gives them out |
-| Nameserver | Keeps the log and the records, checks them, and answers with the payment instructions of a name | An authoritative nameserver, which answers with the records of a domain | Anyone can run one for the same names. It gives proofs, so a wallet with the full check notices a false answer |
-| Mirror | Copies a nameserver, and gives the same answers and proofs | A secondary nameserver | A wallet does not have to trust it either |
+| Nameserver | Keeps the log and the records, checks them, and answers with the invoice of a name. It is a part of the program of the registrar | An authoritative nameserver, which answers with the records of a domain | It gives proofs, so a wallet with the full check notices a false answer |
+| Copy | One more nameserver that anyone can run, with the same answers and proofs | A secondary nameserver | Nobody needs it as long as the registrar answers, and a wallet does not have to trust it either |
 | Owner | Holds the name as a token on a Bitcoin output of its own | The registrant, who holds a domain through an account at the registrar | The owner moves or sells the name without the registrar. If the key is lost, no support desk can help |
 | Owner's wallet | Signs the record of the name | The DNS editor on the web page of the registrar or of the DNS host | The record carries the signature of the owner, and neither the registrar nor a nameserver can change it |
 | Payer's wallet | Looks up the name, checks it and pays | The resolver, and the browser that asks it | In the light mode it trusts DNSSEC, as in normal DNS. In the full mode it checks the log, the token and the signature of the owner, and needs no DNS |
 | Record | A `bitcoin:` URI with an invoice, in a TXT record | An A, CNAME or MX record | It says where money goes, not where a server is. It ends with its invoice, so the wallet renews it |
 | Term and grace period | Counted in blocks; the rules fix what happens after the end | The registration period, and the days after it in which only the old owner can renew | Every wallet computes the same end from the log. Nobody can end a name earlier once its line is final |
 
-**Two registrars.** In `alice@names.example` the registrar of this design sells `alice`. The domain `names.example` comes from an ordinary domain registrar and belongs to the party that runs the nameserver. If this domain lapses, the owner of `alice` keeps the name in the log, and another nameserver can serve it under another domain.
+**Two registrars.** In `alice@names.example` the registrar of this design sells `alice`. The domain `names.example` comes from an ordinary domain registrar, and the registrar of this design owns it. If this domain lapses, the owner of `alice` keeps the name in the log, and a nameserver can serve it under another domain.
 
-**What a nameserver consists of.** The program of this repository keeps the log and the records and answers over HTTP. It hands the records of valid names to a DNS server, which signs them with DNSSEC and answers DNS queries.
+**What a nameserver consists of.** The program of the registrar keeps the log and the records and answers over HTTP. It hands the records of valid names and its own address to a DNS server, which signs them with DNSSEC and answers DNS queries. The DNS server alone is not enough: it checks nothing, and the log does not fit into the DNS.
 
 ## Comparison with ENS
 
@@ -159,7 +161,7 @@ ENS, live since 2017 with [about 905,000 `.eth` names](https://ens.domains/blog/
 | Aspect | ENS | RGB Name Service |
 | --- | --- | --- |
 | State | Contracts on Ethereum Mainnet; every name, owner and record is public | One public log with every name and its end, in a file that everyone can copy; owners hold the tokens |
-| Root of trust | The [ENS DAO owns the root](https://docs.ens.domains/faq); in ENSv2 it holds every role over `.eth` until a [follow-up vote](https://discuss.ens.domains/t/executable-activate-ensv2/22483) | For ownership, the genesis of the log and Bitcoin; for a new term, the registrar; for a wallet that only reads BIP 353, the DNS zone of the nameserver |
+| Root of trust | The [ENS DAO owns the root](https://docs.ens.domains/faq); in ENSv2 it holds every role over `.eth` until a [follow-up vote](https://discuss.ens.domains/t/executable-activate-ensv2/22483) | For ownership, the genesis of the log and Bitcoin; for a new term, the registrar; for a wallet that only reads BIP 353, the DNS zone of the registrar |
 | Uniqueness | Ethereum consensus runs the registry | The first sale of a free name in one log, which nameservers and wallets check |
 | Registration | Permissionless: [commit, wait at least 60 seconds, register within about 24 hours](https://docs.ens.domains/ensv2/eth-registrar) | From a registrar, which can refuse: order, signed offer, a line in the log, then one transaction for the name and the money |
 | Renewal | Any account renews any name | Anyone pays the registrar for the renewal of any name; the registrar can refuse, and an offer can promise the next one |
@@ -167,7 +169,7 @@ ENS, live since 2017 with [about 905,000 `.eth` names](https://ens.domains/blog/
 | Expiry | 28 days of grace in which the name stops resolving, then a 21-day premium that falls to $0 | A grace period in which the name stops resolving, then the name is free and the registrar can sell it |
 | Records | Addresses for many chains ([Bitcoin is coin type 0](https://docs.ens.domains/ensip/9)), text, content hash, reverse names | One `bitcoin:` URI with an RGB invoice, optionally a BOLT 12 offer or a silent payment address |
 | Resolution | [One call to the Universal Resolver](https://docs.ens.domains/resolution) through an Ethereum Mainnet RPC endpoint; [off-chain names](https://docs.ens.domains/resolvers/ccip-read) add an HTTPS gateway | DNS lookup validated with DNSSEC; optional check of the log and of the RGB proof |
-| Name form | `alice.eth`, the same everywhere | `alice@domain`; the domain belongs to the party that runs the nameserver |
+| Name form | `alice.eth`, the same everywhere | `alice@domain`; the domain belongs to the registrar |
 | Privacy | Names, owners, records and history are public | Names, first coins and ends are public; records stay off-chain until published; the proof of a moved name shows its UTXO |
 
 ## Comparison with Spaces

@@ -2,9 +2,16 @@
 
 ## What this is
 
-A name such as `bakery@names.example` stands for an invoice. An invoice says where money goes, here an RGB asset on Bitcoin. A registrar sells such names for a time and writes each sale into a public log, which is a list that everybody can check. A nameserver shows this log and puts the invoice of each name into the DNS, the address book of the internet. Whoever pays a name needs only the name: the program finds the invoice, checks who holds the name, and pays. [`HOW-IT-WORKS.md`](HOW-IT-WORKS.md) shows each step as a diagram.
+A name such as `bakery@names.example` stands for an invoice. An invoice says where money goes, here an RGB asset on Bitcoin. A registrar sells such names for a time and writes each sale into a public log, which is a list that everybody can check. The registrar also shows this log to everybody and puts the invoice of each name into the DNS, the address book of the internet. Whoever pays types only the name, and the program finds the invoice. A program that also knows the ID of the log and has a Bitcoin node checks who holds the name before it pays. [`HOW-IT-WORKS.md`](HOW-IT-WORKS.md) shows each step as a diagram.
 
 There are also free names. A free name is a public key, a long word that nobody can remember. It costs nothing, needs no registrar and never ends.
+
+At the start of this guide nobody owns a name. These people come in it:
+
+- **Anna** has a bakery and buys the name `bakery`.
+- **Ben** buys the name `flowers`, and later the name `bakery` from Anna.
+- **Carla** pays the bakery.
+- **Dana** has nothing to do with the registrar, and keeps a copy of the log.
 
 **This software runs on Bitcoin regtest only.** Regtest is a test chain on your own computer, and its coins have no value. The software has no external audit. Do not use it with real money.
 
@@ -15,16 +22,16 @@ There are also free names. A free name is a public key, a long word that nobody 
 
 The demo starts everything else: two Bitcoin nodes, an Electrum server, which shows a wallet its coins, an RGB proxy, which is a mailbox between two wallets, and a DNS server.
 
-There are two programs. `rgb-names` is for people with names, for payers and for nameservers. `rgb-names-registrar` is for the registrar. The words come from DNS, and [`DETAILS.md`](../DETAILS.md) compares each role with its role in normal DNS. Each command explains its arguments with `--help`.
+There are two programs. `rgb-names-registrar` is for the registrar. `rgb-names` is for people with names, for payers, and for everybody who wants to keep a copy of a log. The words come from DNS, and [`DETAILS.md`](../DETAILS.md) compares each role with its role in normal DNS. Each command explains its arguments with `--help`.
 
 ### Your own Bitcoin node
 
 A program can only check something if it has a Bitcoin node that you trust. The demo has two Bitcoin Core nodes of the version in `tests/compose.yaml`, with an index of all transactions (`-txindex`).
 
-- A nameserver needs no index, and its node may delete old blocks (`-prune`).
-- The full check of a payer needs no index either.
-- A wallet with `--core` needs a node with `-txindex`, because it looks up single transactions.
-- Give the shop and the signers a node with `-txindex` too, as in the demo.
+- Give the shop and the signers a node with an index.
+- A wallet with `--core` needs one too, because it looks up single transactions.
+- The full check of a payer needs no index.
+- A copy of a log needs no index either, and its node may delete old blocks (`-prune`).
 
 ### Run the demo
 
@@ -52,19 +59,20 @@ The commands use these names:
 | `$ELECTRUM` | The Electrum server as `host:port` |
 | `$RGB_PROXY` | The RGB proxy |
 | `$SIGNER_1`, `$SIGNER_2`, `$REGISTRAR` | The addresses of the programs of the registrar, each as `host:port` |
-| `$NAMESERVER_1`, `$NAMESERVER_2` | The addresses of the two nameservers |
+| `$COPY` | The address of a copy of the log, which Dana keeps |
 | `$DNS`, `$DNS_ROOT` | The DNS server that a payer asks, and the key of its root |
 | `$DNS_ZONE` | The DNS server that holds the domain `names.example` |
 | `$ASSET`, `$ASSET_HEX` | The ID of the test dollar, once as wallets show it and once as 64 digits |
 
 - `miner` is a wallet of the Bitcoin node in the demo. It has the test coins.
 - `regtest` is a helper of the demo. It gives away test dollars.
-- `login` is a file with the user and the password of the Bitcoin nodes as `user:password`. All programs read secrets from files and refuse a secret file that other users can read. The demo makes each new file private with `umask 077`.
+- `login` is a file with the user and the password of the Bitcoin nodes as `user:password`.
+- The programs read secrets from files, and only you should be able to read these files (mode 0600). A program refuses a secret key, the 12 words or a password in a file that other users can read. Look after `login` and `zone.key` yourself, because not every program checks them. The demo makes each new file private with `umask 077`.
 - `--fee-rate 2` pays 2 satoshis for each virtual byte of a transaction. A satoshi is the smallest unit of bitcoin. Without it the program asks the servers for an estimate, and a test chain has none.
 
 ## Run a registrar
 
-The registrar runs three programs all the time: two signers and the shop. They need a Bitcoin node and an Electrum server of the registrar. Better are two Bitcoin nodes, one for each signer. Then one wrong node cannot fool both.
+The registrar runs three programs all the time: two signers and the shop. The shop sells the names, and it also shows the log and the names to everybody. The programs need a Bitcoin node and an Electrum server of the registrar. Better are two Bitcoin nodes, one for each signer. Then one wrong node cannot fool both.
 
 ### The keys, and the computer of each one
 
@@ -124,7 +132,7 @@ mine() { bitcoin-cli -rpcwallet=miner -generate "$1" >/dev/null && bitcoin-cli g
 mine 2
 ```
 
-The next command writes the first log into a file. The file is public: give it to your nameservers.
+The next command writes the first log into a file. The file is public, and later the shop shows everybody the log.
 
 ```sh
 rgb-names-registrar new-log --network regtest --rules "$RULES" --payment "$PAYMENT" --node "$NODE" \
@@ -189,10 +197,10 @@ mv words/seed registrar/seed
 rm -r words
 ```
 
-Then write the terms, the prices and all other settings. [The settings of the shop](#the-settings-of-the-shop) explains every line. The folder `copy` belongs on another disk, because it brings the shop back if this computer is lost.
+Then write the terms, the prices and all other settings. [The settings of the shop](#the-settings-of-the-shop) explains every line. The folder `copy` belongs on another disk, because it helps to bring the shop back if this computer is lost. It holds none of the files that you make here. So keep the 12 words in `seed` and the password in `password` in another place too.
 
 ```sh
-cp login test-dollar.rgb registrar
+cp login zone.key test-dollar.rgb registrar
 mkdir registrar/wallet copy
 openssl rand -hex 16 >registrar/password
 echo "We sell a name to the first one who orders it. A wrong payment goes back." >registrar/terms.txt
@@ -203,7 +211,6 @@ cat >registrar/settings.json <<END
     "root": "$ROOT_ID",
     "node": { "url": "$NODE", "loginFile": "login" },
     "signers": ["http://$SIGNER_1", "http://$SIGNER_2"],
-    "nameservers": ["http://$NAMESERVER_1", "http://$NAMESERVER_2"],
     "feeRate": 2,
     "copy": "../copy"
   },
@@ -224,12 +231,25 @@ cat >registrar/settings.json <<END
     "promiseRenewals": true,
     "wallet": { "folder": "wallet", "seedFile": "seed", "electrum": "$ELECTRUM" },
     "copyPasswordFile": "password"
+  },
+  "names": {
+    "url": "http://$REGISTRAR",
+    "domain": "names.example",
+    "dns": { "server": "$DNS_ZONE", "keyFile": "zone.key" },
+    "lists": true,
+    "pollSeconds": 1
   }
 }
 END
 ```
 
-Two lines are a choice of the shop:
+The part `names` makes the shop a nameserver too:
+
+- It shows the log and the names to everybody, at the address where it sells them.
+- It takes the signed invoices of the owners, checks each one, and writes the good ones into the [DNS](#the-dns-server) of its `domain`.
+- With `lists` it also shows the list of all names, so that everybody can [keep a copy](#keep-a-copy-of-the-log).
+
+Two lines of the part `sales` are a choice of the shop:
 
 - `exchange` lets a buyer pay in the same transaction that hands over the name. For such an order the shop writes the name into the log before the money comes, and this costs the shop a fee. So the line also limits the open orders and their time. Without it every buyer pays first.
 - `promiseRenewals` puts a promise into each offer: the next renewal for the same time costs no more than this one.
@@ -254,67 +274,11 @@ rgb-names-registrar allow --folder signer-2 settings --term 55 --grace 8 --terms
 rgb-names-registrar line --folder registrar settings --term 55 --grace 8 --terms registrar/terms.txt
 ```
 
-The shop writes the line after the next block, as soon as two nameservers run. At its start the shop warns you if the log does not hold the terms of its file.
-
-For the internet put a web server with a certificate in front of the shop, because it speaks HTTP without encryption and listens only on its own computer.
-
-## Run a nameserver
-
-A nameserver keeps the log and the invoices of the names, and shows them to everybody. The shop writes nothing before two nameservers have the new line, so no sale can stay hidden. Better are three nameservers, so that one can be silent. At least one should belong to somebody else.
-
-This nameserver also writes the invoices into the DNS of its domain:
-
-```sh
-mkdir nameserver-1 && cp login zone.key log.rgb nameserver-1
-cat >nameserver-1/nameserver.json <<END
-{
-  "network": "regtest",
-  "domain": "names.example",
-  "url": "http://$NAMESERVER_1",
-  "listen": "$NAMESERVER_1",
-  "database": "store",
-  "logRoot": { "id": "$ROOT_ID", "file": "log.rgb" },
-  "source": { "core": { "url": "$NODE", "loginFile": "login" } },
-  "dns": { "server": "$DNS_ZONE", "keyFile": "zone.key" },
-  "pollSeconds": 1
-}
-END
-rgb-names nameserver check --config nameserver-1/nameserver.json
-```
-
-The second one has no domain:
-
-```sh
-mkdir nameserver-2 && cp login log.rgb nameserver-2
-cat >nameserver-2/nameserver.json <<END
-{
-  "network": "regtest",
-  "url": "http://$NAMESERVER_2",
-  "listen": "$NAMESERVER_2",
-  "database": "store",
-  "logRoot": { "id": "$ROOT_ID", "file": "log.rgb" },
-  "source": { "core": { "url": "$NODE_2", "loginFile": "login" } },
-  "pollSeconds": 1
-}
-END
-rgb-names nameserver check --config nameserver-2/nameserver.json
-```
-
-`rgb-names nameserver check` reads the settings with all their files and changes nothing. [The settings of a nameserver](#the-settings-of-a-nameserver) explains every line.
-
-```sh
-rgb-names nameserver run --config nameserver-1/nameserver.json >nameserver-1/output 2>&1 &
-```
-
-```sh
-rgb-names nameserver run --config nameserver-2/nameserver.json >nameserver-2/output 2>&1 &
-```
+The shop writes the line after the next block. Before it sends a line to Bitcoin, it shows the line to everybody, so no sale can stay hidden. At its start the shop warns you if the log does not hold the terms of its file.
 
 ```sh
 mine 1
 ```
-
-Now the shop can write its first line, the one with the terms:
 
 ```sh
 cat registrar/output
@@ -322,37 +286,31 @@ cat registrar/output
 
 ### The DNS server
 
-The first nameserver needs the DNS server that holds the domain, for example Knot DNS. The demo uses `tests/knot/knot.conf`. This server has to do three things:
+The shop needs the DNS server that holds the domain, for example Knot DNS. The demo uses `tests/knot/knot.conf`. This server has to do three things:
 
 - It signs the domain with DNSSEC, which protects DNS answers with signatures. The domain above it must know the key.
-- The key in `zone.key` may change the TXT records below `user._bitcoin-payment` of the domain.
-- The same key may read the complete domain with a zone transfer over TCP. The nameserver uses it to compare.
+- The key in `zone.key` may change the TXT records below `user._bitcoin-payment` of the domain, and the one at `_rgb-names`. The first ones are the invoices of the names. The other one holds the address in `url`, so that a payer finds the log.
+- The same key may read the complete domain with a zone transfer over TCP. The shop uses it to compare.
 
 ### The web server in front
 
-A nameserver speaks HTTP without encryption. For the internet put a web server with a certificate in front of it. Wallets refuse an address without `https://`, but for their own computer.
+The shop speaks HTTP without encryption, and listens only on its own computer. For the internet put a web server with a certificate in front of it, and write the address of this web server into `url`. Wallets refuse an address without `https://`, but for their own computer.
 
-All questions then come from the web server. So it must write the address of each client into a header, and the setting `clientHeader` names this header, for example `x-forwarded-for`. Let nobody reach the port of the nameserver past the web server. The same is true for the shop.
+The web server passes on every question, also the one for `/.well-known/rgb-names.json`, which a wallet asks before it sends its first invoice.
 
-A payer who knows no nameserver looks for one at `https://<domain>/.well-known/rgb-names.json`. So the web server of the domain must pass this address on to the nameserver.
+All questions then come from the web server. So it must write the address of each client into a header, and the setting `clientHeader` of the part `sales` names this header, for example `x-forwarded-for`. Let nobody reach the port of the shop past the web server.
 
-### A mirror
-
-A mirror is a nameserver that copies another one. The other one must have `"lists": true`. The mirror has the same settings as the second nameserver above, and this line:
-
-```json
-"mirrorOf": { "url": "https://nameserver.example" }
-```
+If a part of the shop fails, the whole program ends with an error. So let the computer start it again when it ends. It loses nothing and goes on where it stopped.
 
 ## Buy a name
 
-Each person has a wallet, which is a folder. It knows the root, the shop, its domain and two nameservers. With your own wallet you run this command once and write your folder in the place of `"$person"`.
+Each person has a wallet, which is a folder. It knows the root, the address and the domain of the registrar. With your own wallet you run this command once and write your folder in the place of `"$person"`.
 
 ```sh
 for person in anna ben carla; do
   rgb-names wallet create --wallet "$person" --network regtest --root-id "$ROOT_ID" --electrum "$ELECTRUM" \
-    --core "$NODE" --core-login login --registrar "http://$REGISTRAR" --rgb-proxy "$RGB_PROXY" \
-    --nameserver "http://$NAMESERVER_1" --nameserver "http://$NAMESERVER_2" --domain names.example
+    --core "$NODE" --core-login login --registrar "http://$REGISTRAR" --domain names.example \
+    --rgb-proxy "$RGB_PROXY"
 done
 ```
 
@@ -403,7 +361,7 @@ Then order the name with this price as the limit: `--at-most` is the most that t
 rgb-names wallet buy bakery --term 33 --currency "$ASSET" --at-most 60 --fee-rate 5 --wallet anna
 ```
 
-Nothing is paid yet. First the shop writes the name into the log, with a token that it still holds itself. An empty entry behind it makes this line final:
+Nothing is paid yet. First the shop writes the name into the log, with a token that it still holds itself. An empty entry behind it makes this line final. Repeat this command until it says 3, for the terms, the line and the empty entry. In its output the shop calls an entry an append:
 
 ```sh
 grep -c "is in the network" registrar/output
@@ -460,7 +418,7 @@ A wallet never changes from one way to the other on its own.
 
 ## Publish the name
 
-The wallet makes an invoice, signs it with the key of the name, and sends it to all its nameservers.
+The wallet makes an invoice, signs it with the key of the name, and sends it to the registrar. The registrar checks the signature and writes the invoice into the DNS.
 
 ```sh
 rgb-names wallet record publish bakery --wallet anna
@@ -471,6 +429,15 @@ Now everybody finds it. A DNS server needs a moment, so repeat the question if t
 ```sh
 rgb-names resolve bakery@names.example --network regtest --server "$DNS" --anchor "$DNS_ROOT"
 ```
+
+This answer is as good as the domain, because its owner can write any invoice there. The full check proves who has signed the invoice. The DNS also says where the log is, so the program needs only the root and a Bitcoin node of its own. The line `proof from` shows where it got the log:
+
+```sh
+rgb-names resolve bakery@names.example --network regtest --server "$DNS" --anchor "$DNS_ROOT" \
+  --root-id "$ROOT_ID" --core "$NODE" --core-login login
+```
+
+Nobody has to trust this address. If it is wrong, the program finds no log with this root, and says so.
 
 Keep your wallet running from now on, for example with `rgb-names wallet run --wallet anna`:
 
@@ -513,17 +480,22 @@ If your wallet says `nothing is paid yet`, it had no small coin for the rest of 
 | It asks the DNS | Always. `--server` names the DNS server | Only if you name one with `--server` |
 | You trust | The owner of the domain, who can show any invoice | Only your own Bitcoin node |
 
-The full check needs no DNS, because it finds out itself which invoice the holder has signed. With `--server` and `--anchor`, as in the question to the DNS above, it also compares this invoice with the one in the DNS, and pays neither if they differ. This shows a wrong DNS, but then the owner of the domain can also stop your payment.
+The full check finds out itself which invoice the holder has signed. For this it needs the log:
 
-**The domain says which registrar you mean**, because another registrar can have sold a `bakery` too. So without a DNS server your wallet pays only names of the domains that you gave it with `--domain`. For a name of another registrar the program needs its root and its nameservers. They can stand in a file, which `--full` names:
+- **If the program has an address, it asks there.** Your wallet has the one of its registrar. `--nameserver` names another one, for example a copy.
+- **If it has none, the DNS says where the log is.** For this it needs a DNS server with `--server`.
+
+With `--server` the program also compares the signed invoice with the one in the DNS, and pays neither if they differ. This shows a wrong DNS, but then the owner of the domain can also stop your payment.
+
+**The domain says which registrar you mean**, because another registrar can have sold a `bakery` too. So without a DNS server your wallet pays only names of the domains that you gave it with `--domain`. For a name of another registrar the program needs its root. The root can stand in a file, which `--full` names. An address in `nameservers` is only needed without a DNS server:
 
 ```json
-{ "domains": { "names.example": { "root": "<64 digits>", "nameservers": ["https://nameserver.example"] } } }
+{ "domains": { "names.example": { "root": "<64 digits>", "nameservers": ["https://names.example"] } } }
 ```
 
-Take the root and the domain from the registrar, and not from the DNS or from a nameserver. On the internet leave `--anchor` out, and the key of the public DNS counts. The full check of a name needs an own Bitcoin node with `--core` and `--core-login`, or an Electrum server that you trust with `--electrum` and `--trust-electrum`.
+Take the root and the domain from the registrar itself, for example from its website, and never from the DNS or from an address that the DNS names. On the internet leave `--anchor` out, and the key of the public DNS counts. The full check of a name needs an own Bitcoin node with `--core` and `--core-login`, or an Electrum server that you trust with `--electrum` and `--trust-electrum`.
 
-A free name needs neither a root nor a node. The name itself is the public key, and with it the program checks the signature of the invoice.
+A free name needs neither a root nor a node. The name itself is the public key, and with it the program checks the signature of the invoice. For this it needs the address of a nameserver, from `--nameserver` or from your wallet. With `--server` alone it takes the invoice from the DNS, as in the light check.
 
 ## Renew a name
 
@@ -551,21 +523,64 @@ The transaction is a part of the public log, so everybody can see for ever which
 
 If the shop asks for more than it has promised, or does not renew at all, the wallet says `the registrar broke its promise`. Nobody can force the shop, but everybody can [check the promise](#prove-a-payment).
 
+## Keep a copy of the log
+
+Everybody can keep a copy of the log, of the names and of their signed invoices. Nobody needs it as long as the registrar answers. It helps on the day when the registrar is silent, refuses an invoice or has gone.
+
+Dana has nothing to do with the registrar, and runs a nameserver, which is the program for such a copy:
+
+```sh
+mkdir dana && cp login dana
+cat >dana/nameserver.json <<END
+{
+  "network": "regtest",
+  "url": "http://$COPY",
+  "listen": "$COPY",
+  "database": "store",
+  "logRoot": { "id": "$ROOT_ID" },
+  "source": { "core": { "url": "$NODE_2", "loginFile": "login" } },
+  "mirrorOf": { "url": "http://$REGISTRAR" },
+  "pollSeconds": 1
+}
+END
+rgb-names nameserver check --config dana/nameserver.json
+```
+
+`logRoot` names the root, and `mirrorOf` the address of the registrar or of another copy. Dana's program believes nothing from there: it checks the log and each invoice with its own Bitcoin node. `rgb-names nameserver check` reads the settings with all their files and changes nothing. [The settings of a nameserver](#the-settings-of-a-nameserver) explains every line.
+
+```sh
+rgb-names nameserver run --config dana/nameserver.json >dana/output 2>&1 &
+```
+
+With `"lists": true` in its settings others can copy it in turn, also when the registrar has gone. For the internet a copy needs [a web server in front](#the-web-server-in-front), like the shop. With a `domain` and a DNS server of its own it also writes the invoices into the DNS there.
+
 ## The registrar can disappear
 
-All names work without the registrar until they end. Only a sale and a renewal need the shop. Here the registrar stops everything:
+Every name belongs to its owner until it ends, with or without the registrar. Only a sale and a renewal need the shop. Here the registrar stops everything:
 
 ```sh
 kill "$REGISTRAR_PROCESS" "$SIGNER_1_PROCESS" "$SIGNER_2_PROCESS"
 ```
 
+Now the wallets need the address of a copy. They send their invoices there too:
+
+```sh
+for person in anna ben carla; do
+  rgb-names wallet nameservers add "http://$COPY" --wallet "$person"
+  rgb-names wallet nameservers remove "http://$REGISTRAR" --wallet "$person"
+done
+```
+
 Carla can still pay the bakery with the same commands as above.
+
+- **Without any copy nobody can check a name.** Then nobody pays it by the full check, although it still belongs to its owner. So somebody should keep a copy while the registrar is still there.
+- **The DNS of the registrar stays as it was.** Whoever asks only this DNS gets the last invoice until it ends, even if the name has a new owner. So use the full check with `--nameserver` and the address of a copy, and leave `--server` out.
 
 ## Pass a name on
 
 A name belongs to its token, which is an RGB asset that exists once, a UDA. Who gets the token gets the name. Nobody needs the registrar for this.
 
-Anna sells the bakery to Ben. Anna's wallet writes the name and the price into a file:
+Anna sells the name `bakery` to Ben. Anna's wallet writes the name and the price into a file:
 
 ```sh
 rgb-names wallet name offer bakery --price 20000 --currency bitcoin --out bakery-offer.json --wallet anna
@@ -594,7 +609,7 @@ rgb-names wallet record publish bakery --wallet ben
 - **Take a good `--fee-rate`.** Nobody can raise the fee of this transaction later.
 - `it has no block yet` means that Ben's money is still on its way. Anna signs the same file after the next block.
 
-A name can also go to somebody without a price. The new holder makes an invoice that takes only this token, and the old one sends the token there. Both wallets have to work, first the one that gets the name:
+A name can also go to somebody without a price. The new holder makes an invoice that takes only this token, and the old one sends the token there. Here Anna has bought one more name, `garden`, and gives it to Ben. Both wallets have to work, first the one that gets the name:
 
 ```bash
 INVOICE="$(rgb-names wallet name invoice garden --fee-rate 2 --wallet ben)"
@@ -655,11 +670,11 @@ rgb-names-registrar offline --folder offline-1 --request request.json --yes "$TR
 rgb-names-registrar finish --folder registrar --request request.json --signatures signature-1.json signature-2.json
 ```
 
-7. After two blocks write the new daily key into `keys` of the settings of both signers, put it into the file `key` of its signer, and start them again. The root stays the same, and nobody else has to change anything.
+7. After two blocks write the new public key `$NEW_DAILY` into `keys` of the settings of both signers, in the place of the lost one. Copy the new secret key `new-daily/key` into the file `key` of the signer that has the spare key now, and bring the spare key back to its safe place. Then start both signers again. The root stays the same, and nobody else has to change anything.
 
 ### Two daily keys are lost or stolen
 
-Do the steps 2 to 7 at once, with new keys in the place of the lost ones. If the keys are only lost, nobody can sell or renew until then. A thief with two daily keys can write into the log, for example sell free names. But the thief cannot take a name that is final and has not ended.
+Do the steps 2 to 7 at once, with new keys in the place of the lost ones. If the keys are only lost, nobody can sell or renew until then. A thief with two daily keys can write into the log, for example sell names that nobody has. But the thief cannot take a name that is final and has not ended.
 
 While a renewal waits for its block, the shop refuses the link, because the payer of the renewal could end it. Here you cannot wait, so add `--at-once` to the commands `link` and `finish`. If the payer ends the link after all, `look` shows an alarm, and you make the link again.
 
@@ -692,11 +707,13 @@ When the line has its two blocks, copy the new key into the file `key` of the sh
 
 ### The computer of the shop is lost
 
-Make the folder again with the settings, the keys, the 12 words, the terms and an empty folder for the wallet. Then fill it from the copy, and start the shop:
+Make the folder again with every file that its settings name: the settings, the key, the 12 words, the password of the copy, `login`, `zone.key`, the terms, the files of the assets, and an empty folder for the wallet. The copy holds none of them. Then fill the folder from the copy, and start the shop:
 
 ```bash
 rgb-names-registrar take-copy --folder registrar
 ```
+
+The signed invoices of the names do not stand in this copy. A wallet that runs notices within an hour that its invoice is missing, and sends it again.
 
 Never run two shops with the same keys.
 
@@ -735,15 +752,15 @@ rgb-names wallet take-back "$TRANSACTION" --fee-rate 20 --wallet anna
 
 ### A nameserver is silent
 
-- **The shop** waits as long as fewer than two nameservers have the new line, and it says so. Add another nameserver to its settings and start it again.
-- **A wallet** also needs the log from two nameservers before it pays the shop. A new invoice can wait up to one day for a silent nameserver. Take it out, and add another one:
+- **The shop** shows its lines itself. If its settings name other nameservers too, each one gets the new line. One that is silent stops nothing, and gets the line later, when it answers again. If no nameserver at all has the line, the shop waits, and says so.
+- **A wallet** needs the log from one nameserver before it pays the shop, and this can be the shop. If none answers, it signs nothing and says `needs the log from a nameserver, and none gave it`. The order waits until the shop is back, or until you end it with `give-up`. A new invoice can wait up to one day for a silent nameserver. Take it out, and add another one:
 
 ```bash
 rgb-names wallet nameservers remove https://silent.example --wallet anna
 rgb-names wallet nameservers add https://nameserver.example --wallet anna
 ```
 
-- **A payer** can name more nameservers with `--nameserver`.
+- **A payer** can name a copy with `--nameserver`.
 
 ## Restore a wallet
 
@@ -763,11 +780,10 @@ rgb-names wallet backup --out ben.backup --password-file ben-password --wallet b
 rm -r ben
 rgb-names wallet restore --seed ben-words --backup ben.backup --password-file ben-password --wallet ben \
   --network regtest --root-id "$ROOT_ID" --electrum "$ELECTRUM" --core "$NODE" --core-login login \
-  --registrar "http://$REGISTRAR" --rgb-proxy "$RGB_PROXY" \
-  --nameserver "http://$NAMESERVER_1" --nameserver "http://$NAMESERVER_2"
+  --registrar "http://$REGISTRAR" --domain names.example --rgb-proxy "$RGB_PROXY" --nameserver "http://$COPY"
 ```
 
-A restore goes into a new folder. Name all servers again, because the file does not hold them. Never use two copies of one wallet.
+A restore goes into a new folder. Name all servers and the domain again, because the file does not hold them. Never use two copies of one wallet.
 
 - Publish each name again with `wallet record publish`.
 - The new wallet can say that some outputs can hold an asset that it does not know. An output is a place for money in Bitcoin. Until you answer, the wallet sends no asset and buys no name. If the file was the newest one, these outputs are empty, and this command ends the wait. If not, look for a newer file first, because the asset in such an output can get lost.
@@ -788,18 +804,24 @@ Whoever gets the file needs the root, a log and a Bitcoin node, but no wallet. I
 
 ```sh
 rgb-names wallet payment check payment.json --network regtest --root-id "$ROOT_ID" --electrum "$ELECTRUM" \
-  --core "$NODE" --core-login login --nameserver "http://$NAMESERVER_1" --nameserver "http://$NAMESERVER_2"
+  --core "$NODE" --core-login login --nameserver "http://$COPY"
 ```
 
-The line `entry` says if the registrar has kept the promise: the entry `stands in the log`, `waits`, or is `missing`. The line `renewal` shows a promise to renew, and from which block on it counts. With `--registrar` and the address of the shop the program also asks the shop for this renewal, and says if the shop keeps its promise.
+The line `entry` says if the registrar has kept the promise:
+
+- `stands in the log`: it has.
+- `waits` or `not in the log`: the line needs more blocks, or the registrar still has time.
+- `missing`: the time is over, and there is no line.
+- `not proven`: this copy of the log can be an old one, so ask another one.
+
+The line `renewal` shows a promise to renew, and from which block on it counts. With `--registrar` and the address of the shop the program also asks the shop for this renewal, and says if the shop keeps its promise.
 
 ## When a name ends
 
 The full check shows the last block of a name:
 
 ```sh
-rgb-names resolve bakery@names.example --network regtest --server "$DNS" --anchor "$DNS_ROOT" \
-  --root-id "$ROOT_ID" --nameserver "http://$NAMESERVER_1" --nameserver "http://$NAMESERVER_2" \
+rgb-names resolve bakery@names.example --network regtest --root-id "$ROOT_ID" --nameserver "http://$COPY" \
   --core "$NODE" --core-login login | tee answer
 ```
 
@@ -844,13 +866,13 @@ The folder of an offline key has only `network`, `root` and `keyFile`, and `conf
 
 ### The settings of the shop
 
-`settings.json` in the folder of the registrar has two parts. `log` is for the lines of the log:
+`settings.json` in the folder of the registrar has three parts. `log` is for the lines of the log:
 
 | Setting | Meaning |
 | --- | --- |
 | `network`, `root`, `node` | As for a signer |
 | `signers` | The addresses of the two signers |
-| `nameservers` | The addresses of at least two nameservers |
+| `nameservers` | The addresses of other nameservers, which get each new line too. You can leave it out if the part `names` is there |
 | `feeRate` | A line pays so many satoshis for each virtual byte. With 2, a line costs about 430 satoshis. A payer who writes the line of a renewal pays at least the same rate |
 | `confirmationDepth` | As for a signer |
 | `copy` | A folder on another disk, which gets a copy of everything important. You can leave it out |
@@ -861,10 +883,10 @@ The folder of an offline key has only `network`, `root` and `keyFile`, and `conf
 | --- | --- |
 | `listen` | The address of the shop, only on its own computer |
 | `clientHeader` | The header in which the web server names the client. Leave it out without a web server |
-| `questionsPerMinute` | One client can ask so many questions in a minute |
+| `questionsPerMinute` | One client can ask so many questions for a price, an order or a payment in a minute, and 16 at one time. Questions for the log and the names count for `limits` in the part `names` |
 | `offerKeyFile` | The file with the secret offer key |
 | `termsFile` | The text with the terms. Its hash has to stand in the log |
-| `refusedNames` | Names that the shop does not sell |
+| `refusedNames` | Names that the shop does not sell. It renews them only if it has promised to |
 | `termUnit` | The smallest time in blocks. Buyers can take it once, twice and so on |
 | `bitcoin` | The price of one `termUnit` in satoshis. Without it the shop takes no bitcoin |
 | `assets` | The RGB assets that the shop takes. Each has its `id` with 64 digits, `units` as the price of one `termUnit`, and `contractFile`, the file of the asset. An asset that is locked on another chain also has `chain` with the `id` and the `server` of this chain |
@@ -877,13 +899,17 @@ The folder of an offline key has only `network`, `root` and `keyFile`, and `conf
 | `wallet` | The wallet of the shop: its `folder`, its 12 words in `seedFile`, and the Electrum server in `electrum` |
 | `copyPasswordFile` | The password for the wallet in the copy. It stands here only together with `copy` |
 
+`names` makes the shop a nameserver. It takes the settings of the next table, but for five of them that follow from the other two parts: `network`, `logRoot`, `confirmationDepth`, `listen` and `clientHeader`. Without `source` it asks the node of the part `log`, and without `database` its file is `names.db`.
+
 ### The settings of a nameserver
+
+They stand in the part `names` of the shop, and in the file of a copy.
 
 | Setting | Meaning | Without it |
 | --- | --- | --- |
 | `network` | The Bitcoin network, here `regtest` | needed |
 | `domain` | The domain behind the names. It needs `dns` too | no DNS |
-| `url` | The address that clients use, without a slash at the end | needed |
+| `url` | The address that clients use. It starts with `https://` and has no slash at the end. An address of this computer can start with `http://`, but with a `domain` it is good only for a test | needed |
 | `listen` | The address of this program | `127.0.0.1:8353` |
 | `database` | The file for all data. The program makes it | needed |
 | `logRoot` | The registrar: `id` is the root, and `file` is the file of the first log. Without `file` the log comes from `mirrorOf` or from the shop | only free names |
@@ -895,7 +921,7 @@ The folder of an offline key has only `network`, `root` and `keyFile`, and `conf
 | `confirmationDepth` | A line of the log counts after so many blocks | 6, and on a test chain the smallest number of the rules |
 | `compareSeconds` | Seconds between two comparisons of the DNS with the database | 3600 |
 | `unknownSeconds` | Without a Bitcoin node the names leave the DNS after so many seconds | 86400 |
-| `lists` | Show the list of all names to everybody. A mirror needs it | `false` |
+| `lists` | Show the list of all names to everybody. A nameserver that others copy needs it, the copy itself does not | `false` |
 | `clientHeader` | The header in which the web server names the client | none |
 | `limits` | What strangers can use up, see below | the defaults |
 
@@ -939,7 +965,7 @@ An address in the next table is one IPv4 address, or one IPv6 network.
 | `--core`, `--core-login` | The own Bitcoin node, and the file with `user:password`. It shows who holds a name |
 | `--registrar` | The address of the shop. Without it the wallet cannot buy or renew |
 | `--rgb-proxy` | The mailbox for assets. Without it the wallet cannot send or get one |
-| `--nameserver` | A nameserver. Repeat it for each one. A purchase needs two |
+| `--nameserver` | Where the wallet reads the log and sends its invoices. Repeat it for each one. Without it this is the shop. If you name a copy, name the shop too, because only the shop writes into the DNS |
 | `--domain` | A domain whose names are from this registrar. Repeat it for each one. The wallet pays such a name without a DNS server |
 | `--chain` | A server of another chain, for an asset that is locked there |
 | `--confirmations` | A line of the log counts for this wallet after so many blocks. Without it 6, and on a test chain the smallest number of the rules. `rgb-names resolve`, `rgb-names pay` and `rgb-names wallet payment check` take it too |
