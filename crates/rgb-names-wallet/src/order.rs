@@ -263,7 +263,12 @@ impl Order {
         };
         let found = entry(names, files, offer, self.term, Some(payment.txid));
         // another payer can have renewed the name to the same end, and then the append of this order never counts
-        Some(if found.is_right() && !has_append(files, &payment.txid) { Entry::Missing } else { found })
+        Some(match found {
+            _ if !found.is_right() => found,
+            _ if dropped(files, &payment.txid).is_some_and(|at| at < names.links) => Entry::Dropped(payment.txid),
+            _ if !has_append(files, &payment.txid) => Entry::Missing,
+            _ => found,
+        })
     }
 
     /// The order as it was before the wallet asked for an offer. Its token stays.
@@ -350,11 +355,17 @@ pub fn entry(names: &Names, files: &LogFiles, offer: &Offer, term: u32, seen: Op
             _ => {}
         }
     }
-    let is_dropped = |txid: &Txid| {
-        let mut logs = files.chain().into_iter().filter_map(|id| files.log(id));
-        logs.any(|log| log.link().is_some() && log.appends().iter().any(|append| append.tx == *txid))
+    seen.filter(|append| dropped(files, append).is_some()).map_or(Entry::Missing, Entry::Dropped)
+}
+
+/// The place of the log whose link drops this append. The link counts if a reader has found more links than this.
+fn dropped(files: &LogFiles, append: &Txid) -> Option<usize> {
+    let drops = |id| {
+        let log = files.log(id)?;
+        let link = log.link().filter(|link| link.takes.is_none())?;
+        Some(log.txs().get(link.at)?.spends(OutPoint::new(*append, 1)))
     };
-    seen.filter(is_dropped).map_or(Entry::Missing, Entry::Dropped)
+    files.chain().into_iter().position(|id| drops(id) == Some(true))
 }
 
 /// True if an append of the logs is this transaction.
@@ -437,6 +448,7 @@ pub(crate) mod tests {
     use bitcoin::absolute::LockTime;
     use bitcoin::hashes::Hash;
     use bitcoin::{TxIn, transaction};
+    use rgb_names_check::equal;
     use rgb_names_testkit::registrar::key_pair;
     use rgb_names_testkit::{
         Form, NETWORK, OFFER_KEY, Registrar, Takes, entry as write, first_coin, regtest_rules, renewal, sale,
@@ -665,5 +677,31 @@ pub(crate) mod tests {
         registrar.link(Takes::Coin);
         assert_eq!(found(&registrar, Way::Append, own()), Entry::Dropped(txid));
         assert_eq!(found(&registrar, Way::Append, payment(1, inside())), Entry::Missing);
+        // the next log has the same line
+        registrar.append(&[write(&[renewal(registrar.root(), "alice", 1, END + TERM)])]);
+        registrar.chain.mine();
+        let (dropped, fact) = (Entry::Dropped(txid), "another payer renews the name to the same end");
+        equal("REQ-104", "entry-dropped-by-a-link-reported", found(&registrar, Way::Append, own()), dropped, fact);
+        assert_eq!(found(&registrar, Way::Append, payment(1, inside())), Entry::Missing);
+        // no block has the link yet
+        let (mut names, files) = (registrar.names(), files_of(&registrar));
+        names.links = 0;
+        let offer = Some(Offered(signed.clone()));
+        let waits =
+            Order { offer, payment: Some(own()), ..Order::new("alice", TERM, Way::Append, Currency::Bitcoin, 1) };
+        assert_eq!(waits.entry(&names, &files), Some(Entry::Works));
+        // the registrar itself writes the line of a payment before the append again
+        assert_eq!(found(&registrar, Way::Renewal, payment(1, PaidFrom::Bitcoin("a PSBT".into()))), Entry::Works);
+    }
+
+    #[test]
+    fn a_link_that_keeps_an_append_drops_no_entry() {
+        let mut registrar = Registrar::new(regtest_rules(2), START);
+        let txid = registrar.append(&[write(&[sale("alice", 1, END)])]);
+        registrar.link(Takes::Right);
+        registrar.chain.mine();
+        assert_eq!(seen(&registrar, END, Some(txid)), Entry::Final);
+        // the line has no such end, and the reason is not the link
+        assert_eq!(seen(&registrar, END + 2 * TERM, Some(txid)), Entry::Missing);
     }
 }
