@@ -3,8 +3,10 @@
 mod common;
 
 use std::fs;
-use std::net::{TcpListener, TcpStream};
+use std::io::Write;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -13,6 +15,7 @@ use common::stand::{Stand, TERM, wait};
 use rgb_names::spec::RULE_SET;
 use rgb_names_check::{equal, holds};
 use rgb_names_resolver::http::{Client, HttpError};
+use rgb_names_testkit::uploads::Uploads;
 use rgb_names_testkit::{NETWORK, public_key};
 use rgb_names_verify::log_files::LogFiles;
 use rgbstd::ContractId;
@@ -22,6 +25,15 @@ const DATABASE: &str = "names.db";
 /// What the program does without a new block comes within this time.
 const SOON: Duration = Duration::from_secs(20);
 
+/// A free address that no connection of another program takes before the start: its port is below those of outgoing
+/// connections.
+fn free_address() -> SocketAddr {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let first = 20_000 + u16::try_from(std::process::id() % 100).unwrap() * 100;
+    let mut all = (0..100).map(|_| (Ipv4Addr::LOCALHOST, first + NEXT.fetch_add(1, Ordering::Relaxed)).into());
+    all.find(|address: &SocketAddr| TcpListener::bind(address).is_ok()).expect("a free port")
+}
+
 /// A program that does not run yet.
 fn stand() -> Stand {
     stand_with(json!({}))
@@ -29,7 +41,7 @@ fn stand() -> Stand {
 
 fn stand_with(limits: Value) -> Stand {
     // the other commands of the program ask at this address too, so its port is known before the start
-    let listen = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let listen = free_address();
     let url = format!("http://{listen}");
     Stand::new(|settings| {
         settings["names"] = json!({ "url": url, "freeRoot": false, "pollSeconds": 1, "limits": limits });
@@ -76,8 +88,9 @@ fn nothing_goes_to_bitcoin_before_everybody_can_see_it() {
     let mut stand = stand();
     order_key(&stand, 11);
     let said = stand.office.run("step", &[]).unwrap();
-    let is_waiting = said.starts_with("waits: no nameserver has the operation") && stand.core().waiting().is_empty();
-    holds("REQ-145", "nothing-sent-while-nobody-shows-it", is_waiting, said.lines().next().unwrap_or_default());
+    let step = said.lines().find(|line| line.starts_with("waits: no nameserver has the operation"));
+    let is_waiting = step.is_some() && stand.core().waiting().is_empty();
+    holds("REQ-145", "nothing-sent-while-nobody-shows-it", is_waiting, step.unwrap_or(&said));
     let id = stand.office.journal().pop().unwrap().id();
     stand.start();
     wait("the append", || stand.core().waiting().iter().any(|tx| tx.compute_txid() == id).then_some(()));
@@ -110,6 +123,34 @@ fn a_lost_database_comes_back() {
     equal("REQ-145", "lost-database-filled-again", again, Some(all), fact);
 }
 
+/// Somebody else runs a copy that is off for a while. The program sells on, and it says what happens to the copy.
+#[test]
+fn a_copy_that_stays_behind_is_told() {
+    const BEHIND: &str = "does not have everything yet";
+    let mut stand = stand();
+    let copy = Uploads::new(LogFiles::new(NETWORK, RULE_SET, stand.office.root(), 1));
+    copy.shut(true);
+    stand.change(|settings| settings["log"]["nameservers"] = json!([copy.address]));
+    stand.start();
+    stand.told(BEHIND);
+    order_key(&stand, 11);
+    let sent = wait("the append", || {
+        stand.core().mine();
+        stand.office.journal().last().filter(|built| stand.core().place(&built.id()).is_some()).map(|built| built.id())
+    });
+    copy.shut(false);
+    stand.told(&format!("the nameserver at {} has everything again", copy.address));
+    let count = stand.lines().iter().filter(|line| line.contains(BEHIND)).count();
+    let found = (count, copy.txs(stand.office.root()));
+    equal(
+        "REQ-69",
+        "nameserver-behind-is-told",
+        found,
+        (1, vec![sent]),
+        "once that it is behind, and once the end of it",
+    );
+}
+
 /// The program does not go through its own public door, where strangers have used everything up.
 #[test]
 fn strangers_stop_no_append() {
@@ -134,6 +175,29 @@ fn strangers_stop_no_append() {
     let (sent, time) = (stand.core().waiting().len(), start.elapsed());
     let fact = format!("{} connections held and no upload free, {sent} append after {time:?}", held.len());
     equal("REQ-145", "strangers-stop-no-append", (answers.last(), sent), (Some(&429), 1), fact);
+}
+
+/// Strangers fill the room for payments with bodies that do not end.
+#[test]
+fn payments_leave_room_for_questions() {
+    const PAYMENT: usize = 2 << 20;
+    let mut stand = stand();
+    stand.change(|settings| settings["sales"]["clientHeader"] = json!("x-client"));
+    stand.start();
+    let hold = |n: usize| {
+        let mut stream = TcpStream::connect(stand.url().trim_start_matches("http://")).unwrap();
+        let client = format!("x-client: 192.0.2.{}", n / 16 + 1);
+        write!(stream, "POST /v1/payment HTTP/1.1\r\nHost: a\r\n{client}\r\nContent-Length: {}\r\n\r\n", PAYMENT + 1)
+            .unwrap();
+        stream.write_all(&vec![b' '; PAYMENT]).unwrap();
+        stream
+    };
+    let held: Vec<_> = (0..64).map(hold).collect();
+    wait("no room for a payment", || (stand.ask("payment", &json!({})) == Err(503)).then_some(()));
+    let price = json!({ "root": stand.office.lab.root(), "name": "alice", "term": TERM, "renewal": false });
+    let answer = stand.ask("price", &price);
+    let fact = format!("{} payments that do not end, and a price: {answer:?}", held.len());
+    holds("REQ-145", "payments-leave-room-for-questions", answer.is_ok(), fact);
 }
 
 /// The database takes the first root for good, so a slip of the pen in the settings must not get into it.

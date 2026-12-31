@@ -21,6 +21,7 @@ struct State {
     files: LogFiles,
     is_shut: bool,
     is_mute: bool,
+    is_deaf: bool,
     requests: Vec<String>,
     /// Each transaction that it took, in their order.
     taken: Vec<Transaction>,
@@ -44,8 +45,9 @@ fn problem(status: u16, error: &str) -> Answer {
 impl Uploads {
     /// Starts it with the logs that it has already.
     pub fn new(files: LogFiles) -> Self {
-        let state =
-            Arc::new(Mutex::new(State { files, is_shut: false, is_mute: false, requests: vec![], taken: vec![] }));
+        let (is_shut, is_mute, is_deaf) = (false, false, false);
+        let state = State { files, is_shut, is_mute, is_deaf, requests: vec![], taken: vec![] };
+        let state = Arc::new(Mutex::new(state));
         let own = state.clone();
         let address = start(move |stream| serve(stream, &own));
         Uploads { address: format!("http://{address}"), state }
@@ -90,6 +92,11 @@ impl Uploads {
         self.state().is_mute = is_mute;
     }
 
+    /// It says that it takes nothing, and this is true, as long as it is deaf.
+    pub fn deafen(&self, is_deaf: bool) {
+        self.state().is_deaf = is_deaf;
+    }
+
     /// Loses the operations of a log from this place on.
     pub fn cut(&self, log: ContractId, at: usize) {
         self.state().files.cut(log, at);
@@ -130,6 +137,9 @@ fn answer(method: &str, path: &str, body: &[u8], state: &mut State) -> Answer {
     let (path, after) = path.split_once("?after=").map_or((path, None), |(path, after)| (path, Some(after)));
     let id = path.strip_prefix("/v1/logs/").and_then(|id| <[u8; 32]>::from_hex(id).ok()).map(ContractId::from);
     let Some(id) = id.filter(|id| is_named(&state.files, *id)) else { return problem(404, "no-log") };
+    if method == "POST" && state.is_deaf {
+        return (200, json!({ "taken": 0 }).to_string().into_bytes());
+    }
     if method == "POST" {
         return take(state, id, &file::load(body, file::MAX_FILE).expect("a part of a log"));
     }
@@ -149,8 +159,10 @@ fn take(state: &mut State, id: ContractId, part: &Transfer) -> Answer {
         return problem(409, "refused");
     }
     state.files.add_log(&part.genesis).expect("a log of the test");
+    let known: Vec<_> = state.files.log(id).into_iter().flat_map(|log| log.txs()).map(|tx| tx.id()).collect();
+    let new: Vec<_> = part.bundles.iter().filter(|witness| !known.contains(&witness.tx.compute_txid())).collect();
     let mut taken = 0;
-    for witness in &part.bundles {
+    for &witness in &new {
         // a node refuses a transaction without signatures
         if witness.tx.input.iter().any(|input| input.witness.is_empty()) {
             return problem(409, "refused-by-node");
@@ -161,7 +173,7 @@ fn take(state: &mut State, id: ContractId, part: &Transfer) -> Answer {
         state.taken.push(witness.tx.clone());
         taken += 1;
     }
-    if taken == 0 && !part.bundles.is_empty() {
+    if taken == 0 && !new.is_empty() {
         return problem(409, "no-place");
     }
     (200, json!({ "taken": taken }).to_string().into_bytes())
@@ -178,9 +190,6 @@ fn add(files: &mut LogFiles, id: ContractId, witness: &WitnessBundle) -> bool {
         other.tx.input.iter().any(|input| coins().any(|coin| coin == input.previous_output))
     };
     let Some(at) = old.bundles.iter().position(spends) else { return false };
-    if old.bundles[at].tx.compute_txid() == witness.tx.compute_txid() {
-        return false;
-    }
     files.cut(id, at);
     let is_good = files.add(id, witness).is_ok();
     // a refused one changes nothing, and what does not hang on the old version stays

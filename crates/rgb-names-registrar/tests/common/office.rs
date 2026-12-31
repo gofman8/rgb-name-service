@@ -199,9 +199,12 @@ impl Office {
         Writer::open(&self.folder).unwrap()
     }
 
-    /// One step of a program that starts new.
+    /// One step of a program that starts new. Each nameserver that takes something has all of it then.
     pub fn step(&self, sales: &mut TestSales) -> Result<Step, String> {
-        self.writer().step(sales).map_err(|e| e.to_string())
+        let mut writer = self.writer();
+        let step = writer.step(sales).map_err(|e| e.to_string());
+        writer.close();
+        step
     }
 
     /// The transaction that the next step sends.
@@ -218,7 +221,9 @@ impl Office {
     pub fn work(&self, sales: &mut TestSales) -> Step {
         let mut writer = self.writer();
         let mut steps = (0..300).map(|_| writer.step(sales).unwrap());
-        steps.find(|step| !step.goes_on()).expect("the writer comes to rest")
+        let last = steps.find(|step| !step.goes_on()).expect("the writer comes to rest");
+        writer.close();
+        last
     }
 
     /// Runs the real program with this command and the folder of the registrar.
@@ -243,6 +248,14 @@ impl Office {
             run(&[&show[..], &["--yes", id.trim_end_matches('.'), "--out", &out]].concat()).unwrap();
             out
         })
+    }
+
+    /// A person lets the program make a move or a link, signs it with two offline keys, and the program sends it.
+    pub fn carry(&self, command: &str) -> String {
+        let request = self.lab.path(command).to_str().unwrap().to_owned();
+        self.run(command, &["--out", &request]).unwrap();
+        let [first, second] = self.sign_offline(&request);
+        self.run("finish", &["--request", &request, "--signatures", &first, &second]).unwrap()
     }
 
     /// Both signers allow the line, and the registrar gets it.

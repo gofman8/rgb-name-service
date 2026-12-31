@@ -291,7 +291,7 @@ pub fn open(folder: &Path) -> Result<(Front, Worker), ServiceError> {
 }
 
 /// Tells the person one line. A closed stream does not stop the program.
-fn say(line: &str) {
+pub(crate) fn say(line: &str) {
     let _ = writeln!(io::stdout(), "{line}");
 }
 

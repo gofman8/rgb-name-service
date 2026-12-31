@@ -350,7 +350,9 @@ impl Config {
 
     /// Checks everything that needs no file.
     pub fn check(&self) -> Result<(), ConfigError> {
-        let url: Address = self.url.parse().map_err(ConfigError::Url)?;
+        // everybody gets this text as it is
+        let url = if self.url.contains(char::is_whitespace) { Err(HttpError::Address) } else { self.url.parse() };
+        let url: Address = url.map_err(ConfigError::Url)?;
         if self.domain.is_some() != self.dns.is_some() {
             return Err(ConfigError::HalfZone);
         }
@@ -545,6 +547,8 @@ mod tests {
             (|json| json["dns"] = Value::Null, "a domain and its zone stand together"),
             (|json| json["domain"] = Value::Null, "a domain and its zone stand together"),
             (|json| json["mirrorOf"] = json!({ "url": "http://other.example" }), "starts with https://"),
+            // a reader would find the blank in the zone
+            (|json| json["url"] = " https://nameserver.example".into(), "the field url: the address of a nameserver"),
             (
                 |json| json["mirrorOf"] = json!({ "url": "https://other.example", "pollSeconds": 0 }),
                 "the limit mirrorOf.pollSeconds is too low",

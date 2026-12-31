@@ -1,6 +1,5 @@
 //! The readable names at the last block: the six checks of a proof, and the look at every published name.
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
 
 use bitcoin::{BlockHash, OutPoint};
 use rgb_names::audit_log::Id;
@@ -46,7 +45,7 @@ impl Reader for Follower {
         if !self.has_root() {
             return Err(unknown(NotTaken::NoRoot));
         }
-        if !self.is_ready.load(Ordering::Relaxed) {
+        if !self.has_read() {
             return Err(unknown(NotTaken::NotRead));
         }
         let core = self.node.open().map_err(|e| unknown(e.into()))?;

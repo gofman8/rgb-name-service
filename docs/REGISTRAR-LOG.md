@@ -179,6 +179,7 @@ The program of the registrar is a nameserver too. It keeps the logs, the histori
 **Everybody can run a copy,** with the program `rgb-names nameserver`. It helps on the day when the registrar is silent, refuses the record of an owner or has gone.
 
 - It gets the log and the records from the registrar or from another copy. Everybody can also send an append or a record to it. It takes only what its own Bitcoin Core node and the rules accept.
+- The registrar can name copies in its settings. Each one gets every new line, and later what it missed while it was off. None of them holds up a sale, because the registrar shows the log itself.
 - A wallet can use several nameservers. It reads the log from all of them, takes the one with the most appends in the chain, and sends its records to each one.
 - One nameserver serves one log under one domain. For the names of a second registrar it runs a second time.
 

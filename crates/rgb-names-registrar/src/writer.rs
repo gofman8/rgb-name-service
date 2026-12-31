@@ -160,8 +160,6 @@ pub struct Writer {
     pub reserve: usize,
     /// The appends of payers that stand still, and since which block.
     stuck: BTreeMap<Txid, u32>,
-    /// A nameserver had the log since the start of the program.
-    is_shown: bool,
 }
 
 impl Writer {
@@ -185,7 +183,6 @@ impl Writer {
             board: Board::default(),
             reserve: RESERVE,
             stuck: BTreeMap::new(),
-            is_shown: false,
         })
     }
 
@@ -213,12 +210,17 @@ impl Writer {
             Ok(Step::Nothing) => Ok(()),
             _ => self.look().map(|_| ()),
         };
-        // also in ALARM and behind the end of the log everybody has to find it
-        let shown = if looked.is_ok() { self.show() } else { Step::Nothing };
-        match done? {
-            Step::Nothing => Ok(shown),
-            step => looked.map(|()| step),
+        if looked.is_ok() {
+            self.keep();
         }
+        let step = done?;
+        looked.map(|()| step)
+    }
+
+    /// Everybody has to find the logs as they stand in the network, also in ALARM and behind the end of a log. An append
+    /// that gave way does not stand there.
+    pub(crate) fn keep(&mut self) {
+        self.nameservers.keep(&self.network.files);
     }
 
     /// Reads the log again for the board, without a step.
@@ -351,7 +353,7 @@ impl Writer {
 
     fn act(&mut self, sales: &mut dyn Sales) -> Result<Step, WriterError> {
         let (view, names) = self.look()?;
-        self.answer_all(&view, sales)?;
+        self.answer_all(sales)?;
         let paid = self.paid(&names, sales)?;
         // a payment whose append has not begun in time goes back, also in ALARM
         if let Some(late) = paid.iter().find(|paid| view.tip >= paid.append_until) {
@@ -412,18 +414,6 @@ impl Writer {
         }
     }
 
-    /// Gives the logs to the nameservers once, because a new one, or one with a new database, has nothing before the next
-    /// append.
-    fn show(&mut self) -> Step {
-        if !self.is_shown {
-            match self.nameservers.give(&self.network.files, None) {
-                Ok(()) => self.is_shown = true,
-                Err(missing) => return Step::Waits(format!("no nameserver has the log: {}", reasons(&missing))),
-            }
-        }
-        Step::Nothing
-    }
-
     /// Sends a link or a move again that the network lost. None: the appends go on.
     fn send_again(&mut self, view: &View, lost: Txid, sales: &mut dyn Sales) -> Result<Option<Step>, WriterError> {
         let is_link = self.is_link(&lost);
@@ -455,7 +445,7 @@ impl Writer {
 
     /// A buyer without an answer gets the append in the network, which somebody else can have sent. A buyer whose append
     /// has a block gets this version, if another one was the last answer.
-    fn answer_all(&mut self, view: &View, sales: &mut dyn Sales) -> Result<(), WriterError> {
+    fn answer_all(&mut self, sales: &mut dyn Sales) -> Result<(), WriterError> {
         let (status, there) = (self.board.status(), self.in_network());
         let answered = &self.network.journal.answered;
         let is_new = |offer: &Id, begun: &Begun| match answered.get(offer) {
@@ -464,10 +454,6 @@ impl Writer {
         };
         let new = status.offers.iter().filter(|(offer, begun)| is_new(offer, begun));
         let new: Vec<_> = new.map(|(_, begun)| begun.tx).collect();
-        if let Some(last) = self.network.path(view.log).last().filter(|_| !new.is_empty()) {
-            // the nameservers can lack it too
-            self.nameservers.bring(&self.network.files, Some((view.log, *last)));
-        }
         new.into_iter().try_for_each(|tx| self.answer(tx, sales))
     }
 
@@ -1065,7 +1051,7 @@ impl Writer {
         if self.network.path(log).last() != Some(&tx) {
             self.network.put_last(&built)?;
         }
-        if let Err(missing) = self.nameservers.give(&self.network.files, Some((log, tx))) {
+        if let Err(missing) = self.nameservers.give(&self.network.files, (log, tx)) {
             let why = format!("no nameserver has the operation: {}", reasons(&missing));
             let is_refused = missing.iter().any(Missing::is_by_node);
             return Ok(if is_refused { Carried::Refused(why) } else { Carried::Done(Step::Waits(why)) });

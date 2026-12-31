@@ -709,11 +709,7 @@ fn a_server_that_is_late() {
 
 /// The registrar links its log to the next one, whose signers have other keys.
 fn link(case: &mut Case, next: &OneLog) {
-    let office = &case.stand.office;
-    let request = office.lab.path("link").to_str().unwrap().to_owned();
-    office.run("link", &["--out", &request]).unwrap();
-    let [first, second] = office.sign_offline(&request);
-    office.run("finish", &["--request", &request, "--signatures", &first, &second]).unwrap();
+    case.stand.office.carry("link");
     case.stand.office.lab.logs.push(next.clone());
 }
 

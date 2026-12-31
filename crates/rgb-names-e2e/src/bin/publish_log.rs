@@ -19,7 +19,7 @@ use rgb_names_nameserver::Nameserver;
 use rgb_names_nameserver::clock::Clock;
 use rgb_names_nameserver::config::Config;
 use rgb_names_resolver::http::{Address, Client};
-use rgb_names_resolver::logs::{MAX_PART, RootForm, id_text};
+use rgb_names_resolver::logs::{FetchError, MAX_PART, RootForm, id_text};
 use rgb_names_testkit::{NETWORK, entry, regtest_rules, sale};
 use rgb_names_verify::log_files::LogFiles;
 use rgb_names_verify::logs::{Known, Says, read};
@@ -127,9 +127,13 @@ impl Running {
         last.iter().map(|witness| (witness.tx.compute_txid(), witness.spv_proof.as_ref().map(height))).collect()
     }
 
-    /// All logs, as a client without a log gets them.
+    /// All logs, as a client without a log gets them. Nothing while the nameserver does not have the log.
     fn fetch(&self) -> LogFiles {
-        self.client.fetch_logs(&self.address, &LogFiles::new(NETWORK, RULE_SET, self.root, 1)).unwrap()
+        let nothing = LogFiles::new(NETWORK, RULE_SET, self.root, 1);
+        match self.client.fetch_logs(&self.address, &nothing) {
+            Err(FetchError::NoLog) => nothing,
+            logs => logs.unwrap(),
+        }
     }
 
     /// The answer about the root and the bytes of each log.

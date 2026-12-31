@@ -409,7 +409,8 @@ impl Folder {
             };
             // the seller could not see it as long as one client holds a connection
             let why = ended.map_or_else(|e| e.to_string(), |()| "a part of the program has stopped".into());
-            eprintln!("error: the interface has ended: {why}");
+            // a panic of this line would keep the other part alive
+            let _ = writeln!(std::io::stderr(), "error: the interface has ended: {why}");
             std::process::exit(1)
         });
         worker.run();

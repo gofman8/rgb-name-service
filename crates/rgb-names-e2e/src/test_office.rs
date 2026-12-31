@@ -290,12 +290,14 @@ impl<'a> TestOffice<'a> {
     /// The transactions that the registrar program sends until it has nothing more to do.
     pub fn sent(&self) -> Vec<Txid> {
         let mut steps = String::new();
+        // a line about a nameserver can stand behind the last step
+        let last = |steps: &str| steps.lines().rfind(|line| !line.starts_with("the nameserver at ")).map(str::to_owned);
         wait("both signers have the newest append", || {
             steps.extend([&self.step(), "\n"]);
-            !steps.lines().last().is_some_and(|line| line.contains(SIGNER_BEHIND))
+            !last(&steps).is_some_and(|line| line.contains(SIGNER_BEHIND))
         });
         let sent = |line: &str| line.strip_prefix("the transaction ")?.split(' ').next()?.parse().ok();
-        assert!(steps.ends_with("nothing to do\n"), "{steps}");
+        assert_eq!(last(&steps).as_deref(), Some("nothing to do"), "{steps}");
         steps.lines().filter_map(sent).collect()
     }
 

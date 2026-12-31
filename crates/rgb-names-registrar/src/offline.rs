@@ -394,6 +394,7 @@ impl Writer {
         }
         let step = self.send(id, &mut NoSales)?.into();
         self.look()?;
+        self.keep();
         Ok(step)
     }
 }

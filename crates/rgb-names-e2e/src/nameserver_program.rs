@@ -10,7 +10,7 @@ use hickory_proto::rr::{RData, RecordType};
 use rgb_names::audit_log::file;
 use rgb_names_nameserver::dns::{Served, Zone};
 use rgb_names_resolver::http::{Address, Client};
-use rgb_names_resolver::logs::id_text;
+use rgb_names_resolver::logs::{FetchError, id_text};
 use rgb_names_verify::Proof;
 use rgb_names_verify::log_files::LogFiles;
 use rgbstd::ContractId;
@@ -178,9 +178,12 @@ impl NameserverProgram {
         files.chain().into_iter().map(add).sum()
     }
 
-    /// The logs, as a client without a log gets them.
+    /// The logs, as a client without a log gets them. Nothing while the nameserver does not have the log.
     pub fn logs(&self, empty: &LogFiles) -> LogFiles {
-        self.client.fetch_logs(&self.address(), empty).unwrap_or_else(|e| panic!("{e}"))
+        match self.client.fetch_logs(&self.address(), empty) {
+            Err(FetchError::NoLog) => empty.clone(),
+            logs => logs.unwrap_or_else(|e| panic!("{e}")),
+        }
     }
 
     /// Waits until the program has read the newest block of the node.

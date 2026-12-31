@@ -36,12 +36,14 @@ const MAX_QUESTION: usize = 64 << 10;
 const MAX_PAYMENT: usize = 2 << 20;
 /// The most bytes that the program reads of a longer body. It throws them away.
 const THROWN_AWAY: usize = 2 * MAX_PAYMENT;
-/// The most bytes of all bodies together that the program holds at one time. One client can take a quarter of them.
-const RECEIVING: usize = 64 * MAX_PAYMENT;
 const MINUTE: u64 = 60;
 /// The connections at the same time, all together and for each client, who can also ask so many questions at one time.
 const CONNECTIONS: usize = 512;
 const FOR_EACH: u32 = 16;
+/// The most bytes that the program holds at one time, of all payments and of all other questions. Payments leave the room
+/// of a question to each connection, and one client can take a quarter of their own.
+const PAYMENTS: usize = 64 * MAX_PAYMENT;
+const QUESTIONS: usize = CONNECTIONS * MAX_QUESTION;
 /// The longest time for an answer. The wallet asks again after it.
 const ANSWER: Duration = Duration::from_secs(60);
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -76,9 +78,9 @@ struct PaymentForm {
 pub struct Limits {
     client_header: Option<HeaderName>,
     questions: Rate,
-    /// The questions of each client that have no answer yet.
+    /// The questions of each client that have no answer yet, and the refused ones whose body still comes.
     open: Places,
-    receiving: Arc<Semaphore>,
+    refused: Places,
 }
 
 impl Limits {
@@ -86,7 +88,7 @@ impl Limits {
         let header = form.client_header.as_ref().map(HeaderName::try_from).transpose();
         let client_header = header.map_err(|_| SettingsError::Sales("clientHeader"))?;
         let questions = Rate::new(MINUTE, form.questions_per_minute);
-        Ok(Limits { client_header, questions, open: Places::default(), receiving: Arc::new(Semaphore::new(RECEIVING)) })
+        Ok(Limits { client_header, questions, open: Places::default(), refused: Places::default() })
     }
 
     fn client(&self, peer: Peer, headers: &HeaderMap) -> IpAddr {
@@ -108,6 +110,14 @@ struct Room {
     limit: usize,
     /// The bytes that are free for all of them together.
     free: Arc<Semaphore>,
+    /// The time without new bytes that ends a body.
+    patience: Duration,
+}
+
+impl Room {
+    fn new(limit: usize, all: usize) -> Self {
+        Room { limit, free: Arc::new(Semaphore::new(all)), patience: PATIENCE }
+    }
 }
 
 /// Answers questions as long as the program runs.
@@ -121,8 +131,8 @@ pub async fn serve(front: Front, limits: Limits, listener: TcpListener) -> io::R
 
 /// The same questions at the address of a nameserver.
 pub fn more(front: Front, limits: Limits) -> More {
-    let room = |limit| from_fn_with_state(Room { limit, free: limits.receiving.clone() }, receive);
-    let (question, paid) = (room(MAX_QUESTION), room(MAX_PAYMENT));
+    let room = |limit, all| from_fn_with_state(Room::new(limit, all), receive);
+    let (question, paid) = (room(MAX_QUESTION, QUESTIONS), room(MAX_PAYMENT, PAYMENTS));
     let routes = Router::new()
         .route("/v1/price", post(price))
         .route("/v1/order", post(order))
@@ -143,16 +153,17 @@ async fn count(
 ) -> Response {
     let client = limits.client(peer, request.headers());
     let later = |wait: u64| (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, wait.to_string())]).into_response();
-    let Some(_place) = limits.open.take(site(client), FOR_EACH) else { return later(1) };
-    request.extensions_mut().insert(Client(client));
-    match limits.questions.count(client) {
-        Ok(()) => next.run(request).await,
-        Err(wait) => {
-            let nothing = Room { limit: 0, free: limits.receiving.clone() };
-            let _ = nothing.read(request.into_body()).await;
-            later(wait)
-        }
+    let place = limits.open.take(site(client), FOR_EACH);
+    let wait = if place.is_some() { limits.questions.count(client).err() } else { Some(1) };
+    let Some(wait) = wait else {
+        request.extensions_mut().insert(Client(client));
+        return next.run(request).await;
+    };
+    // the client reads the answer behind its body, but a stranger cannot hold more connections in this way
+    if let Some(_place) = place.or_else(|| limits.refused.take(site(client), FOR_EACH)) {
+        let _ = Room::new(0, 0).read(request.into_body()).await;
     }
+    later(wait)
 }
 
 /// Reads the body of a question. It keeps its room until the answer is there.
@@ -176,7 +187,8 @@ impl Room {
             NoPart::TooSlow => StatusCode::REQUEST_TIMEOUT,
             NoPart::Cut => StatusCode::BAD_REQUEST,
         };
-        let (mut parts, mut size, mut kept) = (Parts::new(body, PATIENCE), 0, places(0).map(|places| (vec![], places)));
+        let (mut parts, mut size, mut kept) =
+            (Parts::new(body, self.patience), 0, places(0).map(|places| (vec![], places)));
         while size <= THROWN_AWAY
             && let Some(part) = parts.next().await.map_err(ended)?
         {
@@ -263,7 +275,7 @@ async fn payment(State(front): State<Front>, body: Bytes) -> Response {
 #[cfg(test)]
 mod tests {
     use std::io::{ErrorKind, Read, Write};
-    use std::net::TcpStream;
+    use std::net::{SocketAddr, TcpStream};
     use std::thread;
 
     use bitcoin::absolute::LockTime;
@@ -315,7 +327,7 @@ mod tests {
         let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let address: Address = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
         let size = |body: Bytes| async move { body.len().to_string() };
-        let room = Room { limit: MAX_PAYMENT, free: Arc::new(Semaphore::new(MAX_PAYMENT)) };
+        let room = Room::new(MAX_PAYMENT, MAX_PAYMENT);
         let router = Router::new().route("/", post(size)).layer(from_fn_with_state(room, receive));
         runtime.spawn(axum::serve(listener, router.layer(DefaultBodyLimit::disable())).into_future());
         let ask = |size: usize| http::Client::new(PATIENCE).post(&address, "/", &"a".repeat(size), 100);
@@ -332,7 +344,7 @@ mod tests {
     #[test]
     fn all_bodies_together_have_a_limit() {
         let runtime = Runtime::new().unwrap();
-        let room = Room { limit: 100, free: Arc::new(Semaphore::new(100)) };
+        let room = Room::new(100, 100);
         let read = |size: usize| runtime.block_on(room.read(Body::from(vec![0; size]))).map(|(bytes, _)| bytes.len());
         let held = runtime.block_on(room.read(Body::from(vec![0; 60]))).unwrap();
         assert_eq!([40, 41].map(read), [Ok(40), Err(StatusCode::SERVICE_UNAVAILABLE)]);
@@ -341,68 +353,92 @@ mod tests {
         assert_eq!(room.free.available_permits(), 100);
     }
 
-    /// Behind a proxy a stranger holds many questions open whose bodies do not come. The others get their answers.
-    #[test]
-    fn one_client_leaves_room_for_the_others() {
-        let runtime = Runtime::new().unwrap();
+    /// Starts an interface whose only question has a body of four bytes. Gives its address.
+    fn start(runtime: &Runtime, limits: Limits, patience: Duration) -> SocketAddr {
         let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let address = listener.local_addr().unwrap();
-        let (questions, receiving) = (Rate::new(MINUTE, 10_000), Arc::new(Semaphore::new(RECEIVING)));
-        let room = Room { limit: 4, free: receiving.clone() };
-        let client_header = Some(HeaderName::from_static("x-client"));
-        let limits = Arc::new(Limits { client_header, questions, open: Places::default(), receiving });
+        let room = Room { patience, ..Room::new(4, QUESTIONS) };
         let router = Router::new().route("/", post(|| async {})).layer(from_fn_with_state(room, receive));
-        let router = router.layer(from_fn_with_state(limits, count));
+        let router = router.layer(from_fn_with_state(Arc::new(limits), count));
         runtime.spawn(async move {
             let gate = Gate::new(listener, CONNECTIONS, u32::MAX, Times::new(PATIENCE, PATIENCE));
             axum::serve(gate, router.into_make_service_with_connect_info::<Peer>()).await
         });
-        let ask = |client: &str, body: &str| {
-            let mut stream = TcpStream::connect(address).unwrap();
-            let head = format!("POST / HTTP/1.1\r\nHost: a\r\nx-client: {client}\r\nConnection: close\r\n");
-            write!(stream, "{head}Content-Length: 4\r\n\r\n{body}").unwrap();
-            stream
-        };
-        // a question of the stranger can overtake the ones before it
-        let gets = |client: &str, status: &str| {
-            (0..200).any(|_| {
-                thread::sleep(Duration::from_millis(20));
-                let mut answer = String::new();
-                let _ = ask(client, "body").read_to_string(&mut answer);
-                answer.starts_with(&format!("HTTP/1.1 {status} "))
-            })
-        };
-        let held: Vec<_> = (0..FOR_EACH).map(|_| ask("192.0.2.1", "")).collect();
-        assert!(gets("192.0.2.1", "429"));
-        assert!(gets("192.0.2.2", "200") && gets("192.0.2.1", "429"));
-        drop(held);
-        assert!(gets("192.0.2.1", "200"));
+        address
     }
 
-    /// A client that is above its limit sends its body later than the head. An answer before the body can get lost.
+    fn limits(questions: u32) -> Limits {
+        let client_header = Some(HeaderName::from_static("x-client"));
+        let questions = Rate::new(MINUTE, questions);
+        Limits { client_header, questions, open: Places::default(), refused: Places::default() }
+    }
+
+    /// Sends the head of a question and this much of its body.
+    fn send(address: SocketAddr, client: &str, body: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(address).unwrap();
+        let head = format!("POST / HTTP/1.1\r\nHost: a\r\nx-client: {client}\r\nConnection: close\r\n");
+        write!(stream, "{head}Content-Length: 4\r\n\r\n{body}").unwrap();
+        stream
+    }
+
+    /// The status of the answer. None: the connection has ended without one.
+    fn status(mut stream: TcpStream) -> Option<u16> {
+        let mut answer = String::new();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        let _ = stream.read_to_string(&mut answer);
+        answer.strip_prefix("HTTP/1.1 ")?.get(..3)?.parse().ok()
+    }
+
+    /// Behind a proxy a stranger holds many questions open whose bodies do not come, and twice as many get no place. The
+    /// others get their answers.
     #[test]
-    fn a_client_above_its_limit_gets_the_answer_behind_its_body() {
+    fn one_client_leaves_room_for_the_others() {
+        let runtime = Runtime::new().unwrap();
+        let address = start(&runtime, limits(10_000), PATIENCE);
+        // a question of the stranger can overtake the ones before it
+        let gets = |client: &str, wanted: u16| {
+            (0..200).any(|_| {
+                thread::sleep(Duration::from_millis(20));
+                status(send(address, client, "body")) == Some(wanted)
+            })
+        };
+        let hold = || (0..FOR_EACH).map(|_| send(address, "192.0.2.1", "")).collect::<Vec<_>>();
+        let held = hold();
+        assert!(gets("192.0.2.1", 429));
+        let refused = hold();
+        // the stranger gets this answer before the end of the body
+        let is_early = (0..200).any(|_| {
+            let mut stream = send(address, "192.0.2.1", "");
+            stream.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            matches!(stream.read(&mut [0]), Ok(1))
+        });
+        assert!(is_early && gets("192.0.2.2", 200) && gets("192.0.2.1", 429));
+        drop((held, refused));
+        assert!(gets("192.0.2.1", 200));
+    }
+
+    /// A client without a place, or above its rate, sends its body later than the head. An answer before the body can get
+    /// lost.
+    #[test]
+    fn a_client_above_a_limit_gets_the_answer_behind_its_body() {
         const WAIT: Duration = Duration::from_millis(200);
         let runtime = Runtime::new().unwrap();
-        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
-        let address = listener.local_addr().unwrap();
-        let receiving = Arc::new(Semaphore::new(RECEIVING));
-        let (questions, open) = (Rate::new(MINUTE, 0), Places::default());
-        let limits = Arc::new(Limits { client_header: None, questions, open, receiving });
-        let router = Router::new().route("/", post(|| async {})).layer(from_fn_with_state(limits, count));
-        runtime.spawn(async move {
-            let gate = Gate::new(listener, CONNECTIONS, FOR_EACH, Times::new(PATIENCE, PATIENCE));
-            axum::serve(gate, router.into_make_service_with_connect_info::<Peer>()).await
-        });
-        let mut stream = TcpStream::connect(address).unwrap();
-        stream.set_read_timeout(Some(WAIT)).unwrap();
-        stream.write_all(b"POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: 4\r\n\r\n").unwrap();
-        let early = stream.read(&mut [0]).map_err(|e| e.kind());
-        assert!(matches!(early, Err(ErrorKind::WouldBlock | ErrorKind::TimedOut)), "{early:?}");
-        stream.write_all(b"body").unwrap();
-        stream.set_read_timeout(Some(PATIENCE)).unwrap();
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer).unwrap();
-        assert!(answer.starts_with("HTTP/1.1 429 "), "{answer}");
+        let (full, own) = (limits(10_000), "192.0.2.1".parse().unwrap());
+        let _held: Vec<_> = (0..FOR_EACH).map(|_| full.open.take(own, FOR_EACH).unwrap()).collect();
+        for limits in [limits(0), full] {
+            let mut stream = send(start(&runtime, limits, PATIENCE), "192.0.2.1", "");
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            let early = stream.read(&mut [0]).map_err(|e| e.kind());
+            assert!(matches!(early, Err(ErrorKind::WouldBlock | ErrorKind::TimedOut)), "{early:?}");
+            stream.write_all(b"body").unwrap();
+            assert_eq!(status(stream), Some(429));
+        }
+    }
+
+    #[test]
+    fn a_body_that_stops_gets_an_answer() {
+        let runtime = Runtime::new().unwrap();
+        let address = start(&runtime, limits(10_000), Duration::from_millis(100));
+        assert_eq!(["bo", "body"].map(|body| status(send(address, "192.0.2.1", body))), [Some(408), Some(200)]);
     }
 }

@@ -191,7 +191,10 @@ impl Test {
     }
 
     fn step_with(&mut self, fee_rate: u64, nameservers: &[Address]) -> Step {
-        self.writer(fee_rate, nameservers).step(&mut self.buyers).expect("a step of the registrar")
+        let mut writer = self.writer(fee_rate, nameservers);
+        let step = writer.step(&mut self.buyers).expect("a step of the registrar");
+        writer.close();
+        step
     }
 
     /// The transaction that a step sends.
@@ -288,7 +291,7 @@ fn refused_by_a_node(test: &mut Test) {
     assert!(test.stack.mempool().contains(&refused));
     // the same question with the word of the answer
     let nameservers = Nameservers::new(vec![second.clone()], None);
-    let missing = nameservers.give(&test.files(), Some((test.root, refused))).expect_err("it refuses");
+    let missing = nameservers.give(&test.files(), (test.root, refused)).expect_err("it refuses");
     let found: Vec<_> = missing.iter().map(|missing| (&missing.address, missing.is_by_node())).collect();
     assert_eq!(found, [(&second, true)], "{missing:?}");
 

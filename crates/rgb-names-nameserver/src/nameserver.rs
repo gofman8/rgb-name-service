@@ -298,6 +298,11 @@ impl Nameserver {
         self.log.as_ref().map(|log| log.files())
     }
 
+    /// True behind the first look at the chain, as long as the node answers. Before it no operation is taken.
+    pub fn has_read(&self) -> bool {
+        self.log.as_ref().is_none_or(|log| log.has_read())
+    }
+
     /// The operations of a log behind a transaction, or its first ones. None: the nameserver does not have them.
     pub fn log_part(&self, log: ContractId, after: Option<Txid>) -> Option<Transfer> {
         self.log.as_ref()?.part(log, after)

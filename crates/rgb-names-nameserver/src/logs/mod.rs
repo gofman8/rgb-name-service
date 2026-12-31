@@ -178,6 +178,10 @@ impl Follower {
         Ok(true)
     }
 
+    pub fn has_read(&self) -> bool {
+        self.is_ready.load(Ordering::Relaxed)
+    }
+
     /// Reads the new blocks. Gives the height of the last one.
     fn read_blocks(&self, shared: &Shared, core: &Core) -> Result<u32, NotTaken> {
         let result = self.read_new_blocks(shared, core);
@@ -236,7 +240,7 @@ impl Follower {
             return Err(NotTaken::OtherLog);
         }
         // an upload does not wait for a long reading
-        if !self.is_ready.load(Ordering::Relaxed) {
+        if !self.has_read() {
             return Err(NotTaken::NotRead);
         }
         let _work = self.work();

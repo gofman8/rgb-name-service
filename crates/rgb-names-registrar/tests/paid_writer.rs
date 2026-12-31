@@ -2,20 +2,25 @@
 //! before every other line, and it gives way if it cannot come into the network.
 mod common;
 
-use std::fs;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use std::{fs, thread};
 
 use bitcoin::absolute::LockTime;
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, Txid};
 use common::office::{Office, RATE, TestSales, first_input};
-use common::{FEE, OneLog, PAYER, VALUE, hide_one, pays, renewal, rules};
+use common::{FEE, OneLog, PAYER, VALUE, hide_one, pays, renewal, rules, secret_file};
 use rgb_names::audit_log::{Id, Leaf, Line, file};
 use rgb_names_check::{equal, holds};
+use rgb_names_nameserver::Nameserver;
+use rgb_names_nameserver::clock::Clock;
 use rgb_names_registrar::fees::MAX_WAITING;
 use rgb_names_registrar::journal::{Journal, Origin};
 use rgb_names_registrar::writer::Step;
 use rgb_names_testkit::{TestKeys, TestPayer, entry, public_key, sale};
 use rgbstd::containers::WitnessBundle;
+use serde_json::json;
 
 /// The coin of a payer, what the registrar gets, and the fee.
 const MONEY: u64 = 40_000;
@@ -169,6 +174,72 @@ fn its_two_blocks_begin_with_the_first_failure() {
         waits == [true; 2] && is_sent,
         format!("{waits:?} {again:?}"),
     );
+}
+
+/// A nameserver in the program of the registrar, which has not looked at the chain yet.
+fn own_nameserver(office: &Office) -> Arc<Nameserver> {
+    let folder = office.lab.path("own-nameserver");
+    fs::create_dir(&folder).unwrap();
+    secret_file(&folder.join("login"), "user:word");
+    let config = json!({
+        "network": "regtest", "url": "http://127.0.0.1:1", "listen": "127.0.0.1:0", "database": folder.join("names.db"),
+        "logRoot": { "id": office.lab.root() }, "freeRoot": false, "pollSeconds": 1,
+        "source": { "core": { "url": office.lab.core.url, "loginFile": folder.join("login") } },
+    });
+    Nameserver::open(serde_json::from_value(config).unwrap(), Clock::default()).unwrap()
+}
+
+/// The program was off for two blocks, and it starts together with the nameserver in it. The first look of the nameserver
+/// at the chain comes later than the first step.
+#[test]
+fn a_new_start_ends_no_renewal() {
+    let (mut office, mut sales) = office();
+    let (offer, new) = renew(&mut office, &mut sales, 140);
+    office.nameserver.shut(true);
+    waits(office.step(&mut sales), "no nameserver has the operation");
+    office.lab.core.mine_to(office.lab.core.height() + 2);
+    let mut writer = office.writer();
+    let own = own_nameserver(&office);
+    writer.set_own(own.clone());
+    let first_look = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(500));
+        own.start().unwrap()
+    });
+    let step = writer.step(&mut sales).map_err(|e| e.to_string());
+    let _tasks = first_look.join().unwrap();
+    let id = new.tx.compute_txid();
+    let is_sent = matches!(step, Ok(Step::Sent { tx, .. }) if tx == id) && sales.answer_of(&offer) == Some(id);
+    holds("REQ-142", "new-start-ends-no-renewal", is_sent, format!("{step:?}"));
+}
+
+/// The nameservers are off until the append gives way, and the payer hears that nobody has paid. So nobody may show it
+/// later: it has all signatures.
+#[test]
+fn an_append_that_gave_way_is_not_shown_later() {
+    const LATER: Duration = Duration::from_secs(5);
+    let (mut office, mut sales) = office();
+    let (offer, new) = renew(&mut office, &mut sales, 140);
+    let mut writer = office.writer();
+    office.nameserver.shut(true);
+    for _ in 0..2 {
+        waits(writer.step(&mut sales).map_err(|e| e.to_string()), "no nameserver has the operation");
+        office.lab.core.mine_these(&[]);
+    }
+    gave_way(writer.step(&mut sales).map_err(|e| e.to_string()), offer, "no nameserver has the operation");
+    office.nameserver.shut(false);
+    let is_shown = || office.nameserver.txs(office.root()).contains(&new.tx.compute_txid());
+    let start = Instant::now();
+    while start.elapsed() < LATER && !is_shown() {
+        thread::sleep(Duration::from_millis(50));
+    }
+    // the next append takes its place at the nameserver
+    let (was_shown, time) = (is_shown(), start.elapsed());
+    sales.sell("other", 1);
+    let next = writer.step(&mut sales).map_err(|e| e.to_string());
+    writer.close();
+    let found = (was_shown || is_shown(), matches!(next, Ok(Step::Sent { .. })));
+    let fact = format!("shown within {time:?}: {}, and behind it {next:?}", found.0);
+    equal("REQ-142", "void-append-is-not-shown-later", found, (false, true), fact);
 }
 
 #[test]

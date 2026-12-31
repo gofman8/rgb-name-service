@@ -752,7 +752,7 @@ rgb-names wallet take-back "$TRANSACTION" --fee-rate 20 --wallet anna
 
 ### A nameserver is silent
 
-- **The shop** shows its lines itself. If its settings name other nameservers too, each one gets the new line. One that is silent stops nothing, and gets the line later, when it answers again. If no nameserver at all has the line, the shop waits, and says so.
+- **The shop** shows its lines itself. If its settings name other nameservers too, each one gets the new line. One that is silent stops nothing, and gets the line later, when it answers again. The output of the shop says which one stays behind. If no nameserver at all has the line, the shop waits, and says so.
 - **A wallet** needs the log from one nameserver before it pays the shop, and this can be the shop. If none answers, it signs nothing and says `needs the log from a nameserver, and none gave it`. The order waits until the shop is back, or until you end it with `give-up`. A new invoice can wait up to one day for a silent nameserver. Take it out, and add another one:
 
 ```bash
