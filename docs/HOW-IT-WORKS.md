@@ -337,7 +337,7 @@ sequenceDiagram
     Note over W,C: End: Carla can pay "bakery" again, as in diagram 4
 ```
 
-- **Nobody has to prepare anything.** Each wallet keeps the log as it last read it, and gives every copy that it knows the lines that this one lacks. So two wallets complete each other.
+- **Nobody has to prepare anything.** The wallet of each owner keeps the log as it last read it, and gives every copy that it knows the lines that this one lacks. So two wallets complete each other.
 - **Nobody has to trust Dana, and Dana trusts nobody.** The copy checks what the wallets bring, and Carla's wallet checks what the copy shows.
 - **If the newest line is missing, this shows.** The last coin of the log is spent then, and the last name that the copy shows has to wait too. It goes on when a wallet brings the missing line. All names before it work.
 - **Carla has to know Dana's address.** The DNS keeps the address of the registrar. So Carla names the copy with `--nameserver` and leaves `--server` out, or adds it to the wallet as Ben did.

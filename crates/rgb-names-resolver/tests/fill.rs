@@ -1,12 +1,13 @@
 //! Gives a nameserver what it lacks of the logs of a root.
+use std::thread;
 use std::time::{Duration, Instant};
 
 use bitcoin::{ScriptBuf, Txid};
 use rgb_names::audit_log::Tx;
 use rgb_names_check::{equal, holds};
-use rgb_names_resolver::http::{Address, Client};
-use rgb_names_resolver::logs::{Asked, Filled, MAX_PART, NotFilled, id_text};
-use rgb_names_testkit::nameserver::problem;
+use rgb_names_resolver::http::{Address, Client, HttpError};
+use rgb_names_resolver::logs::{Asked, FetchError, Filled, MAX_PART, NotFilled, id_text};
+use rgb_names_testkit::nameserver::{problem, root};
 use rgb_names_testkit::token::NOW;
 use rgb_names_testkit::{Form, Registrar, Takes, TestNameserver, TestSource, entry, regtest_rules, sale};
 use rgb_names_verify::log_files::{Lacking, LogFiles};
@@ -253,4 +254,55 @@ fn uploads_end_with_the_time_and_at_a_refusal() {
     nameserver.honest();
     assert_eq!(fill(&ask(&registrar, whole.clone(), &[&nameserver])), [(nameserver.address.clone(), 2, None)]);
     assert_eq!(content(&nameserver.files()), content(&whole));
+
+    // a second look has no time of its own
+    let time = Duration::from_secs(1);
+    let answer = (200, root(&whole).to_string().into_bytes());
+    let slow = TestNameserver::false_one(whole.root(), move |path| {
+        if path == "/v1/root" {
+            return answer.clone();
+        }
+        thread::sleep(time);
+        problem(409, "no-place")
+    });
+    let (address, end) = (slow.address.parse().unwrap(), Instant::now() + time);
+    let filled = Client::default().fill(&address, &whole, &asked.behind[0].1, asked.names.tip, end);
+    assert!(matches!(filled.left, Some(NotFilled::Fetch(FetchError::Http(HttpError::TimeLimit)))), "{filled:?}");
+    assert_eq!(slow.requests().len(), 2, "one upload, and the question for the root");
+}
+
+#[test]
+fn a_copy_without_a_block_proof_makes_no_name_worse() {
+    // the nameserver has a newer line, and not the block proof of the one in front of it
+    let mut registrar = registrar_with(&["alice", "bob"]);
+    registrar.chain.mine();
+    let own = registrar.log_files();
+    sell(&mut registrar, "carol", 3);
+    let mut theirs = registrar.log_files();
+    theirs.prove(theirs.root(), 1, None);
+    let line = ask(&registrar, own, &[&TestNameserver::new(theirs, MAX_PART)]);
+
+    // the same with a link, and the newer line stands in the next log
+    let mut registrar = registrar_with(&["alice"]);
+    registrar.link(Takes::Right);
+    sell(&mut registrar, "bob", 2);
+    registrar.chain.mine();
+    let own = registrar.log_files();
+    sell(&mut registrar, "carol", 3);
+    registrar.chain.mine();
+    let mut theirs = registrar.log_files();
+    theirs.prove(theirs.root(), 1, None);
+    let nameserver = TestNameserver::new(theirs, MAX_PART);
+    let link = ask(&registrar, own, &[&nameserver]);
+
+    let found = [&line, &link].map(|asked| {
+        let held = ["alice", "bob", "carol"].map(|name| matches!(asked.names.says(name.as_bytes()), Says::Held(_)));
+        let has_proofs = content(&asked.files).0.concat().iter().all(|(_, has_proof)| *has_proof);
+        (held, has_proofs)
+    });
+    let fact = "the newer copy of a nameserver lacks the block proof of a line or of a link, and a program with this \
+                proof still reads every name";
+    equal("REQ-146", "own-block-proof-stays", found, [([true, true, false], true), ([true; 3], true)], fact);
+    assert_eq!(fill(&link), [(nameserver.address.clone(), 0, None)]);
+    assert!(ask(&registrar, registrar.log_files(), &[&nameserver]).behind.is_empty());
 }

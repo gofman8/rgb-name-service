@@ -308,29 +308,28 @@ impl Client {
     ) -> Result<Asked, AskError> {
         let failed = |why| AskError { why, silent: vec![] };
         let settled = at_newest_block(source, now, |chain| own.settled(chain)).map_err(|e| failed(e.into()))?;
-        let nothing = nothing_of(&own);
         // of equal copies the own one stays
-        let (mut copies, mut from, mut silent) = (vec![own], vec![None], vec![]);
+        let (mut copies, mut served, mut silent) = (vec![own], vec![], vec![]);
         for address in nameservers {
             match self.fetch_logs(address, &settled) {
-                Ok(files) => {
-                    copies.push(files);
-                    from.push(Some(address.clone()));
+                Ok(theirs) => {
+                    let mut copy = theirs.clone();
+                    copy.take_proofs(&settled);
+                    copies.push(copy);
+                    served.push((address.clone(), theirs));
                 }
                 Err(e) => silent.push((address.clone(), e)),
             }
         }
-        let answers = copies.len() - 1;
+        let answers = served.len();
         let (at, names) = match newest_copy(source, &copies, only, known, now) {
             Ok(best) => best,
             Err(why) => return Err(AskError { why, silent }),
         };
-        from.remove(at);
-        let files = copies.remove(at);
-        let others = from.iter().zip(&copies).filter_map(|(address, theirs)| Some((address.as_ref()?, theirs)));
+        let files = copies.swap_remove(at);
         let empty = silent.iter().filter(|(_, why)| matches!(why, FetchError::NoLog));
-        let others = others.chain(empty.map(|(address, _)| (address, &nothing)));
-        let lacking = others.map(|(address, theirs)| (address.clone(), files.beyond(theirs, names.tip)));
+        served.extend(empty.map(|(address, _)| (address.clone(), nothing_of(&files))));
+        let lacking = served.into_iter().map(|(address, theirs)| (address, files.beyond(&theirs, names.tip)));
         let behind = lacking.filter(|(_, lacking)| !lacking.is_empty()).collect();
         Ok(Asked { is_own: at == 0, files, names, behind, answers, silent })
     }

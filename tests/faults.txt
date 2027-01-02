@@ -1549,6 +1549,15 @@ file: crates/rgb-names-verify/src/log_files.rs
 -            let mut known = other.in_chain(id, u32::MAX);
 +            let mut known: HashSet<_> = other.log(id).map_or(&[][..], Log::txs).iter().map(Tx::id).collect();
 
+# A program forgets its own block proof when a newer copy does not have it, and a good name waits again.
+[own-block-proof-gets-lost]
+area: resolver
+case: REQ-146 own-block-proof-stays
+check: cargo test --locked -p rgb-names-resolver --test fill -- --nocapture --exact a_copy_without_a_block_proof_makes_no_name_worse
+file: crates/rgb-names-resolver/src/logs.rs
+-                    copy.take_proofs(&settled);
++                    copy.take_proofs(&theirs);
+
 # A slow nameserver holds up the wallet without an end.
 [uploads-without-an-end]
 area: resolver

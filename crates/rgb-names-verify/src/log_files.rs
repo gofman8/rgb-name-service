@@ -1,5 +1,5 @@
 //! The logs of a root as a program keeps them: the RGB files, and the same operations as the reader takes them.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -366,6 +366,20 @@ impl LogFiles {
                 witness.spv_proof.clone_from(&proof);
             }
             log.prove(at, proof);
+        }
+    }
+
+    /// Takes the block proofs of another copy for the operations that have none here.
+    pub fn take_proofs(&mut self, other: &LogFiles) {
+        for (id, log) in &other.copy.logs {
+            let proofs: HashMap<Txid, _> =
+                log.txs().iter().filter_map(|tx| Some((tx.id(), tx.proof.as_ref()?))).collect();
+            let txs = self.log(*id).map_or(&[][..], Log::txs).iter().enumerate();
+            let new =
+                txs.filter(|(_, tx)| tx.proof.is_none()).filter_map(|(at, tx)| Some((at, *proofs.get(&tx.id())?)));
+            for (at, proof) in new.collect::<Vec<_>>() {
+                self.prove(*id, at, Some(proof.clone()));
+            }
         }
     }
 

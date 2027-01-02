@@ -181,7 +181,7 @@ The program of the registrar is a nameserver too. It keeps the logs, the histori
 - It gets the log and the records from the registrar or from another copy. Everybody can also send an append or a record to it. It takes only what its own Bitcoin Core node and the rules accept.
 - The registrar can name copies in its settings. Each one gets every new line, and later what it missed while it was off. The program asks each one again once an hour, so one that has lost its data gets everything again. None of them holds up a sale, because the registrar shows the log itself.
 - A wallet can use several nameservers. It reads the log from all of them, takes the one with the most appends in the chain, and sends its records to each one.
-- **The wallets can bring the log back.** A wallet keeps the log as it last read it. Whenever it works, it compares the nameservers of its settings with this copy, once for each new block, and gives each one the lines with the confirmation depth that it lacks. So a copy can start empty, also after the registrar has gone: it gets the log from the first wallet that names it, and a newer line from the next one.
+- **The wallets can bring the log back.** The wallet of each owner keeps the log as it last read it. Whenever it works, it compares the nameservers of its settings with this copy, once for each new block, and gives each one the lines with the confirmation depth that it lacks. So a copy can start empty, also after the registrar has gone: it gets the log from the first wallet that names it, and a newer line from the next one.
 - One nameserver serves one log under one domain. For the names of a second registrar it runs a second time.
 
 ## 9. The keys and the money of the registrar

@@ -37,6 +37,7 @@ impl State {
         }
         self.gone.clear();
         self.unsent.clear();
+        self.given = None;
         self.restore = Some(Restore { from_file, scanned: false });
         self
     }
@@ -207,14 +208,15 @@ mod tests {
     use std::path::PathBuf;
 
     use bitcoin::absolute::LockTime;
-    use bitcoin::{Transaction, transaction};
+    use bitcoin::hashes::Hash;
+    use bitcoin::{BlockHash, Transaction, transaction};
     use rgb_names::offer::Currency;
     use rgb_names::root::ChainNet;
     use rgb_names_chain::Limits;
 
     use super::*;
     use crate::order::{Order, PaidFrom, Payment, Way};
-    use crate::store::{Invoice, Name, RecordOrder, Sent};
+    use crate::store::{Given, Invoice, Name, RecordOrder, Sent};
 
     const NOW: u64 = 1_900_000_000;
 
@@ -249,7 +251,8 @@ mod tests {
         let ordered = Record { order: Some(RecordOrder::Publish), ..Record::default() };
         let records = [("signed", signed), ("withdrawn", withdrawn), ("ordered", ordered)];
         let records = records.map(|(name, record)| (name.to_owned(), record)).into();
-        let state = State { records, ..State::default() }.restored(true);
+        let given = Some(Given { at: BlockHash::all_zeros(), left: vec![] });
+        let state = State { records, given, ..State::default() }.restored(true);
         let left = |end: Option<End>, invoices: &[Invoice]| Record {
             end: end.map(|end| end.to_string()),
             invoices: invoices.to_vec(),
@@ -259,6 +262,8 @@ mod tests {
         assert_eq!(state.records["signed"], left(Some(End::OldRecord), std::slice::from_ref(&invoice)));
         assert_eq!(state.records["withdrawn"], left(None, &[invoice]));
         assert_eq!(state.records["ordered"], left(Some(End::OldRecord), &[]));
+        // the nameservers of the new wallet can lack other parts of the log
+        assert_eq!(state.given, None);
     }
 
     struct Files {

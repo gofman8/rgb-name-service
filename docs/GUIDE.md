@@ -569,7 +569,7 @@ Anna's wallet gives the log as it last read it. Ben's wallet has read one more l
 rgb-names wallet nameservers add "http://$COPY" --wallet ben
 ```
 
-Carla's wallet needs only the address. Each wallet also says that it has no connection to the registrar, so all three forget this address:
+Carla's wallet has no name and brings nothing, so it needs only the address. Anna's and Ben's wallets also say that they have no connection to the registrar, so all three forget its address:
 
 ```sh
 rgb-names wallet nameservers add "http://$COPY" --wallet carla
@@ -797,6 +797,7 @@ rgb-names wallet backup --out ben.backup --password-file ben-password --wallet b
 
 - The words alone bring back the bitcoin, and each name that this wallet has bought with `--pay-first` and never moved. They do not bring back test dollars, or a name that has moved to this wallet: from an exchange with the shop or from another person.
 - The file does not hold the words. You need both, and the password.
+- The file does not hold the log. The new wallet reads it from a nameserver, so somebody has to show it.
 - **Only the newest file is good.** The wallet says `an asset moved, so make a new backup file` each time when the old one is out of date.
 
 ```sh
