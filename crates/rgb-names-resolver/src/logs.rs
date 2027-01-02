@@ -425,11 +425,13 @@ impl Client {
                 after = None;
                 continue;
             }
-            let is_last = part.as_ref().is_none_or(|part| part.bundles.len() < MAX_PART);
-            if is_last || new.unwrap_or_default() == 0 {
-                return part.map(|_| ()).ok_or(FetchError::Part);
+            let part = part.ok_or(FetchError::Part)?;
+            let last = part.bundles.last().map(|witness| witness.tx.compute_txid());
+            // the same part again would have no end
+            if new.is_none() || part.bundles.len() < MAX_PART || last == after {
+                return Ok(());
             }
-            after = part.and_then(|part| part.bundles.last().map(|witness| witness.tx.compute_txid()));
+            after = last;
         }
     }
 }

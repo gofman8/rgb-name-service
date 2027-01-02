@@ -107,6 +107,27 @@ fn a_move_at_another_place_does_not_bring_the_whole_log_again() {
 }
 
 #[test]
+fn a_full_part_with_nothing_new_is_not_the_end() {
+    let mut registrar = registrar_with(1);
+    registrar.signs = false;
+    for _ in 0..MAX_PART {
+        let moved = registrar.write_move(None, &Form::default());
+        registrar.mine(&moved);
+    }
+    for name in ["bob", "carol"] {
+        registrar.append(&[entry(&[sale(name, 9, START + 50)])]);
+    }
+    // the own copy has all moves in front of the first append, and not the last append
+    let order: Vec<usize> = (1..=MAX_PART).chain([0, MAX_PART + 1]).collect();
+    let mut own = LogFiles::new(NETWORK, RULE_SET, registrar.root(), 1);
+    assert_eq!(own.add_part(&only(&registrar, &order)).unwrap(), order.len());
+    let nameserver = TestNameserver::new(files_of(&registrar), MAX_PART);
+    let found = Client::default().fetch_logs(&address(&nameserver), &own).unwrap();
+    let found = (found.log(registrar.root()).unwrap().appends().len(), nameserver.requests().len());
+    assert_eq!(found, (3, 3), "the root, the moves, and the appends behind them");
+}
+
+#[test]
 fn a_long_log_comes_in_parts() {
     let mut registrar = Registrar::new(regtest_rules(2), START);
     registrar.signs = false;
