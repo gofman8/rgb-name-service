@@ -257,10 +257,12 @@ impl Wallet {
         self.settings.nameservers.iter().any(|text| is_at(text, address))
     }
 
-    /// The next [`Wallet::advance`] looks at the nameservers of every record.
+    /// The next [`Wallet::advance`] looks at the nameservers of every record, and at what they have of the log.
     fn change_nameservers(&mut self, nameservers: Vec<String>) -> Result<(), WalletError> {
         let opened = open_all(&nameservers)?;
+        self.names = None;
         self.change(|state| {
+            state.given = None;
             for record in state.records.values_mut() {
                 record.kept_by.retain(|address| opened.iter().any(|nameserver| nameserver.address() == address));
                 record.other_root.clear();

@@ -203,7 +203,7 @@ pub enum Wait {
     Nameservers(Vec<String>),
     /// The nameservers of other names took the time for all nameservers.
     Round,
-    /// The nameserver still lacks a part of the log.
+    /// The nameserver may lack a part of the log.
     Lacks {
         address: String,
         why: String,
@@ -602,7 +602,7 @@ impl fmt::Display for Wait {
             Wait::Round => f.write_str("the nameservers were slow, so the wallet goes on with this record in a minute"),
             Wait::Lacks { address, why } => write!(
                 f,
-                "the nameserver {address} still lacks a part of the log, and the wallet goes on at the next block: {why}"
+                "the nameserver {address} may lack a part of the log, and the wallet asks it again at the next block: {why}"
             ),
             Wait::Record { seq, expires } => {
                 write!(f, "the record {seq} is valid before the Unix time {}", UnixTime((*expires).into()))

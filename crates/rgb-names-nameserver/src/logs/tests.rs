@@ -27,6 +27,8 @@ use crate::test_parts::{NOW, roots, rules};
 
 const START: u32 = 100;
 const DEPTH: u8 = 2;
+/// The random logs of one run.
+const HISTORIES: u64 = 20;
 
 /// A registrar with its node, and a nameserver that follows its log.
 struct Bench {
@@ -159,11 +161,14 @@ impl Bench {
 
     /// What a reader with the copy of the nameserver and the node says.
     fn names(&self) -> Names {
-        let core = self.follower.node.open().unwrap();
-        let state = self.follower.state();
-        let (copy, known) = (state.files().copy(), Known::default());
+        self.names_of(self.follower.state().files())
+    }
+
+    fn names_of(&self, files: &LogFiles) -> Names {
+        let (core, known) = (self.follower.node.open().unwrap(), Known::default());
         let names = at_newest_block(&core, NOW, |chain| {
-            Ok::<_, SourceError>(read(NETWORK, self.registrar.root(), &RULE_SET, copy, None, &known, chain).unwrap())
+            let names = read(NETWORK, self.registrar.root(), &RULE_SET, files.copy(), None, &known, chain);
+            Ok::<_, SourceError>(names.unwrap())
         });
         names.unwrap()
     }
@@ -944,4 +949,139 @@ fn another_nameserver_gives_what_is_missing() {
     copy.mine(&[&waits]);
     assert_eq!(copy.follower.copy(&copy.shared, &other).unwrap(), 0);
     assert_eq!(copy.content().0[1].len(), 2);
+}
+
+/// Everything that the registrar wrote, with the present block proofs.
+fn copy_of(bench: &Bench) -> LogFiles {
+    let mut files = LogFiles::new(NETWORK, RULE_SET, bench.registrar.root(), DEPTH);
+    for log in &bench.registrar.logs {
+        let mut part = part_from(log, 0);
+        part.bundles.iter_mut().for_each(|witness| witness.spv_proof = bench.node.proof(&witness.tx.compute_txid()));
+        assert_eq!(files.add_part(&part).unwrap(), log.bundles.len());
+    }
+    for tx in &bench.registrar.others {
+        if let Some(proof) = bench.node.proof(&tx.compute_txid()) {
+            files.add_other(Tx::new(tx.clone(), Some(proof))).unwrap();
+        }
+    }
+    files
+}
+
+/// What the nameserver lacks of this copy, in uploads and transactions.
+fn lacks(server: &Bench, copy: &LogFiles) -> (Vec<Transfer>, Vec<Tx>) {
+    let lacking = copy.beyond(server.follower.state().files(), server.node.height());
+    (lacking.parts, lacking.others)
+}
+
+/// One transaction of a random log. `lost`: no append can come any more, and the next link has to take this.
+fn random_step(
+    dice: &mut Dice,
+    bench: &mut Bench,
+    old: Option<&Bench>,
+    name: &str,
+    lost: &mut Option<Takes>,
+) -> Transaction {
+    let height = bench.node.height().max(bench.registrar.chain.height());
+    bench.registrar.chain.mine_to(height);
+    let (line, form) = ([entry(&[sale(name, 1, height + 50)])], Form::default());
+    match (dice.below(10), *lost) {
+        (0..=2, None) => bench.registrar.write(&line, &form),
+        (3..=4, None) => {
+            // the old nameserver has the version with the lower fee
+            let before = bench.registrar.clone();
+            bench.registrar.write(&line, &form);
+            old.map(|old| old.offer(&last(bench.registrar.log())).ok());
+            bench.registrar = before;
+            let coin = bench.registrar.coin(ScriptBuf::new());
+            bench.node.fund(&[coin]);
+            bench.registrar.write(&line, &Form { inputs: vec![coin], ..form })
+        }
+        (5..=6, _) => bench.registrar.write_move(None, &form),
+        (7, None) => {
+            *lost = Some(Takes::Nothing);
+            let coin = bench.registrar.log().log_coin;
+            bench.registrar.pay(&[coin], &ScriptBuf::new())
+        }
+        (8, None) => {
+            // nobody shows the operation of this append
+            *lost = Some(Takes::Coin);
+            let tx = bench.registrar.write(&line, &form);
+            bench.registrar.lose();
+            bench.registrar.others.push(tx.clone());
+            tx
+        }
+        _ => {
+            let has_append = bench.registrar.log().bundles.iter().any(has_append);
+            let takes = if has_append && dice.one_in(2) { Takes::Coin } else { Takes::Right };
+            let rules = bench.registrar.rules;
+            let next = bench.new_log(&rules);
+            bench.registrar.write_link(next, lost.take().unwrap_or(takes), &form)
+        }
+    }
+}
+
+#[test]
+fn wallets_bring_a_random_log_back() {
+    let (seed, mut bad) = (Dice::seed(), vec![]);
+    println!("RNS_SEED={seed}");
+    for history in 0..HISTORIES {
+        let mut dice = Dice(seed.wrapping_add(history));
+        dice.wide();
+        let mut bench = Bench::empty();
+        bench.registrar.signs = false;
+        let (mut names, mut wallets, mut old, mut lost) = (vec![], vec![], None::<Bench>, None);
+        let (mut blocks, mut waiting) = (Vec::<Vec<Transaction>>::new(), vec![]);
+        for step in 0..4 + dice.below(12) {
+            names.push(format!("name-{step}"));
+            waiting.push(random_step(&mut dice, &mut bench, old.as_ref(), &names[step as usize], &mut lost));
+            if !dice.one_in(3) {
+                bench.node.mine(&waiting.iter().collect::<Vec<_>>());
+                blocks.push(std::mem::take(&mut waiting));
+            }
+            if dice.one_in(3) {
+                bench.node.mine_empty(1);
+                blocks.push(vec![]);
+            }
+            if dice.one_in(8) && !blocks.is_empty() {
+                // a later block holds the transactions of the last ones
+                let gone = blocks.split_off(blocks.len().saturating_sub(2));
+                bench.node.remove(gone.len());
+                bench.node.mine_empty(1);
+                bench.node.mine(&gone.iter().flatten().collect::<Vec<_>>());
+                blocks.extend([vec![], gone.concat()]);
+            }
+            if dice.one_in(4) {
+                wallets.push(copy_of(&bench));
+            }
+            if old.is_none() && dice.one_in(6) {
+                let (server, files) = (Bench::with(bench.registrar.clone(), bench.node.clone()), copy_of(&bench));
+                files.chain().into_iter().for_each(|log| drop(server.offer(files.file(log).unwrap())));
+                server.follower.add_others(&server.shared, &files.copy().others).unwrap();
+                old = Some(server);
+            }
+        }
+        bench.node.mine(&waiting.iter().collect::<Vec<_>>());
+        let end = bench.node.height();
+        bench.node.mine_empty(DEPTH.into());
+        if dice.one_in(2) {
+            bench.node.made().deleted = end + 1;
+        }
+        let server = old.unwrap_or_else(|| Bench::with(bench.registrar.clone(), bench.node.clone()));
+        server.follow();
+        let (first, whole) = (dice.below(wallets.len() as u32 + 1), copy_of(&bench));
+        for wallet in wallets.iter().skip(first as usize).chain([&whole; 3]) {
+            let (parts, others) = lacks(&server, wallet);
+            if parts.iter().all(|part| server.offer(part).is_ok()) {
+                server.follower.add_others(&server.shared, &others).unwrap();
+            }
+        }
+        let (found, expected) = (server.names(), server.names_of(&whole));
+        let is_same = names.iter().all(|name| found.says(name.as_bytes()) == expected.says(name.as_bytes()));
+        let (parts, others) = lacks(&server, &whole);
+        if !is_same || !parts.is_empty() || !others.is_empty() {
+            bad.push(history);
+        }
+    }
+    let fact = format!("{HISTORIES} random logs of the seed {seed} come back from the wallets");
+    equal("REQ-146", "random-log-comes-back", bad, vec![], fact);
 }

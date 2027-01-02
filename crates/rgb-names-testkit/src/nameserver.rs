@@ -1,6 +1,6 @@
 //! A nameserver of logs that takes everything RGB accepts and asks no node. Like the real one it takes the first log, and a
 //! further one behind a link that names it.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -130,12 +130,15 @@ fn answer(method: &str, path: &str, body: &[u8], files: &mut LogFiles, most: usi
     let Some(id) = id.filter(|id| has(*id) || method == "POST" && takes(*id)) else { return problem(404, "no-log") };
     if method == "POST" {
         let part = file::load(body, file::MAX_FILE).expect("a part of a log");
-        let known: HashSet<_> = files.log(id).map_or(&[][..], Log::txs).iter().map(Tx::id).collect();
-        let new: Vec<_> = part.bundles.iter().filter(|own| !known.contains(&own.tx.compute_txid())).cloned().collect();
-        let count = new.len();
-        let new = file::assemble(&part.genesis, new).expect("a part of a log");
-        let taken = files.add_part(&new).expect("a log of the test");
-        return if taken < count { problem(409, "no-place") } else { took(taken) };
+        let before: Vec<_> = files.log(id).map_or(&[][..], Log::txs).iter().map(Tx::id).collect();
+        // a block proof of an operation that it has is nothing new
+        for witness in part.bundles.iter().filter(|witness| witness.spv_proof.is_some()) {
+            if let Some(at) = before.iter().position(|tx| *tx == witness.tx.compute_txid()) {
+                files.prove(id, at, witness.spv_proof.clone());
+            }
+        }
+        let taken = files.add_new(&part).expect("a log of the test");
+        return taken.map_or_else(|| problem(409, "no-place"), took);
     }
     let after = after.map(|txid| txid.parse().expect("a transaction ID"));
     let part = file::part(files.file(id).expect("a log"), after, most);

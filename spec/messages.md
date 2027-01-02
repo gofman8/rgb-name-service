@@ -175,8 +175,8 @@ The program of the registrar has this interface at the same address as the one o
 - `others` holds the transactions that spent a log coin and that no file of these `logs` shows.
 - A refusal is JSON with `error`, a word of the table, and `reason`, a text for a person. A body that comes too slowly is 408 `too-slow`.
 - A hash of `merkle` has 64 hexadecimal digits in the order of the double SHA-256 hash, from the leaf to the root.
-- A client asks behind the last transaction of its copy up to which each one has the confirmation depth by a good block proof, cuts its copy there and adds what comes. 1,000 transactions mean that there can be more.
-- A client that has more of the logs than the nameserver gives it the rest: first the missing operations in the order of the logs, in parts that end with a block proof, and then the missing `others`. It gives only what has the confirmation depth. So a nameserver with a new database gets the whole log from any client.
+- A client keeps of its own copy only what has the confirmation depth by good block proofs, and of this only the part up to the append in front of the last one. It asks behind this part and adds what comes, without the transactions that it has. So each nameserver shows its last append with the block proof itself. 1,000 transactions mean that there can be more.
+- A wallet that has more of the logs than a nameserver gives it the rest: first the missing operations in the order of the logs, in parts that end with a block proof, and then the missing `others`. An operation whose block the nameserver does not prove is missing too. The wallet gives only what has the confirmation depth. So a nameserver with a new database gets the logs from the wallets, from each one as far as it has read them.
 - Anybody can upload an operation. The Bitcoin Core node of the nameserver refuses a transaction without the signatures of the keys, and an append that waits has no effect on a name that is held.
 
 ### The address in the DNS

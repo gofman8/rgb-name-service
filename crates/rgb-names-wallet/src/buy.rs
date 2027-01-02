@@ -1133,6 +1133,16 @@ pub(crate) mod tests {
             Case { wallet, source, nameserver, service, _folder: folder }
         }
 
+        /// Opens the wallet again, as the program does for each call.
+        pub fn reopened(self) -> Self {
+            let Case { wallet, source, nameserver, service, _folder } = self;
+            let path = wallet.folder.clone();
+            drop(wallet);
+            let mut wallet = Wallet::open(&path, Limits::default()).expect("a wallet");
+            wallet.source = Some(source.clone());
+            Case { wallet, source, nameserver, service, _folder }
+        }
+
         fn order(&mut self, name: &str, kind: Kind) -> Result<u32, WalletError> {
             let currency = Currency::Bitcoin;
             self.wallet

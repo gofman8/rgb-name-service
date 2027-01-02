@@ -10,7 +10,7 @@ use rgb_names_testkit::nameserver::problem;
 use rgb_names_testkit::token::NOW;
 use rgb_names_testkit::{Form, Registrar, Takes, TestNameserver, TestSource, entry, regtest_rules, sale};
 use rgb_names_verify::log_files::{Lacking, LogFiles};
-use rgb_names_verify::logs::Known;
+use rgb_names_verify::logs::{Known, Says};
 use rgbstd::containers::Transfer;
 
 const START: u32 = 1_000;
@@ -93,7 +93,9 @@ fn each_nameserver_gets_what_it_lacks() {
     registrar.chain.mine();
     let with_a_strange_one = registrar.log_files();
     registrar.others.pop();
-    let whole = registrar.log_files();
+    let mut whole = registrar.log_files();
+    // the block proof of the link also proves the move
+    whole.prove(whole.root(), 1, None);
     let [mut beginning, mut one_log, mut no_others] = [whole.clone(), whole.clone(), whole.clone()];
     beginning.cut(whole.root(), 1);
     beginning.keep(&[whole.root()]);
@@ -134,19 +136,57 @@ fn only_operations_with_the_confirmation_depth_go_out() {
     let nameserver = TestNameserver::new(nothing(&registrar), MAX_PART);
     let mut counts = vec![];
     for block in 0..4 {
-        if block == 2 {
-            registrar.link(Takes::Right);
+        if block == 1 {
+            let coin = registrar.log().log_coin;
+            let wrong = registrar.pay(&[coin], &ScriptBuf::new());
+            registrar.mine(&wrong);
         }
-        let refusals: Vec<_> = fill(&ask(&registrar, registrar.log_files(), &[&nameserver]))
-            .into_iter()
-            .filter_map(|(_, _, why)| why)
-            .collect();
-        counts.push((content(&nameserver.files()).0.iter().map(Vec::len).collect::<Vec<_>>(), refusals));
+        if block == 2 {
+            registrar.link(Takes::Nothing);
+        }
+        let filled = fill(&ask(&registrar, registrar.log_files(), &[&nameserver]));
+        let refusals: Vec<_> = filled.into_iter().filter_map(|(_, _, why)| why).collect();
+        let (logs, others) = content(&nameserver.files());
+        counts.push((logs.iter().map(Vec::len).collect::<Vec<_>>(), others.len(), refusals));
         registrar.chain.mine();
     }
-    let fact = "the second line comes with its second confirmation, and the next log with the one of its link";
-    let expected = [vec![1], vec![2], vec![2], vec![3, 0]].map(|counts| (counts, vec![])).to_vec();
+    let fact = "the second line and the wrong payment behind it come with their second confirmations, and the next log \
+                with the one of its link";
+    let expected = [(vec![1], 0), (vec![2], 0), (vec![2], 1), (vec![3, 0], 1)];
+    let expected = expected.map(|(lines, others)| (lines, others, vec![])).to_vec();
     equal("REQ-146", "line-goes-out-with-its-confirmations", counts, expected, fact);
+}
+
+#[test]
+fn a_nameserver_gets_the_block_proof_that_it_lacks() {
+    let mut registrar = registrar_with(&["alice", "bob"]);
+    registrar.chain.mine();
+    let whole = registrar.log_files();
+    let mut without_proof = whole.clone();
+    without_proof.prove(whole.root(), 1, None);
+    let nameserver = TestNameserver::new(without_proof.clone(), MAX_PART);
+    let held = || {
+        let names = ask(&registrar, nothing(&registrar), &[&nameserver]).names;
+        ["alice", "bob"].map(|name| matches!(names.says(name.as_bytes()), Says::Held(_)))
+    };
+    let before = held();
+    let filled = fill(&ask(&registrar, whole.clone(), &[&nameserver]));
+    let found = (before, filled, held(), ask(&registrar, whole, &[&nameserver]).behind.len());
+    let fact = "a nameserver without the block proof of the newest line proves no name of the log, and both with the \
+                one of a client";
+    let expected = ([false; 2], vec![(nameserver.address.clone(), 0, None)], [true; 2], 0);
+    equal("REQ-146", "missing-block-proof-goes-out", found, expected, fact);
+
+    // nobody takes a line that only a payment behind it proves
+    let coin = registrar.log().log_coin;
+    let wrong = registrar.pay(&[coin], &ScriptBuf::new());
+    registrar.mine(&wrong);
+    registrar.chain.mine();
+    without_proof.add_other(registrar.log_files().copy().others[0].clone()).unwrap();
+    let empty = TestNameserver::new(nothing(&registrar), MAX_PART);
+    let alice = registrar.log().bundles[0].tx.compute_txid();
+    let expected = vec![(empty.address.clone(), vec![vec![alice]], vec![wrong.compute_txid()])];
+    assert_eq!(lacking(&ask(&registrar, without_proof, &[&empty])), expected);
 }
 
 #[test]
@@ -155,15 +195,16 @@ fn an_operation_in_front_of_the_own_part_is_found() {
     let moved = registrar.write_move(None, &Form::default());
     registrar.mine(&moved);
     sell(&mut registrar, "bob", 2);
+    sell(&mut registrar, "carol", 3);
     registrar.chain.mine();
     let own = registrar.log_files();
     // the nameserver does not have the move, which no append needs
     let mut without_move = nothing(&registrar);
     let mut part = own.file(own.root()).unwrap().clone();
     part.bundles.remove(1).unwrap();
-    assert_eq!(without_move.add_part(&part).unwrap(), 2);
+    assert_eq!(without_move.add_part(&part).unwrap(), 3);
     registrar.link(Takes::Right);
-    sell(&mut registrar, "carol", 3);
+    sell(&mut registrar, "dave", 4);
     registrar.chain.mine();
     let whole = registrar.log_files();
     let [behind, good] = [without_move, whole.clone()].map(|files| TestNameserver::new(files, MAX_PART));

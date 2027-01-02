@@ -107,6 +107,13 @@ pub enum NotFilled {
     File(#[from] FileError),
 }
 
+impl FetchError {
+    /// The nameserver does not serve this root, so it never takes a part of its log.
+    pub fn is_for_good(&self) -> bool {
+        matches!(self, FetchError::OtherRoot | FetchError::Http(HttpError::Status { status: NOT_FOUND, .. }))
+    }
+}
+
 impl NotFilled {
     /// An operation does not continue the log that the nameserver has.
     fn has_no_place(&self) -> bool {
@@ -335,7 +342,7 @@ impl Client {
         if result.as_ref().is_err_and(NotFilled::has_no_place) {
             // it lacks an operation in front of one that the own copy and the nameserver both have
             result = self
-                .fetch_logs(address, &nothing_of(files))
+                .fetch_until(address, &nothing_of(files), end)
                 .map_err(Into::into)
                 .and_then(|theirs| self.give(address, &files.beyond(&theirs, tip), end, &mut taken));
         }
@@ -362,9 +369,13 @@ impl Client {
     }
 
     /// The logs that a nameserver has. `own` are the own logs up to the confirmation depth ([`LogFiles::settled`]), and
-    /// only what stands behind them is asked for if the nameserver has them too. The caller decides which of both
-    /// copies it takes: the nameserver can have an old log.
+    /// of these only the end of each log is asked for again if the nameserver has them too. The caller decides which of
+    /// both copies it takes: the nameserver can have an old log.
     pub fn fetch_logs(&self, address: &Address, own: &LogFiles) -> Result<LogFiles, FetchError> {
+        self.fetch_until(address, own, Instant::now() + MAX_TIME)
+    }
+
+    fn fetch_until(&self, address: &Address, own: &LogFiles, end: Instant) -> Result<LogFiles, FetchError> {
         let answer = self.root(address)?;
         if answer.root != id_text(own.root()) {
             return Err(FetchError::OtherRoot);
@@ -373,7 +384,7 @@ impl Client {
         if !answer.logs.contains(&answer.root) {
             return Err(if answer.logs.is_empty() { FetchError::NoLog } else { FetchError::OtherRoot });
         }
-        let (mut found, mut room) = (own.clone(), Room { bytes: MAX_FETCH, end: Instant::now() + MAX_TIME });
+        let (mut found, mut room) = (own.clone(), Room { bytes: MAX_FETCH, end });
         let mut seen = vec![];
         for text in answer.logs.iter().take(MAX_LOGS) {
             let id = ContractId::from(<[u8; 32]>::from_hex(text).map_err(|_| FetchError::Form)?);
@@ -397,8 +408,9 @@ impl Client {
         found: &mut LogFiles,
         room: &mut Room,
     ) -> Result<(), FetchError> {
-        let last = |found: &LogFiles| found.log(id).and_then(|log| log.txs().last()).map(|tx| tx.id());
-        let mut after = last(found);
+        // the nameserver shows its last append itself, because it can lack the block proof
+        found.cut_last(id);
+        let mut after = found.log(id).and_then(|log| log.txs().last()).map(|tx| tx.id());
         // the log still begins with the own part
         let mut is_own = after.is_some();
         loop {
@@ -406,20 +418,19 @@ impl Client {
                 return Err(HttpError::TimeLimit.into());
             }
             let part = self.part(address, id, after, &mut room.bytes)?;
-            let is_taken = match &part {
-                Some(part) => found.add_part(part)? == part.bundles.len(),
-                None => false,
-            };
+            // it can have a move at another place than the own copy
+            let new = part.as_ref().map_or(Ok(None), |part| found.add_new(part))?;
             // the nameserver has another version of the own part, or the own part lacks something
-            if !is_taken && mem::take(&mut is_own) {
+            if new.is_none() && mem::take(&mut is_own) {
                 found.cut(id, 0);
                 after = None;
                 continue;
             }
-            if !is_taken || part.as_ref().is_some_and(|part| part.bundles.len() < MAX_PART) {
+            let is_last = part.as_ref().is_none_or(|part| part.bundles.len() < MAX_PART);
+            if is_last || new.unwrap_or_default() == 0 {
                 return part.map(|_| ()).ok_or(FetchError::Part);
             }
-            after = last(found);
+            after = part.and_then(|part| part.bundles.last().map(|witness| witness.tx.compute_txid()));
         }
     }
 }

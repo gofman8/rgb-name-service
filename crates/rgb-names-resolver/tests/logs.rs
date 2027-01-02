@@ -72,9 +72,38 @@ fn a_client_gets_only_what_is_new() {
     let second = client.fetch_logs(&address(&nameserver), &settled).unwrap();
     assert_eq!(content(&second), content(&files_of(&registrar)));
     assert_eq!(second.chain().len(), 2);
-    let settled = first.log(id).unwrap().txs()[3].id();
+    // the nameserver shows the last settled append again, because it can lack the block proof
+    let before = first.log(id).unwrap().txs()[2].id();
     let next = format!("GET /v1/logs/{}", id_text(second.chain()[1]));
-    assert_eq!(nameserver.requests(), ["GET /v1/root".to_owned(), format!("GET {path}?after={settled}"), next]);
+    assert_eq!(nameserver.requests(), ["GET /v1/root".to_owned(), format!("GET {path}?after={before}"), next]);
+}
+
+#[test]
+fn a_move_at_another_place_does_not_bring_the_whole_log_again() {
+    let mut registrar = registrar_with(1);
+    let moved = registrar.write_move(None, &Form::default());
+    registrar.mine(&moved);
+    for name in ["bob", "carol"] {
+        registrar.append(&[entry(&[sale(name, 9, START + 50)])]);
+    }
+    registrar.chain.mine();
+    let orders = [[1, 0, 2, 3], [0, 1, 2, 3], [0, 2, 1, 3], [0, 2, 3, 1]];
+    let [copies, served] = [(); 2].map(|()| {
+        orders.map(|order| {
+            let mut files = LogFiles::new(NETWORK, RULE_SET, registrar.root(), 1);
+            assert_eq!(files.add_part(&only(&registrar, &order)).unwrap(), order.len());
+            files
+        })
+    });
+    for files in served {
+        let nameserver = TestNameserver::new(files.clone(), MAX_PART);
+        for own in &copies {
+            let settled = own.settled(&registrar.chain).unwrap();
+            let found = Client::default().fetch_logs(&address(&nameserver), &settled).unwrap();
+            let appends = |files: &LogFiles| files.log(registrar.root()).unwrap().appends().len();
+            assert_eq!((appends(&settled), appends(&found), nameserver.requests().len()), (3, 3, 2));
+        }
+    }
 }
 
 #[test]
@@ -90,21 +119,33 @@ fn a_long_log_comes_in_parts() {
     let all = Client::default().fetch_logs(&address(&nameserver), &nothing).unwrap();
     assert_eq!(content(&all), content(&whole));
     assert_eq!(nameserver.requests().len(), 3, "the root and two parts");
+
+    // the same part again and again is the end
+    let first = file::part(whole.file(whole.root()).unwrap(), None, MAX_PART).unwrap();
+    let (path, last) = (format!("/v1/logs/{}", id_text(whole.root())), first.bundles.last().unwrap().tx.compute_txid());
+    for path in [path.clone(), format!("{path}?after={last}")] {
+        nameserver.set(&path, (200, file::save(&first).unwrap()));
+    }
+    let found = Client::default().fetch_logs(&address(&nameserver), &nothing).unwrap();
+    assert_eq!((found.log(whole.root()).unwrap().txs().len(), nameserver.requests().len()), (MAX_PART, 3));
 }
 
 #[test]
 fn a_nameserver_with_another_version_gives_the_whole_log() {
     let mut registrar = registrar_with(3);
-    // the last append gets another version, and the client has the old one with the confirmation depth
+    // the last appends get other versions, and the client has the old ones with the confirmation depth
     let mut before = registrar.chain.clone();
     before.mine();
     let old = files_of(&registrar).settled(&before).unwrap();
-    let dropped = registrar.lose();
-    assert_eq!(old.log(registrar.root()).unwrap().txs()[2].id(), dropped.tx.compute_txid());
-    let nameserver = TestNameserver::new(files_of(&registrar), MAX_PART);
-    let found = Client::default().fetch_logs(&address(&nameserver), &old).unwrap();
-    assert_eq!(content(&found), content(&files_of(&registrar)));
-    assert_eq!(nameserver.requests().len(), 3);
+    assert_eq!(old.log(registrar.root()).unwrap().txs().len(), 3);
+    // the last one alone costs no further question
+    for requests in [2, 3] {
+        registrar.lose();
+        let nameserver = TestNameserver::new(files_of(&registrar), MAX_PART);
+        let found = Client::default().fetch_logs(&address(&nameserver), &old).unwrap();
+        assert_eq!(content(&found), content(&files_of(&registrar)));
+        assert_eq!(nameserver.requests().len(), requests);
+    }
 }
 
 #[test]

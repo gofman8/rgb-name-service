@@ -555,20 +555,32 @@ rgb-names nameserver check --config dana/nameserver.json
 rgb-names nameserver run --config dana/nameserver.json >dana/output 2>&1 &
 ```
 
-Dana's copy is still empty. The wallets fill it as soon as they know its address:
+Wait until the file `dana/output` says `the chain and the log are read to the block …`. Dana's copy is still empty. Anna's wallet fills it as soon as it knows the address:
 
 ```sh
+rgb-names wallet nameservers add "http://$COPY" --wallet anna
+```
+
+The wallet says `gave the nameserver … the part of the log that it lacked`, and sends the signed invoice of the bakery too. Dana's program believes nothing: it checks each line and the invoice with its own Bitcoin node.
+
+Anna's wallet gives the log as it last read it. Ben's wallet has read one more line, its own renewal, and adds it:
+
+```sh
+rgb-names wallet nameservers add "http://$COPY" --wallet ben
+```
+
+Carla's wallet needs only the address. Each wallet also says that it has no connection to the registrar, so all three forget this address:
+
+```sh
+rgb-names wallet nameservers add "http://$COPY" --wallet carla
 for person in anna ben carla; do
-  rgb-names wallet nameservers add "http://$COPY" --wallet "$person"
   rgb-names wallet nameservers remove "http://$REGISTRAR" --wallet "$person"
 done
 ```
 
-Anna's wallet gives the log as it last saw it, Ben's wallet adds the newest line, and both send their signed invoices. Each one says `gave the nameserver … the part of the log that it lacked`. Dana's program believes nothing: it checks each line and each invoice with its own Bitcoin node.
-
 Carla can still pay the bakery with the same commands as above.
 
-- **A wallet knows the log only up to its last look.** `wallet run` and `wallet advance` look at each new block. While the newest lines are missing in the copy, the last name that it shows has to wait too. All names before it work.
+- **A wallet knows the log only up to its last look.** `wallet run` looks at each new block, and `wallet advance` when you start it. While the newest lines are missing in the copy, the last name that it shows has to wait too. All names before it work.
 - **Until somebody shows a copy, nobody can check a name.** Then nobody pays it by the full check, although it still belongs to its owner.
 - **The DNS of the registrar stays as it was.** Whoever asks only this DNS gets the last invoice until it ends, even if the name has a new owner. So use the full check with `--nameserver` and the address of a copy, and leave `--server` out.
 
@@ -770,7 +782,7 @@ rgb-names wallet nameservers remove https://silent.example --wallet anna
 rgb-names wallet nameservers add https://nameserver.example --wallet anna
 ```
 
-- `still lacks a part of the log` means that a nameserver did not take all that the wallet gave it. The wallet says why, and goes on by itself at the next block.
+- `may lack a part of the log` means that a nameserver gave no answer, or did not take everything from the wallet. The wallet says why. After the next block `wallet run` asks it again by itself. Without `wallet run`, start `wallet advance` again then.
 - **A payer** can name a copy with `--nameserver`.
 
 ## Restore a wallet

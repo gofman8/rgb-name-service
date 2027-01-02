@@ -453,11 +453,16 @@ rgb-names nameserver check --config dana/nameserver.json' 'the configuration is 
 start 'The program of Dana starts empty. It will check everything with a Bitcoin node of its own.' \
   'rgb-names nameserver run --config dana/nameserver.json >dana/output 2>&1 &' \
   dana/output 'the chain and the log are read'
-step 'The wallets get the address of Dana. Anna gives the log as far as the wallet knows it, and Ben the newest line.' \
-  'for person in anna ben carla; do
-  rgb-names wallet nameservers add "http://$COPY" --wallet "$person"
+filled="gave the nameserver http://$COPY the part of the log that it lacked"
+step 'Anna names the copy of Dana. The wallet of Anna gives it the log as far as the wallet has read it.' \
+  'rgb-names wallet nameservers add "http://$COPY" --wallet anna' "$filled"
+step 'The wallet of Ben has read one more line, the renewal, and adds it.' \
+  'rgb-names wallet nameservers add "http://$COPY" --wallet ben' "$filled: 1 transaction"
+step 'Carla needs only the address. And no wallet has to ask the registrar any more.' \
+  'rgb-names wallet nameservers add "http://$COPY" --wallet carla
+for person in anna ben carla; do
   rgb-names wallet nameservers remove "http://$REGISTRAR" --wallet "$person"
-done' "gave the nameserver http://$COPY the part of the log that it lacked"
+done'
 step 'Carla pays the bakery again. Nobody needs the registrar for this.' \
   'rgb-names pay bakery@names.example --asset "$ASSET" --amount 10 --fee-rate 2 --wallet carla' \
   'the payment is on its way'

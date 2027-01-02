@@ -210,6 +210,17 @@ pub struct State {
     pub records: BTreeMap<String, Record>,
     /// The slow nameservers, and until when the wallet asks each of them nothing, in Unix seconds.
     pub resting: BTreeMap<String, u64>,
+    pub given: Option<Given>,
+}
+
+/// The last time when the wallet gave its nameservers what they lacked of the log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Given {
+    /// The newest block at this time. The wallet asks them again at the next one.
+    pub at: BlockHash,
+    /// The addresses of those that may still lack a part, and why.
+    pub left: Vec<(String, String)>,
 }
 
 /// The height and the hash of a block.

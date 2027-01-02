@@ -375,6 +375,8 @@ fn an_old_log_and_a_nameserver_that_lies() {
 #[test]
 fn a_payer_that_keeps_the_logs_gets_only_what_is_new() {
     let mut name = alice(21);
+    name.registrar.append(&[entry(&[sale("bob", 1, END)])]);
+    name.settle();
     let (served, payer) = (nameserver(&name), Payer::new(ALICE, &uri_of(&name)));
     let folder = tempfile::tempdir().unwrap();
     let full = payer.full(root_of(&name), &[&served]).with_logs(folder.path().join("logs"));
@@ -384,11 +386,12 @@ fn a_payer_that_keeps_the_logs_gets_only_what_is_new() {
         served.requests().swap_remove(1)
     };
     assert_eq!(ask(&name.registrar.chain), log);
-    let settled = served.files().log(name.registrar.root()).unwrap().txs().last().unwrap().id();
-    assert_eq!(ask(&name.registrar.chain), format!("{log}?after={settled}"));
+    // the nameserver shows its last append again
+    let before = served.files().log(name.registrar.root()).unwrap().appends().iter().rev().nth(1).unwrap().tx;
+    assert_eq!(ask(&name.registrar.chain), format!("{log}?after={before}"));
 
     // the kept logs show that the ones of the nameserver are old
-    name.registrar.append(&[entry(&[sale("bob", 1, END)])]);
+    name.registrar.append(&[entry(&[sale("dave", 2, END)])]);
     name.settle();
     let old = std::mem::replace(&mut *served.files(), name.registrar.log_files());
     payer.ask(&full, ALICE, &name.registrar.chain).unwrap();

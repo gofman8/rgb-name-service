@@ -114,7 +114,8 @@ pub struct LogFiles {
 #[derive(Clone, Debug, Default)]
 pub struct Lacking {
     /// The operations of each log in their order, and the logs in the order of the links. A log that the other copy does
-    /// not have at all comes also without an operation. The last operation of a part has a block proof.
+    /// not have at all comes also without an operation. The last operation of a part has a block proof. One whose block
+    /// the other copy cannot prove is here too.
     pub parts: Vec<Transfer>,
     /// The transactions that spent a log coin and that no log of the other copy shows. They have a block proof.
     pub others: Vec<Tx>,
@@ -219,7 +220,7 @@ impl LogFiles {
         for id in self.chain() {
             let (Some(log), Some(file)) = (self.log(id), self.file(id)) else { break };
             coins.extend(self.log_coins(log));
-            let mut known: HashSet<Txid> = other.log(id).map_or(&[][..], Log::txs).iter().map(Tx::id).collect();
+            let mut known = other.in_chain(id, u32::MAX);
             let deep = self.in_chain(id, height);
             let new = log.txs().iter().zip(&file.bundles);
             let new = new.filter(|(tx, _)| deep.contains(&tx.id()) && !known.contains(&tx.id()));
@@ -325,6 +326,26 @@ impl LogFiles {
             }
         }
         Ok(taken)
+    }
+
+    /// Takes the transactions of a part that the log does not have, as [`LogFiles::add_part`] does. Gives their number, or
+    /// None if it did not take each of them.
+    pub fn add_new(&mut self, part: &Transfer) -> Result<Option<usize>, LogFilesError> {
+        let txs = self.log(part.genesis.contract_id()).map_or(&[][..], Log::txs);
+        let known: HashSet<Txid> = txs.iter().map(Tx::id).collect();
+        let new = part.bundles.iter().filter(|witness| !known.contains(&witness.tx.compute_txid()));
+        let new = file::assemble(&part.genesis, new.cloned().collect())?;
+        Ok(Some(self.add_part(&new)?).filter(|taken| *taken == new.bundles.len()))
+    }
+
+    /// Takes away the last append of a log and everything behind the append in front of it.
+    pub fn cut_last(&mut self, log: ContractId) {
+        let place = |log: &Log| {
+            let before = log.appends().iter().rev().nth(1)?.tx;
+            log.txs().iter().rposition(|tx| tx.id() == before)
+        };
+        let at = self.log(log).and_then(place).map_or(0, |at| at + 1);
+        self.cut(log, at);
     }
 
     /// Takes away the transactions of a log from this place on.

@@ -42,7 +42,7 @@ sequenceDiagram
 3. **Sale.** First the registrar writes the line, for a token that it still holds. Then one Bitcoin transaction moves the token and the money, so the money can move only together with the name. If the log holds two sales of one name, only the first one counts.
 4. **Term.** Anyone can pay for a renewal: the new line and the money stand in one Bitcoin transaction. The offer of a sale can promise the price. After the term and a grace period the name is free again, and the registrar can sell it.
 5. **Publication.** The owner signs a `bitcoin:` URI that holds the invoice. The registrar checks it and writes it into the DNS of its domain (BIP 353). The DNS also says where the log is. A payer who knows the ID of the log notices a wrong address.
-6. **Without the registrar.** An owner sells a name to somebody else in the same way, with one transaction. If the registrar stops, everybody can show a copy of the log, also one that starts empty: the wallets of the owners still have the log and give it to the copy. So each name still gets payments and can change hands, until its paid term ends.
+6. **Without the registrar.** An owner sells a name to somebody else in the same way, with one transaction. If the registrar stops, everybody can show a copy of the log, also one that starts empty: the wallets of the owners keep the log as they last read it, and give it to the copy. So a name still gets payments and can change hands, until its paid term ends.
 
 [How it works](docs/HOW-IT-WORKS.md) shows each step as a diagram of its own, message by message.
 
@@ -105,7 +105,7 @@ It runs a registrar and three wallets on a test chain of its own. It sells two n
 The folders:
 
 - [`DETAILS.md`](DETAILS.md): the full tables, the comparisons, the open decisions and the sources.
-- `docs/`: [`HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md) follows one name through six diagrams, from the purchase to the sale to somebody else. [`GUIDE.md`](docs/GUIDE.md) shows how to run each program and what to do if something goes wrong. [`REGISTRAR-LOG.md`](docs/REGISTRAR-LOG.md) describes the design in full: the parts, a sale, the keys and what happens on a bad day.
+- `docs/`: [`HOW-IT-WORKS.md`](docs/HOW-IT-WORKS.md) follows one name through seven diagrams, from the purchase to the day when the registrar stops. [`GUIDE.md`](docs/GUIDE.md) shows how to run each program and what to do if something goes wrong. [`REGISTRAR-LOG.md`](docs/REGISTRAR-LOG.md) describes the design in full: the parts, a sale, the keys and what happens on a bad day.
 - `spec/`: the exact rules. [`registrar-v1/RULES.md`](spec/registrar-v1/RULES.md) has those of the names from a registrar, and [`free-v1/RULES.md`](spec/free-v1/RULES.md) those of free names, which are public keys and need no registrar, and of all records, each with test vectors beside it. `registrar-v1/AuditLog.rgba` is the type of the log contract for other RGB programs. [`messages.md`](spec/messages.md) has the messages between the programs. `regtest.json` has the numbers of a log for tests, and `recommended.json` those for a real one.
 - `model/`: a second reader of the public log in Python. It follows the same rules without the code of the Rust programs, and its answers must be the same.
 - `crates/`: the Rust workspace.

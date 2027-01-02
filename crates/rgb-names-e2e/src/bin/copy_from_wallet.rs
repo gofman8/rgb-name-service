@@ -122,8 +122,9 @@ fn next_log(shop: &mut TestShop) -> Txid {
 /// what the wallet said.
 fn gives(holder: &Buyer, address: &str, count: usize) -> String {
     let said = holder.ok(&["nameservers", "add", address]);
-    let gave = format!("gave the nameserver {address} the part of the log that it lacked: {count} transaction");
-    assert!(said.contains(&gave), "{said}");
+    let word = if count == 1 { "transaction" } else { "transactions" };
+    let gave = format!("gave the nameserver {address} the part of the log that it lacked: {count} {word}");
+    assert!(said.lines().any(|line| line.ends_with(&gave)), "{said}");
     let again = holder.advance();
     assert!(!again.contains("the part of the log"), "{again}");
     gave

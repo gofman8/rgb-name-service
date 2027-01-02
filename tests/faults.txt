@@ -1540,6 +1540,15 @@ file: crates/rgb-names-resolver/src/logs.rs
 -                .and_then(|theirs| self.give(address, &files.beyond(&theirs, tip), end, &mut taken));
 +                .and_then(|_| self.give(address, lacking, end, &mut taken));
 
+# A nameserver that shows a line without its block proof never gets the proof.
+[missing-block-proof-stays-missing]
+area: resolver
+case: REQ-146 missing-block-proof-goes-out
+check: cargo test --locked -p rgb-names-resolver --test fill -- --nocapture --exact a_nameserver_gets_the_block_proof_that_it_lacks
+file: crates/rgb-names-verify/src/log_files.rs
+-            let mut known = other.in_chain(id, u32::MAX);
++            let mut known: HashSet<_> = other.log(id).map_or(&[][..], Log::txs).iter().map(Tx::id).collect();
+
 # A slow nameserver holds up the wallet without an end.
 [uploads-without-an-end]
 area: resolver
@@ -1584,3 +1593,12 @@ check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact name
 file: crates/rgb-names-wallet/src/names.rs
 -        if self.logs.log(self.logs.root()).is_none() {
 +        if self.logs.log(self.logs.root()).is_none_or(|log| log.id() == self.logs.root()) {
+
+# A silent nameserver holds up the wallet in every round, and not only once for each block.
+[wallet-asks-in-every-round]
+area: nameserver
+case: REQ-146 wallet-says-what-is-missing
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact names::tests::a_nameserver_without_the_log_gets_it_from_the_wallet
+file: crates/rgb-names-wallet/src/names.rs
+-        if self.state.given.as_ref().is_none_or(|given| given.at != tip.hash) {
++        if self.state.given.as_ref().is_none_or(|given| given.at != tip.hash || !given.left.is_empty()) {

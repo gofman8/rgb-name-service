@@ -10,14 +10,15 @@ use rgb_names::audit_log::file;
 use rgb_names::label;
 use rgb_names::spec::RULE_SET;
 use rgb_names_resolver::http::{Address, Client, plain};
-use rgb_names_verify::log_files::LogFiles;
+use rgb_names_resolver::logs::{FetchError, Filled};
+use rgb_names_verify::log_files::{Lacking, LogFiles};
 use rgb_names_verify::logs::Names;
 use rgb_names_verify::readable::Logs;
 
 use crate::error::WalletError;
 use crate::order::{PaidFrom, Payment};
 use crate::report::{Deed, News, Wait};
-use crate::store::Settings;
+use crate::store::{Given, Settings};
 use crate::wallet::{ONLY_OWNER, Wallet};
 
 /// The folder with the logs.
@@ -77,30 +78,55 @@ impl Wallet {
         }
         let names = Arc::new(asked.names);
         self.names = tip.ok().map(|tip| (tip, names.clone()));
-        self.behind = asked.behind;
+        let unknown = asked.silent.iter().filter(|(_, why)| !matches!(why, FetchError::NoLog) && !why.is_for_good());
+        let unknown = unknown.map(|(address, why)| (address.clone(), Err(plain(&why.to_string()))));
+        let behind = asked.behind.into_iter().map(|(address, lacking)| (address, Ok(lacking)));
+        self.behind = behind.chain(unknown).collect();
         let silent = asked.silent.iter().map(|(address, why)| plain(&format!("; {address}: {why}"))).collect();
         let missing = (asked.answers == 0).then_some(WalletError::NoAnswer { silent });
         Ok(Fresh { names, missing })
     }
 
-    /// Gives each nameserver what it lacks of the log. So one with a new database gets the log from the wallets when the
-    /// registrar has gone.
+    /// Gives each nameserver what it lacks of the log, once at each newest block. So one with a new database gets the log
+    /// from the wallets when the registrar has gone.
     pub(crate) fn give_logs(&mut self, now: u64) -> Result<Vec<News>, WalletError> {
         if self.logs.log(self.logs.root()).is_none() {
             return Ok(vec![]);
         }
         // the work that needs the log tells why nobody can read it
-        let Ok(names) = self.names(now) else { return Ok(vec![]) };
-        let (client, end, mut news) = (client(), Instant::now() + UPLOADS, vec![]);
-        for (address, lacking) in std::mem::take(&mut self.behind) {
-            let filled = client.fill(&address, &self.logs, &lacking, names.tip, end);
-            let address = address.to_string();
-            if filled.taken > 0 {
-                news.push(News::Did(Deed::Filled { address: address.clone(), count: filled.taken }));
+        let Ok(tip) = self.tip(now) else { return Ok(vec![]) };
+        let mut news = vec![];
+        if self.state.given.as_ref().is_none_or(|given| given.at != tip.hash) {
+            let Ok(names) = self.names(now) else { return Ok(vec![]) };
+            let mut left = vec![];
+            for (address, count, why) in self.fill_nameservers(names.tip, Instant::now() + UPLOADS) {
+                if count > 0 {
+                    news.push(News::Did(Deed::Filled { address: address.clone(), count }));
+                }
+                left.extend(why.map(|why| (address, why)));
             }
-            news.extend(filled.left.map(|why| News::Waits(Wait::Lacks { address, why: plain(&why.to_string()) })));
+            self.change(|state| state.given = Some(Given { at: tip.hash, left }))?;
         }
+        let left = self.state.given.iter().flat_map(|given| given.left.iter().cloned());
+        news.extend(left.map(|(address, why)| News::Waits(Wait::Lacks { address, why })));
         Ok(news)
+    }
+
+    /// Gives the nameservers what they lacked at the last reading of the logs, and begins no upload after `end`. Tells for
+    /// each address how many transactions were new, and why the nameserver may still lack some.
+    fn fill_nameservers(&mut self, tip: u32, end: Instant) -> Vec<(String, usize, Option<String>)> {
+        let client = client();
+        let fill = |(address, lacking): (Address, Result<Lacking, String>)| {
+            let (taken, left) = match lacking {
+                Ok(lacking) => {
+                    let Filled { taken, left } = client.fill(&address, &self.logs, &lacking, tip, end);
+                    (taken, left.map(|why| plain(&why.to_string())))
+                }
+                Err(why) => (0, Some(why)),
+            };
+            (address.to_string(), taken, left)
+        };
+        std::mem::take(&mut self.behind).into_iter().map(fill).collect()
     }
 
     /// The nameservers of the settings that have an address. A folder has no log.
@@ -151,13 +177,16 @@ pub(crate) fn check_label(label: &str, names: &Names) -> Result<(), WalletError>
 #[cfg(test)]
 mod tests {
     use rgb_names_check::equal;
+    use rgb_names_resolver::http::DOCUMENT;
     use rgb_names_resolver::logs::id_text;
+    use rgb_names_testkit::TestNameserver;
     use rgb_names_testkit::nameserver::problem;
+    use serde_json::json;
 
     use super::*;
     use crate::buy::tests::{Case, NOW, START, sold};
 
-    /// The wallet says this about the log of the nameserver at the next block.
+    /// The wallet says this at the next block.
     fn next(case: &mut Case) -> Vec<String> {
         case.source.chain.lock().unwrap().mine();
         said(case)
@@ -177,25 +206,56 @@ mod tests {
         case.wallet.names(NOW).unwrap();
         assert!(next(&mut case).is_empty());
 
-        *case.nameserver.files() = nothing;
-        // the wallet has asked at this block
-        assert!(said(&mut case).is_empty() && case.nameserver.files().chain().is_empty());
-        let log = format!("/v1/logs/{}", id_text(whole.root()));
-        case.nameserver.set(&log, problem(503, "unknown"));
-        let refused = next(&mut case);
-        case.nameserver.honest();
-        let again = said(&mut case);
+        // a further call at the same block asks nobody
+        *case.nameserver.files() = nothing.clone();
+        let (log, mut news, mut asked) = (format!("/v1/logs/{}", id_text(whole.root())), vec![], vec![]);
+        for path in ["/v1/root", &log] {
+            case.nameserver.set(path, problem(503, "unknown"));
+            news.push(next(&mut case));
+            case.nameserver.honest();
+            case.nameserver.requests();
+            case = case.reopened();
+            news.push(said(&mut case));
+            asked.extend(case.nameserver.requests());
+        }
         let why = "the nameserver answers with the status 503 (unknown)";
         let lacks = format!(
-            "waits: the nameserver {address} still lacks a part of the log, and the wallet goes on at the next block: {why}"
+            "waits: the nameserver {address} may lack a part of the log, and the wallet asks it again at the next block: \
+             {why}"
         );
-        equal("REQ-146", "wallet-says-what-is-missing", (refused, again), (vec![lacks.clone()], vec![]), lacks);
+        let expected = (vec![vec![lacks.clone()]; 4], vec![]);
+        equal("REQ-146", "wallet-says-what-is-missing", (news, asked), expected, lacks);
 
         let given = next(&mut case);
         let gave = format!("gave the nameserver {address} the part of the log that it lacked: 2 transactions");
         let after = next(&mut case);
         let txs = |files: &LogFiles| files.log(files.root()).map(|log| log.txs().len());
         let found = (given, after, txs(&case.nameserver.files()));
-        equal("REQ-146", "wallet-gives-at-the-next-block", found, (vec![gave.clone()], vec![], Some(2)), gave);
+        equal("REQ-146", "wallet-gives-at-the-next-block", found, (vec![gave.clone()], vec![], Some(2)), &gave);
+
+        // a new address counts at once, and a nameserver that serves no log lacks nothing
+        *case.nameserver.files() = nothing;
+        let document = json!({ "interface": address, "root": id_text(whole.root()) });
+        case.nameserver.set(DOCUMENT, (200, document.to_string().into_bytes()));
+        case.wallet.remove_nameserver(&address).unwrap();
+        case.wallet.add_nameserver(&address).unwrap();
+        assert_eq!(said(&mut case), [gave]);
+        case.nameserver.set("/v1/root", problem(404, "no-log"));
+        assert!(next(&mut case).is_empty());
+    }
+
+    #[test]
+    fn the_nameservers_share_the_time_for_the_uploads() {
+        let mut case = Case::new(&sold(START + 50));
+        case.wallet.names(NOW).unwrap();
+        let whole = case.nameserver.files().clone();
+        let nothing = || LogFiles::new(whole.network(), *whole.rule_set(), whole.root(), 1);
+        *case.nameserver.files() = nothing();
+        let other = TestNameserver::new(nothing(), 100);
+        case.wallet.settings.nameservers.push(other.address.clone());
+        let tip = case.wallet.fresh_names(NOW).unwrap().names.tip;
+        let late = case.wallet.fill_nameservers(tip, Instant::now());
+        let why = Some("the time for the uploads is over".to_owned());
+        assert_eq!(late, [&case.nameserver, &other].map(|nameserver| (nameserver.address.clone(), 0, why.clone())));
     }
 }

@@ -54,8 +54,9 @@ pub struct Wallet {
     pub(crate) known: Known,
     /// What the logs said at this newest block.
     pub(crate) names: Option<(BlockHash, Arc<Names>)>,
-    /// What the nameservers lacked at the last reading of the logs, until the wallet gives it to them.
-    pub(crate) behind: Vec<(Address, Lacking)>,
+    /// What the nameservers lacked at the last reading of the logs, or why one did not say so, until the wallet gives it
+    /// to them.
+    pub(crate) behind: Vec<(Address, Result<Lacking, String>)>,
 }
 
 /// Bitcoin of the wallet in satoshis.
