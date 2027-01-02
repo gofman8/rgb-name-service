@@ -197,26 +197,29 @@ fn strangers_stop_no_append() {
 #[test]
 fn payments_leave_room_for_questions() {
     const PAYMENT: usize = 2 << 20;
-    const TURNS: usize = 16;
+    const MOST: usize = 200;
     let mut stand = stand();
     stand.change(|settings| settings["sales"]["clientHeader"] = json!("x-client"));
     stand.start();
-    let open = |n: usize| {
-        let mut stream = TcpStream::connect(stand.url().trim_start_matches("http://")).unwrap();
-        let client = format!("x-client: 192.0.2.{}", n / 16 + 1);
-        write!(stream, "POST /v1/payment HTTP/1.1\r\nHost: a\r\n{client}\r\nContent-Length: {}\r\n\r\n", PAYMENT + 1)
-            .unwrap();
-        stream
-    };
-    let mut held: Vec<_> = (0..64).map(open).collect();
-    // in turns, so that each body keeps its pace on a busy computer too
-    let part = vec![b' '; PAYMENT / TURNS];
-    for _ in 0..TURNS {
-        held.iter_mut().for_each(|stream| stream.write_all(&part).unwrap());
-    }
-    wait("no room for a payment", || (stand.ask("payment", &json!({})) == Err(503)).then_some(()));
     let price = json!({ "root": stand.office.lab.root(), "name": "alice", "term": TERM, "renewal": false });
-    let answer = stand.ask("price", &price);
+    let is_full = || stand.ask("payment", &json!({})) == Err(503);
+    let (body, mut held) = (vec![b' '; PAYMENT], vec![]);
+    let answer = loop {
+        if is_full() {
+            let answer = stand.ask("price", &price);
+            if is_full() {
+                break answer;
+            }
+        }
+        assert!(held.len() < MOST, "{MOST} payments do not fill the room");
+        let mut stream = TcpStream::connect(stand.url().trim_start_matches("http://")).unwrap();
+        let client = format!("x-client: 192.0.2.{}", held.len() / 16 + 1);
+        let head =
+            format!("POST /v1/payment HTTP/1.1\r\nHost: a\r\n{client}\r\nContent-Length: {}\r\n\r\n", PAYMENT + 1);
+        // the next one replaces a body that gets lost, or whose last bytes find no room beside the question above
+        let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body));
+        held.push(stream);
+    };
     let fact = format!("{} payments that do not end, and a price: {answer:?}", held.len());
     holds("REQ-145", "payments-leave-room-for-questions", answer.is_ok(), fact);
 }
