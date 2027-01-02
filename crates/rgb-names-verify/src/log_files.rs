@@ -1,5 +1,5 @@
 //! The logs of a root as a program keeps them: the RGB files, and the same operations as the reader takes them.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -8,7 +8,7 @@ use amplify::confinement::Confined;
 use bitcoin::consensus::encode;
 use bitcoin::hashes::Hash;
 use bitcoin::hex::{DisplayHex, FromHex};
-use bitcoin::{TxMerkleNode, Txid, Weight};
+use bitcoin::{OutPoint, TxMerkleNode, Txid, Weight};
 use rgb_names::audit_log::file::{self, FileError, MAX_FILE};
 use rgb_names::audit_log::{Id, Log, LogError, Refused, Tx, has_append, is_whole};
 use rgb_names_chain::SourceError;
@@ -110,6 +110,22 @@ pub struct LogFiles {
     copy: Copy,
 }
 
+/// What one copy of the logs has in the chain and another one lacks.
+#[derive(Clone, Debug, Default)]
+pub struct Lacking {
+    /// The operations of each log in their order, and the logs in the order of the links. A log that the other copy does
+    /// not have at all comes also without an operation. The last operation of a part has a block proof.
+    pub parts: Vec<Transfer>,
+    /// The transactions that spent a log coin and that no log of the other copy shows. They have a block proof.
+    pub others: Vec<Tx>,
+}
+
+impl Lacking {
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty() && self.others.is_empty()
+    }
+}
+
 /// The first of these transactions, as many as a copy takes beside its logs.
 pub fn most_others<'a>(txs: impl Iterator<Item = &'a Tx>) -> impl Iterator<Item = &'a Tx> {
     let mut bytes = 0;
@@ -167,6 +183,71 @@ impl LogFiles {
         std::iter::successors(root, next).map(Log::id).collect()
     }
 
+    /// The transactions of a log that stand in a block up to this height: those with a block proof, and those whose
+    /// outputs they spend.
+    pub fn in_chain(&self, log: ContractId, height: u32) -> HashSet<Txid> {
+        let others = self.copy.others.iter().filter(|other| has_block(other, height));
+        let mut spent: HashSet<Txid> = others.flat_map(Tx::inputs).map(|coin| coin.txid).collect();
+        let mut found = HashSet::new();
+        for tx in self.log(log).map_or(&[][..], Log::txs).iter().rev() {
+            if has_block(tx, height) || spent.contains(&tx.id()) {
+                found.insert(tx.id());
+                spent.extend(tx.inputs().map(|coin| coin.txid));
+            }
+        }
+        found
+    }
+
+    /// The coins whose spending decides about the end of a log: of the last append with a block proof, of each append
+    /// behind it, and of each transaction that looks like an append and that no log shows.
+    pub fn log_coins(&self, log: &Log) -> Vec<OutPoint> {
+        let mut txs = log.txs().iter().rev();
+        let has_proof = |tx| txs.find(|other: &&Tx| other.id() == tx).is_some_and(|tx| tx.proof.is_some());
+        let appends = log.appends();
+        let first = appends.iter().map(|append| append.tx).rev().position(has_proof);
+        let first = first.map_or(0, |behind| appends.len() - behind);
+        let alike = self.copy.others.iter().filter(|other| other.pays(log.address()));
+        let coins = (first..=appends.len()).filter_map(|count| log.last(count).1);
+        coins.chain(alike.map(|tx| OutPoint::new(tx.id(), 1))).collect()
+    }
+
+    /// What this copy has with the confirmation depth at this tip and the other one lacks.
+    pub fn beyond(&self, other: &LogFiles, tip: u32) -> Lacking {
+        let (mut found, mut coins) = (Lacking::default(), HashSet::new());
+        let Some(root) = self.log(self.root) else { return found };
+        let Some(height) = (tip + 1).checked_sub(self.copy.depth(root.rules()).into()) else { return found };
+        for id in self.chain() {
+            let (Some(log), Some(file)) = (self.log(id), self.file(id)) else { break };
+            coins.extend(self.log_coins(log));
+            let mut known: HashSet<Txid> = other.log(id).map_or(&[][..], Log::txs).iter().map(Tx::id).collect();
+            let deep = self.in_chain(id, height);
+            let new = log.txs().iter().zip(&file.bundles);
+            let new = new.filter(|(tx, _)| deep.contains(&tx.id()) && !known.contains(&tx.id()));
+            let mut new: Vec<_> = new.map(|(_, witness)| witness.clone()).collect();
+            while new.pop_if(|witness| witness.spv_proof.is_none()).is_some() {}
+            known.extend(new.iter().map(|witness| witness.tx.compute_txid()));
+            if (!new.is_empty() || other.log(id).is_none())
+                && let Ok(part) = file::assemble(&file.genesis, new)
+            {
+                found.parts.push(part);
+            }
+            // nobody takes a next log before its link
+            let link = log.link().and_then(|link| log.txs().get(link.at));
+            if !link.is_some_and(|link| known.contains(&link.id())) {
+                break;
+            }
+        }
+        let shows = |tx: &Tx| {
+            let logs = other.copy.logs.values().flat_map(Log::txs);
+            logs.chain(&other.copy.others).any(|other| other.id() == tx.id())
+        };
+        let others = self.copy.others.iter().filter(|other| has_block(other, height));
+        // another nameserver can have given any transaction
+        let others = others.filter(|other| other.inputs().any(|coin| coins.contains(&coin)));
+        found.others.extend(others.filter(|other| !shows(other)).cloned());
+        found
+    }
+
     /// The first transactions of each log that have the confirmation depth and that no reorganization has moved, and no
     /// log that a reader does not follow. A program does not ask for them again.
     pub fn settled(&self, chain: &impl Chain) -> Result<Self, SourceError> {
@@ -176,12 +257,16 @@ impl LogFiles {
             found = self.clone();
             found.copy.others.clear();
             lengths.into_iter().for_each(|(log, length)| found.cut(log, length));
-            let named = found.chain();
-            found.copy.logs.retain(|log, _| named.contains(log));
-            found.files.retain(|log, _| named.contains(log));
-            found.sizes.retain(|log, _| named.contains(log));
+            found.keep(&found.chain());
         }
         Ok(found)
+    }
+
+    /// Takes every other log away.
+    pub fn keep(&mut self, logs: &[ContractId]) {
+        self.copy.logs.retain(|log, _| logs.contains(log));
+        self.files.retain(|log, _| logs.contains(log));
+        self.sizes.retain(|log, _| logs.contains(log));
     }
 
     /// Takes a log without its operations. One that it has stays as it is.
@@ -315,6 +400,11 @@ impl LogFiles {
         }
         Ok(found)
     }
+}
+
+/// The transaction has a block proof for a block up to this height.
+fn has_block(tx: &Tx, height: u32) -> bool {
+    tx.proof.as_ref().is_some_and(|proof| proof.block_height.get() <= height)
 }
 
 /// Reads no more than one byte above the limit.

@@ -20,7 +20,7 @@ use bitcoin::{BlockHash, OutPoint, Txid};
 use rgb_names::audit_log::{Tx, has_append};
 use rgb_names_chain::{BlockProof, Chain, Core, Source, SourceError, at_newest_block};
 use rgb_names_resolver::logs::{FetchError, RootForm};
-use rgb_names_verify::log_files::{LogFiles, LogFilesError};
+use rgb_names_verify::log_files::{LogFiles, LogFilesError, most_others};
 use rgb_names_verify::logs::Known;
 use rgbstd::containers::{SpvProof, Transfer, WitnessBundle};
 use rgbstd::{ContractId, Operation};
@@ -239,14 +239,25 @@ impl Follower {
         if part.genesis.contract_id() != log {
             return Err(NotTaken::OtherLog);
         }
-        // an upload does not wait for a long reading
+        self.upload(shared, |core| self.take(core, part, false))
+    }
+
+    /// Takes transactions that spent a log coin and that no log shows, if the chain has them. Gives the number of the new
+    /// ones.
+    pub fn add_others(&self, shared: &Shared, others: &[Tx]) -> Result<usize, NotTaken> {
+        self.upload(shared, |core| Ok(self.take_others(core, others)?))
+    }
+
+    /// One upload behind the newest block. What it changes is on the disk before the answer.
+    fn upload(&self, shared: &Shared, take: impl FnOnce(&Core) -> Result<usize, NotTaken>) -> Result<usize, NotTaken> {
+        // it does not wait for a long reading
         if !self.has_read() {
             return Err(NotTaken::NotRead);
         }
         let _work = self.work();
         let core = self.node.open()?;
         self.read_blocks(shared, &core)?;
-        let result = self.take(&core, part, false);
+        let result = take(&core);
         self.save_and_look(shared, &core)?;
         result
     }
@@ -329,9 +340,14 @@ impl Follower {
                 Offered::Good => {}
                 Offered::Waits(None) => {}
                 Offered::Waits(Some(other)) => tx = *other,
-                // output 1 of each operation takes the money
-                Offered::HasBlock => proof = node::find(core, OutPoint::new(id, 1))?,
-                Offered::Refused(why) => return Err(NotTaken::Node(why)),
+                // The node says that a transaction has a block only while it holds an output of it in memory. Output 1 of
+                // each operation takes the money.
+                offered @ (Offered::HasBlock | Offered::Refused(_)) => {
+                    proof = node::find(core, OutPoint::new(id, 1))?;
+                    if let (Offered::Refused(why), None) = (offered, &proof) {
+                        return Err(NotTaken::Node(why));
+                    }
+                }
             }
         }
         let witness = WitnessBundle { tx, spv_proof: proof, ..witness.clone() };
@@ -359,19 +375,20 @@ impl Follower {
                 Err(e) => result = Err(e),
             }
         }
-        result = result.and(self.take_others(&core, &found.copy().others).map_err(Into::into));
+        result = result.and(self.take_others(&core, &found.copy().others).map(|_| ()).map_err(Into::into));
         self.save_and_look(shared, &core).map_err(NotTaken::from)?;
         Ok(result.map(|()| taken)?)
     }
 
-    /// Takes the transactions that no log of the other nameserver shows, if the chain has them.
-    fn take_others(&self, core: &Core, others: &[Tx]) -> Result<(), SourceError> {
+    /// Takes the transactions that no log of another copy shows, if the chain has them. Gives the number of the new ones.
+    fn take_others(&self, core: &Core, others: &[Tx]) -> Result<usize, SourceError> {
         let new = {
             let state = self.state();
-            others.iter().filter(|tx| state.other(tx.id()).is_none()).collect::<Vec<_>>()
+            // the node has to show a header for each one
+            most_others(others.iter().filter(|tx| state.other(tx.id()).is_none())).collect::<Vec<_>>()
         };
         if new.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let good = at_newest_block(core, self.clock.now(), |chain| {
             let mut good = vec![];
@@ -387,8 +404,7 @@ impl Follower {
             }
             Ok::<_, SourceError>(good)
         })?;
-        good.into_iter().for_each(|tx| self.state_mut().take_other(tx));
-        Ok(())
+        Ok(good.into_iter().filter_map(|tx| self.state_mut().take_other(tx).then_some(())).count())
     }
 }
 

@@ -13,6 +13,7 @@ use rgb_names::root::{ChainNet, bitcoin_network, network};
 use rgb_names::spec::free_root_id;
 use rgb_names::uri::MAX_PUBLISHED_URI;
 use rgb_names_resolver::http::{Address, HttpError};
+use rgb_names_resolver::logs::MAX_UPLOAD;
 use rgb_names_verify::log_files::LogFilesError;
 use rgb_names_verify::{MAX_CONSIGNMENT, MAX_PROOF, MAX_TEXTS};
 use rgbstd::{ContractId, Genesis, Operation};
@@ -25,8 +26,6 @@ use crate::texts::KEPT_TEXTS;
 /// The most bytes of the configuration and of a file with a secret.
 const MAX_TEXT: u64 = 1 << 20;
 const PORT: u16 = 8353;
-/// The most bytes of an upload of operations of a log.
-pub const MAX_LOG_PART: usize = 1 << 20;
 /// More bytes than a proof has beside its consignment and its texts.
 const FRAME: usize = 256;
 /// The highest value of `check_seconds`.
@@ -373,7 +372,7 @@ impl Config {
         let limits = &self.limits;
         // a semaphore of the runtime takes no larger count
         let most = usize::MAX >> 4;
-        let largest = limits.proof_bytes(false).max(if self.log_root.is_some() { MAX_LOG_PART } else { 0 });
+        let largest = limits.proof_bytes(false).max(if self.log_root.is_some() { MAX_UPLOAD } else { 0 });
         for (name, good) in [
             ("uriBytes", (1..=MAX_PUBLISHED_URI).contains(&limits.uri_bytes)),
             ("texts", (KEPT_TEXTS..=MAX_TEXTS).contains(&limits.texts)),

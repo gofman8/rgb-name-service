@@ -11,7 +11,7 @@ At the start of this guide nobody owns a name. These people come in it:
 - **Anna** has a bakery and buys the name `bakery`.
 - **Ben** buys the name `flowers`, and later the name `bakery` from Anna.
 - **Carla** pays the bakery.
-- **Dana** has nothing to do with the registrar, and keeps a copy of the log.
+- **Dana** has nothing to do with the registrar, and shows the log when the registrar has stopped.
 
 **This software runs on Bitcoin regtest only.** Regtest is a test chain on your own computer, and its coins have no value. The software has no external audit. Do not use it with real money.
 
@@ -22,7 +22,7 @@ At the start of this guide nobody owns a name. These people come in it:
 
 The demo starts everything else: two Bitcoin nodes, an Electrum server, which shows a wallet its coins, an RGB proxy, which is a mailbox between two wallets, and a DNS server.
 
-There are two programs. `rgb-names-registrar` is for the registrar. `rgb-names` is for people with names, for payers, and for everybody who wants to keep a copy of a log. The words come from DNS, and [`DETAILS.md`](../DETAILS.md) compares each role with its role in normal DNS. Each command explains its arguments with `--help`.
+There are two programs. `rgb-names-registrar` is for the registrar. `rgb-names` is for people with names, for payers, and for everybody who wants to show a copy of a log. The words come from DNS, and [`DETAILS.md`](../DETAILS.md) compares each role with its role in normal DNS. Each command explains its arguments with `--help`.
 
 ### Your own Bitcoin node
 
@@ -59,7 +59,7 @@ The commands use these names:
 | `$ELECTRUM` | The Electrum server as `host:port` |
 | `$RGB_PROXY` | The RGB proxy |
 | `$SIGNER_1`, `$SIGNER_2`, `$REGISTRAR` | The addresses of the programs of the registrar, each as `host:port` |
-| `$COPY` | The address of a copy of the log, which Dana keeps |
+| `$COPY` | The address of the copy of the log that Dana shows |
 | `$DNS`, `$DNS_ROOT` | The DNS server that a payer asks, and the key of its root |
 | `$DNS_ZONE` | The DNS server that holds the domain `names.example` |
 | `$ASSET`, `$ASSET_HEX` | The ID of the test dollar, once as wallets show it and once as 64 digits |
@@ -247,7 +247,7 @@ The part `names` makes the shop a nameserver too:
 
 - It shows the log and the names to everybody, at the address where it sells them.
 - It takes the signed invoices of the owners, checks each one, and writes the good ones into the [DNS](#the-dns-server) of its `domain`.
-- With `lists` it also shows the list of all names, so that everybody can [keep a copy](#keep-a-copy-of-the-log).
+- With `lists` it also shows the list of all names, so that everybody can [keep a copy](#keep-a-copy-all-the-time).
 
 Two lines of the part `sales` are a choice of the shop:
 
@@ -523,11 +523,15 @@ The transaction is a part of the public log, so everybody can see for ever which
 
 If the shop asks for more than it has promised, or does not renew at all, the wallet says `the registrar broke its promise`. Nobody can force the shop, but everybody can [check the promise](#prove-a-payment).
 
-## Keep a copy of the log
+## The registrar can disappear
 
-Everybody can keep a copy of the log, of the names and of their signed invoices. Nobody needs it as long as the registrar answers. It helps on the day when the registrar is silent, refuses an invoice or has gone.
+Every name belongs to its owner until it ends, with or without the registrar. Only a sale and a renewal need the shop. Here the registrar stops everything:
 
-Dana has nothing to do with the registrar, and runs a nameserver, which is the program for such a copy:
+```sh
+kill "$REGISTRAR_PROCESS" "$SIGNER_1_PROCESS" "$SIGNER_2_PROCESS"
+```
+
+Now nobody shows the log. But it is not lost: the wallet of each owner keeps what it has read of it. Somebody only has to show it again, and this can be everybody. Dana has nothing to do with the registrar, and starts a nameserver, which is the program for a copy of the log:
 
 ```sh
 mkdir dana && cp login dana
@@ -539,30 +543,19 @@ cat >dana/nameserver.json <<END
   "database": "store",
   "logRoot": { "id": "$ROOT_ID" },
   "source": { "core": { "url": "$NODE_2", "loginFile": "login" } },
-  "mirrorOf": { "url": "http://$REGISTRAR" },
   "pollSeconds": 1
 }
 END
 rgb-names nameserver check --config dana/nameserver.json
 ```
 
-`logRoot` names the root, and `mirrorOf` the address of the registrar or of another copy. Dana's program believes nothing from there: it checks the log and each invoice with its own Bitcoin node. `rgb-names nameserver check` reads the settings with all their files and changes nothing. [The settings of a nameserver](#the-settings-of-a-nameserver) explains every line.
+`logRoot` names the root. `rgb-names nameserver check` reads the settings with all their files and changes nothing. [The settings of a nameserver](#the-settings-of-a-nameserver) explains every line.
 
 ```sh
 rgb-names nameserver run --config dana/nameserver.json >dana/output 2>&1 &
 ```
 
-With `"lists": true` in its settings others can copy it in turn, also when the registrar has gone. For the internet a copy needs [a web server in front](#the-web-server-in-front), like the shop. With a `domain` and a DNS server of its own it also writes the invoices into the DNS there.
-
-## The registrar can disappear
-
-Every name belongs to its owner until it ends, with or without the registrar. Only a sale and a renewal need the shop. Here the registrar stops everything:
-
-```sh
-kill "$REGISTRAR_PROCESS" "$SIGNER_1_PROCESS" "$SIGNER_2_PROCESS"
-```
-
-Now the wallets need the address of a copy. They send their invoices there too:
+Dana's copy is still empty. The wallets fill it as soon as they know its address:
 
 ```sh
 for person in anna ben carla; do
@@ -571,10 +564,25 @@ for person in anna ben carla; do
 done
 ```
 
+Anna's wallet gives the log as it last saw it, Ben's wallet adds the newest line, and both send their signed invoices. Each one says `gave the nameserver … the part of the log that it lacked`. Dana's program believes nothing: it checks each line and each invoice with its own Bitcoin node.
+
 Carla can still pay the bakery with the same commands as above.
 
-- **Without any copy nobody can check a name.** Then nobody pays it by the full check, although it still belongs to its owner. So somebody should keep a copy while the registrar is still there.
+- **A wallet knows the log only up to its last look.** `wallet run` and `wallet advance` look at each new block. While the newest lines are missing in the copy, the last name that it shows has to wait too. All names before it work.
+- **Until somebody shows a copy, nobody can check a name.** Then nobody pays it by the full check, although it still belongs to its owner.
 - **The DNS of the registrar stays as it was.** Whoever asks only this DNS gets the last invoice until it ends, even if the name has a new owner. So use the full check with `--nameserver` and the address of a copy, and leave `--server` out.
+
+### Keep a copy all the time
+
+A copy that runs while the registrar still answers is never behind, and it has the invoices of all names. It also helps when the registrar is silent or refuses an invoice. Dana adds one line to the settings, with the address of the registrar or of another copy:
+
+```json
+"mirrorOf": { "url": "https://names.example" }
+```
+
+- With `"lists": true` in its settings others can copy it in turn.
+- For the internet a copy needs [a web server in front](#the-web-server-in-front), like the shop.
+- With a `domain` and a DNS server of its own it also writes the invoices into the DNS there.
 
 ## Pass a name on
 
@@ -762,6 +770,7 @@ rgb-names wallet nameservers remove https://silent.example --wallet anna
 rgb-names wallet nameservers add https://nameserver.example --wallet anna
 ```
 
+- `still lacks a part of the log` means that a nameserver did not take all that the wallet gave it. The wallet says why, and goes on by itself at the next block.
 - **A payer** can name a copy with `--nameserver`.
 
 ## Restore a wallet
@@ -914,7 +923,7 @@ They stand in the part `names` of the shop, and in the file of a copy.
 | `url` | The address that clients use. It starts with `https://` and has no slash at the end. An address of this computer can start with `http://`, but with a `domain` it is good only for a test | needed |
 | `listen` | The address of this program | `127.0.0.1:8353` |
 | `database` | The file for all data. The program makes it | needed |
-| `logRoot` | The registrar: `id` is the root, and `file` is the file of the first log. Without `file` the log comes from `mirrorOf` or from the shop | only free names |
+| `logRoot` | The registrar: `id` is the root, and `file` is the file of the first log. Without `file` the log comes from the shop, from `mirrorOf` or from the wallets | only free names |
 | `freeRoot` | Show free names too | `true` |
 | `source` | The own Bitcoin node as `core` with `url` and `loginFile`. A log needs it | none |
 | `dns` | The DNS server of the domain as `server`, and `keyFile` with its key as `hmac-sha256:NAME:SECRET` | no DNS |

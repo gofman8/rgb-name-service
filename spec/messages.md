@@ -163,6 +163,7 @@ The program of the registrar has this interface at the same address as the one o
 | Request | Answer |
 | --- | --- |
 | `GET /v1/root` | JSON: `root`, `network`, `logs` (contract IDs in the order of the links), `others` (a list with `tx` in hexadecimal digits and `proof` with `height`, `pos` and `merkle`), `tip` (`height` and `hash`) |
+| `POST /v1/root` | The body is `{"others": [...]}` in the form of `GET /v1/root`, at most 1 MiB. The nameserver takes each transaction that stands in the chain of its own node, spent a log coin and is in none of its logs, and leaves out the rest. `200 {"taken": <number>}`, 404 `no-log`, 413, 429 or 503 |
 | `GET /v1/logs/{id}?after={txid}` | A part of the log with the operations of at most 1,000 transactions behind this one. Without `after` it starts at the first one. 404 `no-place` if the log does not hold this transaction |
 | `POST /v1/logs/{id}` | The body is a part of the log with the new operations, at most 1 MiB. `200 {"taken": <number>}`, 409 `no-place`, 409 `refused-by-node` with the reason of the node, 409 `refused` if RGB or the rules refuse an operation, 404 `no-log`, 413, 429 or 503 |
 | `GET /v1/names/{name}` | JSON: `root`, `name`, `consignment`, `texts`. `consignment` is `null` for a token that never moved |
@@ -175,6 +176,7 @@ The program of the registrar has this interface at the same address as the one o
 - A refusal is JSON with `error`, a word of the table, and `reason`, a text for a person. A body that comes too slowly is 408 `too-slow`.
 - A hash of `merkle` has 64 hexadecimal digits in the order of the double SHA-256 hash, from the leaf to the root.
 - A client asks behind the last transaction of its copy up to which each one has the confirmation depth by a good block proof, cuts its copy there and adds what comes. 1,000 transactions mean that there can be more.
+- A client that has more of the logs than the nameserver gives it the rest: first the missing operations in the order of the logs, in parts that end with a block proof, and then the missing `others`. It gives only what has the confirmation depth. So a nameserver with a new database gets the whole log from any client.
 - Anybody can upload an operation. The Bitcoin Core node of the nameserver refuses a transaction without the signatures of the keys, and an append that waits has no effect on a name that is held.
 
 ### The address in the DNS

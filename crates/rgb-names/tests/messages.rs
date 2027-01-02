@@ -99,6 +99,7 @@ fn each_request_has_an_example_of_each_answer() {
         ),
         ("POST /v1/sign", vec!["200 later", "200 no", "200 signatures"]),
         ("GET /v1/root", vec!["200 logs network others root tip"]),
+        ("POST /v1/root", vec!["200 taken", "404 error reason"]),
         ("GET /v1/logs/{id}?after={txid}", vec!["200 file", "404 error reason"]),
         ("POST /v1/logs/{id}", vec!["200 taken", "404 error reason", "409 error reason"]),
         ("GET /v1/names/{name}", vec!["200 consignment name root texts"]),
@@ -106,6 +107,9 @@ fn each_request_has_an_example_of_each_answer() {
     ] {
         assert_eq!(answers(&golden, request), expected.into_iter().map(str::to_owned).collect(), "{request}");
     }
+    // the body that a nameserver takes is a part of the answer that it gives
+    let [shown, given] = ["GET /v1/root", "POST /v1/root"].map(|request| examples(&golden, request)[0]);
+    assert_eq!(given["question"]["others"], shown["answers"][0]["body"]["others"]);
     // each reason and each word of a refusal stands in the document
     for answer in messages.iter().flat_map(|m| m["answers"].as_array().unwrap()) {
         let word = answer["body"]["no"].as_str().or(answer["body"]["error"].as_str());

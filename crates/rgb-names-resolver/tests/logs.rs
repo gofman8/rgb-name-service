@@ -367,8 +367,13 @@ fn an_operation_reaches_the_nameserver_once() {
     let client = Client::default();
     assert_eq!(client.add_log_part(&address(&nameserver), registrar.root(), &part).unwrap(), 1);
     assert_eq!(content(&nameserver.files()), content(&files_of(&registrar)));
-    let again = client.add_log_part(&address(&nameserver), registrar.root(), &part).unwrap_err();
-    assert!(again.to_string().contains("no-place"), "{again}");
+    assert_eq!(client.add_log_part(&address(&nameserver), registrar.root(), &part).unwrap(), 0);
+    registrar.append(&[entry(&[sale("lost", 6, START + 50)])]);
+    registrar.append(&[entry(&[sale("last", 7, START + 50)])]);
+    let whole = registrar.log().file(&registrar.chain);
+    let last = file::save(&file::assemble(&whole.genesis, whole.bundles[4..].to_vec()).unwrap()).unwrap();
+    let refused = client.add_log_part(&address(&nameserver), registrar.root(), &last).unwrap_err();
+    assert!(refused.to_string().contains("no-place"), "{refused}");
 }
 
 #[test]

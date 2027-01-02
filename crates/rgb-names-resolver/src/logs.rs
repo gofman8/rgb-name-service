@@ -1,16 +1,15 @@
 //! Gets the logs of a root from a nameserver and sends new operations to it. Everything that comes is checked, and a
 //! nameserver can still leave out the newest operations.
-use std::collections::HashSet;
 use std::mem;
 use std::time::{Duration, Instant};
 
 use bitcoin::Txid;
 use bitcoin::hex::{DisplayHex, FromHex};
-use rgb_names::audit_log::file::{self, MAX_FILE};
+use rgb_names::audit_log::file::{self, FileError, MAX_FILE};
 use rgb_names_chain::{Chain, Source, at_newest_block};
-use rgb_names_verify::log_files::{LogFiles, LogFilesError, OtherForm};
+use rgb_names_verify::log_files::{Lacking, LogFiles, LogFilesError, OtherForm};
 use rgb_names_verify::logs::{self, Known, Names, ReadError};
-use rgbstd::containers::Transfer;
+use rgbstd::containers::{Transfer, WitnessBundle};
 use rgbstd::{ContractId, Operation};
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +17,8 @@ use crate::http::{Address, Client, HttpError};
 
 /// The most transactions of one part of a log. An answer with as many means that there can be more.
 pub const MAX_PART: usize = 1_000;
+/// The most bytes of one upload of a part of a log, or of transactions that no log shows.
+pub const MAX_UPLOAD: usize = 1 << 20;
 /// The most bytes of the answer about a root.
 const MAX_ROOT: u64 = 64 << 20;
 /// The most logs of a root that a client asks for.
@@ -26,6 +27,8 @@ const MAX_LOGS: usize = 1_000;
 const MAX_FETCH: u64 = 4 * MAX_FILE as u64;
 const MAX_TIME: Duration = Duration::from_secs(10 * 60);
 const NOT_FOUND: u16 = 404;
+/// The words of a nameserver for an operation or a transaction without a place in its log.
+const NO_PLACE: &str = "no-place";
 
 /// The answer to `GET /v1/root`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +65,14 @@ pub enum FetchError {
     Files(#[from] LogFilesError),
 }
 
+/// The body of `POST /v1/root`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OthersForm {
+    /// Transactions that spent a log coin and that no log shows.
+    pub others: Vec<OtherForm>,
+}
+
 /// The best copy of the logs that the nameservers and the program have, and what it says at one newest block.
 #[derive(Debug)]
 pub struct Asked {
@@ -69,10 +80,45 @@ pub struct Asked {
     pub names: Names,
     /// It is the copy of the program.
     pub is_own: bool,
+    /// The nameservers that lack a part of this copy, and what they lack. One with a new database lacks everything.
+    pub behind: Vec<(Address, Lacking)>,
     /// So many nameservers gave logs of the root.
     pub answers: usize,
     /// The nameservers without a usable answer.
     pub silent: Vec<(Address, FetchError)>,
+}
+
+/// How much a nameserver took of what it lacked.
+#[derive(Debug)]
+pub struct Filled {
+    /// So many transactions were new for it.
+    pub taken: usize,
+    /// Why it can still lack something.
+    pub left: Option<NotFilled>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum NotFilled {
+    #[error("the time for the uploads is over")]
+    Time,
+    #[error(transparent)]
+    Fetch(#[from] FetchError),
+    #[error(transparent)]
+    File(#[from] FileError),
+}
+
+impl NotFilled {
+    /// An operation does not continue the log that the nameserver has.
+    fn has_no_place(&self) -> bool {
+        let NotFilled::Fetch(FetchError::Http(HttpError::Status { word: Some(word), .. })) = self else { return false };
+        word == NO_PLACE
+    }
+}
+
+impl From<HttpError> for NotFilled {
+    fn from(why: HttpError) -> Self {
+        NotFilled::Fetch(why.into())
+    }
 }
 
 /// Why nobody gave a log that a program can read.
@@ -139,6 +185,46 @@ fn longest(found: Vec<(usize, Names)>) -> Result<(usize, Names), ReadError> {
     found.into_iter().rev().max_by_key(rank).ok_or(ReadError::NoRoot)
 }
 
+/// A part of a log in pieces that a nameserver takes in one upload each. It checks each piece alone, so each one ends
+/// with an operation that has a block proof.
+fn pieces(part: &Transfer) -> Result<Vec<Vec<u8>>, FileError> {
+    let save = |bundles: &[WitnessBundle]| file::save(&file::assemble(&part.genesis, bundles.to_vec())?);
+    let empty = save(&[])?;
+    let (mut found, mut left, start) = (vec![], part.bundles.as_slice(), empty.len());
+    while !left.is_empty() {
+        let (mut bytes, mut end) = (start, left.len());
+        let mut proven = None;
+        for (at, witness) in left.iter().enumerate() {
+            bytes += file::size(witness);
+            if let Some(proven) = proven.filter(|_| bytes > MAX_UPLOAD) {
+                end = proven;
+                break;
+            }
+            proven = witness.spv_proof.as_ref().map(|_| at + 1).or(proven);
+        }
+        let (piece, rest) = left.split_at(end);
+        found.push(save(piece)?);
+        left = rest;
+    }
+    Ok(if found.is_empty() { vec![empty] } else { found })
+}
+
+/// So many of these transactions go into one upload, and at least one.
+fn in_one_upload(others: &[OtherForm]) -> usize {
+    // the name of the list and the brackets around it
+    let mut bytes = 32;
+    let fits = |other: &&OtherForm| {
+        bytes += serde_json::to_vec(other).map_or(MAX_UPLOAD, |json| json.len() + 1);
+        bytes <= MAX_UPLOAD
+    };
+    others.iter().take_while(fits).count().max(1)
+}
+
+/// A copy of the same root without a log.
+fn nothing_of(files: &LogFiles) -> LogFiles {
+    LogFiles::new(files.network(), *files.rule_set(), files.root(), files.copy().depth)
+}
+
 /// The text of a contract ID in the messages.
 pub fn id_text(id: ContractId) -> String {
     id.to_byte_array().to_lower_hex_string()
@@ -173,7 +259,7 @@ impl Client {
         let after = after.map(|txid| format!("?after={txid}")).unwrap_or_default();
         let limit = (MAX_FILE as u64).min(*room);
         let bytes = match self.get(address, &format!("/v1/logs/{}{after}", id_text(log)), limit) {
-            Err(HttpError::Status { status: NOT_FOUND, word: Some(word), .. }) if word == "no-place" => {
+            Err(HttpError::Status { status: NOT_FOUND, word: Some(word), .. }) if word == NO_PLACE => {
                 return Ok(None);
             }
             result => result?,
@@ -185,12 +271,21 @@ impl Client {
 
     /// Sends a part of a log with new operations. Gives the number that the nameserver took.
     pub fn add_log_part(&self, address: &Address, log: ContractId, part: &[u8]) -> Result<u32, HttpError> {
+        self.add(&format!("{address}/v1/logs/{}", id_text(log)), "application/octet-stream", part)
+    }
+
+    /// Sends transactions that spent a log coin and that no log shows. Gives the number that the nameserver took.
+    pub fn add_others(&self, address: &Address, others: Vec<OtherForm>) -> Result<u32, HttpError> {
+        let body = serde_json::to_vec(&OthersForm { others }).map_err(|_| HttpError::Document)?;
+        self.add(&format!("{address}/v1/root"), "application/json", &body)
+    }
+
+    fn add(&self, url: &str, kind: &str, body: &[u8]) -> Result<u32, HttpError> {
         #[derive(Deserialize)]
         struct Taken {
             taken: u32,
         }
-        let url = format!("{address}/v1/logs/{}", id_text(log));
-        let answer = self.send_bytes("POST", &url, "application/octet-stream", part)?;
+        let answer = self.send_bytes("POST", url, kind, body)?;
         serde_json::from_slice(&answer).map(|Taken { taken }| taken).map_err(|_| HttpError::Document)
     }
 
@@ -206,11 +301,15 @@ impl Client {
     ) -> Result<Asked, AskError> {
         let failed = |why| AskError { why, silent: vec![] };
         let settled = at_newest_block(source, now, |chain| own.settled(chain)).map_err(|e| failed(e.into()))?;
+        let nothing = nothing_of(&own);
         // of equal copies the own one stays
-        let (mut copies, mut silent) = (vec![own], vec![]);
+        let (mut copies, mut from, mut silent) = (vec![own], vec![None], vec![]);
         for address in nameservers {
             match self.fetch_logs(address, &settled) {
-                Ok(files) => copies.push(files),
+                Ok(files) => {
+                    copies.push(files);
+                    from.push(Some(address.clone()));
+                }
                 Err(e) => silent.push((address.clone(), e)),
             }
         }
@@ -219,7 +318,47 @@ impl Client {
             Ok(best) => best,
             Err(why) => return Err(AskError { why, silent }),
         };
-        Ok(Asked { is_own: at == 0, files: copies.swap_remove(at), names, answers, silent })
+        from.remove(at);
+        let files = copies.remove(at);
+        let others = from.iter().zip(&copies).filter_map(|(address, theirs)| Some((address.as_ref()?, theirs)));
+        let empty = silent.iter().filter(|(_, why)| matches!(why, FetchError::NoLog));
+        let others = others.chain(empty.map(|(address, _)| (address, &nothing)));
+        let lacking = others.map(|(address, theirs)| (address.clone(), files.beyond(theirs, names.tip)));
+        let behind = lacking.filter(|(_, lacking)| !lacking.is_empty()).collect();
+        Ok(Asked { is_own: at == 0, files, names, behind, answers, silent })
+    }
+
+    /// Gives a nameserver what it lacks of this copy, see [`Asked::behind`]. No upload begins after `end`.
+    pub fn fill(&self, address: &Address, files: &LogFiles, lacking: &Lacking, tip: u32, end: Instant) -> Filled {
+        let mut taken = 0;
+        let mut result = self.give(address, lacking, end, &mut taken);
+        if result.as_ref().is_err_and(NotFilled::has_no_place) {
+            // it lacks an operation in front of one that the own copy and the nameserver both have
+            result = self
+                .fetch_logs(address, &nothing_of(files))
+                .map_err(Into::into)
+                .and_then(|theirs| self.give(address, &files.beyond(&theirs, tip), end, &mut taken));
+        }
+        Filled { taken, left: result.err() }
+    }
+
+    fn give(&self, address: &Address, lacking: &Lacking, end: Instant, taken: &mut usize) -> Result<(), NotFilled> {
+        let in_time = || if Instant::now() < end { Ok(()) } else { Err(NotFilled::Time) };
+        for part in &lacking.parts {
+            for piece in pieces(part)? {
+                in_time()?;
+                *taken += self.add_log_part(address, part.genesis.contract_id(), &piece)? as usize;
+            }
+        }
+        let others: Vec<_> = lacking.others.iter().map(OtherForm::from).collect();
+        let mut left = others.as_slice();
+        while !left.is_empty() {
+            in_time()?;
+            let (part, rest) = left.split_at(in_one_upload(left));
+            *taken += self.add_others(address, part.to_vec())? as usize;
+            left = rest;
+        }
+        Ok(())
     }
 
     /// The logs that a nameserver has. `own` are the own logs up to the confirmation depth ([`LogFiles::settled`]), and
@@ -235,13 +374,16 @@ impl Client {
             return Err(if answer.logs.is_empty() { FetchError::NoLog } else { FetchError::OtherRoot });
         }
         let (mut found, mut room) = (own.clone(), Room { bytes: MAX_FETCH, end: Instant::now() + MAX_TIME });
-        let mut seen = HashSet::new();
+        let mut seen = vec![];
         for text in answer.logs.iter().take(MAX_LOGS) {
             let id = ContractId::from(<[u8; 32]>::from_hex(text).map_err(|_| FetchError::Form)?);
-            if seen.insert(id) {
+            if !seen.contains(&id) {
+                seen.push(id);
                 self.fetch_log(address, id, &mut found, &mut room)?;
             }
         }
+        // the own copy can have a further log
+        found.keep(&seen);
         for other in &answer.others {
             found.add_other(other.read().ok_or(FetchError::Form)?)?;
         }
@@ -290,6 +432,7 @@ struct Room {
 
 #[cfg(test)]
 mod tests {
+    use rgb_names_check::holds;
     use rgb_names_testkit::{
         Form, NETWORK, Question, RULE_SET, Registrar, Takes, TestNameserver, entry, regtest_rules, renewal, sale,
     };
@@ -320,6 +463,53 @@ mod tests {
         assert_eq!(fetch(bytes, soon).unwrap(), 3);
         assert!(matches!(fetch(bytes - 1, soon), Err(FetchError::Http(HttpError::TooLong(_)))));
         assert!(matches!(fetch(bytes, now), Err(FetchError::Http(HttpError::TimeLimit))));
+    }
+
+    #[test]
+    fn a_long_log_goes_out_in_pieces_that_end_with_a_block_proof() {
+        let mut registrar = Registrar::new(regtest_rules(2), START);
+        for n in 0..12 {
+            sell(&mut registrar, "name", n);
+        }
+        let mut whole = registrar.files().logs[0].clone();
+        let size = 200_000;
+        for (at, witness) in whole.bundles.iter_mut().enumerate() {
+            witness.tx.input[0].witness = bitcoin::Witness::from_slice(&[vec![7; size]]);
+            // the second piece has room for the operation 9 and cannot end with it
+            if [3, 9].contains(&at) {
+                witness.spv_proof = None;
+            }
+        }
+        let found = pieces(&whole).unwrap();
+        let parts: Vec<_> = found.iter().map(|piece| file::load(&piece[..], MAX_UPLOAD).unwrap()).collect();
+        let counts: Vec<_> = parts.iter().map(|part| part.bundles.len()).collect();
+        let all: Vec<_> = parts.iter().flat_map(|part| part.bundles.iter().cloned()).collect();
+        assert_eq!(all, whole.bundles.to_vec());
+        let proven = parts.iter().all(|part| part.bundles.last().unwrap().spv_proof.is_some());
+        let largest = found.iter().map(Vec::len).max().unwrap();
+        let fact =
+            format!("{} operations of {size} bytes go in pieces of {counts:?}, at most {largest} bytes", all.len());
+        holds("REQ-146", "long-log-goes-in-pieces", proven && counts == [5, 4, 3] && largest <= MAX_UPLOAD, fact);
+
+        // a log without an operation has one piece with its genesis, and a part without a proof stays whole
+        whole.bundles.iter_mut().for_each(|witness| witness.spv_proof = None);
+        assert_eq!(pieces(&whole).unwrap().len(), 1);
+        let empty = file::assemble(&whole.genesis, vec![]).unwrap();
+        let [piece] = pieces(&empty).unwrap().try_into().unwrap();
+        assert!(file::load(&piece[..], MAX_UPLOAD).unwrap().bundles.is_empty());
+    }
+
+    #[test]
+    fn the_other_transactions_go_out_in_uploads_with_the_limit() {
+        let other = |size| OtherForm { tx: "0".repeat(size), proof: None };
+        let size = |others: &[OtherForm]| serde_json::to_vec(&OthersForm { others: others.to_vec() }).unwrap().len();
+        let others = vec![other(300_000); 7];
+        let count = in_one_upload(&others);
+        assert_eq!(count, 3);
+        assert!(size(&others[..count]) <= MAX_UPLOAD && size(&others[..=count]) > MAX_UPLOAD);
+        assert_eq!(in_one_upload(&others[..2]), 2);
+        // one that is too large goes alone, and the nameserver says so
+        assert_eq!(in_one_upload(&[other(MAX_UPLOAD), other(1)]), 1);
     }
 
     fn files_of(registrar: &Registrar) -> LogFiles {

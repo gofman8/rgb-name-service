@@ -1095,7 +1095,7 @@ pub(crate) mod tests {
     pub(crate) struct Case {
         pub wallet: Wallet,
         pub source: Arc<TestSource>,
-        nameserver: TestNameserver,
+        pub nameserver: TestNameserver,
         /// The program of the registrar. It gives no answer without [`Case::says`].
         service: TcpListener,
         _folder: tempfile::TempDir,

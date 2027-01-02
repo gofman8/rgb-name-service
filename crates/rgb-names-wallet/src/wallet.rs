@@ -9,7 +9,8 @@ use bitcoin::{Amount, BlockHash, FeeRate, OutPoint, Transaction, TxOut};
 use rgb_lib::{BitcoinNetwork, TransferStatus};
 use rgb_names::keys::NameKeys;
 use rgb_names_chain::{Core, Electrum, Limits, Source, SourceError, Tip};
-use rgb_names_verify::log_files::LogFiles;
+use rgb_names_resolver::http::Address;
+use rgb_names_verify::log_files::{Lacking, LogFiles};
 use rgb_names_verify::logs::{Known, Names, Says};
 
 use crate::buy;
@@ -53,6 +54,8 @@ pub struct Wallet {
     pub(crate) known: Known,
     /// What the logs said at this newest block.
     pub(crate) names: Option<(BlockHash, Arc<Names>)>,
+    /// What the nameservers lacked at the last reading of the logs, until the wallet gives it to them.
+    pub(crate) behind: Vec<(Address, Lacking)>,
 }
 
 /// Bitcoin of the wallet in satoshis.
@@ -130,6 +133,7 @@ impl Wallet {
             logs: names::open(folder, &settings)?,
             known: Known::default(),
             names: None,
+            behind: vec![],
             settings,
         })
     }
@@ -236,6 +240,8 @@ impl Wallet {
             }
             Ok::<_, WalletError>(())
         };
+        // a nameserver takes an append and a record only behind the log
+        add(None, self.give_logs(now))?;
         add(None, self.free_unknown_exchanges().and_then(|()| self.keep_signed(now)).map(|()| vec![]))?;
         for news in self.advance_payments(now)? {
             add(None, Ok(vec![news]))?;

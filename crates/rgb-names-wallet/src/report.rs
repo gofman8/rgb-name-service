@@ -73,6 +73,8 @@ pub enum Deed {
     Published { seq: u64, expires: u64 },
     /// At least one nameserver keeps a record that ends all earlier ones.
     Withdrawn { seq: u64 },
+    /// A nameserver got the part of the log that it lacked, or the beginning of it.
+    Filled { address: String, count: usize },
 }
 
 /// A transfer of an asset between this wallet and another one.
@@ -201,6 +203,11 @@ pub enum Wait {
     Nameservers(Vec<String>),
     /// The nameservers of other names took the time for all nameservers.
     Round,
+    /// The nameserver still lacks a part of the log.
+    Lacks {
+        address: String,
+        why: String,
+    },
     /// Every nameserver keeps the record. A payment to its invoice can come at any time.
     Record {
         seq: u64,
@@ -420,6 +427,10 @@ impl fmt::Display for Deed {
                 )
             }
             Deed::Withdrawn { seq } => write!(f, "withdrew all records with the record {seq}"),
+            Deed::Filled { address, count } => {
+                let word = if *count == 1 { "transaction" } else { "transactions" };
+                write!(f, "gave the nameserver {address} the part of the log that it lacked: {count} {word}")
+            }
         }
     }
 }
@@ -589,6 +600,10 @@ impl fmt::Display for Wait {
                 write!(f, "the record is not at {} yet, and the wallet tries again in a minute", missing.join(", "))
             }
             Wait::Round => f.write_str("the nameservers were slow, so the wallet goes on with this record in a minute"),
+            Wait::Lacks { address, why } => write!(
+                f,
+                "the nameserver {address} still lacks a part of the log, and the wallet goes on at the next block: {why}"
+            ),
             Wait::Record { seq, expires } => {
                 write!(f, "the record {seq} is valid before the Unix time {}", UnixTime((*expires).into()))
             }

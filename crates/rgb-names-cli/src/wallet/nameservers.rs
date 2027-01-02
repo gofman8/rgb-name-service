@@ -13,7 +13,7 @@ use crate::Outcome;
 pub enum Command {
     /// Print the nameservers of the wallet and the roots that each one serves
     Show(Folder),
-    /// Send the records of the wallet to one more nameserver
+    /// Send the records of the wallet to one more nameserver, and the part of the log that it lacks
     Add(Change),
     /// Do not use a nameserver any more, also if it gives no answer
     Remove(Change),

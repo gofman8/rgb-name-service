@@ -202,7 +202,7 @@ about RGB_PROXY 'the mailbox between two wallets'
 about REGISTRAR 'here the registrar will sell names and show the log'
 about SIGNER_1 'here the first signer will answer'
 about SIGNER_2 'here the second signer will answer'
-about COPY 'here Dana will show a copy of the log'
+about COPY 'here Dana will show the log after the registrar'
 about DNS 'the DNS server that a payer asks'
 about DNS_ZONE 'the DNS server of the domain names.example'
 echo "  DNS_ROOT    = $DNS_ROOT, the root key of this DNS"
@@ -433,7 +433,10 @@ later 'The name now ends 11 blocks later.' \
 rgb-names wallet names --wallet ben' "flowers: until height $((end + 11)),"
 
 title '5. The registrar disappears, and the names go on'
-step 'Dana has nothing to do with the registrar, and keeps a copy of the log and of the signed invoices.' \
+step 'The program of the registrar and both signers stop for good. Now nobody shows the log.' \
+  'kill "$REGISTRAR_PROCESS" "$SIGNER_1_PROCESS" "$SIGNER_2_PROCESS"'
+wait "$REGISTRAR_PROCESS" "$SIGNER_1_PROCESS" "$SIGNER_2_PROCESS" 2>/dev/null || true
+step 'Dana has nothing to do with the registrar, and wants to show the log again. Dana knows only its ID.' \
   'mkdir dana && cp login dana
 cat >dana/nameserver.json <<END
 {
@@ -443,22 +446,18 @@ cat >dana/nameserver.json <<END
   "database": "store",
   "logRoot": { "id": "$ROOT_ID" },
   "source": { "core": { "url": "$NODE_2", "loginFile": "login" } },
-  "mirrorOf": { "url": "http://$REGISTRAR" },
   "pollSeconds": 1
 }
 END
 rgb-names nameserver check --config dana/nameserver.json' 'the configuration is good'
-start 'The program of Dana gets everything from the registrar, and checks it with a Bitcoin node of its own.' \
+start 'The program of Dana starts empty. It will check everything with a Bitcoin node of its own.' \
   'rgb-names nameserver run --config dana/nameserver.json >dana/output 2>&1 &' \
-  dana/output 'the names of the other nameserver are read'
-step 'Now the program of the registrar and both signers stop.' \
-  'kill "$REGISTRAR_PROCESS" "$SIGNER_1_PROCESS" "$SIGNER_2_PROCESS"'
-wait "$REGISTRAR_PROCESS" "$SIGNER_1_PROCESS" "$SIGNER_2_PROCESS" 2>/dev/null || true
-step 'The three wallets take the copy of Dana from now on.' \
+  dana/output 'the chain and the log are read'
+step 'The wallets get the address of Dana. Anna gives the log as far as the wallet knows it, and Ben the newest line.' \
   'for person in anna ben carla; do
   rgb-names wallet nameservers add "http://$COPY" --wallet "$person"
   rgb-names wallet nameservers remove "http://$REGISTRAR" --wallet "$person"
-done' "http://$COPY: it takes the readable names"
+done' "gave the nameserver http://$COPY the part of the log that it lacked"
 step 'Carla pays the bakery again. Nobody needs the registrar for this.' \
   'rgb-names pay bakery@names.example --asset "$ASSET" --amount 10 --fee-rate 2 --wallet carla' \
   'the payment is on its way'

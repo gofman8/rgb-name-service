@@ -1503,3 +1503,84 @@ check: cargo test --locked -p rgb-names-registrar --test own_nameserver -- --noc
 file: crates/rgb-names-registrar/src/writer.rs
 -        network.log(root)?;
 +        drop(network.log(root));
+
+# An empty copy counts as a silent one, so the log does not come back after the registrar has gone.
+[empty-copy-counts-as-silent]
+area: resolver
+case: REQ-146 new-database-gets-the-whole-log
+check: cargo test --locked -p rgb-names-resolver --test fill -- --nocapture --exact each_nameserver_gets_what_it_lacks
+file: crates/rgb-names-resolver/src/logs.rs
+-        let empty = silent.iter().filter(|(_, why)| matches!(why, FetchError::NoLog));
++        let empty = silent.iter().filter(|(_, why)| matches!(why, FetchError::OtherRoot));
+
+# A wallet thinks that the nameserver has the next log, because the wallet has it.
+[own-log-counts-as-the-one-of-the-nameserver]
+area: resolver
+case: REQ-146 only-the-missing-part-goes-out
+check: cargo test --locked -p rgb-names-resolver --test fill -- --nocapture --exact each_nameserver_gets_what_it_lacks
+file: crates/rgb-names-resolver/src/logs.rs
+-        found.keep(&seen);
++        found.keep(&found.chain());
+
+# A line goes out before its confirmations, and an old version of it can push a higher fee aside.
+[line-goes-out-too-early]
+area: resolver
+case: REQ-146 line-goes-out-with-its-confirmations
+check: cargo test --locked -p rgb-names-resolver --test fill -- --nocapture --exact only_operations_with_the_confirmation_depth_go_out
+file: crates/rgb-names-verify/src/log_files.rs
+-        let Some(height) = (tip + 1).checked_sub(self.copy.depth(root.rules()).into()) else { return found };
++        let Some(height) = tip.checked_sub(u32::from(self.copy.depth(root.rules()) == 0)) else { return found };
+
+# A move that no append needs is missing at a nameserver, and it never gets the link behind it.
+[missing-move-stays-missing]
+area: resolver
+case: REQ-146 missing-operation-in-front-found
+check: cargo test --locked -p rgb-names-resolver --test fill -- --nocapture --exact an_operation_in_front_of_the_own_part_is_found
+file: crates/rgb-names-resolver/src/logs.rs
+-                .and_then(|theirs| self.give(address, &files.beyond(&theirs, tip), end, &mut taken));
++                .and_then(|_| self.give(address, lacking, end, &mut taken));
+
+# A slow nameserver holds up the wallet without an end.
+[uploads-without-an-end]
+area: resolver
+case: REQ-146 no-upload-behind-the-time
+check: cargo test --locked -p rgb-names-resolver --test fill -- --nocapture --exact uploads_end_with_the_time_and_at_a_refusal
+file: crates/rgb-names-resolver/src/logs.rs
+-        let in_time = || if Instant::now() < end { Ok(()) } else { Err(NotFilled::Time) };
++        let in_time = || if Instant::now() < end + MAX_TIME { Ok(()) } else { Err(NotFilled::Time) };
+
+# A part of a long log ends with a line without a block proof, and the nameserver, which checks each part alone, refuses it.
+[part-without-a-proof-at-its-end]
+area: resolver
+case: REQ-146 long-log-goes-in-pieces
+check: cargo test --locked -p rgb-names-resolver --lib -- --nocapture --exact logs::tests::a_long_log_goes_out_in_pieces_that_end_with_a_block_proof
+file: crates/rgb-names-resolver/src/logs.rs
+-            proven = witness.spv_proof.as_ref().map(|_| at + 1).or(proven);
++            proven = Some(at + 1);
+
+# The node holds no output of an old block in its memory, so a new nameserver refuses the lines of the log.
+[forgotten-block-refuses-the-log]
+area: nameserver
+case: REQ-146 line-in-a-block-that-the-node-forgot
+check: cargo test --locked -p rgb-names-nameserver --lib -- --nocapture --exact logs::tests::an_operation_that_comes_after_its_block
+file: crates/rgb-names-nameserver/src/logs/mod.rs
+-                    if let (Offered::Refused(why), None) = (offered, &proof) {
++                    if let Offered::Refused(why) = offered {
+
+# Strangers fill the nameserver with transactions that have nothing to do with the log.
+[any-transaction-beside-the-log]
+area: nameserver
+case: REQ-146 strangers-transactions-do-not-count
+check: cargo test --locked -p rgb-names-nameserver --lib -- --nocapture --exact logs::tests::another_nameserver_gives_what_is_missing
+file: crates/rgb-names-nameserver/src/logs/state.rs
+-        !shown && is_new && tx.inputs().any(|coin| watched.contains(&coin)) && self.add_other(tx)
++        !shown && is_new && (tx.inputs().count() > 0 || watched.is_empty()) && self.add_other(tx)
+
+# The wallet keeps the log for itself, and nobody brings it back.
+[wallet-gives-no-log]
+area: nameserver
+case: REQ-146 wallet-says-what-is-missing
+check: cargo test --locked -p rgb-names-wallet --lib -- --nocapture --exact names::tests::a_nameserver_without_the_log_gets_it_from_the_wallet
+file: crates/rgb-names-wallet/src/names.rs
+-        if self.logs.log(self.logs.root()).is_none() {
++        if self.logs.log(self.logs.root()).is_none_or(|log| log.id() == self.logs.root()) {

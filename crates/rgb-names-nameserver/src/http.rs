@@ -16,7 +16,9 @@ use bitcoin::hex::{DisplayHex, FromHex};
 use rgb_names::audit_log::file;
 use rgb_names::root::network_name;
 use rgb_names_resolver::http::more_time;
+use rgb_names_resolver::logs::{MAX_UPLOAD, OthersForm};
 use rgb_names_verify::Proof;
+use rgb_names_verify::log_files::OtherForm;
 use rgbstd::ContractId;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,7 +27,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
-use crate::config::MAX_LOG_PART;
 use crate::log::note;
 use crate::logs::{Follower, NotTaken};
 use crate::nameserver::{Accepted, Nameserver, Progress, Published, Refused};
@@ -41,7 +42,7 @@ const NAMES: u64 = 1_000;
 /// The time for the running requests after a stop.
 const LAST_REQUESTS: Duration = Duration::from_secs(5);
 /// The most bytes of a refused upload that the nameserver still reads.
-const THROWN_AWAY: usize = 2 * MAX_LOG_PART;
+const THROWN_AWAY: usize = 2 * MAX_UPLOAD;
 /// A proof with a larger consignment takes one of the places for large proofs.
 const SMALL: u64 = 64 << 10;
 /// A part of a log with more operations takes one too.
@@ -121,7 +122,7 @@ pub async fn serve(nameserver: Arc<Nameserver>, more: More, listener: TcpListene
 fn router(interface: Interface) -> Router {
     Router::new()
         .route("/.well-known/rgb-names.json", get(well_known))
-        .route("/v1/root", get(root))
+        .route("/v1/root", get(root).post(add_others))
         .route("/v1/logs/{id}", get(log_part).post(add_log_part))
         .route("/v1/status", get(status))
         .route("/v1/names/{name}", get(proof).post(add_proof))
@@ -449,27 +450,64 @@ async fn add_log_part(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Problem> {
+    let read = |id| {
+        move |body: &[u8]| {
+            let part = file::load(body, MAX_UPLOAD).map_err(bad_request)?;
+            Ok(move |nameserver: &Nameserver| nameserver.add_log_part(id, &part))
+        }
+    };
+    add_to_log(&app, peer, &headers, body, || log_id(&id).map(read)).await
+}
+
+/// Takes transactions that spent a log coin and that no log shows.
+async fn add_others(
+    State(app): App,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Problem> {
+    let read = |body: &[u8]| {
+        let OthersForm { others } = serde_json::from_slice(body).map_err(bad_request)?;
+        let others = others.iter().map(OtherForm::read).collect::<Option<Vec<_>>>();
+        let others = others.ok_or_else(|| bad_request("a transaction or its block proof has a wrong form"))?;
+        Ok(move |nameserver: &Nameserver| nameserver.add_others(&others))
+    };
+    add_to_log(&app, peer, &headers, body, || Ok(read)).await
+}
+
+/// Receives an upload for the log, reads it and lets the nameserver take it. `open` looks at the request before the body
+/// comes.
+async fn add_to_log<Read, Take>(
+    app: &Interface,
+    peer: Peer,
+    headers: &HeaderMap,
+    body: Body,
+    open: impl FnOnce() -> Result<Read, Problem>,
+) -> Result<Response, Problem>
+where
+    Read: FnOnce(&[u8]) -> Result<Take, Problem> + Send + 'static,
+    Take: FnOnce(&Nameserver) -> Result<usize, NotTaken> + Send + 'static,
+{
     let limits = &app.nameserver.config.limits;
-    let (client, parts) = (app.client(peer, &headers), app.parts(body));
+    let (client, parts) = (app.client(peer, headers), app.parts(body));
     let admitted = app.admit(client).and_then(|place| {
         app.nameserver.log.as_ref().ok_or_else(no_log)?;
-        Ok((place, log_id(&id)?))
+        Ok((place, open()?))
     });
-    let (place, id) = match admitted {
+    let (place, read) = match admitted {
         Ok(admitted) => admitted,
         Err(refused) => return Err(app.refuse(client, parts, refused).await),
     };
-    let body = app.body(client, &headers, parts, MAX_LOG_PART).await?;
+    let body = app.body(client, headers, parts, MAX_UPLOAD).await?;
     // only a complete upload takes a place that all clients share
     let queued = app.queue.clone().try_acquire_owned().map_err(|_| busy(QUEUE))?;
-    let part = spawn_blocking(move || file::load(body.as_ref(), MAX_LOG_PART)).await;
-    let part = part.map_err(|_| Problem::internal())?.map_err(bad_request)?;
+    let take = spawn_blocking(move || read(body.as_ref())).await.map_err(|_| Problem::internal())??;
     let permit = app.check_place().await?;
     let nameserver = app.nameserver.clone();
     // the check goes on after the time limit or without its client, and it keeps its places until it ends
     let check = spawn_blocking(move || {
         let _places = (place, queued, permit);
-        nameserver.add_log_part(id, &part)
+        take(&nameserver)
     });
     match timeout(limits.check_time(), check).await {
         Err(_) => Err(Problem::later(StatusCode::SERVICE_UNAVAILABLE, "unknown", TOO_LONG, MINUTE)),
@@ -744,13 +782,18 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
+    use bitcoin::ScriptBuf;
+    use rgb_names::audit_log::Tx;
     use rgb_names::text::MAX_SIGNED;
+    use rgb_names_check::equal;
+    use rgb_names_resolver::http::{Address, Client};
     use rgb_names_resolver::logs::{RootForm, id_text};
     use rgb_names_testkit::node::TestNode;
-    use rgb_names_testkit::registrar::Form;
-    use rgb_names_testkit::{Registrar, entry, regtest_rules, sale};
+    use rgb_names_testkit::registrar::{Form, Takes};
+    use rgb_names_testkit::{RULE_SET, Registrar, entry, regtest_rules, sale};
+    use rgb_names_verify::log_files::LogFiles;
     use rgb_names_verify::{MAX_TEXTS, verify_free};
-    use rgbstd::containers::Transfer;
+    use rgbstd::containers::{Transfer, WitnessBundle};
     use tempfile::TempDir;
 
     use super::*;
@@ -1540,7 +1583,7 @@ mod tests {
         for (id, bytes, expected) in [
             (&id, log_file(&registrar, 3), (409, "no-place")),
             (&id, b"a text".to_vec(), (400, "bad-request")),
-            (&id, vec![0; MAX_LOG_PART + 1], (413, "too-large")),
+            (&id, vec![0; MAX_UPLOAD + 1], (413, "too-large")),
             (&"1".repeat(64), log_file(&registrar, 2), (404, "no-log")),
             (&"1".into(), log_file(&registrar, 2), (400, "bad-request")),
         ] {
@@ -1560,8 +1603,72 @@ mod tests {
     }
 
     #[test]
+    fn a_client_brings_the_log_to_a_new_nameserver() {
+        let (running, mut registrar, node, _folder) = with_log(|_| {});
+        // the nameserver does not know the log yet, so it does not look at these blocks
+        let alice = registrar.write(&[entry(&[sale("alice", 1, 150)])], &Form::default());
+        let coin = registrar.log().log_coin;
+        let wrong = registrar.pay(&[coin], &ScriptBuf::new());
+        let next = registrar.new_log(&regtest_rules(2));
+        node.fund(&[next.log_coin, next.link_coin]);
+        let link = registrar.write_link(next, Takes::Nothing, &Form::default());
+        for block in [&alice, &wrong, &link] {
+            node.mine(&[block]);
+        }
+        node.mine_empty(1);
+        let client = Client::default();
+        let nothing = LogFiles::new(NETWORK, RULE_SET, registrar.root(), 1);
+        let mut files = nothing.clone();
+        for log in &registrar.logs {
+            let proven = |witness: &WitnessBundle| WitnessBundle {
+                spv_proof: node.proof(&witness.tx.compute_txid()),
+                ..witness.clone()
+            };
+            let part = file::assemble(&log.genesis, log.bundles.iter().map(proven).collect()).unwrap();
+            files.add_part(&part).unwrap();
+        }
+        files.add_other(Tx::new(wrong.clone(), node.proof(&wrong.compute_txid()))).unwrap();
+        let address: Address = format!("http://{}", running.address).parse().unwrap();
+        running.until("the nameserver has read the blocks", |running| {
+            running.get("/v1/root").1["tip"]["height"] == node.height()
+        });
+        let end = Instant::now() + Duration::from_secs(60);
+        let lacking = files.beyond(&nothing, node.height());
+        let filled = client.fill(&address, &files, &lacking, node.height(), end);
+        assert!(filled.left.is_none(), "{:?}", filled.left);
+        let found = client.fetch_logs(&address, &nothing).unwrap();
+        let content = |files: &LogFiles| {
+            let logs: Vec<_> = files.chain().iter().map(|log| files.file(*log).unwrap().bundles.to_vec()).collect();
+            (logs, files.copy().others.clone())
+        };
+        let fact = format!("a client brought {} transactions, and the nameserver shows both logs", filled.taken);
+        equal("REQ-146", "nameserver-shows-the-log-of-a-client", content(&found), content(&files), fact);
+        assert_eq!(filled.taken, 3);
+
+        // what a client cannot mean
+        let other = serde_json::to_value(OtherForm::from(&files.copy().others[0])).unwrap();
+        let mut wrong_proof = other.clone();
+        wrong_proof["proof"]["merkle"] = json!(["0"]);
+        for (body, expected) in [
+            (json!({ "others": [other] }).to_string(), (200, Value::Null)),
+            (json!({ "others": [] }).to_string(), (200, Value::Null)),
+            (json!({ "others": [{ "tx": "00", "proof": null }] }).to_string(), (400, json!("bad-request"))),
+            (json!({ "others": [wrong_proof] }).to_string(), (400, json!("bad-request"))),
+            (json!({ "others": [], "more": 1 }).to_string(), (400, json!("bad-request"))),
+            ("a text".into(), (400, json!("bad-request"))),
+            (" ".repeat(MAX_UPLOAD + 1), (413, json!("too-large"))),
+        ] {
+            let (status, answer) = read(running.ask("POST", "/v1/root").send_string(&body));
+            assert_eq!((status, answer["error"].clone()), expected, "{}", &body[..body.len().min(200)]);
+            assert!(status != 200 || answer["taken"] == 0);
+        }
+        assert!(running.end());
+    }
+
+    #[test]
     fn a_nameserver_without_a_log() {
         let running = Running::new(|_| {});
+        assert_eq!(read(running.ask("POST", "/v1/root").send_string(r#"{"others":[]}"#)).1["error"], "no-log");
         let id = "1".repeat(64);
         assert_eq!(running.get("/v1/root").1["error"], "no-log");
         assert_eq!(running.get(&format!("/v1/logs/{id}")).1["error"], "no-log");

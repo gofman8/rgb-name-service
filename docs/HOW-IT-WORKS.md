@@ -1,6 +1,6 @@
 # How it works
 
-The way of one name in six diagrams: Anna buys `bakery`, says where to pay, gets a payment from Carla, renews the name and sells it to Ben.
+The way of one name in seven diagrams: Anna buys `bakery`, says where to pay, gets a payment from Carla, renews the name and sells it to Ben. In the last one the registrar has gone, and the name goes on.
 
 Each arrow between two programs is a real message. An arrow back to the same program is something that it does itself.
 
@@ -22,6 +22,7 @@ The diagrams show every step that decides about the name or the money. They leav
 | **Anna** | Has a bakery and buys the name for it | From the end of diagram 1 to the end of diagram 6 |
 | **Carla** | Buys bread and pays `bakery@names.example` | Never |
 | **Ben** | Buys the name from Anna | From the end of diagram 6 |
+| **Dana** | Shows the log when the registrar has gone. Has nothing to do with the registrar | Never |
 
 | In the diagrams | Program | What it does |
 | --- | --- | --- |
@@ -34,7 +35,7 @@ The diagrams show every step that decides about the name or the money. They leav
 
 **A name has two parts.** The **log** says which token has the name, and until which block. The **token** says who the owner is: whoever holds the Bitcoin output with this token. Both are RGB contracts. The lines of the log stand in a file, and Bitcoin holds a fingerprint of each one. Each new line spends the output that the line before it has made. So the newest output, the **last coin** of the log, shows if a line is missing: then somebody has spent it.
 
-**Nobody else is needed.** Everybody can run a copy of the log and of the invoices, with `rgb-names nameserver run`. It gives the same answers, and it helps when the registrar is silent or gone.
+**Nobody else is needed.** Everybody can run a copy of the log and of the invoices, with `rgb-names nameserver run`. It gives the same answers, and it helps when the registrar is silent or gone. A copy can also start empty on that day, because the wallets fill it (diagram 7).
 
 **The calls only carry files and orders.** A wallet believes no server. It gets the log and the history of the token as RGB consignments, which are files with all proofs in them, and validates them itself with its Bitcoin node. Only the price is up to the registrar, and a signed offer fixes it before anybody pays.
 
@@ -299,6 +300,49 @@ sequenceDiagram
 - **The two files are safe to send.** Without Anna's signature nothing moves.
 - **Anna's invoice no longer counts** as soon as the token has moved.
 
+## 7. The registrar stops, and the name goes on
+
+Dana starts `rgb-names nameserver run` with the ID of the log and an own Bitcoin node. Ben types `rgb-names wallet nameservers add` with Dana's address.
+
+```mermaid
+sequenceDiagram
+    participant W as Ben's wallet<br/>(rgb-names)
+    participant D as Dana's copy<br/>(rgb-names nameserver)
+    participant B as Bitcoin
+    participant C as Carla's wallet<br/>(rgb-names)
+
+    Note over W,C: Start: Ben owns "bakery". The registrar has gone, and nobody shows the log.<br/>Ben's wallet still has it. Dana's copy is empty
+
+    Note over W,B: The wallet brings the log
+    W->>D: GET /v1/root
+    D-->>W: no log yet
+    W->>D: POST /v1/logs/{id}<br/>{all lines, as an RGB consignment}
+    D->>B: getblockheader: the blocks with its lines
+    B-->>D: they are in the chain
+    D->>D: RGB accepts each line?<br/>else stop at this one
+    D-->>W: so many lines are new
+
+    Note over W,B: Then its invoice, as in diagram 2
+    W->>D: POST /v1/names/bakery<br/>{history of the token, signed invoice}
+    D->>B: gettxout: the output with the token
+    B-->>D: unspent
+    D->>D: the six checks of diagram 3,<br/>else 422 with the failed check
+
+    Note over D,C: Carla's wallet asks Dana in the place of the registrar
+    C->>D: GET /v1/root<br/>GET /v1/logs/{id}<br/>GET /v1/names/bakery
+    D-->>C: the log, the history of the token,<br/>the signed invoice
+    C->>B: getblockheader, gettxout
+    B-->>C: the blocks are in the chain, the outputs unspent
+    C->>C: the six checks of diagram 3,<br/>else STOP
+    Note over W,C: End: Carla can pay "bakery" again, as in diagram 4
+```
+
+- **Nobody has to prepare anything.** Each wallet keeps the log as it last read it, and gives every copy that it knows the lines that this one lacks. So two wallets complete each other.
+- **Nobody has to trust Dana, and Dana trusts nobody.** The copy checks what the wallets bring, and Carla's wallet checks what the copy shows.
+- **If the newest line is missing, this shows.** The last coin of the log is spent then, and the last name that the copy shows has to wait too. It goes on when a wallet brings the missing line. All names before it work.
+- **Carla has to know Dana's address.** The DNS keeps the address of the registrar. So Carla names the copy with `--nameserver` and leaves `--server` out, or adds it to the wallet as Ben did.
+- **Nobody can write a new line.** The keys of the log belong to the registrar. So there is no sale and no renewal any more, and each name goes on until its paid term ends.
+
 ## What to remember
 
 | Question | Answer |
@@ -309,4 +353,4 @@ sequenceDiagram
 | Can the registrar cheat a payer? | Not with the full check. It can be silent, or show an older invoice of the same owner that is still good |
 | Why is the DNS not enough? | It is enough to pay (`--light`). But then the payer trusts the owner of the domain. The proof is the log, and it is too large for the DNS: it grows by about 1.25 kB with each sale, and one DNS answer holds at most 64 kB. So the DNS only says where the log is |
 | What does the owner of the domain decide? | With the full check this owner can stop a payment, but not lead it to somebody else. With `--light` a payer trusts this owner for the whole answer |
-| What if the registrar stops? | The name still belongs to its owner on Bitcoin. If somebody runs a copy, the diagrams 2, 3, 4 and 6 work with it until the paid term ends, but without the DNS, which keeps the old address and the last invoice. So Carla names the copy with `--nameserver` and leaves `--server` out. Without a copy nobody can check the name, and with the full check nobody pays it |
+| What if the registrar stops? | The name still belongs to its owner on Bitcoin. Somebody starts a copy of the log, and the wallets fill it (diagram 7). The diagrams 2, 3, 4 and 6 work with the copy until the paid term ends, but without the DNS, which keeps the old address and the last invoice. Until then nobody can check the name, and with the full check nobody pays it |

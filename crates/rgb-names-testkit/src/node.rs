@@ -36,6 +36,8 @@ pub struct Made {
     pub deleted: u32,
     /// The reason that the node gives for every transaction that it does not have.
     pub refuses: Option<String>,
+    /// The node holds no output of a block in memory, so it does not say that a transaction has a block.
+    pub forgets: bool,
     /// The node answers every question with an error.
     pub fails: bool,
     /// The time that each answer takes.
@@ -64,6 +66,7 @@ impl TestNode {
             funds: HashSet::new(),
             deleted: 0,
             refuses: None,
+            forgets: false,
             fails: false,
             delay: Duration::ZERO,
             calls: vec![],
@@ -211,7 +214,8 @@ impl Made {
             let coin = OutPoint::new(id, vout);
             makes(tx, &coin) && !Self::spends(self.mined(), &coin)
         };
-        if self.mined().any(|other| other.compute_txid() == id) && (0..tx.output.len() as u32).any(is_open) {
+        let is_mined = self.mined().any(|other| other.compute_txid() == id);
+        if !self.forgets && is_mined && (0..tx.output.len() as u32).any(is_open) {
             return Some("txn-already-known".into());
         }
         let mut coins = tx.input.iter().map(|input| input.previous_output);

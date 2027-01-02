@@ -166,7 +166,7 @@ A copy of the log can come from anybody. It can be too short, and then the progr
 | Stop for good | End a name with it. Every name goes on until its end |
 | Drop its newest append with a link, also one that holds the payment of a renewal. Everybody sees it | Drop an older one |
 
-If the registrar stops, no name gets a new term. Until its end each name still belongs to its owner. It can be paid and moved to another wallet as long as somebody shows a copy of the log. The DNS of the registrar's domain stays as it was, so there an old invoice can stand until it ends. After the end of the name a payer gets the answer "ended" or "not proven".
+If the registrar stops, no name gets a new term. Until its end each name still belongs to its owner. It can be paid and moved to another wallet as long as somebody shows a copy of the log. Nobody has to make this copy in time, because the wallets of the owners bring the log to a new one. The DNS of the registrar's domain stays as it was, so there an old invoice can stand until it ends. After the end of the name a payer gets the answer "ended" or "not proven".
 
 ## 8. Who shows the log
 
@@ -181,6 +181,7 @@ The program of the registrar is a nameserver too. It keeps the logs, the histori
 - It gets the log and the records from the registrar or from another copy. Everybody can also send an append or a record to it. It takes only what its own Bitcoin Core node and the rules accept.
 - The registrar can name copies in its settings. Each one gets every new line, and later what it missed while it was off. The program asks each one again once an hour, so one that has lost its data gets everything again. None of them holds up a sale, because the registrar shows the log itself.
 - A wallet can use several nameservers. It reads the log from all of them, takes the one with the most appends in the chain, and sends its records to each one.
+- **The wallets can bring the log back.** A wallet keeps the log as it last read it. At each new block it compares the nameservers of its settings with this copy, and gives each one the lines with the confirmation depth that it lacks. So a copy can start empty, also after the registrar has gone: it gets the log from the first wallet that names it, and a newer line from the next one.
 - One nameserver serves one log under one domain. For the names of a second registrar it runs a second time.
 
 ## 9. The keys and the money of the registrar

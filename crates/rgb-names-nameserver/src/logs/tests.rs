@@ -603,6 +603,16 @@ fn an_operation_that_comes_after_its_block() {
     assert_eq!((bench.first(), bench.content().1), (expected.to_vec(), vec![]));
     bench.assert_same_after_a_restart();
 
+    // the memory of the node has no output of the block any more, and the node still knows that nobody spent it
+    let new = Bench::with(bench.registrar.clone(), bench.node.clone());
+    bench.node.made().forgets = true;
+    let mut part = part_from(bench.registrar.log(), 0);
+    part.bundles.get_mut(0).unwrap().spv_proof = bench.node.proof(&alice.compute_txid());
+    let taken = new.offer(&part).map_err(|why| why.to_string());
+    let fact = "the node gives no place of a line in an older block, so the nameserver looks at its unspent output";
+    equal("REQ-146", "line-in-a-block-that-the-node-forgot", (taken, new.first()), (Ok(2), expected.to_vec()), fact);
+    bench.node.made().forgets = false;
+
     // a nameserver that began behind these blocks asks the node, or takes the block proofs of the file
     let folder = tempfile::tempdir().unwrap();
     let root = bench.registrar.root();
@@ -794,6 +804,21 @@ fn a_full_list_of_other_transactions_stops_nothing() {
     let expected: Vec<_> = wrong[..MOST_OTHERS].iter().map(Transaction::compute_txid).collect();
     assert_eq!(bench.content(), (vec![vec![]], expected, Some(height)));
     bench.assert_same_after_a_restart();
+
+    // one upload asks the node for no more headers
+    bench.follow();
+    let proof = bench.node.proof(&wrong[0].compute_txid());
+    let mut strange = || {
+        let coin = bench.registrar.coin(ScriptBuf::new());
+        Tx::new(bench.registrar.pay(&[coin], &ScriptBuf::new()), proof.clone())
+    };
+    let strange: Vec<_> = (0..MOST_OTHERS + 5).map(|_| strange()).collect();
+    bench.node.calls();
+    assert_eq!(bench.follower.add_others(&bench.shared, &strange[..1]).unwrap(), 0);
+    let headers = || bench.node.calls().iter().filter(|method| *method == "getblockheader").count();
+    let one = headers();
+    assert_eq!(bench.follower.add_others(&bench.shared, &strange).unwrap(), 0);
+    assert_eq!(headers(), one + MOST_OTHERS - 1);
 }
 
 #[test]
@@ -882,15 +907,31 @@ fn another_nameserver_gives_what_is_missing() {
     let last_coin = source.registrar.log().log_coin;
     let unproven = source.registrar.pay(&[last_coin], &ScriptBuf::new());
     files.add_other(Tx::new(unproven, source.node.proof(&foreign.compute_txid()))).unwrap();
-    let server = TestNameserver::new(files, 1_000);
+    let server = TestNameserver::new(files.clone(), 1_000);
     let other = Other::new(server.address.parse().unwrap());
+
+    let names = |bench: &Bench| ["alice", "bob", "carol", "dave"].map(|name| bench.says(name));
+    // a nameserver without the address of another one gets all of it from a client
+    let mut filled = Bench::with(source.registrar.clone(), source.node.clone());
+    let nothing = LogFiles::new(NETWORK, RULE_SET, files.root(), DEPTH);
+    let lacking = files.beyond(&nothing, source.node.height());
+    let lines: Vec<_> = lacking.parts.iter().map(|part| filled.offer(part).unwrap()).collect();
+    let others = &files.copy().others;
+    let taken = [(); 2].map(|()| filled.follower.add_others(&filled.shared, others).unwrap());
+    let fact =
+        format!("of {} transactions beside the logs the nameserver takes the one that spent a log coin", others.len());
+    let found = (lines, others.len(), taken, filled.content().1);
+    let expected = (vec![2, 1], 3, [1, 0], vec![wrong.compute_txid()]);
+    equal("REQ-146", "strangers-transactions-do-not-count", found, expected, fact);
+    // the line that waits for a block did not come
+    assert_eq!(names(&filled)[..2], names(&source)[..2]);
+    filled.assert_same_after_a_restart();
 
     // this nameserver starts without a log, behind every block
     let copy = Bench::with(source.registrar.clone(), source.node.clone());
     assert_eq!(copy.follower.copy(&copy.shared, &other).unwrap(), 4);
     assert_eq!(copy.content(), source.content());
     assert_eq!(copy.content().1, [wrong.compute_txid()]);
-    let names = |bench: &Bench| ["alice", "bob", "carol", "dave"].map(|name| bench.says(name));
     assert_eq!(names(&copy), names(&source));
     assert_eq!(copy.first()[0], (alice.compute_txid(), Some(START + 1)));
 

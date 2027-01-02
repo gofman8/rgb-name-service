@@ -1,11 +1,12 @@
-//! A nameserver of logs that takes everything RGB accepts and asks no node.
-use std::collections::BTreeMap;
+//! A nameserver of logs that takes everything RGB accepts and asks no node. Like the real one it takes the first log, and a
+//! further one behind a link that names it.
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use bitcoin::hex::{DisplayHex, FromHex};
-use rgb_names::audit_log::file;
+use rgb_names::audit_log::{Log, Tx, file};
 use rgb_names::root::network_name;
 use rgb_names_verify::Proof;
 use rgb_names_verify::log_files::{LogFiles, OtherForm};
@@ -109,7 +110,13 @@ fn serve(stream: TcpStream, give: &impl Fn(&str, &str, &[u8]) -> Answer, seen: &
 }
 
 fn answer(method: &str, path: &str, body: &[u8], files: &mut LogFiles, most: usize) -> Answer {
+    let took = |taken: usize| (200, json!({ "taken": taken }).to_string().into_bytes());
     if path == "/v1/root" {
+        if method == "POST" {
+            let before = files.copy().others.len();
+            others(body).into_iter().for_each(|tx| files.add_other(tx).expect("room"));
+            return took(files.copy().others.len() - before);
+        }
         return (200, root(files).to_string().into_bytes());
     }
     if path.starts_with("/v1/names/") {
@@ -117,17 +124,29 @@ fn answer(method: &str, path: &str, body: &[u8], files: &mut LogFiles, most: usi
     }
     let (path, after) = path.split_once("?after=").map_or((path, None), |(path, after)| (path, Some(after)));
     let id = path.strip_prefix("/v1/logs/").and_then(|id| <[u8; 32]>::from_hex(id).ok()).map(ContractId::from);
-    let Some(id) = id.filter(|id| files.file(*id).is_some()) else { return problem(404, "no-log") };
+    let names = |id: ContractId| move |log: &Log| log.link().is_some_and(|link| link.next_log == id);
+    let takes = |id: ContractId| id == files.root() || files.copy().logs.values().any(names(id));
+    let has = |id: ContractId| files.file(id).is_some();
+    let Some(id) = id.filter(|id| has(*id) || method == "POST" && takes(*id)) else { return problem(404, "no-log") };
     if method == "POST" {
         let part = file::load(body, file::MAX_FILE).expect("a part of a log");
-        return match files.add_part(&part).expect("a log of the test") {
-            0 => problem(409, "no-place"),
-            taken => (200, json!({ "taken": taken }).to_string().into_bytes()),
-        };
+        let known: HashSet<_> = files.log(id).map_or(&[][..], Log::txs).iter().map(Tx::id).collect();
+        let new: Vec<_> = part.bundles.iter().filter(|own| !known.contains(&own.tx.compute_txid())).cloned().collect();
+        let count = new.len();
+        let new = file::assemble(&part.genesis, new).expect("a part of a log");
+        let taken = files.add_part(&new).expect("a log of the test");
+        return if taken < count { problem(409, "no-place") } else { took(taken) };
     }
     let after = after.map(|txid| txid.parse().expect("a transaction ID"));
     let part = file::part(files.file(id).expect("a log"), after, most);
     part.map_or_else(|| problem(404, "no-place"), |part| (200, file::save(&part).expect("a short file")))
+}
+
+/// The transactions of the body of `POST /v1/root`.
+fn others(body: &[u8]) -> Vec<Tx> {
+    let mut body: Value = serde_json::from_slice(body).expect("JSON");
+    let others: Vec<OtherForm> = serde_json::from_value(body["others"].take()).expect("a list of transactions");
+    others.iter().map(|other| other.read().expect("a transaction")).collect()
 }
 
 /// The answer about the root.

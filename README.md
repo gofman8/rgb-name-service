@@ -42,7 +42,7 @@ sequenceDiagram
 3. **Sale.** First the registrar writes the line, for a token that it still holds. Then one Bitcoin transaction moves the token and the money, so the money can move only together with the name. If the log holds two sales of one name, only the first one counts.
 4. **Term.** Anyone can pay for a renewal: the new line and the money stand in one Bitcoin transaction. The offer of a sale can promise the price. After the term and a grace period the name is free again, and the registrar can sell it.
 5. **Publication.** The owner signs a `bitcoin:` URI that holds the invoice. The registrar checks it and writes it into the DNS of its domain (BIP 353). The DNS also says where the log is. A payer who knows the ID of the log notices a wrong address.
-6. **Without the registrar.** An owner sells a name to somebody else in the same way, with one transaction. Everybody can run a copy of the log and of the invoices. With a copy each name still gets payments and can change hands when the registrar stops, until its paid term ends.
+6. **Without the registrar.** An owner sells a name to somebody else in the same way, with one transaction. If the registrar stops, everybody can show a copy of the log, also one that starts empty: the wallets of the owners still have the log and give it to the copy. So each name still gets payments and can change hands, until its paid term ends.
 
 [How it works](docs/HOW-IT-WORKS.md) shows each step as a diagram of its own, message by message.
 
@@ -71,7 +71,7 @@ In `bakery@names.example` the registrar of this system sells `bakery`. The domai
 
 Ownership rests on Bitcoin, on RGB validation and on the same rules in every verifier.
 
-- **Registrar.** It can refuse a sale or a renewal, and it sets the prices. It can stop showing the log, or leave out an invoice. Then a payer with the full check pays nobody, until somebody shows a copy. It can also drop the newest line by ending its log, even the paid line of a renewal. Everybody sees that, and the signed offer proves the debt. When the next line has enough confirmations, a line is final, and the registrar cannot take back or shorten the name.
+- **Registrar.** It can refuse a sale or a renewal, and it sets the prices. It can stop showing the log, or leave out an invoice. Then a payer with the full check pays nobody, until somebody shows a copy. The wallet of each owner can give the log to one. It can also drop the newest line by ending its log, even the paid line of a renewal. Everybody sees that, and the signed offer proves the debt. When the next line has enough confirmations, a line is final, and the registrar cannot take back or shorten the name.
 - **Keys.** A thief with two daily keys can end the log for ever. Paid terms still last until their end.
 - **Privacy.** Every name in the log, its first output and its end are public for ever, and so are the outputs that pay for a renewal.
 - **DNS.** A wallet that reads only BIP 353 trusts the owner of the domain for the whole answer, and most wallets will. The name changes with the domain.
@@ -100,7 +100,7 @@ To see it work, start the demo. It needs Docker, Rust, Python 3 and `openssl`:
 scripts/demo.sh
 ```
 
-It runs a registrar and three wallets on a test chain of its own. It sells two names and pays one of them. Then the registrar disappears, and with a copy of the log the name still gets paid and moves to another owner. The demo explains each step. [`docs/GUIDE.md`](docs/GUIDE.md) has the same commands, to go through them by hand.
+It runs a registrar and three wallets on a test chain of its own. It sells two names and pays one of them. Then the registrar disappears, and the wallets give the log to somebody else, who shows it again. So the name still gets paid and moves to another owner. The demo explains each step. [`docs/GUIDE.md`](docs/GUIDE.md) has the same commands, to go through them by hand.
 
 The folders:
 

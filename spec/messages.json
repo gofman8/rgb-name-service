@@ -451,6 +451,39 @@
       ]
     },
     {
+      "request": "POST /v1/root",
+      "path": "/v1/root",
+      "question": {
+        "others": [
+          {
+            "tx": "02000000000101d687591eb68a39be8a70476615f0e88530d0291683888d41bcab6b9f745ab4500000000000fdffffff018813000000000000225120a0304475fdd66eee112d02c6ab9553aeee137fc98a588ba1f0e8be7e2daf8bf001405cafe09bbea8965bad68baacb065e7e841143ef341b8100aa4fe54dd52dbb9bf58bbfb4c003756cd2dc44e126119eb430b78cb41188e9140a7aa156f71d7536200000000",
+            "proof": {
+              "height": 190,
+              "pos": 1,
+              "merkle": [
+                "1a7695015e5b6eef5c2302533109ec487d2c2f62d38c638adaadd4e7d4722ba1"
+              ]
+            }
+          }
+        ]
+      },
+      "answers": [
+        {
+          "status": 200,
+          "body": {
+            "taken": 1
+          }
+        },
+        {
+          "status": 404,
+          "body": {
+            "error": "no-log",
+            "reason": "the nameserver does not have this log"
+          }
+        }
+      ]
+    },
+    {
       "request": "GET /v1/logs/{id}?after={txid}",
       "path": "/v1/logs/bc9af1ad2273e9a816125eb0bbeb92f53a8e282d4252ebf35c779df798fb4d19?after=cd0ac5613689e264f12e5e941d000e20850fbcc264ab5805cbd3749f9b25404d",
       "answers": [

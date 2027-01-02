@@ -159,18 +159,9 @@ impl State {
         self.versions.contains_key(&key)
     }
 
-    /// The transactions of a log that stand in the chain: those with a block proof, and those whose outputs they spend.
+    /// The transactions of a log that stand in the chain.
     fn in_chain(&self, log: ContractId) -> HashSet<Txid> {
-        let others = self.files.copy().others.iter().filter(|other| other.proof.is_some());
-        let mut spent: HashSet<Txid> = others.flat_map(Tx::inputs).map(|coin| coin.txid).collect();
-        let mut found = HashSet::new();
-        for tx in self.txs(log).iter().rev() {
-            if tx.proof.is_some() || spent.contains(&tx.id()) {
-                found.insert(tx.id());
-                spent.extend(tx.inputs().map(|coin| coin.txid));
-            }
-        }
-        found
+        self.files.in_chain(log, u32::MAX)
     }
 
     /// The operations of a log that wait for a block, every version counted.
@@ -300,13 +291,17 @@ impl State {
         self.changes.operations.insert(key);
     }
 
-    /// Keeps a transaction that no log shows.
-    fn add_other(&mut self, tx: Tx) {
+    /// Keeps a transaction that no log shows. False: there is no room for it.
+    fn add_other(&mut self, tx: Tx) -> bool {
         let id = tx.id();
         match self.files.add_other(tx) {
             Ok(()) => self.changes.others = true,
-            Err(e) => note(format_args!("the transaction {id} that spent a log coin is left out: {e}")),
+            Err(e) => {
+                note(format_args!("the transaction {id} that spent a log coin is left out: {e}"));
+                return false;
+            }
         }
+        true
     }
 
     fn remove_other(&mut self, tx: Txid) {
@@ -316,21 +311,9 @@ impl State {
         }
     }
 
-    /// The coins whose spending decides about the end of a log: of the last append in the chain, of each append behind
-    /// it, and of each transaction that looks like an append and that no log shows.
+    /// The coins whose spending decides about the end of a log.
     fn log_coins(&self) -> HashSet<OutPoint> {
-        self.files.copy().logs.values().flat_map(|log| self.coins_of(log)).collect()
-    }
-
-    fn coins_of(&self, log: &Log) -> Vec<OutPoint> {
-        let mut txs = log.txs().iter().rev();
-        let has_proof = |tx| txs.find(|other: &&Tx| other.id() == tx).is_some_and(|tx| tx.proof.is_some());
-        let appends = log.appends();
-        let first = appends.iter().map(|append| append.tx).rev().position(has_proof);
-        let first = first.map_or(0, |behind| appends.len() - behind);
-        let alike = self.files.copy().others.iter().filter(|other| other.pays(log.address()));
-        let coins = (first..=appends.len()).filter_map(|count| log.last(count).1);
-        coins.chain(alike.map(|tx| OutPoint::new(tx.id(), 1))).collect()
+        self.files.copy().logs.values().flat_map(|log| self.files.log_coins(log)).collect()
     }
 
     /// The transactions that a client needs beside the logs in which a reader goes on: those that no log shows, and those
@@ -338,8 +321,8 @@ impl State {
     fn beside(&self, chain: &[ContractId]) -> impl Iterator<Item = &Tx> {
         let copy = self.files.copy();
         let (read, further): (Vec<_>, Vec<_>) = copy.logs.values().partition(|log| chain.contains(&log.id()));
-        let coins: HashSet<_> =
-            if further.is_empty() { HashSet::new() } else { read.iter().flat_map(|log| self.coins_of(log)).collect() };
+        let coins = || read.iter().flat_map(|log| self.files.log_coins(log)).collect();
+        let coins: HashSet<_> = if further.is_empty() { HashSet::new() } else { coins() };
         let shown = move |tx: &Tx| read.iter().any(|log| log.txs().iter().any(|other| other.id() == tx.id()));
         let ends_a_log = move |tx: &&Tx| tx.inputs().any(|coin| coins.contains(&coin));
         let hidden = further.into_iter().flat_map(Log::txs).filter(|tx| tx.proof.is_some());
@@ -466,14 +449,12 @@ impl State {
     }
 
     /// Takes a transaction of another nameserver that no log shows there. Its block proof is good. It counts only if it
-    /// spends a log coin, and if no log shows it here.
-    pub fn take_other(&mut self, tx: Tx) {
+    /// spends a log coin, and if no log shows it here. True if it is new.
+    pub fn take_other(&mut self, tx: Tx) -> bool {
         let shown = self.logs().into_iter().any(|log| self.knows((log, tx.id())));
         let watched = self.log_coins();
         let is_new = self.other(tx.id()).is_none() && tx.proof.as_ref().is_some_and(|proof| self.has_read(proof));
-        if !shown && is_new && tx.inputs().any(|coin| watched.contains(&coin)) {
-            self.add_other(tx);
-        }
+        !shown && is_new && tx.inputs().any(|coin| watched.contains(&coin)) && self.add_other(tx)
     }
 
     /// The first operations of a log behind a transaction, or its first ones. None: the log does not hold the
@@ -510,7 +491,7 @@ impl State {
     }
 
     pub fn load_rest(&mut self, others: Vec<Tx>, blocks: BTreeMap<u32, BlockHash>) {
-        others.into_iter().for_each(|other| self.add_other(other));
+        others.into_iter().for_each(|other| _ = self.add_other(other));
         self.blocks = blocks;
         self.saved();
     }

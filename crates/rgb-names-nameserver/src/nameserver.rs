@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use bitcoin::Txid;
 use rgb_names::alias;
-use rgb_names::audit_log::Id;
+use rgb_names::audit_log::{Id, Tx};
 use rgb_names::label::{check_form, has_alias_form};
 use rgb_names::select::Context;
 use rgb_names::spec::RULE_SET;
@@ -312,6 +312,11 @@ impl Nameserver {
     /// Gives their number.
     pub fn add_log_part(&self, log: ContractId, part: &Transfer) -> Result<usize, NotTaken> {
         self.log.as_ref().ok_or(NotTaken::NoLog)?.add(&self.shared, log, part)
+    }
+
+    /// Takes transactions that spent a log coin and that no log shows. Gives the number of the new ones.
+    pub fn add_others(&self, others: &[Tx]) -> Result<usize, NotTaken> {
+        self.log.as_ref().ok_or(NotTaken::NoLog)?.add_others(&self.shared, others)
     }
 
     /// The address of the HTTP interface.
